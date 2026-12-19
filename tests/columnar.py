@@ -6,17 +6,19 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess as sp
 import tarfile
 import tempfile
 import threading
 from urllib import request, error, parse
+from acceptance import http
 from catalog import Api, Service, Stub, eventually, postgres
 from musicbrainz import archive, manifest, paging, run as mirror, uid
 
 
-def large_release(folder):
+def large_release(folder, edition):
     # A complete box set can exceed both the original 64 MiB decoder
     # limit and the generic 128 MiB HTTP response limit. Keep the fixture
     # ephemeral, with ordinary records on either side of the outlier.
@@ -25,7 +27,7 @@ def large_release(folder):
     suffix = b'","media":[]}'
     digest = hashlib.sha256()
     with tempfile.TemporaryFile() as rows:
-        rows.write(json.dumps(dict(id=uid(8), title="Released")).encode() + b"\n")
+        rows.write(json.dumps(edition).encode() + b"\n")
         for part in [prefix, *([padding] * 129), suffix]:
             rows.write(part)
             digest.update(part)
@@ -104,24 +106,45 @@ def progressive(base, sql, settings, query, work, verification):
     cli("migrate")
     cli("archive", "enable")
     folder = Path(work) / "baseline"
+    artist = {"id": uid(2), "name": "Test artist"}
+    group = {"id": uid(9), "title": "Early album", "primary-type": "Other", "artist-credit": [{"artist": artist}]}
+    edition = {"id": uid(8), "title": "Released", "release-group": group, "artist-credit": group["artist-credit"],
+               "media": [{"position": 1, "tracks": [{"id": uid(89), "position": 1, "number": "1",
+                   "title": "Late track", "recording": {"id": uid(90), "title": "Late track", "length": 187000}}]}]}
     kinds = "area,artist,event,instrument,label,place,recording,release,release-group,series,work"
     for i, kind in enumerate(kinds.split(",")):
-        archive(folder, kind, 42, [dict(id=uid(i + 1), name=kind)], schema=2 if kind == "release" else 1)
+        row = {"artist": artist, "release-group": group, "release": edition}.get(kind, dict(id=uid(i + 1), name=kind))
+        archive(folder, kind, 42, [row], schema=2 if kind == "release" else 1)
     manifest(folder)
     args = ("musicbrainz", "snapshot", "--progressive", "--directory", str(folder), "--types", "all")
     with lost_insert_responses(service):
         cli(*args, success=False, timeout=90)
     status = json.loads(cli("musicbrainz", "status"))
     assert set(status["checkpoint"]["kinds"]) == set(kinds.split(",")) - {"release"}, status
-    assert json.loads(cli("musicbrainz", "get", "artist", uid(2)))["name"] == "artist"
+    assert json.loads(cli("musicbrainz", "get", "artist", uid(2))) == artist
     cli("musicbrainz", "get", "release", uid(8), success=False)
-    digest = large_release(folder)
-    manifest(folder)
-    sp.run([service.binary, *args], env=service.env, check=True, timeout=120)
+    assert sql("SELECT count(*) FROM projection", "direct") == "0"
+    # A visitor can open a group hours before the release archive commits.
+    # Revisit the same URL without expiring the group or restarting the API.
+    stub = Stub()
+    with stub.serve() as origin:
+        service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_MUSICBRAINZ_READ="true")
+        with service.run("serve") as url:
+            album = url + "/catalog/" + group["id"]
+            assert b"No track list" in http(album)[0]
+            digest = large_release(folder, edition)
+            manifest(folder)
+            sp.run([service.binary, *args], env=service.env, check=True, timeout=120)
+            path = re.search(rb'data-lookup="([^"]+)"', http(album)[0])[1].decode()
+            with service.run("worker"):
+                http(url + path, method="POST", headers={"Origin": url, "X-Heya-Local": "lookup"})
+                eventually(lambda: json.loads(http(url + path)[0]) == "ready")
+            assert b"Late track" in http(album)[0] and not stub.calls
+    print("Release groups opened during bootstrap pick up tracks from the completed snapshot")
     status = json.loads(cli("musicbrainz", "status"))
     assert len(status["types"]) == 11 and status["gaps"] == 0
     assert sql("SELECT to_regnamespace('mb_index') IS NULL", "direct") == "t"
-    assert sql("SELECT count(*) FROM projection", "direct") == "0"
+    assert sql("SELECT count(DISTINCT entity_id) FROM projection", "direct") == "2"
     assert json.loads(cli("musicbrainz", "get", "release", uid(8)))["title"] == "Released"
     assert json.loads(cli("musicbrainz", "get", "release", uid(902)))["title"] == "After"
     sp.run([service.binary, "musicbrainz", "get", "release", uid(901)], env=service.env,
