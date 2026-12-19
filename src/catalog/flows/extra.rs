@@ -5,6 +5,45 @@ use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+// Only primary details, never a request to follow a link to another record.
+// ClickHouse artist snapshots already include the complete first browse page.
+pub(in crate::catalog) fn automatic(kind: &str) -> impl Iterator<Item = &'static str> + '_ {
+    [
+        "detail",
+        "musicbrainz",
+        "release_groups",
+        "artwork",
+        "ratings",
+        "watch",
+        "numbering",
+        "tvdb",
+        "tvmaze",
+        "anime_lists",
+        "wikidata",
+        "listenbrainz",
+        "lastfm_similar",
+        "apple_similar",
+        "trakt",
+        "lastfm",
+        "discography",
+        "top_tracks",
+        "similar",
+        "lyrics",
+        "openopus",
+        "apple",
+        "deezer",
+        "spotify",
+        "tidal",
+        "discogs",
+    ]
+    .into_iter()
+    .filter(move |s| {
+        valid(kind, s)
+            && (*s != "detail" || kind != "artist")
+            && (*s != "release_groups" || !crate::musicbrainz::read_enabled())
+    })
+}
+
 pub(super) fn valid(kind: &str, s: &str) -> bool {
     match s {
         "detail" | "wikidata" => true,
@@ -15,7 +54,8 @@ pub(super) fn valid(kind: &str, s: &str) -> bool {
             kind,
             "movie" | "tv" | "anime" | "artist" | "release" | "release_group"
         ),
-        "ratings" => kind == "movie",
+        "ratings" => crate::catalog::screen::omdb_type(kind).is_some(),
+        "anime_lists" => kind == "anime",
         "watch" => matches!(kind, "movie" | "tv" | "anime" | "season" | "anime_season"),
         "numbering" => matches!(kind, "tv" | "anime"),
         "tvdb" => matches!(kind, "tv" | "anime" | "movie" | "person"),
@@ -41,29 +81,50 @@ struct Task {
     section: String,
     kind: String,
     mbid: Option<Uuid>,
+    provider: Option<String>,
+    cour: Option<String>,
 }
+pub(in crate::catalog) fn resolve_key(
+    kind: &str,
+    ids: &Claims,
+    language: &str,
+    section: &str,
+    mbid: Option<Uuid>,
+) -> Option<SourceKey> {
+    if section != "musicbrainz" {
+        return lookup::section_key(kind, ids, language, section);
+    }
+    if let Some(id) = ids
+        .get("musicbrainz")
+        .cloned()
+        .or_else(|| mbid.map(|m| m.to_string()))
+    {
+        return Some(SourceKey::new("musicbrainz", "artist", &id, "und"));
+    }
+    // Only a URL constructed from an existing provider claim can be used.
+    let url = if let Some(id) = ids.get("deezer").filter(|s| lookup::positive(s)) {
+        format!("https://www.deezer.com/artist/{id}")
+    } else {
+        format!(
+            "https://music.apple.com/us/artist/{}",
+            ids.get("apple").filter(|s| lookup::positive(s))?
+        )
+    };
+    Some(SourceKey::new("musicbrainz", "artist_url", &url, "und"))
+}
+
 impl Task {
     fn key(&self, ids: &Claims) -> Option<SourceKey> {
-        if self.section != "musicbrainz" {
-            return lookup::section_key(&self.kind, ids, &self.language, &self.section);
+        if let Some(cour) = &self.cour {
+            let key = SourceKey::new(self.provider.as_ref()?, &self.kind, cour, "und");
+            let (tvdb, _, _) = crate::catalog::anime_sources::address(&key)?;
+            return (self.kind == "anime" && ids.get("tvdb")? == tvdb).then_some(key);
         }
-        if let Some(id) = ids
-            .get("musicbrainz")
-            .cloned()
-            .or_else(|| self.mbid.map(|m| m.to_string()))
-        {
-            return Some(SourceKey::new("musicbrainz", "artist", &id, "und"));
-        }
-        // Only a URL constructed from an existing provider claim can be used.
-        let url = if let Some(id) = ids.get("deezer").filter(|s| lookup::positive(s)) {
-            format!("https://www.deezer.com/artist/{id}")
-        } else {
-            format!(
-                "https://music.apple.com/us/artist/{}",
-                ids.get("apple").filter(|s| lookup::positive(s))?
-            )
-        };
-        Some(SourceKey::new("musicbrainz", "artist_url", &url, "und"))
+        let key = resolve_key(&self.kind, ids, &self.language, &self.section, self.mbid)?;
+        self.provider
+            .as_ref()
+            .is_none_or(|p| p == &key.provider)
+            .then_some(key)
     }
 }
 
@@ -103,25 +164,26 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
             break;
         }
         let task:Option<Task>=sqlx::query_as(
-            "SELECT x.entity_id,x.client_id,x.language,x.section,e.kind,x.mbid FROM lookup_extra x
+            "SELECT x.entity_id,x.client_id,x.language,x.section,e.kind,x.mbid,x.provider,x.cour FROM lookup_extra x
              JOIN entity e ON x.entity_id=e.id AND NOT e.retired WHERE due<=now() AND x.deadline>now()
              ORDER BY due,x.entity_id,x.section LIMIT 1")
             .fetch_optional(&mut *tx).await?;
         let Some(t) = task else { break };
-        let ids = claims(&mut tx, t.entity_id).await?;
         let mut delay = None;
         let mut waiting = None;
         let mut complete = false;
         if t.section == "watch" && crate::catalog::watch::fresh(&mut *tx, t.entity_id).await? {
             complete = true;
-        } else if let Some(key) = t.key(&ids) {
+        } else if let Some(key) = t.key(&claims(&mut tx, t.entity_id).await?) {
             super::super::suggestions::gate(&mut tx, &key.provider).await?;
             let owner = (key.kind != "artist_url").then_some(t.entity_id);
-            let budget:bool=sqlx::query_scalar("SELECT next_start<now()+interval '60 seconds'
+            let (active,budget):(bool,bool)=sqlx::query_as("SELECT automatic AND NOT paused,next_start<now()+interval '60 seconds'
                 AND (SELECT count(*) FROM source_record s WHERE s.provider=g.provider AND s.state IN ('queued','running')) < 32
                 FROM provider_gate g WHERE provider=$1")
                 .bind(&key.provider).fetch_one(&mut *tx).await?;
-            if !budget {
+            if t.provider.is_some() && !active {
+                complete = true;
+            } else if !budget {
                 delay = Some(60.0)
             } else {
                 match movies::reserve(&mut tx, jobs, t.client_id, &key, owner, false, None).await? {
@@ -144,6 +206,10 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
                     _ => complete = true,
                 }
             }
+        } else if t.provider.is_some() {
+            // The original claim was replaced. Automatic plans are computed
+            // again on publication, never kept dormant for a missing ID.
+            complete = true;
         } else {
             // Check once more under the publication lock so an arriving
             // identity cannot wake this row just before it goes to sleep.
@@ -163,7 +229,8 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
             .await?;
         } else {
             sqlx::query("UPDATE lookup_extra SET due=CASE WHEN $4::float8 IS NULL THEN NULL ELSE now()+make_interval(secs=>$4) END,
-                generation=$5 WHERE entity_id=$1 AND language=$2 AND section=$3")
+                generation=$5, deadline=CASE WHEN provider IS NOT NULL AND $5::uuid IS NOT NULL
+                  THEN now()+interval '1 hour' ELSE deadline END WHERE entity_id=$1 AND language=$2 AND section=$3")
                 .bind(t.entity_id).bind(t.language).bind(t.section).bind(delay).bind(waiting).execute(&mut *tx).await?;
         }
         tx.commit().await?;

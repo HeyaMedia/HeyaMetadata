@@ -6,6 +6,7 @@ pub mod candidates;
 pub mod commands;
 mod coverage;
 pub mod discography;
+pub(crate) mod enrichment;
 pub mod episodic;
 pub mod extras;
 pub mod fingerprint;

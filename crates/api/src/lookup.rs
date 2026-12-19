@@ -18,10 +18,9 @@ pub struct Lookup {
     /// and omit candidate, evidence.ids and evidence.query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<Uuid>,
-    /// Up to 10 kind-specific sections. These are best effort after resolution.
-    /// An empty list requests only detail.
+    /// Distinct kind-specific sections to request explicitly. The worker also
+    /// fills missing sections from configured providers using verified IDs.
     #[serde(default)]
-    #[schemars(length(max = 10))]
     pub sections: Vec<String>,
 }
 

@@ -79,7 +79,8 @@ pub async fn cleanup(pool: &PgPool) -> sqlx::Result<()> {
     tx.commit().await?;
     sqlx::query("WITH plans AS (
             DELETE FROM lookup_extra WHERE (entity_id,language,section) IN
-            (SELECT entity_id,language,section FROM lookup_extra WHERE deadline<=now()
+            (SELECT entity_id,language,section FROM lookup_extra x WHERE deadline<=now() OR
+                (x.provider IS NOT NULL AND EXISTS (SELECT FROM entity e WHERE e.id=x.entity_id AND e.retired))
              ORDER BY deadline LIMIT 1000 FOR UPDATE SKIP LOCKED)
         ), old_receipts AS (
             DELETE FROM receipt WHERE id IN (SELECT id FROM receipt

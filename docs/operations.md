@@ -188,7 +188,9 @@ heya-metadata catalog failures
 
 ### Seeds and coverage
 
-`make seed` uses [showcase.json](../seeds/showcase.json). For a smaller live import, use `make meta ARGS='catalog seed path/to/file.json'` with a configured worker. The seed command accepts up to 1,000 lookups including sections and waits up to 15 minutes. Reruns reuse saved identities and fresh sections. Check `catalog failures` for parked items.
+Start the worker before running `heya-metadata catalog enrich`. It checks every published record for missing provider sections and reports how many records it checked and how many requests it queued. Pass a Heya UUID to check just one record. You can run this command again after adding provider credentials. It skips unvisited MusicBrainz entries, references without a saved record, and previously attempted sources. Use `catalog retry` for a failed section after fixing the cause.
+
+`make seed` uses [showcase.json](../seeds/showcase.json). For a smaller live import, use `make meta ARGS='catalog seed path/to/file.json'` with a configured worker. The seed command feeds the queue in batches and waits up to 15 minutes. Reruns reuse saved identities and fresh sections. Check `catalog failures` for parked items.
 
 ```json
 [
@@ -225,7 +227,7 @@ Each command validates the entire selection. A join pins exactly the specified v
 
 ## Anime mappings
 
-Set `ANIME_ID` to the Heya UUID of an anime with a TVDB series ID. `catalog anime-lists` makes **one** explicit download of the [Fribb mapping file](https://github.com/Fribb/anime-lists) for up to 64 selected series. The CLI caps the download at 12 MiB. It refreshes a shared index of unambiguous AniList and MyAnimeList IDs mapped to TMDB shows and films, then rebuilds the selected series with matching facts. The worker never downloads the dump. To refresh offline, pass `--file /path/to/anime-list-mini.json` with the complete file. For a single series extract, use `catalog import "$ANIME_ID" anime_lists extract.json` to leave the shared index untouched.
+Set `ANIME_ID` to the Heya UUID of an anime with a TVDB series ID. `catalog anime-lists` makes **one** explicit download of the [Fribb mapping file](https://github.com/Fribb/anime-lists) for up to 64 selected series. The CLI caps the download at 12 MiB. It refreshes a shared index of unambiguous AniList and MyAnimeList IDs mapped to TMDB shows and films, then rebuilds the selected series with matching facts. For a series without an imported mapping, the worker can load the same file on demand. It shares a successful download across series for 24 hours in memory. The worker saves only the rows for the requested TVDB ID and uses unique cour mappings to request provider details. To refresh offline, pass `--file /path/to/anime-list-mini.json` with the complete file. For a single series extract, use `catalog import "$ANIME_ID" anime_lists extract.json` to leave the shared index untouched.
 
 ```sh
 heya-metadata catalog anime-lists "$ANIME_ID"
@@ -234,7 +236,7 @@ heya-metadata catalog links "$ANIME_ID" --relation cour
 
 With a matching ID in that output, request individual sections using `catalog ensure` or `POST /v1/catalog/{id}/ensure?section=...`. For 86 EIGHTY-SIX, examples include `anidb:15441`, `anidb:16172`, `kitsu:43066`, `anilist:116589` and `mal:41457`. Unmapped or ambiguous identifiers are rejected before admission. Inspect `franchise`, `entry_title`, `episode` and `placement` relationships. Different entries can have distinct titles, dates, roles and numbering.
 
-Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The shared database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`. Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. Only explicit Anime Lists mappings add a Heya series UUID. Browsing and searching never download the dump.
+Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The shared database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`. Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. Only verified Anime Lists mappings add a Heya series UUID. Browsing and searching never download the dump.
 
 ## Verification
 

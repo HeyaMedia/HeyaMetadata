@@ -174,9 +174,8 @@ pub async fn fetch(
     let found = matches!(outcome.outcome, Outcome::Found(_));
     finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await?;
     if found
-        && let Some(client) = ctx.client()
         && let Err(error) = provider
-            .enrich_suggestions(&pool, client, &key, job.args.generation)
+            .reconcile_suggestions(&pool, &key, job.args.generation)
             .await
     {
         tracing::warn!(%error,"could not enrich suggestions");

@@ -21,6 +21,7 @@ const MIB: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct Provider {
     client: Client,
+    lists: std::sync::Arc<crate::catalog::anime_sources::Lists>,
     origin: String,
     token: Option<String>,
     omdb: Option<String>,
@@ -97,6 +98,20 @@ impl Provider {
         hold: &mut Option<u64>,
         raw: &mut Option<Vec<u8>>,
     ) -> Outcome {
+        if key.provider == "anime_lists" {
+            return match self
+                .lists
+                .lookup(&key.external, self.fixture.then_some(&self.origin))
+                .await
+            {
+                Ok(Some((facts, bytes))) => {
+                    *raw = Some(bytes);
+                    Outcome::Found(Box::new(Payload { movie: None, facts }))
+                }
+                Ok(None) => Outcome::Missing,
+                Err(_) => Outcome::Parked("mapping_unavailable", 300),
+            };
+        }
         let mut youtube_song = None;
         let Prepared {
             request: req,
@@ -362,82 +377,23 @@ fn retry_after(value: Option<&HeaderValue>) -> u64 {
 }
 
 impl Provider {
-    /// At most two enrichments for an identified seed. Never fetch a
-    /// recommended item or issue a second round for an enrichment itself.
-    pub(super) async fn enrich_suggestions(
+    pub(super) async fn reconcile_suggestions(
         &self,
         pool: &sqlx::PgPool,
-        jobs: &riverqueue::Client,
         key: &SourceKey,
         generation: uuid::Uuid,
     ) -> anyhow::Result<()> {
-        use crate::catalog::{extras, model::Claims, suggestions};
-        let automatic =
-            !self.fixture || self.enabled.iter().any(|s| s == "fixture_recommendations");
         let related = key.kind == "artist"
             && (key.external.ends_with("/similar")
                 || key.external.ends_with("/related")
                 || key.provider == "tidal");
-        let mut sections = Vec::new();
-        if automatic && !key.external.contains('/') {
-            match (key.provider.as_str(), key.kind.as_str()) {
-                ("musicbrainz", "artist" | "recording") => {
-                    sections.push("listenbrainz");
-                    if key.kind == "recording" && self.lastfm.is_some() {
-                        sections.push("lastfm_similar");
-                    }
-                }
-                ("lastfm", "artist") => sections.push("lastfm_similar"),
-                ("deezer", "artist") => sections.push("similar"),
-                ("apple", "artist")
-                    if std::env::var_os("HEYA_METADATA_APPLE_MUSIC_TOKEN").is_some() =>
-                {
-                    sections.push("apple_similar")
-                }
-                ("tmdb", "movie" | "tv" | "anime")
-                    if std::env::var_os("HEYA_METADATA_TRAKT_CLIENT_ID").is_some() =>
-                {
-                    sections.push("trakt")
-                }
-                _ => {}
-            }
-        }
-        let reconcile = related && crate::musicbrainz::read_enabled();
-        if sections.is_empty() && !reconcile {
+        if !related || !crate::musicbrainz::read_enabled() {
             return Ok(());
         }
         let owner:Option<uuid::Uuid>=sqlx::query_scalar("SELECT entity_id FROM source_record WHERE generation=$1 AND state='ready' AND entity_id IS NOT NULL")
             .bind(generation).fetch_optional(pool).await?;
         let Some(owner) = owner else { return Ok(()) };
-        if reconcile {
-            crate::musicbrainz::link_artists(pool, Some(owner), None, 100).await?;
-        }
-        if !sections.is_empty() {
-            let ids: Claims = sqlx::query_as::<_, (String, String)>(
-                "SELECT scheme,value FROM claim WHERE entity_id=$1",
-            )
-            .bind(owner)
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
-            for section in sections {
-                if let Some(extra) = suggestions::key(section, &key.kind, &ids)
-                    .or_else(|| extras::key(section, &key.kind, &ids))
-                {
-                    super::admit(
-                        pool,
-                        jobs,
-                        uuid::Uuid::nil(),
-                        &extra,
-                        Some(owner),
-                        false,
-                        None,
-                    )
-                    .await?;
-                }
-            }
-        }
+        crate::musicbrainz::link_artists(pool, Some(owner), None, 100).await?;
         Ok(())
     }
 }
@@ -445,6 +401,44 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_collections_are_misses_but_wrong_shapes_are_invalid() {
+        for (provider, external, body) in [
+            ("listenbrainz", "id/similar", "[]"),
+            (
+                "lastfm",
+                "id/similar",
+                r#"{"similarartists":{"artist":[]}}"#,
+            ),
+            ("deezer", "123/top", r#"{"data":[],"total":0}"#),
+        ] {
+            let key = SourceKey::new(provider, "artist", external, "und");
+            assert!(matches!(parse(body.as_bytes(), &key), Outcome::Missing));
+            assert!(matches!(parse(b"{}", &key), Outcome::Invalid));
+        }
+    }
+
+    #[test]
+    fn omdb_requires_both_media_type_and_imdb_id() {
+        for (kind, expected) in [
+            ("movie", "movie"),
+            ("tv", "series"),
+            ("anime", "series"),
+            ("episode", "episode"),
+            ("anime_episode", "episode"),
+        ] {
+            let key = SourceKey::new("omdb", kind, "tt1234567", "und");
+            let mut data = serde_json::json!({"Response":"True","Type":expected,"imdbID":"tt1234567","Ratings":[{"Source":"Internet Movie Database","Value":"8/10"}]});
+            let result = |v: &serde_json::Value| parse(&serde_json::to_vec(v).unwrap(), &key);
+            assert!(matches!(result(&data), Outcome::Found(_)));
+            data["Type"] = "game".into();
+            assert!(matches!(result(&data), Outcome::Invalid));
+            data["Type"] = expected.into();
+            data["imdbID"] = "tt1111111".into();
+            assert!(matches!(result(&data), Outcome::Invalid));
+        }
+    }
+
     #[test]
     fn unrated_requires_a_confirmed_movie_and_an_empty_array() {
         let key = SourceKey::new("omdb", "movie", "tt1234567", "und");

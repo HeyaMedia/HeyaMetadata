@@ -11,6 +11,7 @@ use super::{
 use crate::movies::{self, Admission, SourceKey};
 use anyhow::{Context, Result};
 pub use extra::dispatch;
+pub(super) use extra::{automatic, resolve_key};
 pub use feed::{cleanup, page};
 use heya_metadata_api::{Hit, Lookup, LookupResult, LookupState as State};
 use riverqueue::Client;
@@ -61,7 +62,12 @@ fn valid(input: &Lookup) -> bool {
     !input.key.is_nil()
         && lookup::locale(d.language.as_deref()).is_some()
         && lookup::valid_evidence(d)
-        && input.sections.len() <= 10
+        && input
+            .sections
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == input.sections.len()
         && input.sections.iter().all(|s| extra::valid(&d.kind, s))
         && !(input.candidate.is_some() && input.entity_id.is_some())
         && input
@@ -378,6 +384,9 @@ async fn finish(tx: &mut Tx<'_>, req: Request, outcome: &LookupResult, notify: b
     .bind(seq)
     .execute(&mut **tx)
     .await?;
+    if !notify && let Some(id) = outcome.entity_id {
+        super::enrichment::plan(tx, id).await?;
+    }
     if let Some(id) = outcome.entity_id
         && !req.sections.is_empty()
     {
@@ -414,5 +423,9 @@ pub async fn settled(tx: &mut Tx<'_>, generation: Uuid) -> Result<()> {
         finish(tx, req, &outcome, true).await?;
     }
     let published = source.entity_id.filter(|_| source.state == "ready");
-    extra::settled(tx, generation, published).await
+    extra::settled(tx, generation, published).await?;
+    if let Some(id) = published {
+        super::enrichment::plan(tx, id).await?;
+    }
+    Ok(())
 }

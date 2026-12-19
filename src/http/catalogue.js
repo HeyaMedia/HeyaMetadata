@@ -106,9 +106,11 @@
       if (section) section.open = true;
     });
     // Progress is a passive view of the existing provider jobs. A warm
-    // profile needs one revision check and no socket.
-    function artistProgress(output, signal, alreadyUpdated) {
-      const {enrich, revision} = output.dataset;
+    // record needs one revision check and no socket.
+    function recordProgress(output, signal, alreadyUpdated) {
+      const {enrich, revision, language, kind} = output.dataset;
+      const locale = language ? '?lang=' + encodeURIComponent(language) : '';
+      const artist = kind === 'artist';
       const path = location.pathname + location.search;
       const active = ['waiting', 'fetching', 'retrying'];
       const labels = {ready:'Ready', waiting:'Waiting', fetching:'Fetching', retrying:'Retrying',
@@ -135,8 +137,8 @@
         const newer = latest.revision > Number(revision);
         if (!background && !newer) return;
         // Never interrupt a filter, a review or a player. Only replace this
-        // profile once, after all providers and the ClickHouse delivery settle.
-        const apply = () => go(path, {mode:'replace', scroll:scrollY, fresh:true, artistRevision:latest.revision});
+        // record once, after all providers and the ClickHouse delivery settle.
+        const apply = () => go(path, {mode:'replace', scroll:scrollY, fresh:true, recordRevision:latest.revision});
         if (!background && !alreadyUpdated && !travel && !document.hidden && !location.hash &&
             scrollY < 40 && !document.querySelector('dialog[open], input:focus, select:focus, .synopsis[open]')) {
           apply();
@@ -157,7 +159,9 @@
         const heading = element('div', '');
         heading.className = 'progress-heading';
         heading.setAttribute('role','status');
-        heading.append(element('strong', done === sources.length ? 'Updating artist' : 'Fetching artist details'),
+        heading.append(element('strong', done === sources.length
+          ? (artist ? 'Updating artist' : 'Updating details')
+          : (artist ? 'Fetching artist details' : 'Fetching details')),
           element('span', sources.length ? done + ' of ' + sources.length + ' checked' : 'Saving'));
         const list = element('ul', '');
         for (const source of sources) {
@@ -173,12 +177,12 @@
       async function check(first) {
         if (finished) return;
         try {
-          const response = await fetch(enrich, {signal, mode:'same-origin', cache:'no-store'});
+          const response = await fetch(enrich + locale, {signal, mode:'same-origin', cache:'no-store'});
           if (!response.ok) throw new Error();
           update(await response.json());
           if (finished) return;
           if (first && window.WebSocket) {
-            const url = new URL(enrich + '/live', location.href);
+            const url = new URL(enrich + '/live' + locale, location.href);
             url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
             socket = new WebSocket(url);
             socket.onmessage = event => update(JSON.parse(event.data));
@@ -196,10 +200,10 @@
     }
     // Everything tied to one page. A page swapped out in place aborts its signal,
     // which removes its listeners and stops its timers.
-    function setup(signal, completedLookup, artistRevision) {
+    function setup(signal, completedLookup, recordRevision) {
       parsed = performance.now();
       const progress = $('[data-enrich]');
-      if (progress) artistProgress(progress, signal, artistRevision);
+      if (progress) recordProgress(progress, signal, recordRevision);
       for (const img of document.querySelectorAll(FADE)) if (!img.complete) img.classList.add('pending');
       const load = $('[data-lookup]');
       // A song shows what is known at once and fills in, so it never waits.
@@ -1499,7 +1503,7 @@
     function refresh(completedLookup) {
       go(location.pathname + location.search, {mode: 'replace', scroll: scrollY, fresh: true, completedLookup});
     }
-    async function go(url, {mode = 'push', scroll = 0, fresh = false, completedLookup, artistRevision} = {}) {
+    async function go(url, {mode = 'push', scroll = 0, fresh = false, completedLookup, recordRevision} = {}) {
       travel?.abort();
       const trip = travel = new AbortController();
       const target = new URL(url, location.href);
@@ -1508,7 +1512,7 @@
         // New details must not come back from the browser's copy of the page.
         const address = new URL(target);
         // A proxy may still have the older, previously settled revision.
-        if (artistRevision) address.searchParams.set('_revision', artistRevision);
+        if (recordRevision) address.searchParams.set('_revision', recordRevision);
         const response = await fetch(address, {signal: trip.signal, headers: {Accept: 'text/html'},
           cache: fresh ? 'no-cache' : 'default'});
         if (!(response.headers.get('content-type') || '').startsWith('text/html')) throw new Error();
@@ -1517,7 +1521,7 @@
         // Keep where a redirect led, and the fragment that was asked for.
         const hash = target.hash;
         target.href = response.url;
-        if (artistRevision) target.searchParams.delete('_revision');
+        if (recordRevision) target.searchParams.delete('_revision');
         target.hash = hash;
       } catch {
         if (trip !== travel) return;
@@ -1542,7 +1546,7 @@
         for (const node of [...document.body.childNodes]) if (node !== bar) node.remove();
         document.body.prepend(...doc.body.childNodes);
         shown = location.pathname + location.search;
-        setup(page.signal, completedLookup, artistRevision);
+        setup(page.signal, completedLookup, recordRevision);
         relink();
         const anchor = mode === 'push' && target.hash && document.getElementById(decodeURIComponent(target.hash.slice(1)));
         if (anchor) anchor.scrollIntoView();

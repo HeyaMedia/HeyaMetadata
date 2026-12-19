@@ -362,6 +362,11 @@ fn track_form(out: &mut String, providers: &[String], view: &View, lang: &str) {
     form_end(out, view);
 }
 
+fn progress_panel(out: &mut String, item: &Explanation, kind: &str) {
+    let r = &item.result.record;
+    write!(out, r#"<div class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}" data-language="{}" data-kind="{}"></div>"#,r.id,item.result.revision,esc(&r.language),esc(kind)).unwrap();
+}
+
 async fn header(
     pool: &PgPool,
     item: &Explanation,
@@ -457,9 +462,7 @@ async fn header(
             write!(out, r#"<p class="credited">{}</p>"#, artists.join(" · ")).unwrap();
         }
     }
-    if kind == "artist" && view.tab.as_deref().unwrap_or("overview") == "overview" {
-        write!(out, r#"<div class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}"></div>"#,r.id,item.result.revision).unwrap();
-    }
+    progress_panel(&mut out, item, kind);
     let mut description = r.overview.clone();
     if kind == "artist"
         && description
@@ -962,7 +965,10 @@ pub(super) async fn detail(
         None
     };
     match &song {
-        Some(s) => out.push_str(&song::hero(s, &ratings(r), "")),
+        Some(s) => {
+            out.push_str(&song::hero(s, &ratings(r), ""));
+            progress_panel(&mut out, &explained, &node.kind);
+        }
         None => out.push_str(
             &header(
                 &pool,
@@ -1156,14 +1162,12 @@ pub(super) async fn detail(
         schema::song(&mut data, s);
     }
     card.data = Some(data);
-    if node.kind == "artist" {
-        // A worker may have finished while the page was being rendered.
-        // An unavailable status check must not hide a usable profile.
-        if !matches!(artist::progress(&pool, id).await, Ok(p)
-            if !p.pending && p.revision == explained.result.revision)
-        {
-            changing();
-        }
+    // A provider can publish between the initial read and the end of rendering.
+    // Avoid caching a partial or superseded revision even if the status check fails.
+    if !matches!(artist::progress(&pool,id,&r.language).await,Ok(p)
+        if !p.pending && p.revision==explained.result.revision)
+    {
+        changing();
     }
     Ok(ui::page_with_card(&title, "catalog", "", &bar, Some(&card), out).into_response())
 }

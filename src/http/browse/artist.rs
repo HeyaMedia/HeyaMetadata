@@ -1,4 +1,4 @@
-//! Browser addresses and passive progress for artist metadata.
+//! Browser addresses and passive progress for record metadata.
 use super::*;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::{Json, response::Redirect};
@@ -39,14 +39,15 @@ struct Provider {
 
 // The catalogue delivery is removed only after ClickHouse acknowledges
 // publication. Never tell a browser to refresh before that point.
-pub(super) async fn progress(pool: &PgPool, id: Uuid) -> Result<Progress, ApiError> {
+pub(super) async fn progress(pool: &PgPool, id: Uuid, lang: &str) -> Result<Progress, ApiError> {
     let (revision, delivery, states): (i64, bool, sqlx::types::Json<Vec<(String, String)>>) =
         sqlx::query_as(include_str!("artist_progress.sql"))
             .bind(id)
+            .bind(lang)
             .fetch_optional(pool)
             .await
             .map_err(ApiError::unavailable)?
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artist_not_found"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "record_not_found"))?;
     let providers: Vec<_> = states
         .0
         .into_iter()
@@ -69,8 +70,11 @@ pub(super) async fn progress(pool: &PgPool, id: Uuid) -> Result<Progress, ApiErr
 pub(super) async fn status(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
+    Query(view): Query<record::View>,
 ) -> Result<Json<Progress>, ApiError> {
-    progress(&pool, id).await.map(Json)
+    progress(&pool, id, view.requested_language()?)
+        .await
+        .map(Json)
 }
 
 // This feed is read-only. A watcher neither schedules work nor keeps a
@@ -78,6 +82,7 @@ pub(super) async fn status(
 pub(super) async fn updates(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
+    Query(view): Query<record::View>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -88,19 +93,22 @@ pub(super) async fn updates(
     let slot = WATCHERS
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-    let initial = progress(&pool, id).await?;
+    let lang = view.requested_language()?;
+    let initial = progress(&pool, id, lang).await?;
     Ok(ws
         .max_message_size(1024)
         .max_frame_size(1024)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            let _ =
-                tokio::time::timeout(Duration::from_secs(30), stream(socket, pool, id, initial))
-                    .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                stream(socket, pool, id, lang, initial),
+            )
+            .await;
         }))
 }
 
-async fn stream(mut socket: WebSocket, pool: PgPool, id: Uuid, mut state: Progress) {
+async fn stream(mut socket: WebSocket, pool: PgPool, id: Uuid, lang: &str, mut state: Progress) {
     let mut previous = None;
     loop {
         if previous.as_ref() != Some(&state) {
@@ -120,7 +128,7 @@ async fn stream(mut socket: WebSocket, pool: PgPool, id: Uuid, mut state: Progre
             _ = socket.recv() => return,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
-        let Ok(next) = progress(&pool, id).await else {
+        let Ok(next) = progress(&pool, id, lang).await else {
             return;
         };
         state = next;

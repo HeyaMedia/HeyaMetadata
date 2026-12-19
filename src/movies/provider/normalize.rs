@@ -52,6 +52,16 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         return Outcome::Invalid;
     };
     if key.external.ends_with("/similar") && (key.provider != "lastfm" || data["error"].is_null()) {
+        let items = match key.provider.as_str() {
+            "listenbrainz" | "trakt" => &data,
+            "apple_music" => &data["data"],
+            "lastfm" if key.kind == "artist" => &data["similarartists"]["artist"],
+            "lastfm" => &data["similartracks"]["track"],
+            _ => return Outcome::Invalid,
+        };
+        if items.as_array().is_some_and(Vec::is_empty) {
+            return Outcome::Missing;
+        }
         return crate::catalog::suggestions::parse(key, &data).map_or(Outcome::Invalid, |facts| {
             Outcome::Found(Box::new(Payload { movie: None, facts }))
         });
@@ -140,11 +150,11 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             _ => Outcome::Invalid,
         };
     }
-    // An identified movie may have no reviews yet. Cache the absence of
+    // An identified title may have no reviews yet. Cache the absence of
     // ratings briefly so a later request can pick them up after release.
     if key.provider == "omdb"
         && data["Response"] == "True"
-        && data["Type"] == "movie"
+        && screen::omdb_type(&key.kind).is_some_and(|expected| data["Type"] == expected)
         && data["imdbID"] == key.external
         && data["Ratings"].as_array().is_some_and(Vec::is_empty)
     {
@@ -163,6 +173,14 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
     }
     if key.provider == "deezer" && data["error"]["code"] == 4 {
         return Outcome::Limited(60);
+    }
+    if key.provider == "deezer"
+        && key.kind == "artist"
+        && key.external.contains('/')
+        && data["error"].is_null()
+        && data["data"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Outcome::Missing;
     }
     if key.provider == "deezer" && key.kind == "album_preview" {
         return crate::movies::clips::parse(&key.external, &data);
@@ -211,7 +229,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         {
             screen::profile(&key.kind, &data, &key.language)
         }
-        "omdb" => screen::omdb(&key.external, &data),
+        "omdb" => screen::omdb(&key.kind, &key.external, &data),
         _ => None,
     };
     match facts {

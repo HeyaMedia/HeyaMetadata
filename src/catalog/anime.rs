@@ -376,6 +376,9 @@ pub async fn import(pool: &PgPool, id: Uuid, source: &str, bytes: &[u8]) -> Resu
         .await?;
     }
     super::rebuild_locked(&mut tx, id).await?;
+    if source == "anime_lists" {
+        super::enrichment::mapped(&mut tx, id, &ids["tvdb"], &facts).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

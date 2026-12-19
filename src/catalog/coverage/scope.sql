@@ -181,7 +181,7 @@ WITH roots AS MATERIALIZED (
     CROSS JOIN LATERAL (VALUES
         ('wikidata','wikidata',true),
         ('tvdb','tvdb',r.kind IN ('movie','tv','anime')),
-        ('omdb','imdb',r.kind='movie'),
+        ('omdb','imdb',r.kind IN ('movie','tv','anime')),
         ('discogs','discogs',r.kind='artist'),
         ('tidal','tidal',r.kind='artist'),
         ('fanart',CASE r.kind WHEN 'movie' THEN 'tmdb' WHEN 'artist' THEN 'musicbrainz' ELSE 'tvdb' END,

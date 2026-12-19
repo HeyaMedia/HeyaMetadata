@@ -74,7 +74,7 @@ sequenceDiagram
 - `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
 - A name such as `{"kind":"person","query":"Alex","upstream":true}` checks local candidates first. On a miss, the flag permits one supported TMDB or MusicBrainz search. The default keeps text searches local. A name alone never establishes identity.
 - To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a saved hit's `id` or `candidate` for an installation-private provider token. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
-- One verified source can satisfy the lookup. Up to ten requested sections may follow. Shared plans wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
+- One verified source can satisfy the lookup. Heya schedules all missing sections supported by the configured providers and verified IDs. You can also name any distinct sections for this kind. Explicit requests wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
 - Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
 
 ## Follow later updates
@@ -153,9 +153,9 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 | --- | --- | --- |
 | `movie` | `{"tmdb":"603"}` | `watch`, `ratings`, `artwork`, `tvdb` where linked |
 | `person`, `collection` | `{"tmdb":"6384"}` for a person | `tvdb` for linked people |
-| `tv`, `anime` | `{"tmdb":"1396"}` or `{"tvdb":"81189"}` | `watch`, `tvdb`, `artwork`, `numbering`, `tvmaze` and mapped entry details for anime |
+| `tv`, `anime` | `{"tmdb":"1396"}` or `{"tvdb":"81189"}` | `watch`, `ratings`, `tvdb`, `artwork`, `numbering`, `tvmaze` and `anime_lists` for mapped anime entries |
 | `season`, `anime_season` | `{"tmdb_order":"1396/1"}` | `watch` on the native season |
-| `episode`, `anime_episode` | `{"tmdb_order":"1396/1/1"}` | Fetch separately from the season |
+| `episode`, `anime_episode` | `{"tmdb_order":"1396/1/1"}` | `ratings` with a verified episode IMDb ID |
 | `artist` | `{"musicbrainz":"b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"}` | `artwork`, `lastfm`, `apple`, `deezer`, `discogs`, `discography`, `release_groups`, `similar`, `top_tracks`, `tidal`, `spotify` |
 | `release_group`, `release` | MusicBrainz group or edition UUID | `artwork`, `apple`, `deezer`, `discogs`, `tidal`, `spotify` with appropriate linked IDs |
 | `recording`, `work` | MusicBrainz recording or composition UUID, or `{"openopus":"16406"}` for a work | `lyrics`, `spotify` and `deezer` for recordings |
@@ -172,10 +172,10 @@ The `wikidata` section can supply search aliases and Wikipedia links for a verif
 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
 With MusicBrainz reads enabled, `GET /v1/catalog/{id}` also accepts published MusicBrainz identifiers for release groups, releases, recordings and works.
-The first read returns the available metadata and schedules missing provider details.
+For every media kind, the first read returns the available metadata and schedules missing provider details. Each verified ID can unlock further providers for the same record.
 Save the returned `record.id` for change events and batch checks.
-The browser, API and catalog CLI share the same artist. Repeated reads reuse existing work.
-Search, image requests and status checks do not request artist metadata.
+The browser, API and catalog CLI share the same record. Repeated reads reuse existing work.
+Search, image requests and status checks stay passive.
 
 - `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304. Reading a linked item that is not saved yet starts its lookup and returns 202 with the request to poll.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
@@ -204,7 +204,7 @@ The first two endpoints accept `limit` from 1 to 100 and default to 25. Suggesti
 
 Several anime seasons can recommend the same title. The catalogue combines repeated IDs and verified [Anime Lists matches](operations.md#anime-mappings) before counting or paging. `recommendation_sources` retains the best rank per provider and breaks ties by higher score. Ambiguous IDs stay separate even if names match.
 
-Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. A primary lookup can request up to two related sections for the same record under the [worker budgets](providers.md). Suggested targets are never fetched recursively. See [artist reconciliation](musicbrainz.md#artist-identity-reconciliation) for resolving storefront references.
+Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. The worker checks all applicable sources under the [shared provider budgets](providers.md). Suggested targets are never fetched recursively. See [artist reconciliation](musicbrainz.md#artist-identity-reconciliation) for resolving storefront references.
 
 Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and networks. Use `/v1/genres` and `/v1/genres/titles?genre=Drama` for screen titles. Pass `group=music` to both genre routes for artists and album groups. Page with `limit` and use the returned `next` as `offset`.
 
@@ -246,11 +246,11 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
 
-### Artist progress
+### Provider progress
 
-The artist page renders saved metadata immediately. While the worker fetches more details, the page shows one status per provider. The browser reads `GET /catalog/{id}/enrichment` using the saved Heya ID and follows changes on the same-origin WebSocket at `/catalog/{id}/enrichment/live`. If the connection fails, the browser polls the HTTP endpoint instead. Both endpoints are read-only.
+Each record page displays saved metadata immediately. While the worker fetches more details, the page shows one status per provider. The browser reads `GET /catalog/{id}/enrichment` using the saved Heya ID and the displayed language (`?lang=en-US`, for example) and follows changes on the same-origin WebSocket at `/catalog/{id}/enrichment/live`. If the connection fails, the browser polls the HTTP endpoint instead. Both endpoints are read-only.
 
-The browser watches for up to 30 seconds. When the work settles, it refreshes the profile once if a newer revision is available. If someone is using the page, **Show updated details** lets them choose when to refresh. Work continues in the background after the timer expires.
+The browser watches for up to 30 seconds. When the work settles, it refreshes the record once if a newer revision is available. If someone is using the page, **Show updated details** lets them choose when to refresh. Work continues in the background after the timer expires.
 
 An in-flight lookup, an outstanding ClickHouse delivery or a newer revision than the rendered one prevents HTML caching. A settled public page can be cached again. Image caching is independent.
 

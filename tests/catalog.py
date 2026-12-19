@@ -69,7 +69,7 @@ class Stub:
 def baseline(cli, sql):
     cli("migrate")
     assert sql("SELECT service FROM service_identity") == "heya-metadata"
-    assert sql("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version") == "1\n2\n3"
+    assert sql("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version") == "1\n2\n3\n4"
     assert sql("SELECT count(*) FROM task_schedule WHERE next_run IS NOT NULL") == "1"
     assert sql("SELECT count(*) FROM archive_pending") == "0"
     assert sql("SELECT relpersistence FROM pg_class WHERE oid='deezer_preview'::regclass") == "u"

@@ -326,6 +326,7 @@ mod tests {
                 language: "und".into(),
                 external: "tt0245429".into(),
                 facts: screen::omdb(
+                    "movie",
                     "tt0245429",
                     &json!({"Response":"True","Type":"movie","imdbID":"tt0245429",
                     "Ratings":[{"Source":"Metacritic","Value":"96/100"}]}),

@@ -1,4 +1,4 @@
-//! The catalogue website. Artist detail reads share the API enrichment path.
+//! The catalogue website. Record detail reads share the API enrichment path.
 use super::ApiError;
 mod artist;
 mod audio;

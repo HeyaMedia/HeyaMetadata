@@ -235,6 +235,7 @@ pub async fn discover(
             for id in known {
                 if let Some(item) = super::read(pool, id, lang).await? {
                     if d.ids.iter().all(|(k, v)| item.record.ids.get(k) == Some(v)) {
+                        super::enrichment::on_read(pool, id).await;
                         return Ok(Decision::matched(id));
                     }
                     // A client may supply both its original store ID and a new
@@ -446,8 +447,13 @@ pub(super) fn section_key(
             .get(if kind == "movie" { "tmdb" } else { "tvdb" })
             .filter(|s| positive(s))
             .map(|s| SourceKey::new("fanart", kind, s, "und")),
-        "ratings" if kind == "movie" => ids
+        "anime_lists" if kind == "anime" => ids
+            .get("tvdb")
+            .filter(|s| positive(s))
+            .map(|s| SourceKey::new("anime_lists", kind, s, "und")),
+        "ratings" if super::screen::omdb_type(kind).is_some() => ids
             .get("imdb")
+            .filter(|s| super::screen::valid_imdb(s, false))
             .map(|v| SourceKey::new("omdb", kind, v, "und")),
         _ => super::extras::key(section, kind, ids),
     }

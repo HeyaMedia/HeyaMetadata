@@ -35,7 +35,7 @@ Run `heya-metadata client add living-room` once per Heya installation. In **Auth
 
 ## Library lookups
 
-1. Submit structured evidence and a unique key with `POST /v1/lookups`. Repeat the same key and payload if the response is lost. Include optional sections to request later enrichment.
+1. Submit structured evidence and a unique key with `POST /v1/lookups`. Repeat the same key and payload if the response is lost. The worker fills all eligible sections using configured providers. You can also request specific sections.
 2. Save a **202** request ID. Poll `GET /v1/completions` for lookups that finished asynchronously, or poll `GET /v1/lookups/{request_id}` using the delay in `Retry-After`. Status keeps terminal outcomes for 30 days.
 3. For **needs_selection**, submit a fresh key and `evidence.kind`. Set `entity_id` to the local hit's `id`, or set `candidate` to the provider hit's token. Omit `evidence.ids` and `evidence.query`. For **ready**, read `/v1/catalog/{id}` and keep its ETag. Track later revisions via `GET /v1/changes` with a separate cursor.
 
@@ -44,7 +44,7 @@ Run `heya-metadata client add living-room` once per Heya installation. In **Auth
 1. Search saved titles using `GET /v1/search` or send all known identifiers to `POST /v1/discoveries`.
 2. On **202**, poll the private `Location` after `Retry-After` seconds. Stop on ready, missing or failed. Once ready, repeat the discovery to verify all IDs.
 3. For **needs_selection**, use a local hit's `id` or submit the chosen provider hit's `candidate` to `POST /v1/resolutions` within 15 minutes.
-4. Save the resolved `entity_id`. Read `/v1/catalog/{id}` and keep its ETag. On **304**, keep the body and update freshness from the header. On **308**, use the survivor's UUID and retain the original-to-survivor mapping. Reads never enqueue upstream work. Use `/ensure` to request one enrichment explicitly.
+4. Save the resolved `entity_id`. Read `/v1/catalog/{id}` and keep its ETag. On **304**, keep the body and update freshness from the header. On **308**, use the survivor's UUID and retain the original-to-survivor mapping. Reading a record queues missing provider details for verified IDs. Existing requests and results are reused. Use `/ensure` to request one section explicitly.
 
 ## Languages
 

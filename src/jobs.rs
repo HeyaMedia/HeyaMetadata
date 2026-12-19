@@ -30,6 +30,7 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     workers.add_fn(probe)?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
     let provider = crate::movies::Provider::from_env()?;
+    provider.register(&pool).await?;
     let db = pool.clone();
     workers.add_fn(move |ctx, job| crate::movies::fetch(provider.clone(), db.clone(), ctx, job))?;
     let client = Client::builder(pool.clone())

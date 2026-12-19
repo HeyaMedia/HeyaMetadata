@@ -34,13 +34,14 @@ impl Key {
 pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
     type Saved = (
         Option<Json<Movie>>,
+        Option<Uuid>,
         i64,
         bool,
         Option<Uuid>,
         Option<Vec<u8>>,
     );
     let row: Option<Saved> = sqlx::query_as(
-        "SELECT CASE WHEN movie_sha IS NULL THEN document END, revision, state='ready' AND fresh_until>now(),archive_id,movie_sha
+        "SELECT CASE WHEN movie_sha IS NULL THEN document END, entity_id,revision, state='ready' AND fresh_until>now(),archive_id,movie_sha
         FROM source_record WHERE external=$1::bigint::text AND language=$2 AND document IS NOT NULL
             AND provider='tmdb' AND kind='movie' AND NOT EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired)",
     )
@@ -48,9 +49,12 @@ pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
     .bind(&key.language)
     .fetch_optional(pool)
     .await?;
-    let Some((local, revision, fresh, id, sha)) = row else {
+    let Some((local, owner, revision, fresh, id, sha)) = row else {
         return Ok(None);
     };
+    if let Some(owner) = owner {
+        crate::catalog::enrichment::on_read(pool, owner).await;
+    }
     let movie = match id.zip(sha) {
         Some((id, sha)) => crate::archive::evidence::movie(id, sha).await?,
         None => local.context("missing movie response")?.0,

@@ -269,8 +269,17 @@ pub fn movie(movie: &Movie, lang: &str, v: &Value) -> Facts {
     f
 }
 
-pub fn omdb(id: &str, v: &Value) -> Option<Facts> {
-    if v["imdbID"] != id || v["Response"] != "True" || v["Type"] != "movie" {
+pub fn omdb_type(kind: &str) -> Option<&'static str> {
+    match kind {
+        "movie" => Some("movie"),
+        "tv" | "anime" => Some("series"),
+        "episode" | "anime_episode" => Some("episode"),
+        _ => None,
+    }
+}
+
+pub fn omdb(kind: &str, id: &str, v: &Value) -> Option<Facts> {
+    if v["imdbID"] != id || v["Response"] != "True" || v["Type"] != omdb_type(kind)? {
         return None;
     }
     let mut f = Facts::default();

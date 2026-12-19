@@ -1,16 +1,12 @@
 //! The user-facing metadata boundary. Search, images, ingestion, rebuilds
 //! and provider workers use the passive store and cannot start another plan.
-use super::{lookup, model::Claims};
+use super::enrichment::{self, ENRICHMENT};
 use crate::{archive, movies::SourceKey, musicbrainz};
 use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-// No bearer credential. A digest of zero bytes cannot match a SHA-256 token.
-const ENRICHMENT: Uuid = Uuid::from_u128(0xad16b746_32a0_4362_987a_f978bf4aeb59);
-
-/// The snapshot and the saved record use the same read path. Only an
-/// explicit artist read can create a plan for outside providers.
+/// The snapshot and the saved record use the same read path.
 pub async fn open_id(pool: &PgPool, requested: Uuid) -> Result<Uuid> {
     resolve_id(pool, requested, true).await
 }
@@ -63,12 +59,7 @@ pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> 
     let Some(id) = resolved else {
         return Ok(requested);
     };
-    if kind == "artist"
-        && mbid != Some(super::music::VARIOUS_ARTISTS)
-        && let Err(error) = schedule(pool, id).await
-    {
-        tracing::warn!(%id, %error, "could not schedule artist enrichment");
-    }
+    enrichment::on_read(pool, id).await;
     Ok(id)
 }
 
@@ -155,77 +146,4 @@ async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Optio
     tx.commit().await?;
     archive::catalog::drain(pool).await?;
     Ok(owner)
-}
-
-async fn schedule(pool: &PgPool, id: Uuid) -> Result<()> {
-    // The loopback fixture server normally exposes only the routes for the
-    // current manual provider test. Automatic fan-out uses its own fixtures.
-    if std::env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_some()
-        && !std::env::var("HEYA_METADATA_ENABLED")
-            .unwrap_or_default()
-            .split(',')
-            .any(|v| v.trim() == "fixture_recommendations")
-    {
-        return Ok(());
-    }
-    let ids: Claims = sqlx::query_as::<_, (String, String)>(
-        "SELECT scheme,value FROM claim c JOIN entity e ON c.entity_id=e.id
-         WHERE e.id=$1 AND NOT e.retired AND e.kind='artist'
-         AND EXISTS (SELECT FROM projection WHERE entity_id=e.id)",
-    )
-    .bind(id)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    // Derive every job from confirmed claims. Existing generations, including
-    // failures and negative results, belong to the normal refresh policy.
-    let plan: Vec<_> = [
-        "artwork",
-        "apple",
-        "deezer",
-        "discography",
-        "top_tracks",
-        "similar",
-        "discogs",
-        "wikidata",
-        "lastfm",
-        "tidal",
-        "listenbrainz",
-    ]
-    .into_iter()
-    .filter_map(|section| {
-        let key = lookup::section_key("artist", &ids, "en-US", section)?;
-        Some(
-            serde_json::json!({"section":section, "provider":key.provider,"external":key.external,
-             "kind":key.kind,"language":key.language}),
-        )
-    })
-    .collect();
-    if plan.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "WITH actor AS (
-           INSERT INTO api_client(id,name,token_hash) VALUES ($2,'heya-catalogue',''::bytea)
-           ON CONFLICT (id) DO NOTHING
-         )
-         INSERT INTO lookup_extra(entity_id,language,section,client_id)
-         SELECT $1,'en-US',p.section,$2
-         FROM jsonb_to_recordset($3) p(section text,provider text,external text,kind text,language text)
-         WHERE NOT EXISTS (SELECT FROM source_record s WHERE (s.provider,s.external,s.kind,s.language)
-                         =(p.provider,p.external,p.kind,p.language))
-         AND NOT EXISTS (SELECT FROM lookup_extra x WHERE x.entity_id=$1 AND x.section=p.section)
-         AND (SELECT count(*) FROM (SELECT FROM lookup_extra WHERE client_id=$2 LIMIT 500) a)<500
-         ORDER BY p.section ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(ENRICHMENT)
-    .bind(sqlx::types::Json(plan))
-    .execute(pool)
-    .await?;
-    Ok(())
 }

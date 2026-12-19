@@ -28,6 +28,8 @@ enum Action {
     RecordingMatches { id: Uuid },
     /// Fetch explicit provider IDs or apply a reviewed coverage plan using a running worker.
     Seed { file: std::path::PathBuf },
+    /// Queue missing provider sections for all published records, or one UUID.
+    Enrich { id: Option<Uuid> },
     /// Report saved metadata, typed references, and paged gaps as JSON.
     Coverage {
         #[arg(long, value_enum)]
@@ -188,6 +190,7 @@ impl Catalog {
                     .await?
                     .context("unknown recording")?,
             ),
+            Action::Enrich { id } => json(&super::enrichment::backfill(pool, id).await?),
             Action::Seed { file } => json(&super::seed::run(pool, &jobs, lang, &file).await?),
             Action::Coverage {
                 domain,

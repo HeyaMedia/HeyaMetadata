@@ -273,6 +273,9 @@ pub async fn publish(
     let Some(id) = identify(tx, &key.kind, &claims).await? else {
         return Ok(false);
     };
+    if key.provider == "anime_lists" {
+        super::enrichment::mapped(tx, id, &key.external, facts).await?;
+    }
     // Future ensures have the verified TVmaze ID. Keep the receipt on the same
     // generation and make its detail the cache hit for those requests.
     if key.provider == "tvmaze" && super::tvmaze::lookup(&key.external).is_some() {

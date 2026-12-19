@@ -39,11 +39,8 @@ enum Task {
 
 fn plan(groups: Vec<Group>, lang: &str) -> Result<VecDeque<Task>> {
     let mut tasks = VecDeque::new();
-    let mut budget = 0;
     for group in groups {
         ensure!(!group.ids.is_empty(), "expected provider IDs");
-        budget += group.ids.len() * (1 + group.sections.len());
-        ensure!(budget <= 1000, "seed exceeds 1000 lookups");
         for value in group.ids {
             let item = Discovery {
                 kind: group.kind.clone(),

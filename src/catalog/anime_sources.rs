@@ -12,33 +12,52 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub async fn key(
-    pool: &PgPool,
+pub(super) async fn saved<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    id: Uuid,
+) -> Result<Option<(String, Facts)>> {
+    let mapping = sqlx::query_as(
+        "SELECT c.value, CASE WHEN m.archive_id IS NULL THEN m.facts END, m.archive_id,m.archive_sha
+         FROM claim c CROSS JOIN LATERAL (
+            SELECT facts,archive_id,archive_sha FROM imported_source
+              WHERE entity_id=c.entity_id AND provider='anime_lists'
+            UNION ALL
+            SELECT coalesce(facts,document),archive_id,archive_sha FROM source_record
+              WHERE entity_id=c.entity_id AND provider='anime_lists' AND external=c.value AND document IS NOT NULL
+            LIMIT 1
+         ) m WHERE c.entity_id=$1 AND c.kind='anime' AND c.scheme='tvdb'",
+    ).bind(id).fetch_optional(db).await?;
+    let Some((tvdb, local, key, sha)) = mapping else {
+        return Ok(None);
+    };
+    Ok(super::store::source_facts(local, key, sha)
+        .await?
+        .map(|facts| (tvdb, facts)))
+}
+
+pub async fn key<'a>(
+    db: impl sqlx::PgExecutor<'a>,
     id: Uuid,
     ids: &Claims,
     section: &str,
 ) -> Result<Option<SourceKey>> {
-    let Some((scheme, external)) = section.split_once(':') else {
+    let Some((tvdb, facts)) = saved(db, id).await? else {
         return Ok(None);
     };
-    if !matches!(scheme, "anidb" | "kitsu" | "mal" | "anilist") || !positive(external) {
+    if ids.get("tvdb") != Some(&tvdb) {
         return Ok(None);
     }
-    let Some(tvdb) = ids.get("tvdb").filter(|s| positive(s)) else {
-        return Ok(None);
-    };
-    let mapping = sqlx::query_as(
-        "SELECT CASE WHEN archive_id IS NULL THEN facts END, archive_id,archive_sha FROM imported_source WHERE entity_id=$1 AND provider='anime_lists'",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((local, id, sha)) = mapping else {
-        return Ok(None);
-    };
-    let Some(facts) = super::store::source_facts(local, id, sha).await? else {
-        return Ok(None);
-    };
+    Ok(scoped(&facts, &tvdb, section))
+}
+
+pub(super) fn scoped(facts: &Facts, tvdb: &str, section: &str) -> Option<SourceKey> {
+    let (scheme, external) = section.split_once(':')?;
+    if !matches!(scheme, "anidb" | "kitsu" | "mal" | "anilist")
+        || !positive(external)
+        || !positive(tvdb)
+    {
+        return None;
+    }
     let mut matched = facts
         .links
         .iter()
@@ -46,18 +65,16 @@ pub async fn key(
             l.relation == "cour" && l.external_ids.get(scheme).is_some_and(|s| s == external)
         })
         .filter_map(|l| l.external_ids.get("anidb").filter(|s| positive(s)));
-    let Some(aid) = matched.next() else {
-        return Ok(None);
-    };
+    let aid = matched.next()?;
     if matched.any(|other| other != aid) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(SourceKey::new(
+    Some(SourceKey::new(
         scheme,
         "anime",
         &format!("{tvdb}/{aid}/{external}"),
         "und",
-    )))
+    ))
 }
 
 pub fn address(key: &SourceKey) -> Option<(&str, &str, &str)> {
@@ -211,8 +228,88 @@ pub fn parse(key: &SourceKey, body: &[u8]) -> Option<Facts> {
     Some(facts)
 }
 
-// One bounded operator download serves all selected series. The dump is never
-// stored, enqueued per entry or read by the periodic worker.
+const LISTS_URL: &str =
+    "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json";
+
+async fn download(url: &str) -> Result<Vec<u8>> {
+    let mut res = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent("HeyaMetadata/0.1 (Anime Lists import)")
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= 12 * 1024 * 1024,
+            "mapping file too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+// One lazy download per worker per day. Keep only TVDB-indexed extracts
+// in memory. A failed download also cools down across unrelated titles.
+#[derive(Default)]
+pub(crate) struct Lists {
+    cached: tokio::sync::Mutex<Option<Snapshot>>,
+}
+struct Snapshot {
+    until: std::time::Instant,
+    by_tvdb: Option<std::collections::BTreeMap<u64, Vec<Value>>>,
+}
+impl Lists {
+    pub(crate) async fn lookup(
+        &self,
+        tvdb: &str,
+        fixture: Option<&str>,
+    ) -> Result<Option<(Facts, Vec<u8>)>> {
+        let number = tvdb.parse::<u64>()?;
+        let mut cache = self.cached.lock().await;
+        let now = std::time::Instant::now();
+        if cache.as_ref().is_none_or(|s| s.until <= now) {
+            *cache = Some(Snapshot {
+                until: now + std::time::Duration::from_secs(300),
+                by_tvdb: None,
+            });
+            let url = fixture.map(|origin| format!("{origin}/anime-list-mini.json"));
+            let bytes = download(url.as_deref().unwrap_or(LISTS_URL)).await?;
+            let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
+            let mut by_tvdb = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for row in rows {
+                if let Some(id) = row["tvdb_id"].as_u64().filter(|n| *n > 0) {
+                    by_tvdb.entry(id).or_default().push(row);
+                }
+            }
+            ensure!(!by_tvdb.is_empty(), "empty Anime Lists snapshot");
+            *cache = Some(Snapshot {
+                until: now + std::time::Duration::from_secs(86400),
+                by_tvdb: Some(by_tvdb),
+            });
+        }
+        let index = cache
+            .as_ref()
+            .and_then(|s| s.by_tvdb.as_ref())
+            .context("Anime Lists cooling down")?;
+        let Some(rows) = index.get(&number) else {
+            return Ok(None);
+        };
+        let rows = Value::Array(rows.clone());
+        let Ok(mut facts) = anime::mappings(tvdb, &rows) else {
+            return Ok(None);
+        };
+        facts.ids.insert("tvdb".into(), tvdb.into());
+        Ok(Some((facts, serde_json::to_vec(&rows)?)))
+    }
+}
+
+// One operator download serves all selected series.
 pub async fn fetch_lists(
     pool: &PgPool,
     ids: &[Uuid],
@@ -242,26 +339,7 @@ pub async fn fetch_lists(
         ensure!(bytes.len() <= 12 * 1024 * 1024, "mapping file too large");
         bytes
     } else {
-        let mut res = reqwest::Client::builder()
-            .no_proxy()
-            .user_agent("HeyaMetadata/0.1 (Anime Lists import)")
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?
-            .get("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json")
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= 12 * 1024 * 1024,
-                "mapping file too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        bytes
+        download(LISTS_URL).await?
     };
     let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
     anime::recommendations::index(pool, &rows).await?;

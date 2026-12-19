@@ -86,6 +86,7 @@ impl Provider {
             .build()?;
         Ok(Self {
             client,
+            lists: Default::default(),
             origin,
             token,
             omdb,
@@ -109,5 +110,83 @@ impl Provider {
             acoustid,
             acoustid_user,
         })
+    }
+}
+
+impl Provider {
+    /// All replicas of one worker deployment share the same credentials.
+    /// The API and scheduler only need the list of usable providers.
+    pub(crate) async fn register(&self, pool: &sqlx::PgPool) -> Result<()> {
+        let enabled = |name: &str| self.enabled.iter().any(|s| s == name);
+        let configured = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
+        let mut providers = Vec::new();
+        for (name, available) in [
+            ("tmdb", self.token.is_some()),
+            ("tvdb", self.tvdb_key.is_some() || self.tvdb.is_some()),
+            ("fanart", self.fanart.is_some()),
+            ("omdb", self.omdb.is_some()),
+            ("anidb", self.anidb_client.is_some()),
+            ("mal", self.mal_client.is_some()),
+            ("discogs", self.discogs.is_some()),
+            ("lastfm", self.lastfm.is_some()),
+            (
+                "spotify",
+                self.spotify_id.is_some() && self.spotify_secret.is_some(),
+            ),
+            (
+                "tidal",
+                self.tidal_id.is_some() && self.tidal_secret.is_some(),
+            ),
+            ("apple_music", configured("HEYA_METADATA_APPLE_MUSIC_TOKEN")),
+            ("trakt", configured("HEYA_METADATA_TRAKT_CLIENT_ID")),
+            ("musicbrainz", true),
+            ("coverart", true),
+            ("listenbrainz", true),
+            ("thexem", true),
+            ("tvmaze", true),
+            (
+                "anime_lists",
+                self.anidb_client.is_some()
+                    || self.mal_client.is_some()
+                    || enabled("anilist")
+                    || enabled("kitsu"),
+            ),
+            ("apple", enabled("apple")),
+            ("deezer", enabled("deezer")),
+            ("lrclib", enabled("lrclib")),
+            ("wikidata", enabled("wikidata")),
+            ("openopus", enabled("openopus")),
+            ("kitsu", enabled("kitsu")),
+            ("anilist", enabled("anilist")),
+        ] {
+            let automatic = if self.fixture {
+                enabled(name)
+            } else {
+                available
+            };
+            if automatic {
+                providers.push(name);
+            }
+        }
+        let mut tx = pool.begin().await?;
+        for name in &providers {
+            crate::catalog::suggestions::gate(&mut tx, name).await?;
+        }
+        sqlx::query(
+            "UPDATE provider_gate SET automatic=(provider=ANY($1))
+            WHERE automatic IS DISTINCT FROM (provider=ANY($1))",
+        )
+        .bind(providers)
+        .execute(&mut *tx)
+        .await?;
+        // A disabled provider must not leave the page pending indefinitely.
+        sqlx::query(
+            "DELETE FROM lookup_extra x USING provider_gate g
+            WHERE x.provider=g.provider AND x.generation IS NULL AND NOT g.automatic",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }
