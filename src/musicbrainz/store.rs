@@ -1,10 +1,10 @@
-use super::columnar::{self, Mirror};
+use super::{columnar::Mirror, direct};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Checkpoint {
     pub kinds: Vec<String>,
     pub snapshot: i64,
@@ -16,7 +16,10 @@ pub(super) async fn lock(conn: &mut PgConnection) -> Result<()> {
         .fetch_one(&mut *conn)
         .await?;
     ensure!(owned, "another MusicBrainz import is running");
-    // No transaction or persistent changes while waiting for the network.
+    if direct::enabled() {
+        return Ok(());
+    }
+    // Only the standalone PostgreSQL backend uses a private table.
     sqlx::query(
         "CREATE TEMP TABLE mb_stage(
         kind text NOT NULL,
@@ -31,6 +34,13 @@ pub(super) async fn lock(conn: &mut PgConnection) -> Result<()> {
 }
 
 pub(super) async fn checkpoint(conn: &mut PgConnection) -> Result<Option<Checkpoint>> {
+    if direct::enabled() {
+        return Ok(
+            direct::Manifest::load(&crate::archive::ClickHouse::connect()?)
+                .await?
+                .checkpoint,
+        );
+    }
     let exists: bool = sqlx::query_scalar("SELECT to_regclass('mb_index.checkpoint') IS NOT NULL")
         .fetch_one(&mut *conn)
         .await?;
@@ -66,32 +76,6 @@ pub(super) async fn publish(
     inventory: Option<&[String]>,
     missing: &[String],
 ) -> Result<()> {
-    let use_ch = if old.is_none() {
-        match std::env::var("HEYA_METADATA_MUSICBRAINZ_STORAGE").as_deref() {
-            Ok("clickhouse") => true,
-            Ok("postgres") => false,
-            Err(_) => {
-                sqlx::query_scalar("SELECT hybrid FROM service_identity")
-                    .fetch_one(&mut *conn)
-                    .await?
-            }
-            _ => anyhow::bail!("choose postgres or clickhouse for the mirror"),
-        }
-    } else {
-        columnar::enabled(conn).await?
-    };
-    let upload = if use_ch {
-        if let Some(state) = old {
-            columnar::verify_manifest(conn).await?;
-            if inventory == Some(&state.kinds) && n == state.snapshot {
-                eprintln!("Snapshot {n} already published");
-                return Ok(());
-            }
-        }
-        Some(columnar::upload(conn, n).await?)
-    } else {
-        None
-    };
     let mut tx = conn.begin().await?;
     if old.is_none() {
         ensure!(inventory.is_some(), "snapshot required");
@@ -99,27 +83,7 @@ pub(super) async fn publish(
             .execute(&mut *tx)
             .await?;
     }
-    let (written, removed) = if let Some((batch, records)) = upload {
-        if old.is_none() {
-            sqlx::query("CREATE TABLE mb_index.clickhouse_batch(batch uuid PRIMARY KEY,sequence bigint NOT NULL,records bigint NOT NULL,retired_at timestamptz)")
-                .execute(&mut *tx).await?;
-        }
-        if inventory.is_some() {
-            sqlx::query("UPDATE mb_index.clickhouse_batch SET retired_at=now() WHERE sequence<=$1 AND retired_at IS NULL")
-                .bind(n)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO mb_index.clickhouse_batch(batch,sequence,records) VALUES ($1,$2,$3)",
-        )
-        .bind(batch)
-        .bind(n)
-        .bind(records)
-        .execute(&mut *tx)
-        .await?;
-        (records as u64, 0)
-    } else {
+    let (written, removed) = {
         // A snapshot can lag an hourly import. Retain every observation newer
         // than the inventory, even if its JSON was unchanged in that hour.
         // Temporary tables receive no autovacuum statistics. Let the planner
@@ -189,6 +153,9 @@ pub(super) async fn publish(
 }
 
 pub(super) async fn status(conn: &mut PgConnection) -> Result<()> {
+    if direct::enabled() {
+        return direct::status().await;
+    }
     let state = checkpoint(conn).await?;
     if state.is_none() {
         return crate::cli::json(&json!({"checkpoint":null}));
@@ -206,58 +173,110 @@ pub(super) async fn status(conn: &mut PgConnection) -> Result<()> {
     )
     .fetch_one(&mut *conn)
     .await?;
-    if columnar::enabled(conn).await? {
-        let extra = Mirror::open(conn).await?.stats().await?;
-        info.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-    } else {
-        info["storage"] = json!("postgres");
-    }
+    info["storage"] = json!("postgres");
     crate::cli::json(&info)
+}
+
+pub(super) async fn document<'a>(
+    pg: impl sqlx::PgExecutor<'a>,
+    mirror: Option<&Mirror>,
+    kind: &str,
+    id: Uuid,
+) -> Result<Option<Value>> {
+    if let Some(mirror) = mirror {
+        return mirror.get(kind, id).await;
+    }
+    Ok(
+        sqlx::query_scalar("SELECT body FROM mb_index.document WHERE kind=$1 AND mbid=$2")
+            .bind(kind)
+            .bind(id)
+            .fetch_optional(pg)
+            .await?,
+    )
 }
 
 pub(super) async fn get(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<()> {
     required(conn).await?;
-    if columnar::enabled(conn).await? {
-        let body = Mirror::open(conn)
-            .await?
-            .get(kind, id)
-            .await?
-            .context("document not found in mirror")?;
-        return crate::cli::json(&body);
-    }
-    let body: Value =
-        sqlx::query_scalar("SELECT body FROM mb_index.document WHERE kind=$1 AND mbid=$2")
-            .bind(kind)
-            .bind(id)
-            .fetch_optional(conn)
-            .await?
-            .context("document not found in mirror")?;
+    let mirror = Mirror::if_enabled().await?;
+    let body = document(conn, mirror.as_ref(), kind, id)
+        .await?
+        .context("document not found in mirror")?;
     crate::cli::json(&body)
 }
 
-pub(super) async fn list(conn: &mut PgConnection, id: Uuid, groups: bool) -> Result<()> {
-    let state = required(conn).await?;
-    let kind = if groups { "release-group" } else { "release" };
-    ensure!(state.kinds.iter().any(|k| k == kind), "import {kind} first");
-    if columnar::enabled(conn).await? {
-        return crate::cli::json(&Mirror::open(conn).await?.list(id, groups).await?);
+#[derive(Clone, Copy)]
+pub(crate) enum Relation {
+    Groups,
+    Releases,
+}
+
+impl Relation {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Groups => "release-group",
+            Self::Releases => "release",
+        }
     }
-    let rows: Vec<Value> = if groups {
-        sqlx::query_scalar("SELECT jsonb_build_object('id',mbid,'title',body->'title','date',body->'first-release-date')
-             FROM mb_index.document WHERE kind='release-group' AND
-                 (body->'artist-credit') @> $1 ORDER BY nullif(body->>'first-release-date','') DESC NULLS LAST,mbid")
-            .bind(json!([{"artist":{"id":id}}])).fetch_all(conn).await?
-    } else {
-        sqlx::query_scalar(
-            "SELECT jsonb_build_object('id',mbid,'title',body->'title','date',body->'date')
-             FROM mb_index.document WHERE kind='release' AND body#>>'{release-group,id}'=$1
-             ORDER BY nullif(body->>'date','') DESC NULLS LAST,mbid",
-        )
-        .bind(id.to_string())
-        .fetch_all(conn)
-        .await?
-    };
-    crate::cli::json(&rows)
+
+    // Only the CLI requests an unbounded list. A provider page needs the
+    // total *before* pagination, from the same snapshot as its items.
+    pub(super) async fn read<'a>(
+        self,
+        pg: impl sqlx::PgExecutor<'a>,
+        mirror: Option<&Mirror>,
+        id: Uuid,
+        offset: Option<u64>,
+    ) -> Result<Related> {
+        let limit = offset.map(|_| crate::catalog::music::PAGE_SIZE as i64);
+        let start = i64::try_from(offset.unwrap_or_default())?;
+        let rows: Vec<(i64, Value)> = match (mirror, self) {
+            (Some(db), _) => db.list(id, self, limit, start).await?,
+            (None, Self::Groups) => sqlx::query_as(
+                "SELECT count(*) OVER (), CASE WHEN $2::bigint IS NULL THEN
+                    jsonb_build_object('id',mbid,'title',body->'title','date',body->'first-release-date')
+                 ELSE jsonb_build_object('id',mbid,'title',body->'title','artist-credit',body->'artist-credit',
+                    'primary-type',body->'primary-type','secondary-types',body->'secondary-types',
+                    'first-release-date',body->'first-release-date') END
+                 FROM mb_index.document WHERE kind='release-group' AND (body->'artist-credit') @> $1
+                 ORDER BY nullif(body->>'first-release-date','') DESC NULLS LAST,mbid
+                 LIMIT $2 OFFSET $3",
+            )
+            .bind(json!([{"artist":{"id":id}}]))
+            .bind(limit)
+            .bind(start)
+            .fetch_all(pg)
+            .await?,
+            (None, Self::Releases) => sqlx::query_as(
+                "SELECT count(*) OVER (), CASE WHEN $2::bigint IS NULL THEN
+                    jsonb_build_object('id',mbid,'title',body->'title','date',body->'date')
+                 ELSE jsonb_build_object('id',mbid,'title',body->'title','date',body->'date','country',body->'country') END
+                 FROM mb_index.document WHERE kind='release' AND body#>>'{release-group,id}'=$1
+                 ORDER BY nullif(body->>'date','') DESC NULLS LAST,mbid
+                 LIMIT $2 OFFSET $3",
+            )
+            .bind(id.to_string())
+            .bind(limit)
+            .bind(start)
+            .fetch_all(pg)
+            .await?,
+        };
+        Ok(Related {
+            total: rows.first().map_or(0, |row| row.0),
+            items: rows.into_iter().map(|(_, item)| item).collect(),
+        })
+    }
+}
+
+pub(super) struct Related {
+    pub total: i64,
+    pub items: Vec<Value>,
+}
+
+pub(super) async fn list(conn: &mut PgConnection, id: Uuid, relation: Relation) -> Result<()> {
+    let state = required(conn).await?;
+    let kind = relation.kind();
+    ensure!(state.kinds.iter().any(|k| k == kind), "import {kind} first");
+    let mirror = Mirror::if_enabled().await?;
+    let list = relation.read(conn, mirror.as_ref(), id, None).await?;
+    crate::cli::json(&list.items)
 }

@@ -29,6 +29,9 @@ fn missing() -> ApiError {
 // The browser supplies no provider, IDs in that provider's namespace, or URL.
 // Recheck the live parent link and claim, including after editorial corrections.
 async fn reference(pool: &PgPool, parent: Option<Uuid>, id: Uuid) -> Result<Reference, ApiError> {
+    let mut snapshot = crate::archive::catalog::family_scope(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
     sqlx::query_as(
         "SELECT p.entity_id AS parent,p.body->>'title' AS title,l AS link,
             EXISTS(SELECT FROM projection WHERE entity_id=$2) AS saved
@@ -42,7 +45,7 @@ async fn reference(pool: &PgPool, parent: Option<Uuid>, id: Uuid) -> Result<Refe
     )
     .bind(parent)
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *snapshot)
     .await
     .map_err(ApiError::unavailable)?
     .ok_or_else(missing)
@@ -137,12 +140,22 @@ pub(super) async fn preview(
         && let Some((root, 1, episode)) =
             catalog::episodic::parent_path(&target.value, kind == "anime_episode")
     {
+        let parents: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT entity_id FROM claim WHERE kind='anime' AND scheme='tmdb' AND value=$1",
+        )
+        .bind(&root)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+        let mut snapshot = crate::archive::catalog::scope(pool, &parents)
+            .await
+            .map_err(ApiError::unavailable)?;
         let order: Option<sqlx::types::Json<Vec<catalog::model::SeasonRange>>> = sqlx::query_scalar(
             "SELECT p.body#>'{detail,data,season_order}' FROM claim c JOIN projection p USING(entity_id)
              JOIN entity e ON e.id=c.entity_id WHERE c.kind='anime' AND c.scheme='tmdb' AND c.value=$1
                AND NOT e.retired AND p.body#>'{detail,data,season_order}' IS NOT NULL
              ORDER BY (p.language='en-US') DESC,p.language LIMIT 1"
-        ).bind(root).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        ).bind(root).fetch_optional(&mut *snapshot).await.map_err(ApiError::unavailable)?;
         if let Some(order) = order {
             if let Some(n) = episode
                 && let Some(part) = order.iter().find(|p| p.contains(n))

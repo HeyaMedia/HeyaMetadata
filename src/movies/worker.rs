@@ -354,6 +354,7 @@ async fn finish(
     }
     ctx.job_complete_tx(&mut tx).await?;
     tx.commit().await?;
+    crate::archive::catalog::drain(pool).await?;
     Ok(())
 }
 

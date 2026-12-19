@@ -360,10 +360,21 @@ pub async fn import(pool: &PgPool, id: Uuid, source: &str, bytes: &[u8]) -> Resu
     .fetch_one(&mut *tx)
     .await?;
     ensure!(count < 64, "too many entries for one series");
-    sqlx::query("INSERT INTO imported_source(entity_id,provider,external,facts) VALUES($1,$2,$3,$4)
-        ON CONFLICT(entity_id,provider,external) DO UPDATE SET facts=excluded.facts,
-        revision=imported_source.revision+1,imported_at=now() WHERE imported_source.facts<>excluded.facts")
-        .bind(id).bind(source).bind(external).bind(Json(&facts)).execute(&mut *tx).await?;
+    if crate::archive::catalog_enabled() {
+        crate::archive::evidence::import(&mut tx, id, source, external, &facts).await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO imported_source(entity_id,provider,external,facts) VALUES($1,$2,$3,$4)
+             ON CONFLICT(entity_id,provider,external) DO UPDATE SET facts=excluded.facts,
+             revision=imported_source.revision+1,imported_at=now() WHERE imported_source.facts<>excluded.facts",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(external)
+        .bind(Json(&facts))
+        .execute(&mut *tx)
+        .await?;
+    }
     super::rebuild_locked(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())

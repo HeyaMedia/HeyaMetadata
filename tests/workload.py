@@ -42,10 +42,11 @@ def replay(api, stub, sql):
     # Seed warm identities by copying the normalized shape of the first real publication.
     sql("""CREATE TEMP TABLE seed AS SELECT n::text AS external,gen_random_uuid() AS id FROM generate_series(10000,19999) n;
         INSERT INTO entity(id,kind) SELECT id,'movie' FROM seed;
-        INSERT INTO claim SELECT 'movie','tmdb',external,id FROM seed;
-        INSERT INTO projection SELECT id,'en-US',1,
-            jsonb_set(jsonb_set(body,'{id}',to_jsonb(id)),'{ids,tmdb}',to_jsonb(external)),
-            '[]',names FROM seed CROSS JOIN projection;
+        INSERT INTO claim(kind,scheme,value,entity_id) SELECT 'movie','tmdb',external,id FROM seed;
+        INSERT INTO projection(entity_id,language,revision,body,links,names)
+            SELECT id,'en-US',1,
+                jsonb_set(jsonb_set(body,'{id}',to_jsonb(id)),'{ids,tmdb}',to_jsonb(external)),
+                '[]',names FROM seed CROSS JOIN projection;
         INSERT INTO source_record(provider,kind,external,language,document,revision,fresh_until,generation,requested_by,state,deadline,entity_id)
             SELECT 'tmdb','movie',external,'en-US',jsonb_build_object('id',external::int,'title','Fixture'),1,
             now()+interval '1 day',gen_random_uuid(),gen_random_uuid(),'ready',now(),id FROM seed""")
@@ -161,7 +162,10 @@ def limits(api, stub, sql, service):
                 for i in range(2500)
             ]
         },
-        "recommendations": {"results": [{"media_type": "tv", "id": 801, "name": "Huge"}]},
+        "recommendations": {"results": [
+            {"media_type": "tv", "id": 801, "name": "Huge"},
+            {"media_type": "tv", "id": 805, "name": "Neighbor"},
+        ]},
     }
     stub.routes["/3/tv/802"] = {"id": 802, "name": "x" * (2 * 1024 * 1024)}
     for season in (1, 2):
@@ -182,7 +186,10 @@ def limits(api, stub, sql, service):
         assert api.get(path)["record"]["counts"]["cast"] == 2500
         assert len(api.get(path + "/links?relation=cast&limit=100&offset=2400")["links"]) == 100
         api.get(path + "/links?limit=101", code=400)
-        assert api.get(path + "/links?relation=recommendation")["links"][0]["entity_id"] == show
+        recommendations = api.get(path + "/links?relation=recommendation")["links"]
+        assert [link["target"]["value"] for link in recommendations] == ["805"]
+        assert recommendations[0]["entity_id"] != show
+        assert not stub.calls["/3/tv/805"]
         artist = api.fetch("artist", {"musicbrainz": mbid(91)})
         assert api.get("/v1/catalog/" + artist)["record"]["counts"]["release_group"] == 1000
         big = api.post("/v1/discoveries", {"kind": "tv", "ids": {"tmdb": "802"}}, 202)
@@ -194,7 +201,7 @@ def limits(api, stub, sql, service):
         assert sum(stub.calls.values()) == before + 5
         assert sql("SELECT count(*) FROM source_record WHERE state IN ('queued','running')") == "0"
     print(
-        "Limits · 2,500 cast references, 1,000 releases, a self-link, page cap and rejected oversized response"
+        "Limits · 2,500 cast references, 1,000 releases, self-link filtered, page cap and oversized response rejected"
     )
 
 

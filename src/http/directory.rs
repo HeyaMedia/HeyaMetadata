@@ -7,6 +7,10 @@ use super::{
     },
     shared::{self, Actor},
 };
+use crate::{
+    archive::{self, ClickHouse},
+    catalog::search::Query as CatalogQuery,
+};
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
@@ -134,6 +138,41 @@ pub(super) struct GenreTitles {
     next: Option<i64>,
 }
 
+async fn published_titles(
+    kinds: &[&str],
+    company: Option<(&str, &str)>,
+    genre: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<DirectoryTitle>, ApiError> {
+    let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
+    let rows = CatalogQuery {
+        kinds,
+        company,
+        genre,
+        language: "en-US",
+        sort: "newest",
+        limit: limit + 1,
+        offset,
+        ..Default::default()
+    }
+    .page(&db, None)
+    .await
+    .map_err(ApiError::unavailable)?;
+    Ok(rows
+        .data
+        .into_iter()
+        .filter_map(|row| {
+            Some(DirectoryTitle {
+                id: row.id?,
+                kind: row.kind,
+                title: row.title,
+                date: (!row.date.is_empty()).then_some(row.date),
+            })
+        })
+        .collect())
+}
+
 async fn search(
     _: Actor,
     State(pool): State<PgPool>,
@@ -164,6 +203,24 @@ async fn studio(
     let (limit, offset) = page.bounds()?;
     if !companies::valid(&id.kind, &id.id) || !crate::catalog::lookup::positive(&id.id) {
         return Err(invalid());
+    }
+    if archive::catalog_enabled() {
+        let studio = companies::published_company(&id.kind, &id.id)
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
+        let mut items = published_titles(
+            &Scope::Screen.kinds(),
+            Some((&id.kind, &id.id)),
+            "",
+            limit,
+            offset,
+        )
+        .await?;
+        return Ok(Json(StudioTitles {
+            studio,
+            next: next(&mut items, limit, offset),
+            items,
+        }));
     }
     let link = serde_json::json!({"relation":companies::relation(&id.kind),"target":{"scheme":"tmdb","kind":id.kind,"value":id.id}});
     let pattern = serde_json::json!([link]);
@@ -202,19 +259,33 @@ async fn genres(
         offset: q.offset,
     }
     .bounds()?;
-    let mut items = sqlx::query_as(concat!(
-        include_str!("genres.sql"),
-        "
+    let kinds = group(q.group.as_deref())?;
+    let mut items = if archive::catalog_enabled() {
+        let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
+        super::browse::genres::published(&db, &kinds, Some((limit + 1, offset)))
+            .await
+            .map_err(ApiError::unavailable)?
+            .into_iter()
+            .map(|g| GenreCount {
+                name: g.name,
+                titles: g.titles,
+            })
+            .collect()
+    } else {
+        sqlx::query_as(concat!(
+            include_str!("genres.sql"),
+            "
       SELECT mode() WITHIN GROUP (ORDER BY g) AS name,count(DISTINCT id) AS titles FROM saved
       CROSS JOIN LATERAL jsonb_array_elements_text(body->'genres') g WHERE btrim(g)<>''
       GROUP BY lower(g) ORDER BY lower(g) LIMIT $2 OFFSET $3"
-    ))
-    .bind(group(q.group.as_deref())?)
-    .bind(limit + 1)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await
-    .map_err(ApiError::unavailable)?;
+        ))
+        .bind(kinds)
+        .bind(limit + 1)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    };
     Ok(Json(Genres {
         next: next(&mut items, limit, offset),
         items,
@@ -234,20 +305,25 @@ async fn titles(
     if genre.is_empty() || genre.len() > 256 || genre.contains('\0') {
         return Err(invalid());
     }
-    let mut items = sqlx::query_as(concat!(
-        include_str!("genres.sql"),
-        "
+    let kinds = group(f.group.as_deref())?;
+    let mut items = if archive::catalog_enabled() {
+        published_titles(&kinds, None, genre, limit, offset).await?
+    } else {
+        sqlx::query_as(concat!(
+            include_str!("genres.sql"),
+            "
       SELECT id,kind,body->>'title' AS title,nullif(body->>'date','') AS date FROM saved
       WHERE EXISTS(SELECT FROM jsonb_array_elements_text(body->'genres') g WHERE lower(g)=lower($2))
       ORDER BY date DESC NULLS LAST,lower(body->>'title'),id LIMIT $3 OFFSET $4"
-    ))
-    .bind(group(f.group.as_deref())?)
-    .bind(genre)
-    .bind(limit + 1)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await
-    .map_err(ApiError::unavailable)?;
+        ))
+        .bind(kinds)
+        .bind(genre)
+        .bind(limit + 1)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    };
     Ok(Json(GenreTitles {
         next: next(&mut items, limit, offset),
         items,

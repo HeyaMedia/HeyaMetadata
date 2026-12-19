@@ -21,6 +21,9 @@ fn state(state: &'static str) -> Json<Clip> {
 }
 
 async fn resolve(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<Track, ApiError> {
+    let mut tx = crate::archive::catalog::scope(pool, &[parent])
+        .await
+        .map_err(ApiError::unavailable)?;
     let ids: Option<(String, String)> = sqlx::query_as(
         "SELECT a.value,t.value FROM projection p
          JOIN entity album ON album.id=p.entity_id AND NOT album.retired AND album.kind='release'
@@ -35,9 +38,10 @@ async fn resolve(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<Track, ApiErro
     )
     .bind(parent)
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
+    drop(tx);
     let (album, id) = ids
         .filter(|(a, t)| catalog::lookup::positive(a) && catalog::lookup::positive(t))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;

@@ -1,4 +1,4 @@
-use super::Tx;
+use crate::catalog::{Tx, sync::Stream};
 use heya_metadata_api::{Completion, CompletionPage, Cursor, LookupResult};
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
@@ -22,38 +22,30 @@ pub async fn page(
         .bind(client)
         .execute(pool)
         .await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let (stream_id, head, floor): (Uuid, i64, i64) =
+    let mut tx = Stream::snapshot(pool).await?;
+    let stream: Stream =
         sqlx::query_as("SELECT id,head,floor FROM completion_stream WHERE client_id=$1")
             .bind(client)
             .fetch_one(&mut *tx)
             .await?;
-    let after = cursor.after.unwrap_or_default();
-    if cursor
-        .stream_id
-        .is_some_and(|s| s != stream_id || after < floor)
-        || after > head
-    {
+    let Some(start) = stream.start(cursor) else {
         return Ok(None);
-    }
-    let start = after.max(floor);
+    };
     let rows: Vec<(i64, Json<LookupResult>)> = sqlx::query_as(
         "SELECT seq,outcome FROM lookup_request
          WHERE client_id=$1 AND seq>$2 ORDER BY seq LIMIT $3",
     )
     .bind(client)
     .bind(start)
-    .bind(cursor.limit.unwrap_or(100))
+    .bind(cursor.page_size())
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::archive::catalog::ensure_delivery(pool).await?;
     let next = rows.last().map_or(start, |r| r.0);
     Ok(Some(CompletionPage {
-        stream_id,
-        head,
+        stream_id: stream.id,
+        head: stream.head,
         next,
         completions: rows
             .into_iter()

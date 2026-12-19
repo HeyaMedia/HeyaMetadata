@@ -59,6 +59,23 @@ pub(super) fn schedule(out: &mut String, b: &Broadcast) {
     write!(out, r#"<small><a href="{}" target="_blank" rel="noopener noreferrer">TVmaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a></small></dd></div>"#,esc(&b.source_url)).unwrap();
 }
 
+async fn subjects(pool: &PgPool, id: Uuid) -> Result<crate::catalog::Tx<'static>, ApiError> {
+    if !crate::archive::catalog_enabled() {
+        return pool.begin().await.map_err(ApiError::unavailable);
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(concat!(
+        include_str!("availability.sql"),
+        " SELECT id FROM subjects"
+    ))
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    crate::archive::catalog::scope(pool, &ids)
+        .await
+        .map_err(ApiError::unavailable)
+}
+
 pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<Offer>, ApiError> {
     let code = region.to_ascii_uppercase();
     if !watch::valid_region(&code) {
@@ -69,6 +86,7 @@ pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<O
         Option<Json<WatchRegion>>,
         Json<BTreeMap<String, WatchProvider>>,
     );
+    let mut tx = subjects(pool, id).await?;
     let data: Vec<Market> = sqlx::query_as(concat!(
         include_str!("availability.sql"),
         "
@@ -79,7 +97,7 @@ pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<O
     ))
     .bind(id)
     .bind(&code)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
     // A season with no offers in this market is authoritative. A show-wide
@@ -116,6 +134,7 @@ pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<O
 /// An episode or season trailer takes precedence over a show-wide one.
 /// Ignore teasers, recaps, clips, openings and unvalidated video IDs.
 pub(super) async fn trailer(pool: &PgPool, id: Uuid) -> Result<Option<(String, String)>, ApiError> {
+    let mut tx = subjects(pool, id).await?;
     let found: Option<(String, String)> = sqlx::query_as(concat!(
         include_str!("availability.sql"),
         "
@@ -127,7 +146,7 @@ pub(super) async fn trailer(pool: &PgPool, id: Uuid) -> Result<Option<(String, S
         ORDER BY priority,(language='en-US') DESC,(lower(l->>'title') LIKE '%official%') DESC,language,pos LIMIT 1"
     ))
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
     Ok(found.filter(|(id, _)| video::valid_id(id)))

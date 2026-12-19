@@ -18,6 +18,7 @@ mod orders;
 pub mod recordings;
 pub mod relations;
 pub mod screen;
+pub(crate) mod search;
 mod seed;
 mod store;
 pub mod suggestions;

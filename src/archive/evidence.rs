@@ -1,10 +1,13 @@
-//! The latest observation belongs to PostgreSQL until a ClickHouse copy
-//! round-trips. The final compare-and-swap is also the visibility boundary.
-use super::ClickHouse;
+//! PostgreSQL publishes a source pointer only after ClickHouse returns
+//! the original bytes. Hybrid mode also supports deferred transfers.
+mod current;
+pub(crate) use current::{biography, import, movie, publish, translations};
+
+use super::{ClickHouse, catalog_enabled};
+use crate::catalog::anime::titles;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
@@ -16,6 +19,15 @@ const RELATIONS: &str = "CREATE VIEW IF NOT EXISTS heya_relationships AS
 pub(super) async fn init(db: &ClickHouse) -> Result<()> {
     db.execute(include_str!("evidence.sql"), vec![]).await?;
     db.execute(RELATIONS, vec![]).await?;
+    if catalog_enabled() {
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS heya_movie (id UUID,body String CODEC(ZSTD(5)))
+             ENGINE=ReplacingMergeTree ORDER BY id",
+            vec![],
+        )
+        .await?;
+        titles::init(db).await?;
+    }
     db.execute(
         "CREATE VIEW IF NOT EXISTS heya_provider_metrics AS
         SELECT provider,kind,count() AS observations,uniqExact(entity_id) AS entities,
@@ -26,32 +38,65 @@ pub(super) async fn init(db: &ClickHouse) -> Result<()> {
     .await
 }
 
-pub async fn enabled(pool: &PgPool) -> Result<bool> {
+pub async fn enabled<'a>(pool: impl sqlx::PgExecutor<'a>) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT hybrid FROM service_identity")
         .fetch_one(pool)
         .await?)
 }
 
-pub async fn configure(pool: &PgPool, enable: bool) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(18293431,4)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE service_identity SET hybrid=$1")
+// Keep the same session lock from verification through the mode change.
+// A session holding an advisory lock must never return to the pool.
+async fn locked(pool: &PgPool) -> Result<PgConnection> {
+    let mut conn = pool.acquire().await?.detach();
+    ensure!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(18293431,4)")
+            .fetch_one(&mut conn)
+            .await?,
+        "another evidence transfer is running"
+    );
+    Ok(conn)
+}
+
+async fn configure(conn: &mut PgConnection, enable: bool) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    let storage = if enable && catalog_enabled() {
+        "clickhouse"
+    } else {
+        "postgres"
+    };
+    sqlx::query("UPDATE service_identity SET hybrid=$1, catalog_storage=$2")
         .bind(enable)
+        .bind(storage)
         .execute(&mut *tx)
         .await?;
-    if enable {
-        sqlx::query("UPDATE task_schedule SET next_run=coalesce(next_run,now()) WHERE name='clickhouse_flush'")
-            .execute(&mut *tx).await?;
-    }
+    sqlx::query(
+        "UPDATE task_schedule SET next_run=CASE WHEN $1 THEN coalesce(next_run,now()) END
+         WHERE name='clickhouse_flush'",
+    )
+    .bind(enable)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn enable(pool: &PgPool, db: &ClickHouse) -> Result<()> {
+    let mut conn = locked(pool).await?;
+    scan(&mut conn, db, false).await?;
+    configure(&mut conn, true).await
 }
 
 // The caller supplies only typed UUIDs from PostgreSQL. Verify the raw
 // serialization before decoding and refuse partially restored evidence.
 async fn read(db: &ClickHouse, refs: &[(Uuid, Vec<u8>)]) -> Result<BTreeMap<Uuid, String>> {
+    read_table(db, refs, "heya_evidence").await
+}
+
+async fn read_table(
+    db: &ClickHouse,
+    refs: &[(Uuid, Vec<u8>)],
+    table: &'static str,
+) -> Result<BTreeMap<Uuid, String>> {
     let mut result = BTreeMap::new();
     for chunk in refs.chunks(64) {
         let ids = chunk
@@ -59,9 +104,8 @@ async fn read(db: &ClickHouse, refs: &[(Uuid, Vec<u8>)]) -> Result<BTreeMap<Uuid
             .map(|(id, _)| format!("'{id}'"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
-            "SELECT id,body FROM heya_evidence FINAL WHERE id IN ({ids}) FORMAT JSONEachRow"
-        );
+        let sql =
+            format!("SELECT id,body FROM {table} FINAL WHERE id IN ({ids}) FORMAT JSONEachRow");
         let data = db.query(&sql, &[], vec![]).await?;
         for line in data.lines() {
             #[derive(serde::Deserialize)]
@@ -85,19 +129,43 @@ async fn read(db: &ClickHouse, refs: &[(Uuid, Vec<u8>)]) -> Result<BTreeMap<Uuid
     Ok(result)
 }
 
-pub async fn facts(
+// Rebuilds decode typed facts. The evidence CLI needs the original fields,
+// including any that the current catalog model does not recognize.
+pub async fn documents<T: serde::de::DeserializeOwned>(
     refs: &[(Uuid, Vec<u8>)],
-) -> Result<BTreeMap<Uuid, crate::catalog::model::Facts>> {
+) -> Result<BTreeMap<Uuid, T>> {
+    decode(refs, "heya_evidence").await
+}
+
+async fn decode<T: serde::de::DeserializeOwned>(
+    refs: &[(Uuid, Vec<u8>)],
+    table: &'static str,
+) -> Result<BTreeMap<Uuid, T>> {
     if refs.is_empty() {
         return Ok(BTreeMap::new());
     }
     let db = ClickHouse::connect()?;
-    let docs = tokio::time::timeout(Duration::from_secs(3), read(&db, refs))
+    let docs = tokio::time::timeout(Duration::from_secs(3), read_table(&db, refs, table))
         .await
         .context("timed out retrieving source evidence")??;
     docs.into_iter()
         .map(|(id, s)| Ok((id, serde_json::from_str(&s)?)))
         .collect()
+}
+
+pub(super) async fn latest(pool: &PgPool, provider: &str, entity: Uuid) -> Result<String> {
+    let (id,hash):(Uuid, Vec<u8>)=sqlx::query_as(
+        "SELECT archive_id,archive_sha FROM (
+           SELECT archive_id,archive_sha,checked_at FROM source_record
+             WHERE entity_id=$1 AND provider=$2
+           UNION ALL SELECT archive_id,archive_sha,imported_at FROM imported_source
+             WHERE entity_id=$1 AND provider=$2
+         ) current WHERE archive_id IS NOT NULL ORDER BY checked_at DESC NULLS LAST,archive_id LIMIT 1")
+        .bind(entity).bind(provider).fetch_optional(pool).await?.context("no archived response")?;
+    read(&ClickHouse::connect()?, &[(id, hash)])
+        .await?
+        .remove(&id)
+        .context("missing evidence")
 }
 
 #[derive(sqlx::FromRow)]
@@ -157,17 +225,15 @@ async fn send(conn: &mut PgConnection, db: &ClickHouse) -> Result<i64> {
 }
 
 pub(super) async fn transfer(pool: &PgPool, limit: i64) -> Result<i64> {
-    let db = ClickHouse::connect()?;
-    let mut conn = pool.acquire().await?.detach();
-    ensure!(
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(18293431,4)")
-            .fetch_one(&mut conn)
-            .await?,
-        "another evidence transfer is running"
-    );
-    if !enabled(pool).await? {
+    if catalog_enabled() {
+        // Publication already verified and stored the observation.
         return Ok(0);
     }
+    let mut conn = locked(pool).await?;
+    if !enabled(&mut conn).await? {
+        return Ok(0);
+    }
+    let db = ClickHouse::connect()?;
     let mut count = 0;
     for _ in 0..limit {
         let n = send(&mut conn, &db).await?;
@@ -181,47 +247,74 @@ pub(super) async fn transfer(pool: &PgPool, limit: i64) -> Result<i64> {
 
 pub(super) async fn verify(pool: &PgPool, restore: bool) -> Result<i64> {
     let db = ClickHouse::connect()?;
-    let mut conn = pool.acquire().await?.detach();
-    ensure!(
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(18293431,4)")
-            .fetch_one(&mut conn)
-            .await?,
-        "another evidence transfer is running"
-    );
+    let mut conn = locked(pool).await?;
     if restore {
         ensure!(
-            !enabled(pool).await?,
-            "disable hybrid transfers before restoring"
-        )
+            !catalog_enabled(),
+            "only hybrid storage supports archive restore"
+        );
+        // Keep delivery paused even if a later read fails. A retry resumes
+        // from the remaining pointers without re-archiving restored rows.
+        configure(&mut conn, false).await?;
+    }
+    scan(&mut conn, &db, restore).await
+}
+
+async fn scan(conn: &mut PgConnection, db: &ClickHouse, restore: bool) -> Result<i64> {
+    if catalog_enabled() {
+        titles::verify(conn, db).await?;
     }
     let mut after = None::<Uuid>;
     let mut count = 0;
     loop {
-        let refs:Vec<(Uuid,Vec<u8>)>=sqlx::query_as("SELECT archive_id,archive_sha FROM source_record
-            WHERE archive_id IS NOT NULL AND ($1::uuid IS NULL OR archive_id>$1) ORDER BY archive_id LIMIT 32")
-            .bind(after).fetch_all(&mut conn).await?;
-        if refs.is_empty() {
-            break;
+        type Pointer = (Uuid, Vec<u8>, Option<Vec<u8>>);
+        let pointers: Vec<Pointer> = sqlx::query_as(
+            "SELECT archive_id,archive_sha,movie_sha FROM source_record
+             WHERE archive_id IS NOT NULL AND ($1::uuid IS NULL OR archive_id>$1)
+             UNION ALL
+             SELECT archive_id,archive_sha,NULL::bytea FROM imported_source
+             WHERE $2 AND archive_id IS NOT NULL AND ($1::uuid IS NULL OR archive_id>$1)
+             ORDER BY archive_id LIMIT 32",
+        )
+        .bind(after)
+        .bind(catalog_enabled())
+        .fetch_all(&mut *conn)
+        .await?;
+        let Some(last) = pointers.last() else {
+            return Ok(count);
+        };
+        after = Some(last.0);
+        let movies: Vec<_> = pointers
+            .iter()
+            .filter_map(|(id, _, hash)| hash.clone().map(|sha| (*id, sha)))
+            .collect();
+        read_table(db, &movies, "heya_movie").await?;
+        let refs: Vec<_> = pointers
+            .into_iter()
+            .map(|(id, hash, _)| (id, hash))
+            .collect();
+        let docs = read(db, &refs).await?;
+        if !restore {
+            count += refs.len() as i64;
+            continue;
         }
-        let mut docs = read(&db, &refs).await?;
-        for (id, _) in refs {
-            if restore {
-                let body: Value =
-                    serde_json::from_str(&docs.remove(&id).context("missing evidence")?)?;
-                sqlx::query(
-                    "UPDATE source_record SET
-                    document=CASE WHEN facts IS NULL THEN $2 ELSE document END,
-                    facts=CASE WHEN facts IS NOT NULL THEN $2 END,archive_id=NULL,archive_sha=NULL
-                    WHERE archive_id=$1",
-                )
-                .bind(id)
-                .bind(&body)
-                .execute(&mut conn)
-                .await?;
-            }
-            after = Some(id);
-            count += 1;
+        for (id, hash) in refs {
+            // Restore the verified PostgreSQL text directly. A JSON round
+            // trip through f64 would lose precision on numeric fields.
+            let body = docs.get(&id).context("missing evidence")?;
+            let result = sqlx::query(
+                "UPDATE source_record SET
+                 document=CASE WHEN facts IS NULL THEN $2::text::jsonb ELSE document END,
+                 facts=CASE WHEN facts IS NOT NULL THEN $2::text::jsonb END,
+                 archive_id=NULL,archive_sha=NULL
+                 WHERE archive_id=$1 AND archive_sha=$3",
+            )
+            .bind(id)
+            .bind(body)
+            .bind(hash)
+            .execute(&mut *conn)
+            .await?;
+            count += result.rows_affected() as i64;
         }
     }
-    Ok(count)
 }

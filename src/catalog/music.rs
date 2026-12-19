@@ -16,7 +16,7 @@ pub fn mbid(value: &str) -> Option<String> {
 
 // Artist detail embeds only a short list. Each explicit browse page has
 // its own source key and 24-hour cache, without replacing artist detail.
-const PAGE_SIZE: u64 = 100;
+pub(crate) const PAGE_SIZE: u64 = 100;
 const MAX_GROUPS: u64 = 2000;
 pub(super) fn group_key(ids: &Claims, section: &str) -> Option<SourceKey> {
     let artist = mbid(ids.get("musicbrainz")?)?;

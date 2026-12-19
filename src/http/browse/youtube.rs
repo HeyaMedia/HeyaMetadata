@@ -103,6 +103,20 @@ pub(super) async fn cached(
 // Artist pages reuse current, already-resolved matches. A cached match
 // alone cannot establish that an album belongs to the requested artist.
 pub(super) async fn artist_matches(pool: &PgPool, id: Uuid) -> Result<Vec<Link>, ApiError> {
+    let parents: Vec<Uuid> = if crate::archive::catalog_enabled() {
+        sqlx::query_scalar(
+           "SELECT DISTINCT p.id FROM (SELECT $1::uuid AS id UNION ALL
+                SELECT source FROM dependency d JOIN entity e ON d.source=e.id
+                WHERE target=$1 AND e.kind='release' AND NOT e.retired) p
+            JOIN source_record s ON p.id::text=split_part(s.external,'/',1)
+            WHERE s.provider='youtube' AND s.kind='track_video' AND s.state='ready' AND s.fresh_until>now()")
+            .bind(id).fetch_all(pool).await.map_err(ApiError::unavailable)?
+    } else {
+        Vec::new()
+    };
+    let mut tx = crate::archive::catalog::scope(pool, &parents)
+        .await
+        .map_err(ApiError::unavailable)?;
     let rows: Vec<sqlx::types::Json<video::Video>>=sqlx::query_scalar(
         "WITH parents AS (
             SELECT p.entity_id,p.links FROM projection p JOIN entity e ON p.entity_id=e.id
@@ -116,7 +130,8 @@ pub(super) async fn artist_matches(pool: &PgPool, id: Uuid) -> Result<Vec<Link>,
            AND EXISTS(SELECT FROM jsonb_array_elements(p.links) l WHERE l->>'relation' IN ('track','store_track','top_track')
              AND l->>'entity_id'=split_part(s.external,'/',2))
          ORDER BY s.document->>'video',s.checked_at DESC"
-    ).bind(id).fetch_all(pool).await.map_err(ApiError::unavailable)?;
+    ).bind(id).fetch_all(&mut *tx).await.map_err(ApiError::unavailable)?;
+    drop(tx);
     let mut links = rows
         .into_iter()
         .map(|r| r.0)

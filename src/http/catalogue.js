@@ -532,9 +532,10 @@
         document.addEventListener('pointerdown', event => { if (!form.contains(event.target)) show(false); }, {signal});
         form.addEventListener('focusout', event => { if (!form.contains(event.relatedTarget)) show(false); });
       }
-      const input = $('.search input');
+      const input = $('.mb-search input') || $('.search input');
       document.addEventListener('keydown', event => {
-        if (event.key === '/' && input && event.target !== input && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        if (event.key === '/' && input && !event.target.matches('input,textarea,select,[contenteditable]') &&
+            !event.altKey && !event.ctrlKey && !event.metaKey) {
           event.preventDefault();
           input.focus();
           input.select();

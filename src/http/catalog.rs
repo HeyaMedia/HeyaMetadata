@@ -70,7 +70,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/search",
             get_with(search, |op| {
                 auth(op).id("search").summary("Search saved records")
-                    .description("Search titles, aliases and identifiers without contacting providers.")
+                    .description("Search saved titles, aliases and identifiers without contacting providers. A mirror-only hit has a musicbrainz ID and no catalog id. Submit that identifier in discovery ids to request the record.")
                     .response::<200, Json<Vec<Hit>>>()
             }),
         )
@@ -258,7 +258,7 @@ async fn search(
     {
         return Err(invalid());
     }
-    lookup::search(&pool, &q.q, q.kind.as_deref(), lang, q.year, limit, offset)
+    catalog::search::all(&pool, &q.q, q.kind.as_deref(), lang, q.year, limit, offset)
         .await
         .map(Json)
         .map_err(ApiError::unavailable)

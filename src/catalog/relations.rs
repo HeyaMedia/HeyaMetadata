@@ -90,6 +90,7 @@ pub async fn page(
         (0..=100_000).contains(&offset) && (1..=100).contains(&limit),
         "invalid page"
     );
+    let mut snapshot = crate::archive::catalog::scope(pool, &[id]).await?;
     let row:Option<(i64,Json<Vec<Link>>)>=sqlx::query_as(
         "SELECT revision,coalesce((SELECT jsonb_agg(item ORDER BY n) FROM (
            SELECT item,n FROM jsonb_array_elements(p.links) WITH ORDINALITY AS l(item,n)
@@ -104,7 +105,7 @@ pub async fn page(
          ) page),'[]'::jsonb)
          FROM projection p JOIN entity e ON e.id=p.entity_id WHERE entity_id=$1 AND NOT e.retired
          ORDER BY (language=$2) DESC,(language='und') DESC,(language='en-US') DESC,language LIMIT 1")
-        .bind(id).bind(lang).bind(&filter.relation).bind(offset).bind(limit+1).bind(&filter.order).bind(filter.season).bind(&filter.number).fetch_optional(pool).await?;
+        .bind(id).bind(lang).bind(&filter.relation).bind(offset).bind(limit+1).bind(&filter.order).bind(filter.season).bind(&filter.number).fetch_optional(&mut *snapshot).await?;
     Ok(row.map(|(revision, Json(mut links))| {
         let next = (links.len() > limit as usize).then_some(offset + limit);
         links.truncate(limit as usize);

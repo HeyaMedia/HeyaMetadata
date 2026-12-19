@@ -375,14 +375,18 @@ async fn header(
             .iter()
             .find(|n| matches!(n.kind.as_str(), "tv" | "anime"))
     {
+        let mut snapshot = crate::archive::catalog::scope(pool, &[show.id])
+            .await
+            .map_err(ApiError::unavailable)?;
         let art: Option<sqlx::types::Json<Vec<Image>>> = sqlx::query_scalar(
             "SELECT body->'artwork' FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
         )
         .bind(show.id)
         .bind(&r.language)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *snapshot)
         .await
         .map_err(ApiError::unavailable)?;
+        drop(snapshot);
         background = art.and_then(|a| backdrop(&a));
     }
     let background =
@@ -432,16 +436,24 @@ async fn header(
             write!(out, r#"<p class="credited">{}</p>"#, artists.join(" · ")).unwrap();
         }
     }
+    if kind == "artist"
+        && let Some(mbid) = r
+            .ids
+            .get("musicbrainz")
+            .and_then(|v| v.parse::<Uuid>().ok())
+        && musicbrainz::has_artist(mbid).await
+    {
+        write!(out, r#"<p class="credited"><a class="mb-link" href="/music/brainz/artist/{mbid}">{}MusicBrainz discography{}</a></p>"#, ui::mark("musicbrainz"), icon("right")).unwrap();
+    }
     let mut description = r.overview.clone();
     if kind == "artist"
         && description
             .as_ref()
             .is_none_or(|s| s.starts_with("* [") || s.starts_with('['))
     {
-        let bio:Option<String>=sqlx::query_scalar("SELECT coalesce(document#>>'{descriptions,en}',document#>>'{descriptions,und}')
-            FROM source_record WHERE entity_id=$1 AND provider IN ('discogs','lastfm') AND document IS NOT NULL
-            AND coalesce(document#>>'{descriptions,en}',document#>>'{descriptions,und}') IS NOT NULL
-            ORDER BY (provider='lastfm') DESC LIMIT 1").bind(r.id).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        let bio = crate::archive::evidence::biography(pool, r.id)
+            .await
+            .map_err(ApiError::unavailable)?;
         description = bio.or(description)
     }
     if let Some(text) = description {
@@ -495,14 +507,18 @@ async fn header(
         rows.push_str(&outlets::offers(&offers, shown));
     }
     // Links straight to the services that carry it.
+    let mut snapshot = crate::archive::catalog::scope(pool, &[r.id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let links: Option<sqlx::types::Json<Vec<Link>>> = sqlx::query_scalar(
         "SELECT links FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
     )
     .bind(r.id)
     .bind(&r.language)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *snapshot)
     .await
     .map_err(ApiError::unavailable)?;
+    drop(snapshot);
     let urls = links
         .iter()
         .flat_map(|l| l.iter())
@@ -746,7 +762,7 @@ fn metadata(
     }
     out + "</aside>"
 }
-fn number(n: u64) -> String {
+pub(super) fn number(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -1105,6 +1121,9 @@ pub(super) async fn sequence(
         title: String,
         items: sqlx::types::Json<Vec<Link>>,
     }
+    let mut snapshot = crate::archive::catalog::family_scope(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
     let row:Option<Sequence>=sqlx::query_as(
         "SELECT p.entity_id AS parent,p.body->>'title' AS title,
             (SELECT jsonb_agg(l ORDER BY (l->>'medium')::int,(l->>'position')::int,ord)
@@ -1116,7 +1135,8 @@ pub(super) async fn sequence(
            AND EXISTS(SELECT FROM jsonb_array_elements(p.links) l
                 WHERE l->>'relation' IN ('episode','track','store_track') AND l->>'entity_id'=$1::text)
          ORDER BY (p.body->'ids' ? 'thexem_order') DESC,(p.entity_id=$2) DESC,(p.language=$3) DESC,p.entity_id,p.language LIMIT 1")
-        .bind(id).bind(from).bind(language).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        .bind(id).bind(from).bind(language).fetch_optional(&mut *snapshot).await.map_err(ApiError::unavailable)?;
+    drop(snapshot);
     let Some(mut row) = row else {
         return Ok(String::new());
     };

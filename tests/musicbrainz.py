@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 from uuid import UUID
 
-from catalog import Service, postgres
+from catalog import Api, Service, Stub, postgres
 
 
 def uid(n):
@@ -51,6 +51,9 @@ def run(sandbox, service, sql):
 set -eu
 test -z "${HEYA_METADATA_METABRAINZ_TOKEN:-}"
 test -z "${HEYA_METADATA_DATABASE_URL:-}"
+test -z "${HEYA_METADATA_CLICKHOUSE_PASSWORD:-}"
+test -z "${HEYA_METADATA_TMDB_TOKEN:-}"
+test -z "${APP_PASSWORD:-}"
 signer=D5E63B4BDCCE195642948684B8FC2375C777580F
 case "$(cat "$5")" in
     ok) ;;
@@ -61,6 +64,7 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
 """)
     verifier.chmod(0o700)
     service.env.update(PATH=str(sandbox) + os.pathsep + os.environ["PATH"],
+                       APP_PASSWORD="fixture", HEYA_METADATA_TMDB_TOKEN="fixture",
                        HEYA_METADATA_MUSICBRAINZ_KEYRING=str(key),
                        HEYA_METADATA_METABRAINZ_TOKEN=secrets.token_urlsafe(24))
     service.cli("migrate")
@@ -76,6 +80,14 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
         (sandbox / "replication-info").write_text(json.dumps({"last_packet": f"replication-{head}-v2.tar.bz2"}))
         cli("sync", "--directory", sandbox, "--max-packets", limit, ok=ok)
         return cli("status")
+
+    def publication(status):
+        # Staged batches and background merges change the physical byte count
+        # even when ClickHouse readers still see the same publication.
+        if status.get("storage") == "clickhouse":
+            assert status["storage_bytes"] > 0
+            return {k: v for k, v in status.items() if k != "storage_bytes"}
+        return status
 
     def packet(n):
         return sandbox / "json-dumps" / f"json-dump-{n}"
@@ -130,9 +142,9 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     status = sync(12, limit=1)
     assert status["checkpoint"]["sequence"] == 11
     cli("apply", 11, first)
-    assert cli("status") == status
+    assert publication(cli("status")) == publication(status)
     assert cli("groups", uid(1)) == [] and cli("groups", uid(2))[0]["id"] == uid(3)
-    assert sync(12) == status  # fresh missing stream waits
+    assert publication(sync(12)) == publication(status)  # fresh missing stream waits
     assert sync(14, limit=1)["gaps"] == 2  # other signed evidence, record gaps
     archive(packet(12), "release", 12, [release])
     archive(packet(12), "release-group", 12, [group(2)])
@@ -142,20 +154,77 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
 
     # An inventory can trail sync. Preserve newer records and retire only
     # missing mirror rows that haven't been seen since that inventory.
-    archive(sandbox, "artist", 11, [artist])
-    archive(sandbox, "release", 11, [release])
-    archive(sandbox, "release-group", 11, [group(1)])
+    prolific = {"id": uid(1000), "name": "Prolific", "aliases": [{"name": "Pen & Ink"}]}
+    prolific["relations"] = [{"type": "member of band", "artist": {"id": uid(1), "name": "Latest"}}]
+    unlinked = {
+        "id": uid(1001), "name": "Archive <Trio>", "aliases": [{"name": "Orkestret"}, {"name": "Prolific"}],
+        "disambiguation": "Danish group", "raw-field": "private fixture data",
+        "relations": [{"type": "member of band", "artist": prolific},
+                      {"type": "official homepage", "url": {"resource": "javascript:alert(1)"}}],
+    }
+    albums = [{
+        "id": uid(2000 + i), "title": f"Album {i}", "first-release-date": str(1900 + i),
+        "artist-credit": [{"artist": prolific}], "primary-type": "Album",
+    } for i in range(116)]
+    editions = [{
+        "id": uid(3000 + i), "title": f"Edition {i}", "date": str(1900 + i),
+        "release-group": {"id": albums[-1]["id"]},
+    } for i in range(103)]
+    editions[-1].update({
+        "artist-credit": [{"artist": prolific}], "country": "DK",
+        "media": [{"position": 1, "format": "CD", "tracks": [{
+            "id": uid(4000), "number": "A1", "position": 1, "title": "First <track>",
+            "recording": {
+                "id": uid(4001), "title": "Studio & Live", "length": 185000,
+                "artist-credit": [{"artist": prolific}], "isrcs": ["DKXXX0400001"],
+                "relations": [{"type": "performance", "work": {"id": uid(4002), "title": "First work"}}],
+            },
+        }]}],
+    })
+    # This old credit was replaced at sequence 12. It must not be counted
+    # in the CLI listing or in either page of the local provider result.
+    old = group(1)
+    old["artist-credit"].append({"artist": prolific})
+    archive(sandbox, "artist", 11, [artist, prolific, unlinked])
+    archive(sandbox, "release", 11, [release, *editions])
+    archive(sandbox, "release-group", 11, [old, *albums])
     manifest(sandbox)
     snapshot()
     assert cli("get", "artist", uid(1))["name"] == "Latest"
     cli("get", "artist", uid(2), ok=False)
     assert cli("groups", uid(1)) == []
+    assert [g["id"] for g in cli("groups", prolific["id"])] == [g["id"] for g in reversed(albums)]
+    assert [r["id"] for r in cli("releases", albums[-1]["id"])] == [r["id"] for r in reversed(editions)]
     assert cli("status")["checkpoint"]["sequence"] == 12
     assert sql("SELECT count(*) FROM entity", "metadata") == "0"
+    del service.env["HEYA_METADATA_TMDB_TOKEN"], service.env["APP_PASSWORD"]
     print("MusicBrainz · JSONB/LZ4, signature pin, rollback, replay, gaps, credit replacement and reconciliation")
+
+
+def paging(service):
+    token = service.cli("client", "add", "paging").strip()
+    stub = Stub()
+    with stub.serve() as origin:
+        service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_MUSICBRAINZ_READ="true")
+        with service.run("serve") as url, service.run("worker"):
+            api = Api(url, token)
+            path = "/v1/catalog/" + api.fetch("artist", {"musicbrainz": uid(1000)})
+            assert api.get(path)["record"]["counts"]["release_group"] == 100
+            for section, through in (("release_groups", 100), ("release_groups:100", 116)):
+                api.wait(api.post(path + "/ensure?section=" + section, code=202))
+                record = api.get(path)["record"]
+                assert record["counts"]["release_group"] == through
+                assert record["metrics"]["musicbrainz.release_groups.through"] == through
+                assert record["metrics"]["musicbrainz.release_groups.total"] == 116
+            group = api.fetch("release_group", {"musicbrainz": uid(2115)})
+            assert api.get("/v1/catalog/" + group)["record"]["counts"]["release"] == 100
+            assert not stub.calls, stub.calls
+    print("MusicBrainz · bounded artist and edition pages, exact totals and complete CLI lists, no upstream requests")
 
 
 if __name__ == "__main__":
     with postgres() as (base, execute), tempfile.TemporaryDirectory() as work:
         execute("CREATE DATABASE metadata")
-        run(Path(work), Service("heya-metadata", base + "/metadata"), execute)
+        metadata = Service("heya-metadata", base + "/metadata")
+        run(Path(work), metadata, execute)
+        paging(metadata)

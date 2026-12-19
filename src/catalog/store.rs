@@ -17,14 +17,17 @@ type SavedSource = (
     Option<Uuid>,
     Option<Vec<u8>>,
 );
-async fn source_facts(
+pub(super) async fn source_facts(
     local: Option<Json<Facts>>,
     id: Option<Uuid>,
     sha: Option<Vec<u8>>,
 ) -> Result<Option<Facts>> {
     if let Some(id) = id {
-        let mut remote =
-            crate::archive::evidence::facts(&[(id, sha.context("missing archive hash")?)]).await?;
+        let mut remote = crate::archive::evidence::documents::<Facts>(&[(
+            id,
+            sha.context("missing archive hash")?,
+        )])
+        .await?;
         Ok(Some(
             remote.remove(&id).context("missing archive document")?,
         ))
@@ -42,20 +45,25 @@ pub async fn lock(tx: &mut Tx<'_>) -> Result<()> {
     Ok(())
 }
 
-pub async fn resolve(pool: &PgPool, kind: &str, ids: &Claims) -> Result<Vec<Uuid>> {
-    let ids=sqlx::query_scalar(
-        "SELECT DISTINCT entity_id FROM claim JOIN jsonb_each_text($2) x ON scheme=x.key AND claim.value=x.value
-         WHERE kind=$1 ORDER BY entity_id")
-        .bind(kind).bind(Json(ids)).fetch_all(pool).await?;
-    Ok(ids)
+pub async fn resolve<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    kind: &str,
+    ids: &Claims,
+) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT entity_id FROM claim JOIN jsonb_each_text($2) x
+         ON scheme=x.key AND claim.value=x.value WHERE kind=$1 ORDER BY entity_id",
+    )
+    .bind(kind)
+    .bind(Json(ids))
+    .fetch_all(db)
+    .await?)
 }
 
 // Only a provider response or an audited operator action may establish a claim.
 // Never let a user-supplied hint stitch two existing records together.
 async fn identify(tx: &mut Tx<'_>, kind: &str, claims: &Claims) -> Result<Option<Uuid>> {
-    let known:Vec<Uuid>=sqlx::query_scalar(
-        "SELECT DISTINCT entity_id FROM claim JOIN jsonb_each_text($2) x ON scheme=x.key AND claim.value=x.value WHERE kind=$1")
-        .bind(kind).bind(Json(claims)).fetch_all(&mut **tx).await?;
+    let known = resolve(&mut **tx, kind, claims).await?;
     if known.len() > 1 {
         return Ok(None);
     }
@@ -117,14 +125,14 @@ pub(crate) async fn join_references(
     tx: &mut Tx<'_>,
     key: &SourceKey,
     claims: &Claims,
-) -> Result<()> {
+) -> Result<u64> {
     let scheme = match (key.provider.as_str(), key.kind.as_str()) {
         ("tmdb", "episode" | "anime_episode") => "tmdb_order",
         ("musicbrainz", "release" | "recording" | "artist") => "musicbrainz",
-        _ => return Ok(()),
+        _ => return Ok(0),
     };
     if claims.get(scheme) != Some(&key.external) || claims.len() < 2 {
-        return Ok(());
+        return Ok(0);
     }
     let ids: Vec<(Uuid, String,bool)> = sqlx::query_as(
         "SELECT entity_id,scheme, EXISTS(SELECT FROM projection p WHERE p.entity_id=claim.entity_id)
@@ -145,7 +153,7 @@ pub(crate) async fn join_references(
         .or(primary)
         .or_else(|| (scheme == "musicbrainz").then(|| ids.first()).flatten())
     else {
-        return Ok(());
+        return Ok(0);
     };
     let others: Vec<_> = ids
         .iter()
@@ -155,7 +163,7 @@ pub(crate) async fn join_references(
         .into_iter()
         .collect();
     if others.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut guarded = others.clone();
     if primary.is_none() && published.is_none() {
@@ -172,7 +180,7 @@ pub(crate) async fn join_references(
           AND NOT EXISTS(SELECT FROM projection WHERE entity_id=ANY($1))")
         .bind(&guarded).bind(keep).bind(Json(claims)).fetch_one(&mut **tx).await?;
     if !safe {
-        return Ok(());
+        return Ok(0);
     }
     let parents: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT source FROM dependency WHERE target=ANY($1) ORDER BY source LIMIT 21",
@@ -181,25 +189,26 @@ pub(crate) async fn join_references(
     .fetch_all(&mut **tx)
     .await?;
     if parents.len() > 20 {
-        return Ok(());
+        return Ok(0);
     }
     sqlx::query("UPDATE claim SET entity_id=$2 WHERE entity_id=ANY($1)")
         .bind(&others)
         .bind(keep)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE entity SET retired=true,redirect=$2 WHERE id=ANY($1)")
+    let joined = sqlx::query("UPDATE entity SET retired=true,redirect=$2 WHERE id=ANY($1)")
         .bind(&others)
         .bind(keep)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected();
     for id in others {
         change(tx, id, "und", 1, "redirect", Some(keep)).await?;
     }
     for id in parents {
         rebuild_locked(tx, id).await?;
     }
-    Ok(())
+    Ok(joined)
 }
 
 pub async fn publish(
@@ -267,27 +276,32 @@ pub async fn publish(
     }
     let normalized = serde_json::to_value(facts)?;
     let digest = Sha256::digest(serde_json::to_vec(&normalized)?).to_vec();
-    let document = match legacy {
-        Some(movie) => serde_json::to_value(movie)?,
-        None => normalized.clone(),
-    };
+    let movie = legacy.map(serde_json::to_value).transpose()?;
+    let document = movie.as_ref().unwrap_or(&normalized);
     // An identical refresh renews freshness without duplicating history or
     // rewriting the compact PostgreSQL representation.
     if archived.is_some()
         && sqlx::query(
             "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
             checked_at=now(),fresh_until=now()+interval '24 hours'
-            WHERE generation=$1 AND entity_id=$2 AND digest=$3 AND (facts IS NULL OR document=$4)",
+            WHERE generation=$1 AND entity_id=$2 AND digest=$3 AND (facts IS NULL OR
+              CASE WHEN movie_sha IS NULL THEN document=$4 ELSE movie_sha=sha256(convert_to($4::jsonb::text,'UTF8')) END)",
         )
         .bind(generation)
         .bind(id)
         .bind(&digest)
-        .bind(Json(&document))
+        .bind(Json(document))
         .execute(&mut **tx)
         .await?
         .rows_affected()
             == 1
     {
+        rebuild_locked(tx, id).await?;
+        return Ok(true);
+    }
+    if crate::archive::catalog_enabled() {
+        crate::archive::evidence::publish(tx, generation, id, &normalized, movie.as_ref(), &digest)
+            .await?;
         rebuild_locked(tx, id).await?;
         return Ok(true);
     }
@@ -319,6 +333,9 @@ pub async fn change(
     action: &str,
     target: Option<Uuid>,
 ) -> Result<()> {
+    if action != "upsert" {
+        crate::archive::catalog::withdraw(tx, id, language).await?;
+    }
     sqlx::query("WITH next AS (UPDATE stream SET head=head+1 RETURNING head)
         INSERT INTO catalog_change(seq,entity_id,language,revision,action,target) SELECT head,$1,$2,$3,$4,$5 FROM next")
         .bind(id).bind(language).bind(revision).bind(action).bind(target).execute(&mut **tx).await?;
@@ -373,7 +390,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         "SELECT provider, language, external, CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,
                 (extract(epoch from checked_at)*1000000)::bigint,archive_id,archive_sha FROM source_record
          WHERE entity_id=$1 AND document IS NOT NULL
-         UNION ALL SELECT provider,'und',external,facts,NULL::bigint,NULL::uuid,NULL::bytea FROM imported_source WHERE entity_id=$1 ORDER BY 1,2,3",
+         UNION ALL SELECT provider,'und',external,CASE WHEN archive_id IS NULL THEN facts END,NULL::bigint,archive_id,archive_sha FROM imported_source WHERE entity_id=$1 ORDER BY 1,2,3",
     )
     .bind(id)
     .fetch_all(&mut **tx)
@@ -387,7 +404,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         .iter()
         .filter_map(|row| row.5.zip(row.6.clone()))
         .collect();
-    let mut remote = crate::archive::evidence::facts(&refs).await?;
+    let mut remote = crate::archive::evidence::documents::<Facts>(&refs).await?;
     for (provider, language, external, local, checked, archive_id, _) in rows {
         let mut facts = match archive_id {
             Some(key) => remote.remove(&key).context("missing source evidence")?,
@@ -484,7 +501,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn search_names(title: &str, aliases: &[String]) -> Vec<String> {
+pub(crate) fn search_names(title: &str, aliases: &[String]) -> Vec<String> {
     std::iter::once(title)
         .chain(aliases.iter().map(String::as_str))
         .flat_map(|s| [s.trim().to_lowercase(), super::lookup::name_key(s)])
@@ -497,6 +514,9 @@ fn search_names(title: &str, aliases: &[String]) -> Vec<String> {
 // Restore derived search keys in bounded pages without replaying providers
 // or changing record revisions. A concurrent publication wins the race.
 pub async fn reindex_names(pool: &PgPool) -> Result<u64> {
+    if crate::archive::catalog_enabled() {
+        return crate::archive::catalog::reindex_names(pool).await;
+    }
     let mut after = (Uuid::nil(), String::new());
     let mut changed = 0;
     loop {
@@ -527,14 +547,18 @@ pub(super) async fn save(tx: &mut Tx<'_>, mut record: Record, links: &[Link]) ->
         *record.counts.entry(link.relation.clone()).or_default() += 1;
     }
     let names = search_names(&record.title, &record.aliases);
-    let revised: Option<i64> = sqlx::query_scalar(include_str!("save.sql"))
-        .bind(id)
-        .bind(language)
-        .bind(Json(&record))
-        .bind(Json(links))
-        .bind(names)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let revised: Option<i64> = if crate::archive::catalog_enabled() {
+        crate::archive::catalog::publish(tx, &record, links, names).await?
+    } else {
+        sqlx::query_scalar(include_str!("save.sql"))
+            .bind(id)
+            .bind(language)
+            .bind(Json(&record))
+            .bind(Json(links))
+            .bind(names)
+            .fetch_optional(&mut **tx)
+            .await?
+    };
     if let Some(revision) = revised {
         change(tx, id, language, revision, "upsert", None).await?;
     }
@@ -638,6 +662,49 @@ impl LocalEdition {
 }
 
 pub async fn read(pool: &PgPool, id: Uuid, language: &str) -> Result<Option<Edition>> {
+    if crate::archive::catalog_enabled() {
+        use crate::archive::catalog::{edition, localized_text};
+        crate::archive::catalog::drain(pool).await?;
+        let Some(row) = edition(id, language).await? else {
+            return Ok(None);
+        };
+        let body: Record = serde_json::from_str(&row.body)?;
+        let variants: serde_json::Value = serde_json::from_str(&row.localized)?;
+        let mut languages: Vec<_> = variants
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        if row.language == "und"
+            && localized_text(&variants, "en-US", "title").is_some_and(|t| t["value"] != body.title)
+            && !variants
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .any(|v| v["title"]["value"] == body.title)
+        {
+            languages.push("und".to_owned());
+        }
+        let text = |field| -> Result<Option<Json<LocalText>>> {
+            if row.language == language {
+                return Ok(None);
+            }
+            Ok(localized_text(&variants, language, field)
+                .map(serde_json::from_value)
+                .transpose()?
+                .map(Json))
+        };
+        return Ok(Some(
+            LocalEdition {
+                revision: row.revision,
+                body: Json(body),
+                languages,
+                title: text("title")?,
+                overview: text("overview")?,
+            }
+            .select(language),
+        ));
+    }
     let row:Option<LocalEdition>=sqlx::query_as(
         "SELECT revision,body,ARRAY(
               SELECT jsonb_object_keys(localized)
@@ -659,21 +726,47 @@ pub async fn explain(pool: &PgPool, id: Uuid, language: &str) -> Result<Option<E
     let Some(result) = read(pool, id, language).await? else {
         return Ok(None);
     };
-    let sources=sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct Observed {
+        #[sqlx(flatten)]
+        state: SourceState,
+        archive_id: Option<Uuid>,
+        archive_sha: Option<Vec<u8>>,
+    }
+    let rows: Vec<Observed>=sqlx::query_as(
         "SELECT provider,external,language,state,attempts,error_code,revision,adapter,
             coalesce(state='ready' AND fresh_until>now(),false) AS fresh,
             extract(epoch FROM checked_at)::bigint AS checked_at,
             coalesce(facts,document)->>'title' AS observed_title,coalesce(facts,document)->>'date' AS observed_date,
-            deferred AND state='queued' AS deferred,CASE WHEN state IN ('queued','running') THEN extract(epoch FROM deadline)::bigint END AS deadline,encode(digest,'hex') AS digest
+            deferred AND state='queued' AS deferred,CASE WHEN state IN ('queued','running') THEN extract(epoch FROM deadline)::bigint END AS deadline,encode(digest,'hex') AS digest,archive_id,archive_sha
          FROM source_record WHERE (entity_id=$1 OR ($3::text IS NOT NULL AND (
              (provider IN ('thexem','anidb','anilist','kitsu','mal')
                AND entity_id=(SELECT entity_id FROM claim WHERE kind='anime' AND scheme='tmdb' AND value=split_part($3,'/',1))
                AND (provider='thexem' OR split_part(external,'/',2)=$4))
              OR (provider='tmdb' AND kind='anime_season' AND external=split_part($3,'/',1)||'/1'))))
              AND language IN ($2,'und')
-         UNION ALL SELECT provider,external,'und','imported',0,NULL,revision,1,true,extract(epoch FROM imported_at)::bigint,facts->>'title',facts->>'date',false,NULL::bigint,NULL FROM imported_source WHERE entity_id=$1
+         UNION ALL SELECT provider,external,'und','imported',0,NULL,revision,1,true,extract(epoch FROM imported_at)::bigint,facts->>'title',facts->>'date',false,NULL::bigint,NULL,archive_id,archive_sha FROM imported_source WHERE entity_id=$1
          ORDER BY provider,language,external")
         .bind(id).bind(&result.record.language).bind(result.record.ids.get("thexem_order"))
         .bind(match &result.record.detail { Detail::AnimeSeason(season) => season.anidb_entry.as_deref(), _=>None }).fetch_all(pool).await?;
+    let mut sources = Vec::with_capacity(rows.len());
+    #[derive(serde::Deserialize)]
+    struct Text {
+        title: Option<String>,
+        date: Option<String>,
+    }
+    let refs: Vec<_> = rows
+        .iter()
+        .filter(|_| crate::archive::catalog_enabled())
+        .filter_map(|row| row.archive_id.zip(row.archive_sha.clone()))
+        .collect();
+    let mut docs = crate::archive::evidence::documents::<Text>(&refs).await?;
+    for mut row in rows {
+        if let Some(text) = row.archive_id.and_then(|id| docs.remove(&id)) {
+            row.state.observed_title = text.title;
+            row.state.observed_date = text.date;
+        }
+        sources.push(row.state);
+    }
     Ok(Some(Explanation { result, sources }))
 }

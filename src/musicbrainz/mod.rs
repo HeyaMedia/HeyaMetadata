@@ -1,8 +1,15 @@
 //! Optional MusicBrainz source mirror. No worker jobs or catalogue writes.
 mod archive;
 mod columnar;
+mod direct;
+mod stream;
+pub(crate) use columnar::Mirror;
+pub(crate) use direct::{enabled as clickhouse_enabled, init};
+pub(crate) use store::Relation;
 mod lookup;
 pub(crate) use lookup::{link_artists, local};
+mod search;
+pub(crate) use search::SearchHit;
 mod source;
 mod store;
 
@@ -44,6 +51,9 @@ pub enum Command {
         /// Comma-separated types or all. Defaults to the existing selection, initially artist,release-group.
         #[arg(long)]
         types: Option<String>,
+        /// Publish each verified type independently when seeding an empty or matching ClickHouse snapshot.
+        #[arg(long)]
+        progressive: bool,
         /// Read SHA256SUMS, its signature and archives from a local snapshot.
         #[arg(long)]
         directory: Option<PathBuf>,
@@ -127,6 +137,7 @@ impl Command {
             Self::Snapshot {
                 verification,
                 types,
+                progressive,
                 directory,
             } => {
                 let src = Source::new(verification.keyring, directory, false)?;
@@ -134,12 +145,55 @@ impl Command {
                 let old = store::checkpoint(&mut conn).await?;
                 let kinds = selection(types.as_deref(), old.as_ref())?;
                 let inventory = src.inventory().await?;
+                let mut upload = if direct::enabled() {
+                    Some(direct::Upload::start().await?)
+                } else {
+                    None
+                };
+                ensure!(
+                    !progressive || upload.is_some(),
+                    "progressive import requires ClickHouse"
+                );
                 let mut sequence = None;
-                for kind in &kinds {
+                let mut ordered = kinds.clone();
+                let mut published = Vec::new();
+                if let Some(u) = &mut upload {
+                    let same = !inventory.date.is_empty() && inventory.date == u.manifest.inventory;
+                    if same && old.as_ref().is_some_and(|c| c.kinds == kinds) {
+                        eprintln!("Snapshot {} already published", inventory.date);
+                        return Ok(());
+                    }
+                    if progressive {
+                        if let Some(c) = &old {
+                            ensure!(
+                                c.snapshot == c.sequence,
+                                "pause hourly sync before extending the baseline"
+                            );
+                            if same {
+                                published.clone_from(&c.kinds);
+                                sequence = Some(c.snapshot);
+                            }
+                        }
+                        ordered.sort_by_key(|k| match k.as_str() {
+                            "artist" => 0,
+                            "release-group" => 1,
+                            "release" => 3,
+                            _ => 2,
+                        });
+                    }
+                }
+                let mut pending = Vec::new();
+                for kind in &ordered {
+                    if published.contains(kind) {
+                        continue;
+                    }
+                    eprintln!("Verifying {kind} archive");
                     let path = src.snapshot(&inventory, kind).await?;
-                    let n = archive::stage(&mut conn, &path, kind)
-                        .await
-                        .with_context(|| format!("stage {kind}"))?;
+                    let n = match &mut upload {
+                        Some(u) => u.add(&path, kind).await,
+                        None => archive::stage(&mut conn, &path, kind).await,
+                    }
+                    .with_context(|| format!("import {kind}"))?;
                     tokio::fs::remove_file(path).await?;
                     ensure!(
                         sequence.replace(n).is_none_or(|s| s == n),
@@ -152,9 +206,34 @@ impl Command {
                             "pause sync until a snapshot covers the checkpoint before adding types"
                         );
                     }
+                    if progressive {
+                        pending.push(kind.clone());
+                        // A newer inventory must replace every previously
+                        // published type before it can extend the subscription.
+                        if published.is_empty()
+                            && old
+                                .as_ref()
+                                .is_some_and(|c| !c.kinds.iter().all(|k| pending.contains(k)))
+                        {
+                            continue;
+                        }
+                        let extend = !published.is_empty();
+                        published.append(&mut pending);
+                        published.sort();
+                        let u = upload.as_mut().context("missing upload")?;
+                        u.manifest.inventory = inventory.date.clone();
+                        u.finish(n, Some(&published), &[], extend).await?;
+                    }
                 }
                 let n = sequence.context("empty snapshot")?;
-                store::publish(&mut conn, old.as_ref(), n, Some(&kinds), &[]).await
+                match upload {
+                    Some(_) if progressive => Ok(()),
+                    Some(mut u) => {
+                        u.manifest.inventory = inventory.date;
+                        u.finish(n, Some(&kinds), &[], false).await
+                    }
+                    None => store::publish(&mut conn, old.as_ref(), n, Some(&kinds), &[]).await,
+                }
             }
             Self::Sync {
                 verification,
@@ -209,12 +288,16 @@ impl Command {
             }
             Self::Prune => {
                 store::lock(&mut conn).await?;
-                columnar::prune(&mut conn).await
+                direct::prune().await
             }
             Self::Status => store::status(&mut conn).await,
             Self::Get { kind, id } => store::get(&mut conn, &kind, id).await,
-            Self::Groups { artist } => store::list(&mut conn, artist, true).await,
-            Self::Releases { group } => store::list(&mut conn, group, false).await,
+            Self::Groups { artist } => {
+                store::list(&mut conn, artist, store::Relation::Groups).await
+            }
+            Self::Releases { group } => {
+                store::list(&mut conn, group, store::Relation::Releases).await
+            }
         }
     }
 }
@@ -232,7 +315,15 @@ async fn packet(
         state.sequence + 1
     );
     let kinds = if n <= state.sequence {
-        let gaps = store::gaps(conn, n).await?;
+        let gaps = if direct::enabled() {
+            direct::Manifest::load(&crate::archive::ClickHouse::connect()?)
+                .await?
+                .gaps
+                .remove(&n)
+                .unwrap_or_default()
+        } else {
+            store::gaps(conn, n).await?
+        };
         if gaps.is_empty() {
             eprintln!("Packet {n} already covered");
             return Ok(true);
@@ -240,6 +331,11 @@ async fn packet(
         gaps
     } else {
         state.kinds.clone()
+    };
+    let mut upload = if direct::enabled() {
+        Some(direct::Upload::start().await?)
+    } else {
+        None
     };
     let mut missing = Vec::new();
     for kind in &kinds {
@@ -258,7 +354,10 @@ async fn packet(
             missing.push(kind.clone());
             continue;
         };
-        let observed = archive::stage(conn, &path, kind).await?;
+        let observed = match &mut upload {
+            Some(u) => u.add(&path, kind).await?,
+            None => archive::stage(conn, &path, kind).await?,
+        };
         tokio::fs::remove_file(path).await?;
         ensure!(observed == n, "{kind} expected packet {n}, got {observed}");
     }
@@ -266,10 +365,18 @@ async fn packet(
         missing.len() < kinds.len(),
         "no signed data for packet {n}, retry or reconcile with a snapshot"
     );
-    store::publish(conn, Some(state), n, None, &missing).await?;
+    match upload {
+        Some(mut u) => u.finish(n, None, &missing, false).await?,
+        None => store::publish(conn, Some(state), n, None, &missing).await?,
+    }
     Ok(true)
 }
 
 pub(crate) fn read_enabled() -> bool {
     std::env::var("HEYA_METADATA_MUSICBRAINZ_READ").as_deref() == Ok("true")
+}
+
+pub(crate) async fn initialized(pool: &PgPool) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    Ok(store::checkpoint(&mut conn).await?.is_some())
 }

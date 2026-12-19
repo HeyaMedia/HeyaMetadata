@@ -123,6 +123,9 @@ pub(super) async fn portraits(
     id: Uuid,
     language: &str,
 ) -> Result<Vec<(Image, String)>, ApiError> {
+    let mut snapshot = crate::archive::catalog::scope(pool, &[id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let rows: Vec<(String,String)> = sqlx::query_as(
         "SELECT photo,name FROM (
             SELECT DISTINCT ON (l->>'entity_id') l->>'image' AS photo,l->>'title' AS name,n
@@ -135,7 +138,7 @@ pub(super) async fn portraits(
                 AND l#>>'{target,scheme}'='tmdb' AND l#>>'{target,kind}'='person'
             ORDER BY l->>'entity_id',n
         ) people ORDER BY n")
-        .bind(id).bind(language).fetch_all(pool).await.map_err(ApiError::unavailable)?;
+        .bind(id).bind(language).fetch_all(&mut *snapshot).await.map_err(ApiError::unavailable)?;
     Ok(rows
         .into_iter()
         .filter(|(path, _)| tmdb(path, "w185").is_some())

@@ -9,7 +9,7 @@ use super::{
 use crate::movies::SourceKey;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub async fn key(
@@ -17,7 +17,7 @@ pub async fn key(
     id: Uuid,
     ids: &Claims,
     section: &str,
-) -> sqlx::Result<Option<SourceKey>> {
+) -> Result<Option<SourceKey>> {
     let Some((scheme, external)) = section.split_once(':') else {
         return Ok(None);
     };
@@ -27,13 +27,16 @@ pub async fn key(
     let Some(tvdb) = ids.get("tvdb").filter(|s| positive(s)) else {
         return Ok(None);
     };
-    let mapping: Option<Json<Facts>> = sqlx::query_scalar(
-        "SELECT facts FROM imported_source WHERE entity_id=$1 AND provider='anime_lists'",
+    let mapping = sqlx::query_as(
+        "SELECT CASE WHEN archive_id IS NULL THEN facts END, archive_id,archive_sha FROM imported_source WHERE entity_id=$1 AND provider='anime_lists'",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    let Some(Json(facts)) = mapping else {
+    let Some((local, id, sha)) = mapping else {
+        return Ok(None);
+    };
+    let Some(facts) = super::store::source_facts(local, id, sha).await? else {
         return Ok(None);
     };
     let mut matched = facts

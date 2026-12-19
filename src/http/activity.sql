@@ -34,7 +34,7 @@ WITH jobs AS (
     ) p ON true
 )
 SELECT jsonb_build_object(
-    'jobs',coalesce((SELECT jsonb_agg(to_jsonb(v)-'language'-'id' ORDER BY at DESC,id DESC)
+    'jobs',coalesce((SELECT jsonb_agg(to_jsonb(v)-'id' ORDER BY at DESC,id DESC)
                     FROM visible v),'[]'::jsonb),
     'throughput',jsonb_build_object(
         'completed_5m',count(*) FILTER(WHERE state='completed' AND at>=now()-interval '5 minutes'),

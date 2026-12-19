@@ -1,4 +1,4 @@
-"""Opt-in ClickHouse + PostgreSQL prototype test. Only disposable services."""
+"""Exercise hybrid storage and recovery with disposable ClickHouse and PostgreSQL."""
 import contextlib
 import json
 import os
@@ -8,7 +8,39 @@ import subprocess as sp
 import tempfile
 from urllib import request, error
 from catalog import Api, Service, Stub, eventually, postgres
-from musicbrainz import run as mirror, uid
+from musicbrainz import archive, manifest, paging, run as mirror, uid
+
+
+def progressive(base, sql, settings, query, work, verification):
+    sql("CREATE DATABASE direct")
+    query("CREATE DATABASE direct")
+    service = Service("heya-metadata", base + "/direct", **settings,
+                      HEYA_METADATA_CLICKHOUSE_DATABASE="direct",
+                      HEYA_METADATA_CATALOG_STORAGE="clickhouse")
+    service.env.update({k: verification[k] for k in ("PATH", "HEYA_METADATA_MUSICBRAINZ_KEYRING")})
+    cli = service.cli
+    cli("migrate")
+    cli("archive", "enable")
+    folder = Path(work) / "baseline"
+    kinds = "area,artist,event,instrument,label,place,recording,release,release-group,series,work"
+    for i, kind in enumerate(kinds.split(",")):
+        archive(folder, kind, 42, [dict(id=uid(i + 1), name=kind)], schema=2 if kind == "release" else 1)
+    manifest(folder)
+    args = ("musicbrainz", "snapshot", "--progressive", "--directory", str(folder), "--types", "all")
+    cli(*args, success=False)
+    status = json.loads(cli("musicbrainz", "status"))
+    assert set(status["checkpoint"]["kinds"]) == set(kinds.split(",")) - {"release"}, status
+    assert json.loads(cli("musicbrainz", "get", "artist", uid(2)))["name"] == "artist"
+    cli("musicbrainz", "get", "release", uid(8), success=False)
+    archive(folder, "release", 42, [dict(id=uid(8), title="Released")])
+    manifest(folder)
+    cli(*args)
+    status = json.loads(cli("musicbrainz", "status"))
+    assert len(status["types"]) == 11 and status["gaps"] == 0
+    assert sql("SELECT to_regnamespace('mb_index') IS NULL", "direct") == "t"
+    assert sql("SELECT count(*) FROM projection", "direct") == "0"
+    assert json.loads(cli("musicbrainz", "get", "release", uid(8)))["title"] == "Released"
+    print("Direct import · 11 types, late rejection, partial visibility, retry and no PostgreSQL mirror")
 
 
 @contextlib.contextmanager
@@ -48,12 +80,18 @@ def run(base, sql, settings, query):
     service.cli("archive", "init")
     with tempfile.TemporaryDirectory() as work:
         mirror(Path(work), service, sql)
-    assert sql("SELECT count(*) FROM mb_index.document", "metadata") == "0"
+        progressive(base, sql, settings, query, work, service.env)
+    assert sql("SELECT to_regnamespace('mb_index') IS NULL", "metadata") == "t"
     original = int(query("SELECT count() FROM heya_musicbrainz"))
     assert original > 0
     service.cli("musicbrainz", "prune")
     assert int(query("SELECT count() FROM heya_musicbrainz")) == original
-    sql("UPDATE mb_index.clickhouse_batch SET retired_at=now()-interval '25 hours' WHERE retired_at IS NOT NULL", "metadata")
+    state = json.loads(query("SELECT manifest FROM heya_mb_head FINAL FORMAT RawBLOB"))
+    assert state["retired"]
+    state["retired"] = dict.fromkeys(state["retired"], 1)
+    state["version"] += 1
+    query("INSERT INTO heya_mb_head FORMAT JSONEachRow\n" + json.dumps(
+        {"id": 1, "version": state["version"], "manifest": json.dumps(state)}))
     service.cli("musicbrainz", "prune")
     assert 0 < int(query("SELECT count() FROM heya_musicbrainz")) < original
     assert json.loads(service.cli("musicbrainz", "status"))["storage"] == "clickhouse"
@@ -80,6 +118,8 @@ def run(base, sql, settings, query):
             linked = json.loads(service.cli("musicbrainz","link-artists","--artist",movie))
             assert linked["joined"] == 1, linked
             assert sql(f"SELECT redirect FROM entity WHERE id='{uid(52)}'", "metadata") == uid(51)
+            replay = json.loads(service.cli("musicbrainz", "link-artists", "--artist", movie))
+            assert replay["joined"] == 0, replay
             artist = api.fetch("artist", {"musicbrainz": uid(1)})
             assert sql("SELECT next_start FROM provider_gate WHERE provider='musicbrainz'", "metadata") == gate
             assert api.get("/v1/catalog/" + artist)["record"]["title"] == "Latest"
@@ -94,7 +134,14 @@ def run(base, sql, settings, query):
         assert "raw-field" not in json.loads(service.cli("archive", "get", "tmdb", movie, "--normalized"))
         def stored():
             return sql("SELECT generation,md5(document::text),md5(facts::text) FROM source_record ORDER BY generation", "metadata")
+        # A restore must preserve PostgreSQL numeric precision, even for
+        # fields a newer producer added before this binary knew about them.
+        sql("""UPDATE source_record SET facts=facts || '{"extra":0.12345678901234567890123}'::jsonb
+               WHERE provider='tmdb' AND facts IS NOT NULL""", "metadata")
+        assert sql("SELECT count(*) FROM source_record WHERE facts ? 'extra'", "metadata") == "1"
         before = stored()
+        local = json.loads(service.cli("archive", "evidence", movie))
+        assert "extra" in local[0]["body"]
         original = sql("SELECT entity_id,revision,md5(body::text),md5(links::text),md5(localized::text) FROM projection ORDER BY entity_id", "metadata")
         service.cli("archive", "enable")
         service.cli("archive", "backfill")
@@ -103,6 +150,7 @@ def run(base, sql, settings, query):
         assert query("SELECT count() FROM heya_relationships WHERE relation='studio'") == "1"
         assert len(json.loads(service.cli("archive", "analytics"))) == 2
         evidence = json.loads(service.cli("archive", "evidence", movie))
+        assert evidence == local
         assert evidence[0]["body"]["title"] == "Synthetic"
         for entity in (movie, artist):
             service.cli("catalog", "rebuild", entity)
@@ -114,13 +162,36 @@ def run(base, sql, settings, query):
         with service.run("serve") as url:
             api = Api(url, token)
             assert api.get("/v1/catalog/" + movie + "?language=da")["record"]["title"] == "Dansk"
+        offloaded = stored()
+        service.cli("archive", "restore", success=False)
+        assert stored() == offloaded
+        assert sql("SELECT hybrid FROM service_identity", "metadata") == "f"
+        assert sql("SELECT next_run IS NULL FROM task_schedule WHERE name='clickhouse_flush'", "metadata") == "t"
         service.env["HEYA_METADATA_CLICKHOUSE_URL"] = saved
+        # A mismatched backup must neither restore partial data from this
+        # batch nor restart delivery against unverified observations.
+        original_hash = sql("SELECT encode(archive_sha,'hex') FROM source_record WHERE provider='tmdb'", "metadata")
+        sql("UPDATE source_record SET archive_sha=sha256('mismatch'::bytea) WHERE provider='tmdb'", "metadata")
+        for action in ("verify", "enable", "restore"):
+            service.cli("archive", action, success=False)
+            assert stored() == offloaded
+            assert sql("SELECT hybrid FROM service_identity", "metadata") == "f"
+        sql(f"UPDATE source_record SET archive_sha=decode('{original_hash}','hex') WHERE provider='tmdb'", "metadata")
         service.cli("archive", "restore")
         assert stored() == before
         assert sql("select count(*) from source_record where archive_id is not null", "metadata") == "0"
+        assert "Restored 0" in service.cli("archive", "restore")
         print("ClickHouse · offline MB, raw and normalized data, graph, history, translations, outage and lossless restore")
+    paging(service)
+    from musicbrainz_ui import check
+    with service.run("serve", public_catalog=True) as url:
+        check(url)
 
 
 if __name__ == "__main__":
     with postgres(storage="512m") as (base, sql), clickhouse() as (settings, query):
         run(base, sql, settings, query)
+        from provider_storage import run as providers
+        from search_ch import run as search
+        providers(base, sql, settings, query)
+        search(base, sql, settings, query)

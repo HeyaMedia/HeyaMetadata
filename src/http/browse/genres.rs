@@ -2,6 +2,10 @@
 //! genres are far more numerous and fine-grained. A genre's page shows every
 //! title in it, in sections that the bar under the masthead jumps between.
 use super::*;
+use crate::{
+    archive::{self, ClickHouse},
+    catalog::search,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::http) enum Scope {
@@ -67,6 +71,75 @@ struct Genre {
     art: sqlx::types::Json<Vec<Vec<Image>>>,
 }
 
+#[derive(Deserialize)]
+pub(in crate::http) struct PublishedGenre {
+    pub name: String,
+    pub titles: i64,
+    covers: Vec<(Uuid, String)>,
+}
+
+/// Count distinct titles in the preferred edition. Only keep keys for
+/// the three most rated covers, even for genres with many titles.
+pub(in crate::http) async fn published(
+    db: &ClickHouse,
+    kinds: &[&str],
+    page: Option<(i64, i64)>,
+) -> anyhow::Result<Vec<PublishedGenre>> {
+    let order = match page {
+        Some((limit, offset)) => format!("key LIMIT {limit} OFFSET {offset}"),
+        None => "titles DESC,key".into(),
+    };
+    let sql = format!(
+        "WITH chosen AS (
+            SELECT entity_id,language,genres,votes,has_cover
+            FROM heya_catalog WHERE deleted=0 AND notEmpty(genres) AND has(splitByChar(',',{{kinds:String}}),kind)
+            ORDER BY entity_id,language!='en-US',language!='und',language LIMIT 1 BY entity_id
+         ), tagged AS (
+            SELECT entity_id,language,g,lowerUTF8(g) AS key,votes,has_cover,
+                count() OVER (PARTITION BY g) AS frequency
+            FROM chosen ARRAY JOIN genres AS g WHERE notEmpty(trimBoth(g))
+         )
+         SELECT argMin(g,(-toInt64(frequency),g)) AS name,uniqExact(entity_id) AS titles,
+            arrayMap(x->(x.2,x.3),groupArraySortedIf(3)((-toInt64(votes),entity_id,language),has_cover)) AS covers
+         FROM tagged GROUP BY key ORDER BY {order}
+         SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow"
+    );
+    let response = db
+        .query(&sql, &[("kinds", &kinds.join(","))], vec![])
+        .await?;
+    response
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+async fn published_cards(scope: Scope) -> anyhow::Result<Vec<Genre>> {
+    let db = ClickHouse::connect()?;
+    let rows = published(&db, &scope.kinds(), None).await?;
+    let ids = rows
+        .iter()
+        .take(CARDS)
+        .flat_map(|g| g.covers.iter().cloned())
+        .collect::<Vec<_>>();
+    let art = data::artwork(&db, &ids).await?;
+    Ok(rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| Genre {
+            name: row.name,
+            titles: row.titles,
+            art: sqlx::types::Json(if index < CARDS {
+                row.covers
+                    .into_iter()
+                    .filter_map(|(id, _)| art.get(&id).cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            }),
+        })
+        .collect())
+}
+
 /// The most used genres get a card. The long tail follows as plain links.
 const CARDS: usize = 60;
 
@@ -102,11 +175,17 @@ pub(super) async fn music_genre(
 }
 
 async fn index(pool: &PgPool, scope: Scope) -> Result<Html<String>, ApiError> {
-    let genres: Vec<Genre> = sqlx::query_as(include_str!("genres.sql"))
-        .bind(scope.kinds())
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable)?;
+    let genres: Vec<Genre> = if archive::catalog_enabled() {
+        published_cards(scope)
+            .await
+            .map_err(ApiError::unavailable)?
+    } else {
+        sqlx::query_as(include_str!("genres.sql"))
+            .bind(scope.kinds())
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::unavailable)?
+    };
     let title = if scope == Scope::Music {
         "Music genres"
     } else {
@@ -198,6 +277,18 @@ async fn titles(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<data::Tile>, ApiError> {
+    if archive::catalog_enabled() {
+        return data::published_tiles(search::Query {
+            kinds: &[kind],
+            genre: key,
+            sort: "votes",
+            limit,
+            offset,
+            ..Default::default()
+        })
+        .await
+        .map_err(ApiError::unavailable);
+    }
     sqlx::query_as(include_str!("genre.sql"))
         .bind(key)
         .bind(vec![kind])

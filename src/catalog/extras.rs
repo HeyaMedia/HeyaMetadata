@@ -8,7 +8,7 @@ use super::{
 use crate::movies::SourceKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 
 pub fn key(section: &str, kind: &str, ids: &Claims) -> Option<SourceKey> {
     if kind == "release_group" && !ids.contains_key("musicbrainz") {
@@ -398,40 +398,47 @@ pub struct Song {
     duration: i64,
 }
 
-pub async fn song(pool: &PgPool, key: &SourceKey) -> sqlx::Result<Option<Song>> {
-    let row: Option<Json<Facts>> = sqlx::query_scalar(
-        "SELECT document FROM source_record
+pub async fn song(pool: &PgPool, key: &SourceKey) -> anyhow::Result<Option<Song>> {
+    let row = sqlx::query_as(
+        "SELECT CASE WHEN NOT $2 OR archive_id IS NULL THEN document END,
+          CASE WHEN $2 THEN archive_id END, archive_sha FROM source_record
        WHERE kind='recording' AND provider='musicbrainz' AND external=$1 AND document IS NOT NULL",
     )
     .bind(&key.external)
+    .bind(crate::archive::catalog_enabled())
     .fetch_optional(pool)
     .await?;
-    Ok(row.and_then(|Json(f)| {
-        let Detail::Recording(r) = f.detail? else {
-            return None;
-        };
-        let artist_name = f
-            .links
-            .iter()
-            .filter(|l| l.relation == "artist_credit")
-            .flat_map(|l| l.credits.iter())
-            .map(|c| format!("{}{}", c.name, c.join_phrase))
-            .collect::<String>();
-        if artist_name.is_empty() {
-            return None;
-        }
-        Some(Song {
-            track_name: f.title?,
-            artist_name,
-            album_name: f
+    let Some((local, id, sha)) = row else {
+        return Ok(None);
+    };
+    Ok(super::store::source_facts(local, id, sha)
+        .await?
+        .and_then(|f| {
+            let Detail::Recording(r) = f.detail? else {
+                return None;
+            };
+            let artist_name = f
                 .links
                 .iter()
-                .find(|l| l.relation == "release")?
-                .title
-                .clone(),
-            duration: r.duration_ms.filter(|n| *n > 0)? / 1000,
-        })
-    }))
+                .filter(|l| l.relation == "artist_credit")
+                .flat_map(|l| l.credits.iter())
+                .map(|c| format!("{}{}", c.name, c.join_phrase))
+                .collect::<String>();
+            if artist_name.is_empty() {
+                return None;
+            }
+            Some(Song {
+                track_name: f.title?,
+                artist_name,
+                album_name: f
+                    .links
+                    .iter()
+                    .find(|l| l.relation == "release")?
+                    .title
+                    .clone(),
+                duration: r.duration_ms.filter(|n| *n > 0)? / 1000,
+            })
+        }))
 }
 
 impl Song {

@@ -1,8 +1,10 @@
 //! Read-only catalogue coverage and finite, reviewable seed plans.
+mod summary;
 use super::{
     lookup::{self, Decision},
     model::Claims,
 };
+use crate::archive;
 use crate::movies::{self, SourceKey};
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
@@ -215,13 +217,22 @@ pub(super) async fn report(
         (1..=MAX_LIMIT).contains(&limit) && offset >= 0 && offset <= i64::MAX - limit,
         "expected a limit of 1–100 and a nonnegative offset"
     );
-    let Json(report): Json<Value> = sqlx::query_scalar(REPORT)
+    let mut tx = match id {
+        Some(owner) => archive::catalog::family_scope(pool, owner).await?,
+        None if archive::catalog_enabled() => {
+            return summary::all(pool, lang, domain, limit, offset).await;
+        }
+        None => pool.begin().await?,
+    };
+    let (Json(report), _): (Json<Value>, Vec<Uuid>) = sqlx::query_as(REPORT)
         .bind(lang)
         .bind(domain.map(Domain::name))
         .bind(id)
+        .bind(None::<Vec<Uuid>>)
         .bind(limit)
         .bind(offset)
-        .fetch_one(pool)
+        .bind(Vec::<Uuid>::new())
+        .fetch_one(&mut *tx)
         .await?;
     ensure!(
         report["owner_exists"] == true,
@@ -231,11 +242,13 @@ pub(super) async fn report(
 }
 
 async fn choices(pool: &PgPool, lang: &str, owner: Uuid) -> Result<Vec<Prepared>> {
+    let mut tx = archive::catalog::family_scope(pool, owner).await?;
     let gaps: Vec<Gap> = sqlx::query_as(CANDIDATES)
         .bind(lang)
         .bind(None::<&str>)
         .bind(owner)
-        .fetch_all(pool)
+        .bind(None::<Vec<Uuid>>)
+        .fetch_all(&mut *tx)
         .await?;
     Ok(gaps.into_iter().flat_map(|gap| gap.choices(lang)).collect())
 }

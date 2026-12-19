@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
     db::ready(&pool)
         .await
         .context("check the database and run `migrate`")?;
+    archive::catalog::check_mode(&pool, &cli.command).await?;
     match cli.command {
         Command::Budget { source, limit } => {
             budget::set(&pool, &source, limit).await?;
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
         }
         Command::Migrate | Command::Openapi => unreachable!(),
     }
+    archive::catalog::drain(&pool).await?;
     tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;
     Ok(())
 }

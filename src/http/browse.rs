@@ -13,6 +13,7 @@ pub(super) mod graph;
 mod home;
 mod images;
 mod language;
+mod musicbrainz;
 use images::{backdrop, original, preview, thumbnail, tmdb};
 mod open;
 mod outlets;
@@ -59,6 +60,8 @@ pub fn routes(local: bool) -> Router<PgPool> {
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))
         .route("/music/connections", get(graph::explore))
+        .route("/music/brainz", get(musicbrainz::directory))
+        .route("/music/brainz/{kind}/{id}", get(musicbrainz::page))
         .route("/catalog/{id}/graph", get(graph::page))
         .route("/catalog/{id}/graph.json", get(graph::data))
         .route("/providers", get(providers))
@@ -755,9 +758,11 @@ async fn index(
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
     filter.limit = PAGE;
-    let rows = data::tiles(&pool, &filter)
-        .await
-        .map_err(ApiError::unavailable)?;
+    let (rows, mirrored) = tokio::join!(
+        data::tiles(&pool, &filter),
+        musicbrainz::suggestions(&filter)
+    );
+    let rows = rows.map_err(ApiError::unavailable)?;
     let total = rows.first().map_or(0, |r| r.total);
     let searching = !filter.q.is_empty();
     let mut out = String::new();
@@ -783,7 +788,19 @@ async fn index(
         }
         "Catalogue".into()
     };
-    write!(out,r#"<div class="catalogue" id="catalogue"><div class="title-row"><h1>{heading}</h1><span class="total">{total}</span>"#).unwrap();
+    write!(
+        out,
+        r#"<div class="catalogue" id="catalogue"><div class="title-row"><h1>{heading}</h1>"#
+    )
+    .unwrap();
+    if mirrored.is_empty() {
+        write!(out, r#"<span class="total">{total}</span>"#).unwrap();
+    } else {
+        if total > 0 {
+            write!(out, r#"<span class="total">{total} in Heya</span>"#).unwrap();
+        }
+        out.push_str(&musicbrainz::directory_link(&filter.q));
+    }
     if !filter.genre.is_empty() {
         write!(
             out,
@@ -841,13 +858,15 @@ async fn index(
         String::new()
     };
     out.push_str(&strip);
-    if rows.is_empty() && strip.is_empty() {
+    if rows.is_empty() && strip.is_empty() && mirrored.is_empty() {
         write!(out,r#"<div class="empty">{}<h2>No records found</h2><a href="/catalog">Browse the catalogue</a></div>"#,icon("search")).unwrap();
     }
     // From the first page the browser fills in the rest as it scrolls. The
     // page links remain for browsers without scripts and later pages.
     let more = (filter.offset == 0).then(|| filter.more());
-    out.push_str(&shelf(&filter.group, &rows, total, more.as_deref()));
+    if !rows.is_empty() {
+        out.push_str(&shelf(&filter.group, &rows, total, more.as_deref()));
+    }
     if filter.offset > 0 || filter.offset + PAGE < total {
         out.push_str(if more.is_some() {
             r#"<nav class="paging virtual" aria-label="Pages">"#
@@ -869,6 +888,7 @@ async fn index(
         }
         out.push_str("</nav>");
     }
+    out.push_str(&musicbrainz::section(&filter.q, &mirrored, &rows));
     out.push_str("</div>");
     let area = if filter.provider.is_empty() {
         "catalog"

@@ -1,6 +1,10 @@
 //! Studio and network pages. Companies are links inside records, so a page
 //! lists every published record that credits one. Reads only.
 use super::*;
+use crate::{
+    archive::{self, ClickHouse},
+    catalog::search,
+};
 use serde_json::json;
 
 /// Only TMDB companies and networks have pages, addressed by their numeric ID.
@@ -70,6 +74,11 @@ pub(in crate::http) async fn find_page(
     if !low.is_empty() && low.chars().count() < 2 {
         return Ok(Vec::new());
     }
+    if archive::catalog_enabled() {
+        return published(&low, "", "", limit, offset)
+            .await
+            .map_err(ApiError::unavailable);
+    }
     let escaped = low
         .replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -99,8 +108,66 @@ pub(in crate::http) async fn find_page(
     .map_err(ApiError::unavailable)
 }
 
+// Query only the typed studio and network columns. Season and episode
+// links duplicate their show's credits, so they do not count as titles.
+async fn published(
+    q: &str,
+    kind: &str,
+    value: &str,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<Company>> {
+    let sql = "SELECT min(c.3) AS name,c.1 AS company_kind,c.2 AS value,uniqExact(entity_id) AS titles
+         FROM heya_catalog ARRAY JOIN companies AS c
+         WHERE deleted=0 AND kind IN ('movie','tv','anime','collection')
+           AND ({q:String}='' OR (hasAllTokens(company_text,{q:String}) AND position(lowerUTF8(c.3),{q:String})>0))
+           AND ({company:String}='' OR c.1={company:String}) AND ({value:String}='' OR c.2={value:String})
+         GROUP BY c.1,c.2
+         ORDER BY max(lowerUTF8(c.3)={q:String}) DESC,max(startsWith(lowerUTF8(c.3),{q:String})) DESC,
+            titles DESC,name,c.1,c.2
+         LIMIT {limit:UInt64} OFFSET {offset:UInt64}
+         SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow";
+    let response = ClickHouse::connect()?
+        .query(
+            sql,
+            &[
+                ("q", &search::param(q)),
+                ("company", kind),
+                ("value", value),
+                ("limit", &limit.to_string()),
+                ("offset", &offset.to_string()),
+            ],
+            vec![],
+        )
+        .await?;
+    response
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+pub(in crate::http) async fn published_company(
+    kind: &str,
+    value: &str,
+) -> Result<Option<Company>, ApiError> {
+    Ok(published("", kind, value, 1, 0)
+        .await
+        .map_err(ApiError::unavailable)?
+        .pop())
+}
+
 /// The studios or networks credited on the most titles.
 async fn credited(pool: &PgPool, relation: &str, limit: i64) -> Result<Vec<Company>, ApiError> {
+    if archive::catalog_enabled() {
+        let kind = if relation == "studio" {
+            "company"
+        } else {
+            "network"
+        };
+        return published("", kind, "", limit, 0)
+            .await
+            .map_err(ApiError::unavailable);
+    }
     sqlx::query_as(
         "SELECT min(l->>'title') AS name,l#>>'{target,kind}' AS kind,l#>>'{target,value}' AS value,
             count(DISTINCT p.entity_id) AS titles
@@ -227,6 +294,22 @@ async fn titles(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<data::Tile>, ApiError> {
+    if archive::catalog_enabled() {
+        let target = &element["target"];
+        return data::published_tiles(search::Query {
+            kinds: &[kind],
+            company: Some((
+                target["kind"].as_str().ok_or_else(invalid)?,
+                target["value"].as_str().ok_or_else(invalid)?,
+            )),
+            sort: "newest",
+            limit,
+            offset,
+            ..Default::default()
+        })
+        .await
+        .map_err(ApiError::unavailable);
+    }
     sqlx::query_as(include_str!("companies.sql"))
         .bind(sqlx::types::Json(json!([element])))
         .bind(vec![kind])
@@ -259,7 +342,10 @@ pub(super) async fn page(
     Path((scheme, kind, value)): Path<(String, String, String)>,
 ) -> Result<Html<String>, ApiError> {
     let element = pattern(&scheme, &kind, &value)?;
-    let name: Option<String> = sqlx::query_scalar(
+    let name: Option<String> = if archive::catalog_enabled() {
+        published_company(&kind, &value).await?.map(|c| c.name)
+    } else {
+        sqlx::query_scalar(
         "SELECT l->>'title' FROM projection p CROSS JOIN LATERAL jsonb_array_elements(p.links) l
          WHERE p.links @> $1 AND l @> $2 ORDER BY (p.language='en-US') DESC,p.language LIMIT 1",
     )
@@ -267,7 +353,8 @@ pub(super) async fn page(
     .bind(sqlx::types::Json(&element))
     .fetch_optional(&pool)
     .await
-    .map_err(ApiError::unavailable)?;
+    .map_err(ApiError::unavailable)?
+    };
     let Some(name) = name else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
     };

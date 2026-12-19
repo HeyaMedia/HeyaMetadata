@@ -172,6 +172,18 @@ pub async fn read_groups(
         }
     }
     let albums = positions.keys().copied().collect::<Vec<_>>();
+    let mut ids = albums.clone();
+    if crate::archive::catalog_enabled() {
+        let recordings: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT d.target FROM dependency d JOIN entity e ON e.id=d.target
+             WHERE d.source=ANY($1) AND e.kind='recording'",
+        )
+        .bind(&albums)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(recordings);
+    }
+    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
     type TrackRow = (Uuid, Json<Link>, Option<Json<Vec<String>>>, Option<Uuid>);
     let tracks: Vec<TrackRow> = sqlx::query_as(
         "SELECT a.entity_id, l, r.body#>'{detail,data,isrcs}',artist.id
@@ -186,8 +198,9 @@ pub async fn read_groups(
          ORDER BY a.entity_id, coalesce((l->>'medium')::int,1), (l->>'position')::int, n",
     )
     .bind(albums)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    drop(tx);
     let mut by_release = BTreeMap::<_, Vec<Entry>>::new();
     for (album, Json(link), recording, artist) in tracks {
         let mut ids = recording.map(|r| r.0).unwrap_or_default();

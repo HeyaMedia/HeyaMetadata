@@ -4,15 +4,35 @@ The optional `heya-metadata musicbrainz` commands import [MusicBrainz JSON snaps
 
 ## Storage
 
-The first snapshot defaults to ClickHouse in hybrid mode. Select storage **before the first snapshot** on an empty mirror. Existing subscriptions retain their storage choice.
+For a new installation, use the [ClickHouse catalog](operations.md#clickhouse-catalog).
+Set `HEYA_METADATA_MUSICBRAINZ_READ=true` on the server and worker.
+ClickHouse stores the source documents, full-text index, active batches, sequence, and gaps.
+PostgreSQL serializes writers with an advisory lock.
 
-To override the [storage default](operations.md#hybrid-storage), set `HEYA_METADATA_MUSICBRAINZ_STORAGE` to `clickhouse` or `postgres`.
+The importer checks each compressed file against the signed inventory.
+It streams the original JSON directly to ClickHouse in bounded batches.
+After processing the archive, it checks the schema, sequence, row count, and unique identities.
+Only the ClickHouse manifest publishes those rows.
 
-Set `HEYA_METADATA_MUSICBRAINZ_READ=true` on both the API and worker to try the mirror for requested MBIDs and artist discography pages. This works with either mirror backend. Fresh published records remain the first cache. A local hit consumes no HTTP start slot. A miss, unsupported key or five-second mirror timeout falls back to normal rate-limited provider handling. Explicit pauses and long provider blocks still apply. The existing identity and completeness checks protect publication.
+Use `heya-metadata musicbrainz snapshot --types all --progressive` to browse verified types during the first import.
+Artists and release groups load first. Releases load last.
+If an archive fails, the previous types remain available.
+Retry the same command against the same remote inventory to skip published types.
+Without `--progressive`, publication waits for the entire snapshot.
+Use the default atomic publication for routine reconciliation.
 
-For ClickHouse imports, PostgreSQL temporarily stages the selected inventory for signature, schema and duplicate checks. The importer streams the documents from staging to immutable ClickHouse batches, verifies row counts, then commits the active batch IDs and checkpoint together in PostgreSQL. `mb_index.document` stays empty in this mode. ClickHouse stores the JSONB serialization as a Zstd-compressed string, preserving partial dates and explicit nulls. Group queries validate the newest version of each credit. A newer inventory supersedes old batches, while newer hourly records remain active.
+Open `/music/brainz` to browse the directory.
+Search the catalog for a name, alias, or identifier.
+An artist can appear before Heya has assigned a local identifier.
+Opening a page never starts a provider lookup.
+A worker can still request missing data through the normal rate limit.
 
-Run `heya-metadata musicbrainz prune` to remove up to 500 superseded batches older than 24 hours. It verifies the active inventory first and requires ClickHouse mutation privileges. An upload interrupted before PostgreSQL publication may leave invisible rows without a manifest entry. The pruning command deliberately leaves such rows alone. Pilot a restore and measure peak disk use before a full deployment. The prototype still needs working space for temporary staging, overlap between snapshots and ClickHouse merges.
+Use `heya-metadata musicbrainz prune` to remove up to 500 abandoned or superseded batches after 24 hours.
+The command verifies active batches first and requires ClickHouse mutation privileges.
+
+For a separate legacy PostgreSQL catalog, set `HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse` to use the direct importer.
+The standalone PostgreSQL mirror remains available with `HEYA_METADATA_MUSICBRAINZ_STORAGE=postgres`.
+Use the same storage setting for all roles.
 
 ## First run
 
@@ -24,6 +44,7 @@ Build from the repository root and install the binary on the server. Provide `HE
 cargo build --locked --release -p heya-metadata
 export PATH="$PWD/target/release:$PATH"
 heya-metadata migrate
+heya-metadata archive enable
 heya-metadata musicbrainz status
 ```
 
@@ -77,31 +98,24 @@ A missing file or row in an hourly packet never deletes anything. [Upstream's de
 
 ## Read the data
 
-Use `musicbrainz get`, `groups`, `releases` and `status` for either store. The SQL examples below refer to PostgreSQL storage.
-
-`mb_index.document` is a plain table keyed by `(kind, mbid)`. The other columns are `sequence`, `raw_bytes` and `body jsonb COMPRESSION lz4`. PostgreSQL chooses which values to compress. The JSON is queryable directly. A partial GIN index covers release-group artist credits and a partial B-tree index covers the release-group ID inside each release.
-
-```sql
-SELECT mbid, body->>'name' AS name
-FROM mb_index.document WHERE kind='artist' AND mbid=$1;
-
-SELECT mbid, body->>'title' AS title
-FROM mb_index.document
-WHERE kind='release-group'
-  AND body->'artist-credit' @> jsonb_build_array(
-      jsonb_build_object('artist', jsonb_build_object('id', $1::uuid)));
-
-SELECT mbid, body->>'title' AS title
-FROM mb_index.document
-WHERE kind='release' AND body#>>'{release-group,id}'=$1;
-```
-
-The same lookups are available as `musicbrainz get artist <mbid>`, `musicbrainz groups <artist-mbid>` and `musicbrainz releases <release-group-mbid>`. The two lists sort newest first. Identifiers are MusicBrainz UUIDs. The mirror has no public HTTP routes. Review [MusicBrainz data licensing](https://musicbrainz.org/doc/About/Data_License) and the account's feed terms before sharing imported fields.
+Use `musicbrainz get`, `groups`, `releases` and `status` for either store.
+The `groups` and `releases` commands return complete lists.
+The worker reads up to 100 release groups or editions per page.
+Use `musicbrainz get artist <mbid>`, `musicbrainz groups <artist-mbid>`, or `musicbrainz releases <release-group-mbid>`.
+Both lists use newest dates first.
+Review [MusicBrainz data licensing](https://musicbrainz.org/doc/About/Data_License) and your account terms before sharing data.
 
 ## Capacity and verification
 
-Allow room in `TMPDIR` for the largest compressed archive, including when reading from a local directory. PostgreSQL needs the live index, a temporary staging table for the entire selected inventory, space for query execution, and WAL. The importer streams bounded batches into binary COPY. It limits each JSON line to 64 MiB, the XZ decoder to 128 MiB, a compressed snapshot file to 64 GiB and an hourly file to 2 GiB. Input must use database schema 31 and JSON schema 1. The schema marker comes after the data, so publication waits for all checks to finish. A failed staging run restarts the current packet or snapshot from the beginning. Earlier committed hours remain intact.
+Reserve space in `TMPDIR` for the largest compressed archive.
+Set `HEYA_METADATA_MUSICBRAINZ_CACHE_DIR` to reuse a previous download on the same filesystem.
+The importer checks each cached file against the current signed inventory and keeps the original file.
+Allow space for ClickHouse merges and overlapping inventories.
+Only the standalone PostgreSQL mirror needs temporary PostgreSQL storage for a full inventory.
 
-Allow space for simultaneous inventories, PostgreSQL staging and ClickHouse merges. Run a capacity test on the deployment hardware before importing the full catalogue. The instrument smoke test checks the import path and signatures only.
+The importer accepts schema 31 and JSON schema 1.
+It limits each JSON line to 64 MiB and the XZ decoder to 128 MiB.
+A compressed snapshot file can reach 64 GiB. An hourly file can reach 2 GiB.
 
-Run `make acceptance` for the PostgreSQL mirror checks and `make columnar` for ClickHouse. The tests use synthetic archives. Keep `gpgv` and the verified signing keyring enabled for real imports.
+Run `make acceptance` for the PostgreSQL checks and `make columnar` for ClickHouse.
+The tests use synthetic archives. Keep `gpgv` and the verified signing keyring enabled for real imports.

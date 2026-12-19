@@ -130,9 +130,24 @@ impl Source {
         let keyring = self.keyring.clone();
         let file = path.to_owned();
         let result = tokio::task::spawn_blocking(move || {
+            // A scheduled import can inherit every provider key from the worker.
+            // The verifier only needs the executable search path and local paths.
+            let paths = [
+                "PATH",
+                "HOME",
+                "GNUPGHOME",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "SystemRoot",
+            ];
             Command::new("gpgv")
-                .env_remove(TOKEN)
-                .env_remove("HEYA_METADATA_DATABASE_URL")
+                .env_clear()
+                .envs(
+                    paths
+                        .into_iter()
+                        .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+                )
                 .args(["--status-fd", "1", "--keyring"])
                 .arg(keyring)
                 .arg(sig)
@@ -228,27 +243,50 @@ impl Source {
                 (file.trim().trim_start_matches('*') == name).then_some(hash)
             })
             .with_context(|| format!("missing {name} in signed inventory"))?;
+        // A previous job may have already downloaded the large releases file.
+        // Never trust the file name alone or unlink an operator's original.
+        if self.directory.is_none()
+            && let Some(cache) = std::env::var_os("HEYA_METADATA_MUSICBRAINZ_CACHE_DIR")
+        {
+            let file = PathBuf::from(cache).join(&name);
+            let path = self.temporary.path().join(&name);
+            if fs::symlink_metadata(&file)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() <= 64 << 30)
+                && fs::hard_link(file, &path).await.is_ok()
+            {
+                if checksum(&path).await? == expected {
+                    eprintln!("Reusing verified {name}");
+                    return Ok(path);
+                }
+                fs::remove_file(path).await?;
+            }
+        }
         let path = self
             .required(&name, &format!("{}/{name}", inventory.date), 64 << 30)
             .await?;
-        let mut f = fs::File::open(&path).await?;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let len = f.read(&mut buffer).await?;
-            if len == 0 {
-                break;
-            }
-            hash.update(&buffer[..len]);
-        }
-        if hex::encode(hash.finalize()) != expected {
+        if checksum(&path).await? != expected {
             bail!("{name} failed SHA-256 verification")
         }
         Ok(path)
     }
 }
 
+async fn checksum(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let len = f.read(&mut buffer).await?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buffer[..len]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 pub(super) struct Inventory {
-    date: String,
+    pub(super) date: String,
     sums: String,
 }

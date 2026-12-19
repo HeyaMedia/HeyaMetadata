@@ -38,6 +38,18 @@ pub(crate) async fn lookup(pool: &PgPool, key: &SourceKey) -> sqlx::Result<Optio
     let (Ok(parent), Ok(id)) = (Uuid::parse_str(parent), Uuid::parse_str(id)) else {
         return Ok(None);
     };
+    let mut ids = vec![parent];
+    if crate::archive::catalog_enabled() {
+        let artists: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT d.target FROM dependency d JOIN entity e ON e.id=d.target
+           WHERE d.source=$1 AND e.kind='artist'",
+        )
+        .bind(parent)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(artists);
+    }
+    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
     sqlx::query_as(
         "SELECT t->>'title' AS title,
             coalesce(nullif(t#>>'{credits,0,name}',''),a->>'title',CASE WHEN e.kind='artist' THEN p.body->>'title' END,'') AS artist,
@@ -55,7 +67,7 @@ pub(crate) async fn lookup(pool: &PgPool, key: &SourceKey) -> sqlx::Result<Optio
            AND ((e.kind='release' AND t->>'relation' IN ('track','store_track'))
              OR (e.kind='artist' AND t->>'relation'='top_track'))
          ORDER BY n LIMIT 1"
-    ).bind(parent).bind(id).fetch_optional(pool).await
+    ).bind(parent).bind(id).fetch_optional(&mut *tx).await
 }
 
 fn seconds(value: &str) -> Option<u64> {

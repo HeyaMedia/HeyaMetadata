@@ -9,6 +9,7 @@ WITH roots AS MATERIALIZED (
         ORDER BY (language=$1) DESC, (language='und') DESC, (language='en-US') DESC, language LIMIT 1
     ) p ON true
     WHERE NOT e.retired AND e.redirect IS NULL
+      AND ($4::uuid[] IS NULL OR e.id=ANY($4))
       AND e.kind IN ('movie','tv','anime','artist','release_group','release')
       AND ($2::text IS NULL OR CASE WHEN e.kind IN ('artist','release_group','release')
           THEN 'music' ELSE e.kind END=$2)

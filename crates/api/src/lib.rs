@@ -137,6 +137,10 @@ impl Decision {
 pub struct Hit {
     /// Catalog UUID for a local hit.
     pub id: Option<Uuid>,
+    /// MusicBrainz identifier. A mirror-only search result has no catalog UUID or selection token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(default))]
+    pub musicbrainz: Option<Uuid>,
     pub kind: String,
     pub title: String,
     pub date: Option<String>,
@@ -155,9 +159,14 @@ pub struct Cursor {
     pub limit: Option<i64>,
 }
 impl Cursor {
+    /// Resolve an omitted page size before checking the allowed range.
+    pub fn page_size(&self) -> i64 {
+        self.limit.unwrap_or(100)
+    }
+
     pub fn valid(&self) -> bool {
         let after = self.after.unwrap_or_default();
-        (1..=500).contains(&self.limit.unwrap_or(100))
+        (1..=500).contains(&self.page_size())
             && after >= 0
             && (after == 0 || self.stream_id.is_some())
     }

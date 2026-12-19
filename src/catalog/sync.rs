@@ -4,32 +4,55 @@ pub use heya_metadata_api::{Batch, BatchStatus, Change, ChangePage, Cursor, Know
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
-pub async fn changes(pool: &PgPool, cursor: &Cursor) -> sqlx::Result<Option<ChangePage>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let (stream_id, head, floor): (Uuid, i64, i64) =
-        sqlx::query_as("SELECT id,head,floor FROM stream")
-            .fetch_one(&mut *tx)
-            .await?;
-    let after = cursor.after.unwrap_or_default();
-    if cursor
-        .stream_id
-        .is_some_and(|id| id != stream_id || after < floor)
-        || after > head
-    {
-        return Ok(None);
+// Read the stream boundaries and the page in one snapshot. A concurrent
+// cleanup or publication must never put the returned cursor outside the page.
+#[derive(sqlx::FromRow)]
+pub(super) struct Stream {
+    pub id: Uuid,
+    pub head: i64,
+    floor: i64,
+}
+
+impl Stream {
+    pub async fn snapshot(pool: &PgPool) -> sqlx::Result<super::Tx<'static>> {
+        pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
     }
-    let after = after.max(floor);
-    let changes:Vec<Change>=sqlx::query_as("SELECT seq,entity_id,language,revision,action,target FROM catalog_change WHERE seq>$1 ORDER BY seq LIMIT $2")
-        .bind(after).bind(cursor.limit.unwrap_or(100)).fetch_all(&mut *tx).await?;
+
+    // Only a new reader can start at the retention floor. A returning
+    // reader must reconcile if it missed an event or the stream was reset.
+    pub fn start(&self, cursor: &Cursor) -> Option<i64> {
+        let after = cursor.after.unwrap_or_default();
+        match cursor.stream_id {
+            None if after == 0 => Some(self.floor),
+            Some(id) if id == self.id && (self.floor..=self.head).contains(&after) => Some(after),
+            _ => None,
+        }
+    }
+}
+
+pub async fn changes(pool: &PgPool, cursor: &Cursor) -> sqlx::Result<Option<ChangePage>> {
+    let mut tx = Stream::snapshot(pool).await?;
+    let stream: Stream = sqlx::query_as("SELECT id,head,floor FROM stream")
+        .fetch_one(&mut *tx)
+        .await?;
+    let Some(after) = stream.start(cursor) else {
+        return Ok(None);
+    };
+    let changes: Vec<Change> = sqlx::query_as(
+        "SELECT seq,entity_id,language,revision,action,target FROM catalog_change
+         WHERE seq>$1 ORDER BY seq LIMIT $2",
+    )
+    .bind(after)
+    .bind(cursor.page_size())
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
-    let next = changes.last().map_or(after, |c| c.seq);
+    crate::archive::catalog::ensure_delivery(pool).await?;
     Ok(Some(ChangePage {
-        stream_id,
-        head,
-        next,
+        stream_id: stream.id,
+        head: stream.head,
+        next: changes.last().map_or(after, |c| c.seq),
         changes,
     }))
 }

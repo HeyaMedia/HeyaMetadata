@@ -42,6 +42,9 @@ type Row = (
 /// Saved projections for these entities, preferring the untagged original.
 /// A body that no longer matches the model is skipped rather than failing the page.
 async fn saved(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Saved>, ApiError> {
+    let mut tx = crate::archive::catalog::scope(pool, ids)
+        .await
+        .map_err(ApiError::unavailable)?;
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT DISTINCT ON (p.entity_id) p.entity_id,e.kind,p.body,p.links FROM projection p
              JOIN entity e ON e.id=p.entity_id AND NOT e.retired
@@ -49,9 +52,10 @@ async fn saved(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Saved>, ApiError> {
              ORDER BY p.entity_id,(p.language='und') DESC,(p.language='en-US') DESC,p.language",
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
+    drop(tx);
     Ok(rows
         .into_iter()
         .filter_map(|(id, kind, body, links)| {

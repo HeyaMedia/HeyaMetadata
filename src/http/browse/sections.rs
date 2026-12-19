@@ -641,11 +641,15 @@ pub(super) async fn connections(
 ) -> Result<(String, String, Vec<String>), ApiError> {
     let kind = node.kind.as_str();
     let lang = r.map_or("en-US", |r| &r.language);
+    let mut snapshot = crate::archive::catalog::scope(pool, &[node.id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let mut links = sqlx::query_scalar::<_,Json<Vec<Link>>>(
         "SELECT links FROM projection WHERE entity_id=$1
            ORDER BY (language=$2) DESC,(language='und') DESC,(language='en-US') DESC,language LIMIT 1")
-        .bind(node.id).bind(lang).fetch_optional(pool).await.map_err(ApiError::unavailable)?
+        .bind(node.id).bind(lang).fetch_optional(&mut *snapshot).await.map_err(ApiError::unavailable)?
         .map(|r|r.0).unwrap_or_default();
+    drop(snapshot);
     supplement(&mut links, kind, nodes);
     if kind == "recording"
         && let Some(matches) = catalog::recordings::matches(pool, node.id)

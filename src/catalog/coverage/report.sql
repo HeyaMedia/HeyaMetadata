@@ -1,5 +1,5 @@
 , unique_members AS (
-    SELECT DISTINCT ON (id) id,domain,kind,body FROM members ORDER BY id,owner
+    SELECT DISTINCT ON (id) id,domain,kind,body FROM members WHERE NOT id=ANY($7::uuid[]) ORDER BY id,owner
 ), entities AS (
     SELECT domain,kind,count(*) AS total,
         count(*) FILTER (WHERE body#>>'{detail,kind}'=kind) AS with_detail
@@ -40,15 +40,15 @@
 ), grouped AS (
     SELECT domain,gap,count(*) AS total,
         coalesce(jsonb_agg(jsonb_strip_nulls(to_jsonb(ranked)-'position'-'domain'-'gap') ORDER BY position)
-            FILTER (WHERE position>$5 AND position<=$5+$4),'[]'::jsonb) AS items,
-        CASE WHEN count(*)>$5+$4 THEN $5+$4 END AS next_offset
+            FILTER (WHERE position>$6 AND position<=$6+$5),'[]'::jsonb) AS items,
+        CASE WHEN count(*)>$6+$5 THEN $6+$5 END AS next_offset
     FROM ranked GROUP BY domain,gap
 )
 SELECT jsonb_build_object(
-    'language',$1::text,'domain',$2::text,'id',$3::uuid,'limit',$4::bigint,'offset',$5::bigint,
+    'language',$1::text,'domain',$2::text,'id',$3::uuid,'limit',$5::bigint,'offset',$6::bigint,
     'owner_exists', $3 IS NULL OR EXISTS (SELECT FROM roots),
     'entities',coalesce((SELECT jsonb_agg(entities ORDER BY domain,kind) FROM entities),'[]'::jsonb),
     'screen_references',coalesce((SELECT jsonb_agg(refs ORDER BY domain,relation,kind,scheme,parent_scheme) FROM refs),'[]'::jsonb),
     'providers',coalesce((SELECT jsonb_agg(providers ORDER BY domain,provider) FROM providers),'[]'::jsonb),
     'gaps',coalesce((SELECT jsonb_agg(grouped ORDER BY domain,gap) FROM grouped),'[]'::jsonb)
-)
+), CASE WHEN $4 IS NOT NULL THEN ARRAY(SELECT id FROM unique_members) ELSE '{}'::uuid[] END

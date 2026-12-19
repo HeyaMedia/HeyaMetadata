@@ -29,6 +29,15 @@ pub async fn activate(tx: &mut Tx<'_>, links: &[Link]) -> Result<()> {
 }
 
 async fn visibility(tx: &mut Tx<'_>, id: Uuid, action: &str) -> Result<()> {
+    if crate::archive::catalog_enabled() && action == "upsert" {
+        // A tombstone hides the previous document. Have write() publish a
+        // replacement even if the resulting season has the same contents.
+        sqlx::query("UPDATE projection SET catalog_digest=NULL WHERE entity_id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
     let versions: Vec<(String, i64)> = sqlx::query_as(
         "UPDATE projection SET revision=revision+1 WHERE entity_id=$1 RETURNING language,revision",
     )
@@ -74,16 +83,27 @@ pub async fn write(
         return Ok(());
     }
     let tmdb = &root.ids["tmdb"];
-    let native: Option<Json<Vec<Link>>> = sqlx::query_scalar(
-        "SELECT p.links FROM claim c JOIN projection p USING(entity_id)
+    let native: Option<Json<Vec<Link>>> = if crate::archive::catalog_enabled() {
+        let native_id:Option<Uuid>=sqlx::query_scalar("SELECT c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired WHERE c.kind='anime_season' AND c.scheme='tmdb_order' AND c.value=$1").bind(format!("{tmdb}/1")).fetch_optional(&mut **tx).await?;
+        if let Some(id) = native_id {
+            crate::archive::catalog::transaction_links(tx, id, &root.language)
+                .await?
+                .map(Json)
+        } else {
+            None
+        }
+    } else {
+        sqlx::query_scalar(
+            "SELECT p.links FROM claim c JOIN projection p USING(entity_id)
           JOIN entity e ON e.id=c.entity_id AND NOT e.retired
           WHERE c.kind='anime_season' AND c.scheme='tmdb_order' AND c.value=$1
           ORDER BY (language=$2) DESC,(language='en-US') DESC,language LIMIT 1",
-    )
-    .bind(format!("{tmdb}/1"))
-    .bind(&root.language)
-    .fetch_optional(&mut **tx)
-    .await?;
+        )
+        .bind(format!("{tmdb}/1"))
+        .bind(&root.language)
+        .fetch_optional(&mut **tx)
+        .await?
+    };
     let mut originals: BTreeMap<_, _> = native
         .into_iter()
         .flat_map(|x| x.0)

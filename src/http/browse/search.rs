@@ -44,7 +44,7 @@ pub(super) async fn suggest(
     Query(ask): Query<Ask>,
 ) -> Result<Json<Suggestions>, ApiError> {
     let query = ask.q.trim().to_owned();
-    if query.chars().count() > 256 {
+    if query.len() > 256 || query.contains('\0') {
         return Err(invalid());
     }
     if query.chars().count() < 2 {
@@ -53,6 +53,74 @@ pub(super) async fn suggest(
             results: Vec::new(),
         }));
     }
+    let mut results = if crate::archive::catalog_enabled() {
+        published(&pool, &query).await?
+    } else {
+        saved(&pool, &query).await?
+    };
+    // Studios and networks follow the records.
+    for company in companies::find(&pool, &query, 3).await? {
+        results.push(Suggestion {
+            href: company.href(),
+            image: company.image(),
+            kind: company.label(),
+            context: Some(plural(company.titles, "title")),
+            title: company.name,
+            year: None,
+            shape: "logo",
+        });
+    }
+    Ok(Json(Suggestions { query, results }))
+}
+
+async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
+    let f = Filters {
+        q: query.into(),
+        limit: LIMIT,
+        ..Default::default()
+    };
+    let (tiles, mirror) = tokio::join!(data::tiles(pool, &f), musicbrainz::suggestions(&f));
+    let tiles = tiles.map_err(ApiError::unavailable)?;
+    let mut results: Vec<_> = tiles
+        .iter()
+        .map(|t| Suggestion {
+            href: format!("/catalog/{}", t.id),
+            title: t.title.clone(),
+            kind: label(&t.kind),
+            year: t.year.clone(),
+            context: t.detail.as_deref().and_then(summary),
+            image: cover(&t.art),
+            shape: shape(&t.kind),
+        })
+        .collect();
+    for hit in mirror {
+        if musicbrainz::duplicate(&hit, &tiles) {
+            continue;
+        }
+        let Some(kind) = musicbrainz::kind_name(&hit.kind) else {
+            continue;
+        };
+        results.push(Suggestion {
+            href: format!("/music/brainz/{}/{}", hit.kind, hit.id),
+            title: hit.title,
+            kind,
+            year: hit.date.get(..4).map(str::to_owned),
+            context: Some(if hit.description.is_empty() {
+                "MusicBrainz".into()
+            } else {
+                hit.description
+            }),
+            image: None,
+            shape: "square",
+        });
+    }
+    let low = query.to_lowercase();
+    results.sort_by_key(|s| s.title.to_lowercase() != low);
+    results.truncate(LIMIT as usize);
+    Ok(results)
+}
+
+async fn saved(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
     let low = query.to_lowercase();
     let escaped = low
         .replace('\\', "\\\\")
@@ -67,7 +135,7 @@ pub(super) async fn suggest(
     let hits: Vec<Hit> = sqlx::query_as(include_str!("search.sql"))
         .bind(&low)
         .bind(format!("%{escaped}%"))
-        .bind(catalog::lookup::name_key(&query))
+        .bind(catalog::lookup::name_key(query))
         .bind(format!("{escaped}%"))
         .bind(LIMIT)
         .fetch_all(&mut *tx)
@@ -81,7 +149,7 @@ pub(super) async fn suggest(
         0.0
     };
     let mut seen = std::collections::HashSet::new();
-    let mut results: Vec<Suggestion> = hits
+    Ok(hits
         .into_iter()
         .filter(|h| h.score >= floor)
         // Editions of one album often share a title. Show it once.
@@ -97,18 +165,5 @@ pub(super) async fn suggest(
                 shape: shape(&h.kind),
             })
         })
-        .collect();
-    // Studios and networks follow the records.
-    for company in companies::find(&pool, &query, 3).await? {
-        results.push(Suggestion {
-            href: company.href(),
-            image: company.image(),
-            kind: company.label(),
-            context: Some(plural(company.titles, "title")),
-            title: company.name,
-            year: None,
-            shape: "logo",
-        });
-    }
-    Ok(Json(Suggestions { query, results }))
+        .collect())
 }

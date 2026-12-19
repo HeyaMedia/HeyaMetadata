@@ -1,5 +1,6 @@
 //! Heya's own pages: what Heya is, and where it will be downloaded from.
 use super::*;
+use crate::archive::{self, ClickHouse};
 use axum::{
     extract::RawQuery,
     response::{IntoResponse, Redirect},
@@ -39,6 +40,35 @@ const FEATURES: [(&str, &str, &str); 6] = [
     ),
 ];
 
+async fn published_posters() -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>>> {
+    let db = ClickHouse::connect()?;
+    let rows = db
+        .query(
+            "SELECT entity_id,language FROM heya_catalog
+            WHERE deleted=0 AND kind IN ('movie','tv','anime') AND language='en-US' AND has_cover
+            ORDER BY rand() LIMIT 60 FORMAT JSONCompactEachRow",
+            &[],
+            vec![],
+        )
+        .await?;
+    let ids = rows
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut art = data::artwork(&db, &ids).await?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|(id, _)| {
+            let mut posters = art.remove(&id)?;
+            posters
+                .retain(|a| matches!(a.category.as_str(), "poster" | "movieposter" | "tvposter"));
+            posters.sort_by_key(|a| std::cmp::Reverse(a.likes.unwrap_or_default()));
+            posters.truncate(3);
+            Some(sqlx::types::Json(posters))
+        })
+        .collect())
+}
+
 pub(super) async fn landing(
     State(pool): State<PgPool>,
     RawQuery(query): RawQuery,
@@ -50,7 +80,10 @@ pub(super) async fn landing(
         let path = &url.as_str()["http://localhost".len()..];
         return Ok(Redirect::permanent(path).into_response());
     }
-    let art: Vec<sqlx::types::Json<Vec<Image>>> = sqlx::query_scalar(
+    let art: Vec<sqlx::types::Json<Vec<Image>>> = if archive::catalog_enabled() {
+        published_posters().await.map_err(ApiError::unavailable)?
+    } else {
+        sqlx::query_scalar(
         "SELECT coalesce((SELECT jsonb_agg(a) FROM (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
             WHERE a->>'category' IN ('poster','movieposter','tvposter')
             ORDER BY coalesce((a->>'likes')::bigint,0) DESC LIMIT 3) x),'[]'::jsonb)
@@ -59,7 +92,8 @@ pub(super) async fn landing(
     )
     .fetch_all(&pool)
     .await
-    .map_err(ApiError::unavailable)?;
+    .map_err(ApiError::unavailable)?
+    };
     let s = crate::stats::read(&pool)
         .await
         .map_err(ApiError::unavailable)?;

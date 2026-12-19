@@ -1,0 +1,210 @@
+"""Read-only search checks with synthetic publications and an empty PG catalog."""
+import json
+from urllib.parse import urlencode
+
+from acceptance import http
+from catalog import Api, Service, Stub
+from musicbrainz import uid
+
+
+def seeded(base, sql, settings, query):
+    sql("CREATE DATABASE search_seed")
+    query("CREATE DATABASE search_seed")
+    env = dict(settings, HEYA_METADATA_CLICKHOUSE_DATABASE="search_seed",
+               HEYA_METADATA_CATALOG_STORAGE="clickhouse")
+    service = Service("heya-metadata", base + "/search_seed", **env)
+    service.cli("migrate")
+    service.cli("archive", "enable")
+    token = service.cli("client", "add", "search-seed").strip()
+    stub = Stub()
+    stub.routes["/3/movie/11"] = dict(id=11, title="Field Day", original_language="en")
+    stub.routes["/3/movie/12"] = dict(id=12, title="Field Trip", original_language="en",
+                                    credits=dict(cast=[dict(id=100, name="Featured Actor", order=1, character="Host")]))
+    with stub.serve() as origin:
+        service.env["HEYA_METADATA_FIXTURE_ORIGIN"] = origin
+        with service.run("serve") as url, service.run("worker"):
+            api = Api(url, token)
+            first = api.fetch("movie", {"tmdb": "11"})
+            second = api.fetch("movie", {"tmdb": "12"})
+
+        def report(*args):
+            return json.loads(service.cli("catalog", "coverage", *args))
+
+        assert sql("SELECT count(*) FROM projection WHERE body ? 'title'", "search_seed") == "0"
+        assert json.loads(service.cli("catalog", "reindex-names")) == 0
+        totals = [dict(domain="movie", kind="movie", total=2, with_detail=2)]
+        assert report()["entities"] == totals and report("--domain", "movie")["entities"] == totals
+        assert report("--id", first)["entities"][0]["with_detail"] == 1
+        plan = json.loads(service.cli("catalog", "coverage-plan", "--id", first,
+                                      "--limit", "10", "--provider", "fanart"))
+        assert plan["entries"][0]["id"] == first and plan["entries"][0]["gap"] == "artwork"
+        with service.run("serve", local_catalog=True) as host:
+            api = Api(host, token)
+            assert [r["id"] for r in api.get("/v1/search?q=field")] == [first, second]
+            ranked = api.post("/v1/discoveries", dict(kind="movie", query="Field", hints={"cast": "Featured Actor"}))
+            assert ranked["candidates"][0]["id"] == second, ranked
+            jobs = api.get("/stats/activity")["jobs"]
+            assert {job["title"] for job in jobs} == {"Field Day", "Field Trip"}, jobs
+            public = api.get("/stats/activity", headers={"Host": "invalid.example"})["jobs"]
+            assert all(job["entity_id"] is None and job["title"] is None and "language" not in job for job in public)
+
+
+def coverage_pages(service, sql, insert):
+    # One album is both an artist's linked member and a root on the next
+    # page. The entity count must stay unique. Each owner keeps its gaps.
+    docs = []
+    for key in range(501, 567):
+        kind = "artist" if key < 566 else "release_group"
+        links = [] if key != 501 else [
+            dict(relation="release_group", title="Shared", entity_id=uid(566),
+                 target=dict(kind="release_group", scheme="musicbrainz", value=uid(900)))]
+        docs.append(dict(token=uid(1000 + key), entity_id=uid(key), language="und",
+                         revision=1, version=1, kind=kind, names=[], localized="{}",
+                         body=json.dumps(dict(title=str(key), detail=dict(kind=kind, data={}), artwork=[])),
+                         links=json.dumps(links)))
+    keys = ",".join(f"('{row['entity_id']}','{row['kind']}')" for row in docs)
+    sql(f"""INSERT INTO entity (id,kind) VALUES {keys};
+            INSERT INTO projection(entity_id,language,revision,body,links,names)
+                SELECT id,'und',1,'{{}}','[]','{{}}' FROM entity;
+            INSERT INTO claim(kind,scheme,value,entity_id) VALUES ('release_group','musicbrainz','{uid(900)}','{uid(566)}');
+            INSERT INTO dependency(source,target) VALUES ('{uid(501)}','{uid(566)}')""", "search_test")
+    insert("heya_catalog_docs", docs)
+    insert("heya_visible", [{key: row[key] for key in ("token", "entity_id", "language", "version")}
+                            for row in docs])
+    report = json.loads(service.cli("catalog", "coverage", "--domain", "music", "--offset", "63", "--limit", "2"))
+    assert {row["kind"]: row["with_detail"] for row in report["entities"]} == {"artist": 65, "release_group": 1}
+    art = next(row for row in report["gaps"] if row["gap"] == "artwork")
+    assert art["total"] == 65 and art["next_offset"] is None
+    assert [row["id"] for row in art["items"]] == [uid(564), uid(565)]
+
+
+def run(base, sql, settings, query):
+    sql("CREATE DATABASE search_test")
+    query("CREATE DATABASE search_test")
+    env = dict(settings, HEYA_METADATA_CLICKHOUSE_DATABASE="search_test",
+               HEYA_METADATA_CATALOG_STORAGE="clickhouse", HEYA_METADATA_MUSICBRAINZ_READ="true")
+    service = Service("heya-metadata", base + "/search_test", **env)
+    service.cli("migrate")
+    service.cli("archive", "enable")
+    token = service.cli("client", "add", "search").strip()
+
+    def insert(table, rows):
+        query(f"INSERT INTO search_test.{table} FORMAT JSONEachRow\n" +
+              "\n".join(json.dumps(row) for row in rows))
+
+    def mb(batch, key, kind, name, alias="", date=""):
+        return dict(batch=uid(batch), sequence=batch, kind=kind, mbid=uid(key),
+                    date=date, title=name, search_text=(name + "\n" + alias).lower(),
+                    description="An artist" if kind == "artist" else "",
+                    body=json.dumps({"id": uid(key), "name": name, "hidden": "internal"}))
+
+    insert("heya_musicbrainz", [
+        mb(1, 21, "artist", "Former", "Oldest alias"),
+        mb(1, 22, "artist", "Café North", "Nordlys"),
+        mb(1, 23, "release-group", "North Star", date="2020-06-01"),
+        mb(1, 24, "recording", "夜"),
+        mb(1, 25, "work", "North Sky"),
+        mb(1, 26, "artist", "Two Acts"),
+        mb(1, 27, "artist", "Two Acts"),
+        mb(2, 21, "artist", "Middle", "Old alias"),
+        mb(3, 21, "artist", "North", "New alias"),
+        mb(4, 21, "artist", "Uncommitted", "Staged alias"),
+    ])
+    manifest = dict(version=3, checkpoint=dict(snapshot=1, sequence=3,
+                    kinds=["artist", "release-group", "recording", "work"]),
+                    batches=[dict(id=uid(i), sequence=i, delta=i > 1, records=7 if i == 1 else 1)
+                             for i in range(1, 4)], gaps={}, retired={})
+    insert("heya_mb_head", [dict(id=1, version=3, manifest=json.dumps(manifest))])
+
+    def saved(key, kind, title, year, genre, provider, external, version=1):
+        links = [] if provider != "tmdb" else [
+            dict(relation="studio", title="Polar Pictures", target=dict(kind="company", scheme="tmdb", value="12"))]
+        names = [title.lower(), title.lower().replace(" ", "")]
+        localized = {}
+        if kind == "movie":
+            localized = {"da-DK": {"title": {"value": "Nordlys", "source": "tmdb"}}}
+            names.append("nordlys")
+        return dict(token=uid(key * 100 + version), entity_id=uid(key), language="en-US", kind=kind,
+                    title=title, date=year, revision=version, version=version, names=names,
+                    search_text="\n".join([*names, uid(key), external]), providers=[provider], genres=[genre],
+                    mbid=external if provider == "musicbrainz" else None,
+                    links=json.dumps(links), localized=json.dumps(localized),
+                    body=json.dumps(dict(title=title, genres=[genre], artwork=[], ratings=[], overview="Overview")))
+
+    docs = [
+        saved(31, "artist", "North", "2001", "Rock", "musicbrainz", uid(21)),
+        saved(32, "movie", "Forgotten", "1999", "Drama", "tmdb", "9901"),
+        saved(32, "movie", "North Sea", "2003", "Drama", "tmdb", "9901", version=2),
+        saved(33, "tv", "North River", "2005", "Drama", "tmdb", "9902"),
+        saved(34, "release_group", "Northern Rain", "2010", "Rock", "deezer", "99"),
+        saved(35, "tv", "Never visible", "2020", "Mystery", "tmdb", "88"),
+    ]
+    insert("heya_catalog_docs", docs)
+    insert("heya_visible", [{key: doc[key] for key in ("token", "entity_id", "language", "version")}
+                            for doc in docs[:-1]])
+    for table in ("heya_catalog", "heya_musicbrainz"):
+        plan = query(f"EXPLAIN indexes=1 SELECT title FROM search_test.{table} WHERE hasAllTokens(search_text,'north') "
+                     "AND position(search_text,'north')>0 SETTINGS use_skip_indexes_on_data_read=0")
+        assert "Name: ft" in plan, plan
+
+    with service.run("serve", local_catalog=True) as host:
+        api = Api(host, token)
+
+        def search(q, **params):
+            return api.get("/v1/search?" + urlencode(dict(q=q, **params)))
+
+        def page(path):
+            return http(host + path)[0].decode()
+
+        for term in ("Oldest alias", "Old alias", "Staged alias", "Former", "Middle", "Forgotten",
+                     "Never visible", "Uncommitted", "internal", "rth north", "%_", "990"):
+            assert search(term) == [], term
+        hits = search("NORTH")
+        assert len(hits) == 7, hits
+        assert hits[0]["id"] == uid(31) and hits[0]["musicbrainz"] == uid(21)
+        assert not any(hit["id"] in (uid(21), uid(22), uid(23), uid(25)) for hit in hits)
+        assert all(set(hit) <= {"id", "kind", "date", "title", "candidate", "musicbrainz"} for hit in hits)
+        assert hits == json.loads(service.cli("catalog", "search", "NORTH"))
+        assert hits == sum((search("north", limit=2, offset=i) for i in range(0, 7, 2)), [])
+        linked = search("new alias")[0]
+        assert linked["musicbrainz"] == uid(21) and linked["id"] == uid(31)
+        assert search("nordlys", kind="artist")[0]["title"] == "Café North"
+        assert search("café")[0]["id"] is None
+        assert search("夜")[0]["musicbrainz"] == uid(24)
+        assert search(uid(25))[0]["kind"] == "work"
+        assert search("north", kind="release_group", year=2020)[0]["musicbrainz"] == uid(23)
+        assert search("north", kind="movie", language="da")[0]["title"] == "Nordlys"
+        assert search("north-sea")[0]["id"] == uid(32)
+        assert search("9901")[0]["id"] == uid(32)
+        assert search(uid(33))[0]["id"] == uid(33)
+        assert api.post("/v1/discoveries", {"kind": "artist", "query": "Café"})["state"] == "no_match"
+        assert "North River" in page("/catalog?group=tv&q=north")
+        assert "North Sea" in page("/catalog?provider=tmdb&genre=drama")
+        assert "North Sea" in page("/catalog/tiles?group=movies&q=north")
+        assert "North Star" in page("/catalog?q=north")
+        suggestions = api.get("/catalog/suggest?q=north")["results"]
+        assert sum(hit["title"] == "North" for hit in suggestions) == 1, suggestions
+        assert any(hit["href"] == "/music/brainz/release-group/" + uid(23) for hit in suggestions)
+        same = api.get("/catalog/suggest?q=Two+Acts")["results"]
+        assert {hit["href"] for hit in same} == {"/music/brainz/artist/" + uid(k) for k in (26, 27)}
+        assert api.get("/v1/studios?q=polar")["items"][0]["titles"] == 2
+        studio = api.get("/v1/studios/tmdb/company/12?limit=1")
+        assert studio["next"] == 1 and studio["items"][0]["id"] == uid(33)
+        assert api.get("/v1/genres")["items"] == [dict(name="Drama", titles=2)]
+        assert api.get("/v1/genres?group=music")["items"] == [dict(name="Rock", titles=2)]
+        assert api.get("/v1/genres/titles?genre=drama&group=movies")["items"][0]["id"] == uid(32)
+        assert "Drama" in page("/genres") and "North Sea" in page("/genres/drama")
+        assert "Rock" in page("/music/genres") and "Northern Rain" in page("/music/genres/rock")
+        assert "Polar Pictures" in page("/studios") and "North Sea" in page("/studios/tmdb/company/12")
+        page("/")
+    assert sql("SELECT count(*) FROM projection", "search_test") == "0"
+    assert sql("SELECT count(*) FROM river_job", "search_test") == "0"
+    coverage_pages(service, sql, insert)
+    seeded(base, sql, settings, query)
+    print("Search · indexed names, exact IDs, hourly aliases, visibility, paging, studios and genres")
+
+
+if __name__ == "__main__":
+    from columnar import clickhouse, postgres
+    with postgres() as (base, sql), clickhouse() as (settings, query):
+        run(base, sql, settings, query)

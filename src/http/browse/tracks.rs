@@ -330,6 +330,21 @@ pub(super) async fn song(
     from: Option<Uuid>,
     nodes: &[data::Node],
 ) -> Result<Option<Song>, ApiError> {
+    let albums: Vec<Uuid> = if crate::archive::catalog_enabled() {
+        sqlx::query_scalar(
+            "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
+             WHERE d.target=$1 AND e.kind='release' AND NOT e.retired",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    } else {
+        Vec::new()
+    };
+    let mut tx = crate::archive::catalog::scope(pool, &albums)
+        .await
+        .map_err(ApiError::unavailable)?;
     let parent: Option<(Uuid, sqlx::types::Json<Vec<Link>>)> = sqlx::query_as(
         "SELECT p.entity_id,p.links FROM dependency d
          JOIN entity album ON album.id=d.source AND album.kind='release' AND NOT album.retired
@@ -341,9 +356,10 @@ pub(super) async fn song(
     )
     .bind(id)
     .bind(from)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
+    drop(tx);
     let Some((parent, sqlx::types::Json(links))) = parent else {
         return Ok(None);
     };
@@ -417,11 +433,15 @@ pub(super) async fn queue(
     Path(id): Path<Uuid>,
     Query(view): Query<record::View>,
 ) -> Result<axum::Json<Playlist>, ApiError> {
+    let mut tx = crate::archive::catalog::scope(&pool, &[id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let (kind,title,sqlx::types::Json(mut links)):(String,String,sqlx::types::Json<Vec<Link>>)=sqlx::query_as(
         "SELECT e.kind,p.body->>'title',p.links FROM entity e JOIN projection p ON e.id=p.entity_id
            WHERE e.id=$1 AND NOT e.retired AND p.language='und' AND e.kind IN ('artist','release','release_group')"
-    ).bind(id).fetch_optional(&pool).await.map_err(ApiError::unavailable)?
+    ).bind(id).fetch_optional(&mut *tx).await.map_err(ApiError::unavailable)?
         .ok_or_else(||ApiError::new(StatusCode::NOT_FOUND,"not_cached"))?;
+    drop(tx);
     let is_artist = kind == "artist";
     let rows = if is_artist {
         let releases = discography::read(&pool, id)
@@ -563,14 +583,18 @@ pub(super) async fn sources(
         .await?
         .map(|g| g.versions)
         .unwrap_or_default();
+    let mut tx = crate::archive::catalog::scope(pool, &[id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let pressings: Vec<sqlx::types::Json<Link>> = sqlx::query_scalar(
         "SELECT l FROM projection p, jsonb_array_elements(p.links) l WHERE p.entity_id=$1
             AND l->>'relation'='release' ORDER BY l->>'date' DESC,l->>'title'",
     )
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
+    drop(tx);
     links.extend(pressings.into_iter().map(|r| r.0));
     sections::supplement(&mut links, &node.kind, nodes);
     let mut seen = BTreeSet::from([id]);

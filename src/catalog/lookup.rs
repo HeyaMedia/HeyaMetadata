@@ -26,6 +26,7 @@ pub(super) async fn rank(
         return Ok(());
     }
     let ids: Vec<Uuid> = candidates.iter().filter_map(|h| h.id).collect();
+    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
     let ranks:std::collections::BTreeMap<Uuid,i32>=sqlx::query_as::<_,(Uuid,i32)>(
             "SELECT DISTINCT ON(entity_id) entity_id,
                 (CASE WHEN $2 IS NOT NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(links) l
@@ -37,7 +38,7 @@ pub(super) async fn rank(
              FROM projection WHERE entity_id=ANY($1)
              ORDER BY entity_id,(language=$6) DESC,(language='und') DESC,language")
              .bind(ids).bind(hints.artist.as_deref()).bind(hints.cast.as_deref()).bind(hints.duration_ms).bind(hints.track_count)
-             .bind(lang).fetch_all(pool).await?.into_iter().collect();
+             .bind(lang).fetch_all(&mut *tx).await?.into_iter().collect();
     candidates.sort_by_key(|h| {
         std::cmp::Reverse(
             h.id.and_then(|id| ranks.get(&id).copied())
@@ -76,15 +77,25 @@ pub async fn search(
     {
         return Ok(vec![]);
     }
-    let aliases: Vec<Uuid> = if kind.is_none() || kind == Some("anime") {
-        super::anime::titles::find(pool, &q)
-            .await?
-            .into_iter()
-            .flat_map(|t| t.series)
-            .collect()
+    let aliases = if kind.is_none() || kind == Some("anime") {
+        super::search::series_aliases(pool, query).await?
     } else {
         Vec::new()
     };
+    if crate::archive::catalog_enabled() {
+        return super::search::Query {
+            q: query,
+            series: &aliases,
+            kind: kind.unwrap_or_default(),
+            language,
+            year,
+            limit,
+            offset,
+            ..Default::default()
+        }
+        .hits(None)
+        .await;
+    }
     Ok(sqlx::query_as(
         "WITH candidates AS (
            SELECT DISTINCT ON (p.entity_id) p.entity_id AS id,e.kind,
@@ -237,6 +248,7 @@ pub async fn discover(
                             .all(|(k, v)| k == "musicbrainz" || item.record.ids.get(k) == Some(v));
                     candidates.push(Hit {
                         id: Some(id),
+                        musicbrainz: None,
                         kind: d.kind.clone(),
                         title: item.record.title,
                         date: item.record.date,

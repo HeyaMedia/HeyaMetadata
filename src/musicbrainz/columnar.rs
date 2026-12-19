@@ -1,90 +1,65 @@
-//! Experimental MusicBrainz backing store. Upload immutable batches, then
-//! publish their UUIDs and the feed checkpoint in one PostgreSQL commit.
-//! Failed and superseded uploads are invisible even before physical cleanup.
+//! Read only batches published together in the ClickHouse manifest.
+use super::{
+    direct::{self, Manifest},
+    store::Relation,
+};
 use crate::archive::ClickHouse;
 use anyhow::{Context, Result, ensure};
-use futures_util::TryStreamExt;
 use serde_json::Value;
-use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub(super) async fn enabled(conn: &mut PgConnection) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT to_regclass('mb_index.clickhouse_batch') IS NOT NULL")
-            .fetch_one(conn)
-            .await?,
-    )
-}
-
-pub(super) async fn upload(conn: &mut PgConnection, n: i64) -> Result<(Uuid, i64)> {
-    let db = ClickHouse::connect()?;
-    let batch = Uuid::new_v4();
-    let mut rows = sqlx::query_scalar::<_, String>(
-        "SELECT json_build_object(
-        'batch',$1::uuid,'kind',kind,'mbid',mbid,'sequence',$2::bigint,'raw_bytes',raw_bytes,
-        'summary',CASE WHEN kind IN ('release-group','release') THEN jsonb_strip_nulls(jsonb_build_object(
-            'id',mbid,'title',body->'title','artist-credit',body->'artist-credit','primary-type',body->'primary-type',
-            'secondary-types',body->'secondary-types','first-release-date',body->'first-release-date',
-            'country',body->'country','date',coalesce(body->'date',body->'first-release-date')))::text ELSE '' END,
-        'date',coalesce(body->>'first-release-date',body->>'date',''),
-        'album_group',CASE WHEN kind='release' THEN body#>>'{release-group,id}' END,
-        'credits',CASE WHEN kind='release-group' THEN ARRAY(
-            SELECT c#>>'{artist,id}' FROM jsonb_array_elements(body->'artist-credit') c
-            WHERE c#>>'{artist,id}' IS NOT NULL) ELSE ARRAY[]::text[] END,
-        'body',body::text)::text FROM pg_temp.mb_stage",
-    )
-    .bind(batch)
-    .bind(n)
-    .fetch(&mut *conn);
-    let mut count = 0i64;
-    let mut data = Vec::new();
-    const INSERT: &str = "INSERT INTO heya_musicbrainz FORMAT JSONEachRow";
-    while let Some(row) = rows.try_next().await? {
-        data.extend_from_slice(row.as_bytes());
-        data.push(b'\n');
-        count += 1;
-        if data.len() >= 16 << 20 {
-            db.execute(INSERT, std::mem::take(&mut data)).await?;
-        }
-    }
-    if !data.is_empty() {
-        db.execute(INSERT, data).await?;
-    }
-    let observed = db
-        .query(
-            "SELECT count() FROM heya_musicbrainz WHERE batch={batch:UUID}",
-            &[("batch", &batch.to_string())],
-            vec![],
-        )
-        .await?;
-    ensure!(
-        count > 0 && observed.trim() == count.to_string(),
-        "incomplete ClickHouse batch"
-    );
-    Ok((batch, count))
+pub(super) fn ids(items: impl Iterator<Item = Uuid>) -> String {
+    items
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub(crate) struct Mirror {
-    db: ClickHouse,
-    // UUIDs come exclusively from the typed, committed PostgreSQL manifest.
-    batches: String,
+    pub(super) db: ClickHouse,
+    pub(super) batches: String,
+    pub(super) deltas: String,
+    kinds: Vec<String>,
 }
 
 impl Mirror {
-    pub async fn open(conn: &mut PgConnection) -> Result<Self> {
-        let batches: Vec<Uuid> =
-            sqlx::query_scalar("SELECT batch FROM mb_index.clickhouse_batch WHERE retired_at IS NULL ORDER BY sequence")
-                .fetch_all(conn)
-                .await?;
-        ensure!(!batches.is_empty(), "no published ClickHouse batches");
+    pub(super) fn from_manifest(db: ClickHouse, state: &Manifest) -> Result<Self> {
+        let kinds = state
+            .checkpoint
+            .as_ref()
+            .context("no published ClickHouse mirror")?
+            .kinds
+            .clone();
+        ensure!(!state.batches.is_empty(), "empty publication manifest");
         Ok(Self {
-            db: ClickHouse::connect()?,
-            batches: batches
-                .iter()
-                .map(|id| format!("'{id}'"))
-                .collect::<Vec<_>>()
-                .join(","),
+            db,
+            kinds,
+            batches: ids(state.batches.iter().map(|b| b.id)),
+            deltas: ids(state.batches.iter().filter(|b| b.delta).map(|b| b.id)),
         })
+    }
+
+    pub(crate) fn has(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|k| k == kind)
+    }
+
+    pub(crate) async fn published() -> Result<Option<Self>> {
+        if !super::read_enabled() {
+            return Ok(None);
+        }
+        Self::if_enabled().await
+    }
+
+    pub(super) async fn if_enabled() -> Result<Option<Self>> {
+        if !direct::enabled() {
+            return Ok(None);
+        }
+        let db = ClickHouse::connect()?;
+        let state = Manifest::load(&db).await?;
+        if state.checkpoint.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self::from_manifest(db, &state)?))
     }
 
     pub async fn get(&self, kind: &str, id: Uuid) -> Result<Option<Value>> {
@@ -111,29 +86,37 @@ impl Mirror {
 
     // Filter the relationship *after* selecting its newest version. An old
     // credit must disappear as soon as its replacement is published.
-    pub async fn list(&self, id: Uuid, groups: bool) -> Result<Vec<Value>> {
-        let (kind, predicate, filter) = if groups {
-            (
-                "release-group",
+    pub async fn list(
+        &self,
+        id: Uuid,
+        relation: Relation,
+        limit: Option<i64>,
+        offset: i64,
+    ) -> Result<Vec<(i64, Value)>> {
+        let kind = relation.kind();
+        let (predicate, filter) = match relation {
+            Relation::Groups => (
                 "has(argMax(credits,sequence),{id:UUID})",
                 "has(credits,{id:UUID})",
-            )
-        } else {
-            (
-                "release",
+            ),
+            Relation::Releases => (
                 "argMax(tuple(album_group),sequence).1={id:UUID}",
                 "album_group={id:UUID}",
-            )
+            ),
         };
+        let page = limit
+            .map(|n| format!("LIMIT {n} OFFSET {offset}"))
+            .unwrap_or_default();
         let text = self
             .db
             .query(
                 &format!(
-                    "SELECT argMax(summary,sequence) FROM heya_musicbrainz
+                    "SELECT count() OVER (),argMax(summary,sequence) FROM heya_musicbrainz
             WHERE kind='{kind}' AND batch IN ({batches}) AND mbid IN
                 (SELECT mbid FROM heya_musicbrainz WHERE kind='{kind}' AND batch IN ({batches}) AND {filter})
             GROUP BY mbid HAVING {predicate}
-            ORDER BY nullIf(argMax(date,sequence),'') DESC NULLS LAST,mbid FORMAT TabSeparatedRaw",
+            ORDER BY nullIf(argMax(date,sequence),'') DESC NULLS LAST,mbid
+            {page} FORMAT TabSeparatedRaw",
                     batches=self.batches
                 ),
                 &[("id", &id.to_string())],
@@ -141,7 +124,10 @@ impl Mirror {
             )
             .await?;
         text.lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
+            .map(|line| {
+                let (total, item) = line.split_once('\t').context("missing relation count")?;
+                Ok((total.parse()?, serde_json::from_str(item)?))
+            })
             .collect()
     }
 
@@ -153,7 +139,7 @@ impl Mirror {
                     "SELECT kind,count() AS records,sum(bytes) AS raw_bytes FROM (
             SELECT kind,mbid,argMax(raw_bytes,sequence) AS bytes FROM heya_musicbrainz
             WHERE batch IN ({}) GROUP BY kind,mbid) GROUP BY kind ORDER BY kind
-            SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow",
+            SETTINGS optimize_aggregation_in_order=1,max_threads=2,output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow",
                     self.batches
                 ),
                 &[],
@@ -173,55 +159,6 @@ impl Mirror {
             serde_json::json!({"storage":"clickhouse","storage_bytes":bytes.trim().parse::<i64>().context("storage size")?,"types":rows}),
         )
     }
-}
-
-// Detect a wrong ClickHouse database or an incomplete restore before advancing
-// the PostgreSQL checkpoint. Check immutable batch counts, not serialized JSON.
-pub(super) async fn verify_manifest(conn: &mut PgConnection) -> Result<()> {
-    let mirror = Mirror::open(conn).await?;
-    let expected: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT batch,records FROM mb_index.clickhouse_batch WHERE retired_at IS NULL",
-    )
-    .fetch_all(conn)
-    .await?;
-    let actual=mirror.db.query(&format!("SELECT batch,count() FROM heya_musicbrainz WHERE batch IN ({}) GROUP BY batch FORMAT TabSeparated",mirror.batches),&[],vec![]).await?;
-    let counts = actual
-        .lines()
-        .map(|line| {
-            let (batch, n) = line.split_once('\t').context("invalid batch count")?;
-            Ok((Uuid::parse_str(batch)?, n.parse::<i64>()?))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    ensure!(
-        expected
-            .iter()
-            .all(|(batch, n)| counts.get(batch) == Some(n)),
-        "incomplete ClickHouse mirror, verify database and restore both stores"
-    );
-    Ok(())
-}
-
-pub(super) async fn prune(conn: &mut PgConnection) -> Result<()> {
-    ensure!(enabled(conn).await?, "no ClickHouse mirror");
-    verify_manifest(conn).await?;
-    let retired:Vec<Uuid>=sqlx::query_scalar("SELECT batch FROM mb_index.clickhouse_batch WHERE retired_at<now()-interval '24 hours' ORDER BY retired_at LIMIT 500")
-        .fetch_all(&mut *conn).await?;
-    if !retired.is_empty() {
-        let ids = retired
-            .iter()
-            .map(|id| format!("'{id}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-        ClickHouse::connect()?.execute(&format!("ALTER TABLE heya_musicbrainz DELETE WHERE batch IN ({ids}) SETTINGS mutations_sync=1"),vec![]).await?;
-        sqlx::query(
-            "DELETE FROM mb_index.clickhouse_batch WHERE retired_at IS NOT NULL AND batch=ANY($1)",
-        )
-        .bind(&retired)
-        .execute(conn)
-        .await?;
-    }
-    println!("Pruned {} superseded batches", retired.len());
-    Ok(())
 }
 
 impl Mirror {

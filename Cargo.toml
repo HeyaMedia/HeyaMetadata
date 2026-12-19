@@ -3,7 +3,7 @@ members = ["crates/api", "crates/client"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 
@@ -40,7 +40,6 @@ lru = "0.18"
 sha2 = "0.11"
 hex = "0.4"
 flate2 = "1"
-futures-util = "0.3"
 liblzma = "0.4"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"

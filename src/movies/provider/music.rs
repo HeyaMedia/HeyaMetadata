@@ -289,7 +289,7 @@ impl Provider {
                     .query(&[
                         ("artist", id.as_str()),
                         ("inc", "artist-credits"),
-                        ("limit", "100"),
+                        ("limit", &crate::catalog::music::PAGE_SIZE.to_string()),
                         ("offset", &offset.to_string()),
                         ("fmt", "json"),
                     ])

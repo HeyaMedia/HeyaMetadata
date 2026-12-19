@@ -31,6 +31,13 @@ def private_flow(service, a, b, stub, sql, local):
     second = b.get("/v1/completions")
     assert first["head"] == 0 and first["stream_id"] != second["stream_id"]
     a.get("/v1/completions?stream_id=" + second["stream_id"], code=409)
+    changes = a.get("/v1/changes")
+    for feed, own, foreign in (("changes", changes, first), ("completions", first, changes)):
+        base = "/v1/" + feed
+        for invalid in ("after=1", "limit=0", "limit=501", "after=-1"):
+            assert a.get(f"{base}?{invalid}", code=400)["code"] == "invalid_parameters"
+        assert a.get(f"{base}?stream_id={foreign['stream_id']}", code=409)["code"] == "reset_cursor"
+        assert a.get(f"{base}?stream_id={own['stream_id']}&after=1", code=409)["code"] == "reset_cursor"
     sql("UPDATE provider_gate SET next_start=now()+interval '20 minutes' WHERE provider='musicbrainz'")
     stub.routes["/artist/1234"] = {"id": 1234, "name": "First store", "nb_fan": 22}
     artist_url = "https://www.deezer.com/artist/1234"
@@ -144,6 +151,20 @@ def private_flow(service, a, b, stub, sql, local):
         print(
             "Selection · scoped candidate, missing and failed outcomes, pagination and no false publication"
         )
+
+    # Expire only the first two completions for one installation. Cursor 2
+    # remains valid. A new reader starts at 2, while cursor 1 needs recovery.
+    sql(f"""UPDATE lookup_request SET finished_at=now()-interval '31 days'
+            WHERE client_id=(SELECT client_id FROM completion_stream WHERE id='{first["stream_id"]}')
+              AND seq<=2""")
+    with service.run("worker"):
+        eventually(lambda: sql(f"SELECT floor FROM completion_stream WHERE id='{first['stream_id']}'") == "2")
+        stream = "/v1/completions?stream_id=" + first["stream_id"]
+        assert a.get(stream + "&after=1", code=409)["code"] == "reset_cursor"
+        assert a.get("/v1/completions") == a.get(stream + "&after=2") == more
+        end = a.get(stream + "&after=5")
+        assert end["next"] == end["head"] == 5 and not end["completions"]
+        assert b.get("/v1/completions")["completions"][0]["seq"] == 1
 
 
 def local_flow(service, a, stub, heya, local, db, sql):

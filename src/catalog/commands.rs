@@ -122,7 +122,7 @@ enum Action {
     Select { candidate: Uuid },
     /// Resolve structured JSON evidence using the HTTP discovery contract.
     Discover { evidence: String },
-    /// Search stored names and exact IDs.
+    /// Search saved names, exact IDs and the published MusicBrainz mirror.
     Search {
         query: String,
         #[arg(long)]
@@ -307,7 +307,7 @@ impl Catalog {
                 json(&lookup::discover(pool, &jobs, Uuid::nil(), &d).await?)
             }
             Action::Search { query, kind, year } => {
-                json(&lookup::search(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
+                json(&super::search::all(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
             Action::Get { id } => json(&super::read(pool, id, lang).await?.context("not cached")?),
             Action::Discography { artist } => json(

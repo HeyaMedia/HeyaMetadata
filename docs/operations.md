@@ -2,7 +2,7 @@
 
 [Local setup](../README.md) · [Provider settings](providers.md) · [MusicBrainz](musicbrainz.md) · [Verification](#verification)
 
-[Service roles](#service-roles) · [Schedules](#schedules) · [Hybrid storage](#hybrid-storage) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings)
+[Service roles](#service-roles) · [Schedules](#schedules) · [ClickHouse catalog](#clickhouse-catalog) · [Hybrid storage](#hybrid-storage) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings)
 
 ## Service roles
 
@@ -30,13 +30,14 @@ Use `/health/live` for HTTP, `/health/ready` for database and migration checks, 
 
 The image runs as UID and GID 10001, listens on port 3071 and defaults to `serve`. It includes CA certificates and `gpgv`. Mount a verified MusicBrainz keyring separately for mirror imports. Give the import process writable temporary storage sized for its archives.
 
-Supply `HEYA_METADATA_DATABASE_URL` through the process environment. Make sure PostgreSQL is reachable from the container. Run the migration once before starting the API. This example publishes HTTP on the host's loopback interface.
+Put `HEYA_METADATA_DATABASE_URL` and the [ClickHouse catalog settings](#clickhouse-catalog) in a private environment file outside the repository. Set `HEYA_ENV_FILE` to its path. Make sure both databases are reachable from the container. This example initializes fresh databases and publishes HTTP on the host's loopback interface.
 
 ```sh
 image=ghcr.io/heyamedia/heya-metadata:latest
 docker pull "$image"
-docker run --rm -e HEYA_METADATA_DATABASE_URL "$image" migrate
-docker run --rm -e HEYA_METADATA_DATABASE_URL -p 127.0.0.1:3071:3071 "$image" serve
+docker run --rm --env-file "$HEYA_ENV_FILE" "$image" migrate
+docker run --rm --env-file "$HEYA_ENV_FILE" "$image" archive enable
+docker run --rm --env-file "$HEYA_ENV_FILE" -p 127.0.0.1:3071:3071 "$image" serve
 ```
 
 Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers and [ClickHouse](#hybrid-storage) on all participating processes. Use `serve --public-catalog` to serve the website and read-only catalogue on a network listener. The public website omits the local lookup, editing, evidence and playback controls. All `/v1` routes still require an installation token. Give the process a writable `HEYA_METADATA_IMAGE_CACHE_DIR` for preview images. The editable `--local-catalog` mode remains restricted to loopback.
@@ -74,23 +75,48 @@ Every ten seconds the producer locks due schedule rows, inserts jobs and advance
 
 The status page and `/stats` show the next slot, last dispatch, latest outcome and affected count where applicable. `cron history` shows the latest 50 runs. A next slot describes configuration. An overdue slot can indicate the producer is down. Check River workers if runs remain available.
 
-## Hybrid storage
+## ClickHouse catalog
 
-The local `make setup` target enables hybrid storage. Direct `migrate` installs the PostgreSQL baseline and leaves hybrid storage off until `archive enable`. PostgreSQL owns Heya identities, publication, search, translation fields, freshness, claims, private receipts, change feeds and River. ClickHouse owns full normalized provider history, eligible upstream payloads, queryable edges, analytics and the optional MusicBrainz mirror. Published pages and the graph continue to read PostgreSQL even when ClickHouse is offline.
+Start with empty, dedicated PostgreSQL and ClickHouse databases.
+Use ClickHouse 26.8 with [full-text indexes](https://clickhouse.com/docs/engines/table-engines/mergetree-family/textindexes).
+The service rejects a change of catalog storage on a populated PostgreSQL database.
 
-Use a dedicated ClickHouse database per PostgreSQL catalogue. A database reset creates new Heya IDs, so start a fresh ClickHouse database too. Back up both stores and restore matching snapshots together. This was exercised against ClickHouse 26.8.34.13. Full-scale ingestion and coordinated disaster recovery still need a rehearsal before production.
+ClickHouse stores normalized observations, eligible provider responses, translations, catalog records, relationships, and searchable names.
+PostgreSQL stores identities, claims, dependency identifiers, revision counters, queues, schedules, short-lived private requests, and feed cursors.
+Some relationship queries use a request-scoped PostgreSQL view over selected ClickHouse results.
+The view stores no documents. ClickHouse must remain available for catalog reads.
+
+Every publication writes and verifies an immutable document in ClickHouse.
+A committed delivery receipt publishes its token through `heya_visible`.
+The worker retries pending receipts after a restart. Readers use the `heya_catalog` view.
+Back up both databases together.
 
 Set `HEYA_METADATA_CLICKHOUSE_URL` to the HTTP origin, for example `http://127.0.0.1:8123`. Remote origins require HTTPS. Set `HEYA_METADATA_CLICKHOUSE_DATABASE` to an existing dedicated database and provide `HEYA_METADATA_CLICKHOUSE_USER` and `HEYA_METADATA_CLICKHOUSE_PASSWORD` through secret configuration. Use the same endpoints and database on every participating process. The CLI disables redirects and proxy discovery.
 
 ```sh
+export HEYA_METADATA_CATALOG_STORAGE=clickhouse
+export HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse
+export HEYA_METADATA_MUSICBRAINZ_READ=true
+heya-metadata migrate
 heya-metadata archive enable
-heya-metadata archive backfill --batches 20
 heya-metadata archive verify
 heya-metadata archive status
 heya-metadata archive analytics
 ```
 
 For a local MusicBrainz mirror, [choose storage before the first snapshot](musicbrainz.md#storage). An existing subscription keeps its backend.
+
+Apply these settings to every role.
+Use `archive evidence ENTITY_UUID` to inspect verified source facts.
+Use `archive get PROVIDER ENTITY_UUID` to read an eligible raw response.
+Use `--normalized` to read the normalized observation.
+The [MusicBrainz guide](musicbrainz.md) covers the initial import and hourly updates.
+
+## Hybrid storage
+
+These commands apply only to the earlier PostgreSQL catalog with a ClickHouse archive.
+Keep `HEYA_METADATA_CATALOG_STORAGE=postgres` for that layout.
+The ClickHouse catalog rejects legacy backfill and restore commands.
 
 ### Observation delivery and recovery
 
@@ -100,11 +126,24 @@ For a new observation the worker commits the published result and its full facts
 
 `archive evidence ENTITY_UUID` reads current normalized facts regardless of location. `archive get PROVIDER ENTITY_UUID` reads the most recent eligible upstream response. The optional `archive sample` command copies up to 1000 still-local normalized observations into a separate sample representation. Use `archive get PROVIDER ENTITY_UUID --normalized` for that sample only. The ClickHouse views `heya_relationships` and `heya_provider_metrics` include historical observations. Use the committed observation IDs in PostgreSQL for current membership.
 
-To move normalized observations back, stop workers, finish pending delivery and run `archive verify` followed by `archive restore`. Restore disables further offload, verifies each batch and reinstates full PostgreSQL documents. Rerun after interruption. It leaves ClickHouse history, raw archives and any MusicBrainz subscription in place. Keep ClickHouse available until verification and restoration are complete.
+### Restore normalized observations to PostgreSQL
+
+This procedure preserves ClickHouse history, raw archives, and MusicBrainz subscriptions.
+Keep ClickHouse available until the restore finishes.
+
+1. Stop the workers.
+2. Run `heya-metadata archive flush` until `heya-metadata archive status` reports zero pending documents.
+3. Run `heya-metadata archive verify`.
+4. Run `heya-metadata archive restore`.
+5. Check that `heya-metadata archive status` reports `hybrid: false` and zero archived observations.
+
+Restore disables offloading and pauses scheduled delivery before reading the first batch.
+If a batch fails, correct the archive or connection problem.
+Run `heya-metadata archive restore` again to restore the remaining observations.
 
 ### Capture boundaries
 
-Hybrid mode captures eligible new responses. `HEYA_METADATA_ARCHIVE_RAW=1` also allows raw-only capture without normalized offload. PostgreSQL holds pending upstream responses until ClickHouse acknowledges them. Delivery retries use the same sequence and replacement key. New captures stop at 10,000 buffered rows or 256 MiB. The receipt and published projection are independent of raw delivery. Earlier upstream bodies cannot be reconstructed from normalized evidence.
+The ClickHouse catalog sends eligible responses directly to ClickHouse. Legacy hybrid mode buffers eligible responses in PostgreSQL. `HEYA_METADATA_ARCHIVE_RAW=1` also allows raw-only capture without normalized offload. In legacy mode, PostgreSQL holds pending upstream responses until ClickHouse acknowledges them. Delivery retries use the same sequence and replacement key. New captures stop at 10,000 buffered rows or 256 MiB. The receipt and published projection are independent of raw delivery. Earlier upstream bodies cannot be reconstructed from normalized evidence.
 
 Only identity-checked catalogue responses qualify. Authentication, searches, video and preview endpoints, fingerprint responses, lyrics and known sensitive fields are excluded. Responses with detected signed URLs or preview fields may be skipped. This filter cannot guarantee arbitrary upstream payloads are free of sensitive data. Use trusted providers and a private database. Set provider-specific retention and licensing policies before production. History has no automatic expiry yet.
 

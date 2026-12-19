@@ -1,4 +1,12 @@
-use crate::catalog::model::{Detail, Image, Rating};
+use crate::{
+    archive::{self, ClickHouse},
+    catalog::{
+        model::{Detail, Image, Rating},
+        search,
+    },
+};
+use anyhow::{Context, Result};
+use serde::Deserialize;
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
@@ -16,6 +24,8 @@ const FAMILY: &str = concat!(
 #[derive(sqlx::FromRow)]
 pub struct Tile {
     pub id: Uuid,
+    #[sqlx(default)]
+    pub mbid: Option<Uuid>,
     pub kind: String,
     pub title: String,
     pub year: Option<String>,
@@ -29,17 +39,27 @@ pub struct Tile {
     pub total: i64,
 }
 
-pub async fn tiles(pool: &PgPool, f: &super::Filters) -> sqlx::Result<Vec<Tile>> {
-    let aliases: Vec<Uuid> = if !f.q.trim().is_empty() {
-        crate::catalog::anime::titles::find(pool, &f.q)
-            .await?
-            .into_iter()
-            .flat_map(|t| t.series)
-            .collect()
+pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
+    let aliases = if !f.q.trim().is_empty() && matches!(f.group.as_str(), "" | "anime") {
+        search::series_aliases(pool, &f.q).await?
     } else {
         Vec::new()
     };
-    sqlx::query_as(INDEX)
+    if archive::catalog_enabled() {
+        return published_tiles(search::Query {
+            q: &f.q,
+            series: &aliases,
+            group: &f.group,
+            provider: &f.provider,
+            genre: &f.genre,
+            sort: &f.sort,
+            limit: f.limit(),
+            offset: f.offset,
+            ..Default::default()
+        })
+        .await;
+    }
+    Ok(sqlx::query_as(INDEX)
         .bind(f.q.trim().to_lowercase())
         .bind(&f.group)
         .bind(&f.provider)
@@ -50,7 +70,94 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters) -> sqlx::Result<Vec<Tile>>
         .bind(crate::catalog::lookup::name_key(&f.q))
         .bind(f.genre.to_lowercase())
         .fetch_all(pool)
-        .await
+        .await?)
+}
+
+#[derive(Deserialize)]
+struct Display {
+    detail: Option<Detail>,
+    overview: Option<String>,
+    genres: Option<Vec<String>>,
+    ratings: Option<Vec<Rating>>,
+    #[serde(default)]
+    artwork: Vec<Image>,
+}
+
+pub(super) async fn published_tiles(mut query: search::Query<'_>) -> Result<Vec<Tile>> {
+    let db = ClickHouse::connect()?;
+    query.language = "en-US";
+    let page = query.page(&db, None).await?;
+    if page.data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = search::editions(page.data.iter().filter_map(search::Row::edition));
+    let response = db
+        .query(
+            &format!(
+                "SELECT entity_id,language,body FROM heya_catalog
+            WHERE deleted=0 AND (entity_id,language) IN ({ids}) FORMAT JSONCompactEachRow"
+            ),
+            &[],
+            vec![],
+        )
+        .await?;
+    let mut details = std::collections::HashMap::new();
+    for line in response.lines() {
+        let (id, language, body): (Uuid, String, String) = serde_json::from_str(line)?;
+        details.insert((id, language), serde_json::from_str::<Display>(&body)?);
+    }
+    let mut tiles = Vec::new();
+    for row in page.data {
+        let id = row.id.context("missing catalog tile identifier")?;
+        // A record can retire between the summary and detail queries.
+        let Some(display) = details.remove(&(id, row.language)) else {
+            continue;
+        };
+        tiles.push(Tile {
+            id,
+            mbid: row.musicbrainz,
+            kind: row.kind,
+            title: row.title,
+            year: row.date.get(..4).map(str::to_owned),
+            sort_date: (!row.sort_date.is_empty()).then_some(row.sort_date),
+            detail: display.detail.map(Json),
+            overview: display.overview,
+            genres: display.genres.map(Json),
+            ratings: display.ratings.map(Json),
+            art: Json(display.artwork),
+            providers: row.providers,
+            total: page.total,
+        });
+    }
+    Ok(tiles)
+}
+
+pub(super) async fn artwork(
+    db: &ClickHouse,
+    ids: &[(Uuid, String)],
+) -> Result<std::collections::HashMap<Uuid, Vec<Image>>> {
+    let mut art = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(art);
+    }
+    let keys = search::editions(ids.iter().map(|(id, lang)| (*id, lang.as_str())));
+    let response = db
+        .query(
+            &format!(
+                "SELECT entity_id,JSONExtractRaw(body,'artwork') FROM heya_catalog
+         WHERE deleted=0 AND (entity_id,language) IN ({keys}) FORMAT JSONCompactEachRow"
+            ),
+            &[],
+            vec![],
+        )
+        .await?;
+    for line in response.lines() {
+        let (id, images): (Uuid, String) = serde_json::from_str(line)?;
+        if !images.is_empty() {
+            art.insert(id, serde_json::from_str(&images)?);
+        }
+    }
+    Ok(art)
 }
 
 #[derive(sqlx::FromRow)]
@@ -75,5 +182,9 @@ impl Node {
 }
 
 pub async fn family(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Node>> {
-    sqlx::query_as(FAMILY).bind(id).fetch_all(pool).await
+    let mut snapshot = crate::archive::catalog::family_scope(pool, id).await?;
+    sqlx::query_as(FAMILY)
+        .bind(id)
+        .fetch_all(&mut *snapshot)
+        .await
 }

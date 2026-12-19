@@ -43,6 +43,7 @@ pub async fn status(pool: &PgPool, actor: Uuid, id: Uuid) -> Result<Option<Looku
             .bind(actor)
             .fetch_optional(pool)
             .await?;
+    crate::archive::catalog::drain(pool).await?;
     Ok(row.map(|o| o.map_or_else(|| pending(id), |o| o.0)))
 }
 
@@ -179,7 +180,23 @@ pub async fn submit(
     if !ids.is_empty() {
         // All supplied claims must agree. A name, a partial claim or an
         // unresolved stub alone cannot satisfy a durable request.
-        let known:Vec<(Uuid,bool,String,Option<String>,bool)>=sqlx::query_as(
+        let known: Vec<(Uuid, bool, String, Option<String>, bool)> =
+            if crate::archive::catalog_enabled() {
+                let mut rows = Vec::new();
+                for id in crate::catalog::resolve(&mut *tx, &d.kind, &ids).await? {
+                    if let Some(item) = crate::catalog::read(pool, id, &lang).await? {
+                        let matches = |k: &str, v: &String| item.record.ids.get(k) == Some(v);
+                        let exact = ids.iter().all(|(k, v)| matches(k, v));
+                        let attach = d.kind == "artist"
+                            && ids.contains_key("musicbrainz")
+                            && !item.record.ids.contains_key("musicbrainz")
+                            && ids.iter().all(|(k, v)| k == "musicbrainz" || matches(k, v));
+                        rows.push((id, exact, item.record.title, item.record.date, attach));
+                    }
+                }
+                rows
+            } else {
+                sqlx::query_as(
             "SELECT DISTINCT ON (e.id) e.id, p.body->'ids' @> $2::jsonb,
                 coalesce(CASE WHEN p.language<>$3 THEN catalog_text(p.localized,$3,'title')->>'value' END,p.body->>'title'),
                 p.body->>'date',
@@ -188,7 +205,8 @@ pub async fn submit(
              FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired JOIN projection p ON e.id=p.entity_id
              WHERE c.kind=$1 AND ($2::jsonb->>c.scheme)=c.value
              ORDER BY e.id,(p.language=$3) DESC,(p.language='und') DESC,(p.language='en-US') DESC,p.language")
-            .bind(&d.kind).bind(Json(&ids)).bind(&lang).fetch_all(&mut *tx).await?;
+            .bind(&d.kind).bind(Json(&ids)).bind(&lang).fetch_all(&mut *tx).await?
+            };
         let retired: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM claim c JOIN entity e ON c.entity_id=e.id
             WHERE c.kind=$1 AND e.retired AND ($2::jsonb->>c.scheme)=c.value)",
@@ -209,6 +227,7 @@ pub async fn submit(
                 .into_iter()
                 .map(|(id, _, title, date, _)| Hit {
                     id: Some(id),
+                    musicbrainz: None,
                     kind: d.kind.clone(),
                     title,
                     date,

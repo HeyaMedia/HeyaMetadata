@@ -79,11 +79,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
             // Reuse the standalone, logging-isolated importer. A scheduled
             // reconciliation must never bootstrap a multi-GB database.
             ensure!(
-                sqlx::query_scalar::<_, bool>(
-                    "SELECT to_regclass('mb_index.checkpoint') IS NOT NULL"
-                )
-                .fetch_one(pool)
-                .await?,
+                crate::musicbrainz::initialized(pool).await?,
                 "initialize the mirror first"
             );
             let snapshot = name == "musicbrainz_snapshot";

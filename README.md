@@ -4,6 +4,13 @@ Heya Metadata combines movie, TV, anime and music data for multiple Heya servers
 
 [Catalogue](http://127.0.0.1:3071/catalog) · [API reference](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Status](http://127.0.0.1:3071/status)
 
+## Catalog storage
+
+Use the [ClickHouse catalog](docs/operations.md#clickhouse-catalog) for new installations.
+ClickHouse stores and indexes metadata. PostgreSQL coordinates identities, work, and change notifications.
+The [MusicBrainz importer](docs/musicbrainz.md) publishes verified batches directly to ClickHouse.
+Open `/music/brainz` to browse imported artists, releases, and tracks without starting provider jobs.
+
 ## Build
 
 Run from the root of this repository with stable Rust, a C toolchain, CMake and pkg-config. This Cargo workspace contains the server, [shared API types](crates/api/src/lib.rs) and [Rust client](crates/client/README.md). Building and exporting the API schema work without a running database.
@@ -15,7 +22,7 @@ cargo run --locked --bin heya-metadata -- openapi > openapi.json
 
 ## Container
 
-Pushes to `main` and pull requests run lightweight checks. Only a numeric version tag matching the workspace version, such as `0.1.0`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
+Pushes to `main` and pull requests run lightweight checks. Only a numeric version tag matching the workspace version, such as `0.1.1`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
 
 To retry an existing release without moving its tag, dispatch the Metadata workflow on `main` with `release_tag` set to the existing version. It checks out that exact commit for tests and the image.
 
@@ -32,7 +39,7 @@ make setup
 make dev
 ```
 
-`make setup` starts PostgreSQL on loopback port 5471 and ClickHouse on 58124, applies the metadata migrations and enables the archive. Start with an empty metadata database for the [consolidated baseline](migrations/0001_initial.sql). Keep the generated `.env.clickhouse-password` private.
+`make setup` starts PostgreSQL on loopback port 5471 and ClickHouse on 58124, applies the metadata migrations and enables the archive. Use empty databases for the first run. For an existing hybrid catalog, set `HEYA_METADATA_CATALOG_STORAGE=postgres` before using Make. Keep the generated `.env.clickhouse-password` private.
 
 Open [the catalogue](http://127.0.0.1:3071/catalog). This development server runs the scheduler and reloads on code changes. Its unauthenticated catalogue permits local edits. Keep it on loopback and off reverse proxies.
 
@@ -65,6 +72,8 @@ Set `HEYA_METADATA_TOKEN` on the Heya media server. Its default service address 
 
 ## Before contributing
 
+Read the [contribution instructions](AGENTS.md) before you start.
+
 Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit). Run `make hooks` once per clone. This sets the repository's local `core.hooksPath` to `.githooks`.
 
 - Commits check staged content for whitespace errors, secret files, leaked credentials and Rust formatting.
@@ -79,3 +88,4 @@ Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and
 | [Operations](docs/operations.md) | Service roles, cron, storage, imports, recovery and [tests](docs/operations.md#verification) |
 | [Providers](docs/providers.md) | Worker credentials, request spacing, quotas and throttling |
 | [MusicBrainz mirror](docs/musicbrainz.md) | Signed snapshots, hourly updates, reconciliation and storage requirements |
+| [Documentation style](docs/STYLE.md) | Writing rules for guides, README files, and agent instructions |

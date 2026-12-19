@@ -151,6 +151,10 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
         return Err(invalid());
     }
     let seeds: BTreeSet<_> = input.seeds.into_iter().collect();
+    let ids = seeds.iter().copied().collect::<Vec<_>>();
+    let mut tx = crate::archive::catalog::scope(pool, &ids)
+        .await
+        .map_err(ApiError::unavailable)?;
     let mut rows: Vec<Seed>=sqlx::query_as(
         "WITH chosen AS (SELECT DISTINCT ON (p.entity_id) p.entity_id AS id,p.links
            FROM projection p JOIN entity e ON p.entity_id=e.id AND NOT e.retired WHERE p.entity_id=ANY($1)
@@ -158,7 +162,8 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
          SELECT id,coalesce((SELECT jsonb_agg(x) FROM
            (SELECT l AS x FROM jsonb_array_elements(links) l WHERE l->>'relation' IN ('similar','recommendation') LIMIT 500) a),'[]') AS links
          FROM chosen ORDER BY id")
-        .bind(seeds.iter().copied().collect::<Vec<_>>()).fetch_all(pool).await.map_err(ApiError::unavailable)?;
+        .bind(&ids).fetch_all(&mut *tx).await.map_err(ApiError::unavailable)?;
+    drop(tx);
     if rows.len() != seeds.len() {
         return Err(missing());
     }

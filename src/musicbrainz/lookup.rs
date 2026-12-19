@@ -1,8 +1,8 @@
 //! Optional local evidence for the existing provider pipeline. A miss or
 //! unsupported source key falls back to the normal, rate-limited request.
 use super::{
-    columnar::{self, Mirror},
-    store,
+    columnar::Mirror,
+    store::{self, Relation},
 };
 use crate::{catalog::music, movies::SourceKey};
 use anyhow::Result;
@@ -23,61 +23,44 @@ pub(crate) async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value
         return Ok(None);
     };
     let has = |name: &str| state.kinds.iter().any(|k| k == name);
-    let mirror = if columnar::enabled(&mut conn).await? {
-        Some(Mirror::open(&mut conn).await?)
-    } else {
-        None
-    };
+    let mirror = Mirror::if_enabled().await?;
     drop(conn);
-    let mut doc = if page.is_some() {
-        Value::Null
-    } else {
-        if !has(kind) {
+
+    if let Some((_, offset)) = page {
+        if !has(Relation::Groups.kind()) {
             return Ok(None);
         }
-        let found = match &mirror {
-            Some(m) => m.get(kind, id).await?,
-            None => {
-                sqlx::query_scalar("SELECT body FROM mb_index.document WHERE kind=$1 AND mbid=$2")
-                    .bind(kind)
-                    .bind(id)
-                    .fetch_optional(pool)
-                    .await?
-            }
-        };
-        let Some(doc) = found else { return Ok(None) };
-        doc
-    };
-    let groups = kind == "artist";
-    if (groups && has("release-group")) || (kind == "release-group" && has("release")) {
-        let linked:Vec<Value>=match &mirror{
-            Some(m)=>m.list(id,groups).await?,
-            None if groups=>sqlx::query_scalar("SELECT jsonb_build_object('id',mbid,'title',body->'title','artist-credit',body->'artist-credit',
-                'primary-type',body->'primary-type','secondary-types',body->'secondary-types','first-release-date',body->'first-release-date')
-                FROM mb_index.document WHERE kind='release-group' AND (body->'artist-credit') @> $1
-                ORDER BY nullif(body->>'first-release-date','') DESC NULLS LAST,mbid")
-                .bind(json!([{"artist":{"id":id}}])).fetch_all(pool).await?,
-            None=>sqlx::query_scalar("SELECT jsonb_build_object('id',mbid,'title',body->'title','date',body->'date','country',body->'country')
-                FROM mb_index.document WHERE kind='release' AND body#>>'{release-group,id}'=$1
-                ORDER BY nullif(body->>'date','') DESC NULLS LAST,mbid")
-                .bind(id.to_string()).fetch_all(pool).await?,
-        };
-        if let Some((_, offset)) = page {
-            let count = linked.len();
-            if count == 0 || offset as usize >= count {
-                return Ok(None);
-            }
-            let items: Vec<_> = linked.into_iter().skip(offset as usize).take(100).collect();
-            return Ok(Some(
-                json!({"release-group-count":count,"release-group-offset":offset,"release-groups":items}),
-            ));
+        let groups = Relation::Groups
+            .read(pool, mirror.as_ref(), id, Some(offset))
+            .await?;
+        if groups.items.is_empty() {
+            return Ok(None);
         }
-        if !linked.is_empty() {
-            doc[if groups { "release-groups" } else { "releases" }] =
-                Value::Array(linked.into_iter().take(100).collect());
+        return Ok(Some(json!({
+            "release-group-count": groups.total,
+            "release-group-offset": offset,
+            "release-groups": groups.items,
+        })));
+    }
+
+    if !has(kind) {
+        return Ok(None);
+    }
+    let Some(mut doc) = store::document(pool, mirror.as_ref(), kind, id).await? else {
+        return Ok(None);
+    };
+    let (relation, field) = match kind {
+        "artist" => (Relation::Groups, "release-groups"),
+        "release-group" => (Relation::Releases, "releases"),
+        _ => return Ok(Some(doc)),
+    };
+    if has(relation.kind()) {
+        let linked = relation.read(pool, mirror.as_ref(), id, Some(0)).await?;
+        if !linked.items.is_empty() {
+            doc[field] = Value::Array(linked.items);
         }
     }
-    Ok((!doc.is_null()).then_some(doc))
+    Ok(Some(doc))
 }
 
 // Process one keyset page. A co-occurring name is never evidence. Only a
@@ -96,20 +79,26 @@ pub(crate) async fn link_artists(
         state.kinds.iter().any(|k| k == "artist"),
         "import artists first"
     );
-    let rows:Vec<(Uuid,String)>=sqlx::query_as(
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT c.entity_id,c.value FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired
          WHERE c.kind='artist' AND c.scheme='musicbrainz' AND ($1::uuid IS NULL OR c.entity_id>$1)
            AND EXISTS(SELECT FROM dependency d WHERE d.target=c.entity_id AND ($2::uuid IS NULL OR d.source=$2))
-         ORDER BY c.entity_id LIMIT $3")
-        .bind(after).bind(artist).bind(limit+1).fetch_all(&mut *conn).await?;
+         ORDER BY c.entity_id LIMIT $3",
+    )
+    .bind(after)
+    .bind(artist)
+    .bind(limit + 1)
+    .fetch_all(&mut *conn)
+    .await?;
     let ids: Vec<Uuid> = rows
         .iter()
         .take(limit as usize)
         .filter_map(|(_, s)| Uuid::parse_str(s).ok())
         .collect();
+    let mirror = Mirror::if_enabled().await?;
+    drop(conn);
     let mut docs = Vec::new();
-    if columnar::enabled(&mut conn).await? {
-        let mirror = Mirror::open(&mut conn).await?;
+    if let Some(mirror) = mirror {
         for chunk in ids.chunks(32) {
             docs.extend(mirror.artists(chunk).await?);
         }
@@ -118,16 +107,15 @@ pub(crate) async fn link_artists(
             "SELECT body FROM mb_index.document WHERE kind='artist' AND mbid=ANY($1)",
         )
         .bind(&ids)
-        .fetch_all(&mut *conn)
+        .fetch_all(pool)
         .await?;
     }
-    drop(conn);
     let mut connected = 0;
     for doc in &docs {
         let Some(id) = doc["id"].as_str() else {
             continue;
         };
-        if !ids.iter().any(|u| u.to_string() == id) {
+        if !Uuid::parse_str(id).is_ok_and(|mbid| ids.contains(&mbid)) {
             continue;
         }
         let key = SourceKey::new("musicbrainz", "artist", id, "und");
@@ -139,17 +127,7 @@ pub(crate) async fn link_artists(
         }
         let mut tx = pool.begin().await?;
         crate::catalog::lock(&mut tx).await?;
-        let count = async |tx: &mut crate::catalog::Tx<'_>| {
-            sqlx::query_scalar::<_,i64>(
-            "SELECT count(DISTINCT entity_id) FROM claim c JOIN jsonb_each_text($1) v ON c.scheme=v.key AND c.value=v.value
-             WHERE c.kind='artist'")
-             .bind(sqlx::types::Json(&facts.ids)).fetch_one(&mut **tx).await
-        };
-        let before = count(&mut tx).await?;
-        if before > 1 {
-            crate::catalog::join_references(&mut tx, &key, &facts.ids).await?;
-            connected += before - count(&mut tx).await?;
-        }
+        connected += crate::catalog::join_references(&mut tx, &key, &facts.ids).await?;
         tx.commit().await?;
     }
     let next = if rows.len() > limit as usize {

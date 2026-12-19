@@ -8,6 +8,7 @@
 //! records that link back to it. Neighbours group by resolved Heya ID, never
 //! by name, and a link without one stays a separate, unresolved node.
 use super::*;
+use crate::archive::{self, ClickHouse};
 use crate::catalog::model::Link;
 use axum::Json;
 use serde::Serialize;
@@ -117,6 +118,9 @@ type Row = (
 
 /// A record's own saved edition, preferring English, then the original.
 async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
+    let mut tx = archive::catalog::scope(pool, &[id])
+        .await
+        .map_err(ApiError::unavailable)?;
     let row: Option<Row> = sqlx::query_as(
         "SELECT e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),coalesce(p.links,'[]')
          FROM entity e LEFT JOIN projection p ON p.entity_id=e.id
@@ -124,7 +128,7 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
          ORDER BY (p.language='en-US') DESC,(p.language='und') DESC,p.language LIMIT 1",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
     Ok(row.map(|(kind, title, art, links)| Saved {
@@ -147,6 +151,26 @@ type BackRow = (Uuid, String, Option<String>, sqlx::types::Json<Vec<Link>>);
 
 /// Records of the given kinds that link to `id`, one edition each.
 async fn linking(pool: &PgPool, id: Uuid, kinds: &[&str]) -> Result<Vec<Back>, ApiError> {
+    // Bound the reverse lookup before loading any published documents.
+    let ids = if archive::catalog_enabled() {
+        sqlx::query_scalar(
+            "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
+             WHERE d.target=$1 AND NOT e.retired AND e.kind=ANY($2)
+               AND EXISTS(SELECT FROM projection p WHERE p.entity_id=d.source)
+             ORDER BY d.source LIMIT $3",
+        )
+        .bind(id)
+        .bind(kinds)
+        .bind(REVERSE)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    } else {
+        vec![]
+    };
+    let mut tx = archive::catalog::scope(pool, &ids)
+        .await
+        .map_err(ApiError::unavailable)?;
     let rows: Vec<BackRow> = sqlx::query_as(
         "SELECT DISTINCT ON (p.entity_id) p.entity_id,e.kind,p.body->>'title',p.links
          FROM dependency d JOIN entity e ON e.id=d.source AND NOT e.retired AND e.kind=ANY($2)
@@ -158,7 +182,7 @@ async fn linking(pool: &PgPool, id: Uuid, kinds: &[&str]) -> Result<Vec<Back>, A
     .bind(id)
     .bind(kinds)
     .bind(REVERSE)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
     Ok(rows
@@ -513,8 +537,57 @@ fn cards(out: &mut String, title: &str, note: &str, starts: &[Start]) {
     out.push_str("</ul></section>");
 }
 
-async fn records(pool: &PgPool, sql: &'static str) -> Result<Vec<RecordRow>, ApiError> {
+async fn records(
+    pool: &PgPool,
+    sql: &'static str,
+    count: &'static str,
+    limit: i64,
+) -> Result<Vec<RecordRow>, ApiError> {
+    if archive::catalog_enabled() {
+        let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
+        let rows = db
+            .query(
+                &format!(
+                    "WITH JSONExtractArrayRaw(links) AS edges
+                 SELECT entity_id,kind,title,{count} AS n
+                 FROM heya_catalog
+                 WHERE deleted=0 AND kind='artist' AND language='und'
+                 ORDER BY n DESC,title,entity_id LIMIT {limit}
+                 SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow"
+                ),
+                &[],
+                vec![],
+            )
+            .await
+            .map_err(ApiError::unavailable)?;
+        let rows: Vec<(Uuid, String, String, i64)> = rows
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(ApiError::unavailable)?;
+        let ids = rows
+            .iter()
+            .filter(|r| r.3 > 0)
+            .map(|r| (r.0, "und".to_owned()))
+            .collect::<Vec<_>>();
+        let mut art = data::artwork(&db, &ids)
+            .await
+            .map_err(ApiError::unavailable)?;
+        return Ok(rows
+            .into_iter()
+            .map(|(id, kind, title, n)| {
+                (
+                    id,
+                    kind,
+                    Some(title),
+                    sqlx::types::Json(art.remove(&id).unwrap_or_default()),
+                    n,
+                )
+            })
+            .collect());
+    }
     sqlx::query_as(sql)
+        .bind(limit)
         .fetch_all(pool)
         .await
         .map_err(ApiError::unavailable)
@@ -541,7 +614,9 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
             "SELECT p.entity_id,e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),
                 (SELECT count(*) FROM jsonb_array_elements(p.links) l WHERE l->>'relation'='similar')
              FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
-             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT 12",
+             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
+            "arrayCount(l -> JSONExtractString(l,'relation')='similar', edges)",
+            12,
         )
         .await?,
         "similar artists",
@@ -553,7 +628,12 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
                 (SELECT count(DISTINCT coalesce(l->>'entity_id',l->>'title')) FROM jsonb_array_elements(p.links) l
                  WHERE l->>'relation'='member' OR (l->>'relation'='artist' AND l->>'role' LIKE '%member%'))
              FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
-             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT 8",
+             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
+            "arrayUniq(arrayMap(l -> coalesce(nullIf(JSONExtractString(l,'entity_id'),''),
+                JSONExtractString(l,'title')), arrayFilter(l ->
+                JSONExtractString(l,'relation')='member' OR
+                (JSONExtractString(l,'relation')='artist' AND JSONExtractString(l,'role') LIKE '%member%'), edges)))",
+            8,
         )
         .await?,
         "members and bands",

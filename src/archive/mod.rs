@@ -1,5 +1,10 @@
 //! Hybrid provider storage. PostgreSQL owns publication and the pointer to
 //! each verified observation. ClickHouse owns full historical evidence.
+pub(crate) mod catalog;
+pub(crate) fn catalog_enabled() -> bool {
+    std::env::var("HEYA_METADATA_CATALOG_STORAGE").as_deref() == Ok("clickhouse")
+}
+
 mod client;
 pub(crate) mod evidence;
 pub(crate) use client::ClickHouse;
@@ -16,7 +21,7 @@ pub enum Command {
     Init,
     /// Initialize tables and enable verified source offload and raw delivery.
     Enable,
-    /// Check all active normalized observation checksums against PostgreSQL.
+    /// Verify active observations, legacy movie responses and the AniDB index.
     Verify,
     /// Stop new offloads, restore archived source facts and pause delivery.
     Restore,
@@ -59,12 +64,18 @@ impl Command {
             Self::Init | Self::Enable => {
                 let db = ClickHouse::connect()?;
                 db.execute(CREATE, vec![]).await?;
-                db.execute(include_str!("musicbrainz.sql"), vec![]).await?;
+                crate::musicbrainz::init(&db).await?;
                 evidence::init(&db).await?;
+                if catalog_enabled() {
+                    catalog::init(&db).await?;
+                }
                 if matches!(self, Self::Enable) {
-                    evidence::verify(pool, false).await?;
-                    evidence::configure(pool, true).await?;
-                    println!("Hybrid storage enabled");
+                    evidence::enable(pool, &db).await?;
+                    if catalog_enabled() {
+                        println!("ClickHouse catalog storage enabled");
+                    } else {
+                        println!("Hybrid storage enabled");
+                    }
                 }
             }
             Self::Backfill { batches } => {
@@ -79,11 +90,7 @@ impl Command {
                 evidence::verify(pool, false).await?
             ),
             Self::Restore => {
-                evidence::configure(pool, false).await?;
                 let count = evidence::verify(pool, true).await?;
-                sqlx::query("UPDATE task_schedule SET next_run=NULL WHERE name='clickhouse_flush'")
-                    .execute(pool)
-                    .await?;
                 println!("Restored {count} observations");
             }
             Self::Analytics => {
@@ -107,17 +114,19 @@ impl Command {
                 );
                 let keys:Vec<Key>=sqlx::query_as(
                     "SELECT provider,external,language,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha
-                     FROM source_record WHERE entity_id=$1 AND document IS NOT NULL ORDER BY provider,external,language")
+                     FROM source_record WHERE entity_id=$1 AND document IS NOT NULL
+                     UNION ALL SELECT provider,external,'und',CASE WHEN archive_id IS NULL THEN facts END,archive_id,archive_sha
+                     FROM imported_source WHERE entity_id=$1 ORDER BY provider,external,language")
                      .bind(entity).fetch_all(pool).await?;
                 let refs: Vec<_> = keys
                     .iter()
                     .filter_map(|row| row.4.zip(row.5.clone()))
                     .collect();
-                let mut cold = evidence::facts(&refs).await?;
+                let mut cold = evidence::documents::<Value>(&refs).await?;
                 let mut out = Vec::new();
                 for (provider, external, language, local, id, _) in keys {
                     let body = if let Some(id) = id {
-                        serde_json::to_value(cold.remove(&id).context("missing evidence")?)?
+                        cold.remove(&id).context("missing evidence")?
                     } else {
                         local.context("missing document")?
                     };
@@ -147,7 +156,7 @@ impl Command {
                     .await?;
                 let info=ClickHouse::connect()?.query(
                     "SELECT table,sum(rows) AS physical_rows,sum(bytes_on_disk) AS bytes FROM system.parts WHERE active AND database=currentDatabase()
-                     AND table IN ('heya_provider','heya_musicbrainz','heya_evidence') GROUP BY table FORMAT JSON", &[],vec![]).await?;
+                     AND table IN ('heya_provider','heya_musicbrainz','heya_evidence','heya_movie','heya_anidb_title','heya_catalog_docs','heya_visible','heya_mb_head') GROUP BY table FORMAT JSON", &[],vec![]).await?;
                 let (archived,hot):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE archive_id IS NOT NULL),count(*) FILTER(WHERE archive_id IS NULL AND state='ready') FROM source_record WHERE entity_id IS NOT NULL AND digest IS NOT NULL")
                     .fetch_one(pool).await?;
                 crate::cli::json(
@@ -159,6 +168,10 @@ impl Command {
                 entity,
                 normalized,
             } => {
+                if normalized && catalog_enabled() {
+                    print!("{}", evidence::latest(pool, &provider, entity).await?);
+                    return Ok(());
+                }
                 let representation = if normalized { "normalized" } else { "upstream" };
                 let data=ClickHouse::connect()?.query(
                     "SELECT body FROM heya_provider FINAL WHERE entity_id={id:UUID} AND provider={provider:String}
@@ -252,6 +265,27 @@ pub async fn capture(
             !serde_json::from_slice::<Value>(raw).is_ok_and(|v| eligible(&v))
         }
     {
+        return Ok(());
+    }
+    if catalog_enabled() {
+        // The raw response goes straight to the archive. Only its sequence
+        // is allocated in PostgreSQL, alongside the provider receipt.
+        let row:Option<Value>=sqlx::query_scalar(
+            "SELECT jsonb_build_object('seq',nextval(pg_get_serial_sequence('archive_pending','seq')),
+                    'provider',provider,'kind',kind,'external',external,'language',language,
+                    'entity_id',entity_id,'observed',checked_at,'representation','upstream')
+             FROM source_record WHERE generation=$1 AND entity_id IS NOT NULL AND state='ready'
+             AND provider NOT IN ('acoustid','youtube','lrclib') AND kind NOT IN ('album_preview','track_video')")
+            .bind(generation).fetch_optional(&mut **tx).await?;
+        if let Some(mut item) = row {
+            item["body"] = Value::String(body.to_owned());
+            ClickHouse::connect()?
+                .execute(
+                    "INSERT INTO heya_provider FORMAT JSONEachRow",
+                    serde_json::to_vec(&item)?,
+                )
+                .await?;
+        }
         return Ok(());
     }
     lock(tx).await?;

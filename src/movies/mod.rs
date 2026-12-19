@@ -5,7 +5,7 @@ mod provider;
 pub(crate) mod video;
 mod worker;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use riverqueue::{Client, InsertOpts, JobArgs, database::begin_postgres};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,16 @@ impl Key {
     }
 }
 
-pub async fn get(pool: &PgPool, key: &Key) -> sqlx::Result<Option<(Snapshot, bool)>> {
-    let row: Option<(Json<Movie>, i64, bool)> = sqlx::query_as(
-        "SELECT document, revision, state='ready' AND fresh_until>now()
+pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
+    type Saved = (
+        Option<Json<Movie>>,
+        i64,
+        bool,
+        Option<Uuid>,
+        Option<Vec<u8>>,
+    );
+    let row: Option<Saved> = sqlx::query_as(
+        "SELECT CASE WHEN movie_sha IS NULL THEN document END, revision, state='ready' AND fresh_until>now(),archive_id,movie_sha
         FROM source_record WHERE external=$1::bigint::text AND language=$2 AND document IS NOT NULL
             AND provider='tmdb' AND kind='movie' AND NOT EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired)",
     )
@@ -41,16 +48,21 @@ pub async fn get(pool: &PgPool, key: &Key) -> sqlx::Result<Option<(Snapshot, boo
     .bind(&key.language)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(Json(movie), revision, fresh)| {
-        (
-            Snapshot {
-                language: key.language.clone(),
-                revision,
-                movie,
-            },
-            fresh,
-        )
-    }))
+    let Some((local, revision, fresh, id, sha)) = row else {
+        return Ok(None);
+    };
+    let movie = match id.zip(sha) {
+        Some((id, sha)) => crate::archive::evidence::movie(id, sha).await?,
+        None => local.context("missing movie response")?.0,
+    };
+    Ok(Some((
+        Snapshot {
+            language: key.language.clone(),
+            revision,
+            movie,
+        },
+        fresh,
+    )))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, sqlx::FromRow, PartialEq, Eq)]
@@ -82,19 +94,24 @@ pub struct FetchSource {
     generation: Uuid,
 }
 
-pub async fn progress(
-    pool: &PgPool,
-    client: Uuid,
-    request: Uuid,
-) -> sqlx::Result<Option<Progress>> {
-    sqlx::query_as(
+pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
+    let progress: Option<Progress> = sqlx::query_as(
         "SELECT state, attempts, revision, error_code, entity_id FROM source_record
         JOIN receipt USING (generation) WHERE client_id=$1 AND id=$2",
     )
     .bind(client)
     .bind(request)
     .fetch_optional(pool)
-    .await
+    .await?;
+    // The receipt can become visible just before the worker delivers its
+    // publication token. Readers expect an immediate detail lookup to work.
+    if progress
+        .as_ref()
+        .is_some_and(|p| p.state == "ready" && p.entity_id.is_some())
+    {
+        crate::archive::catalog::drain(pool).await?;
+    }
+    Ok(progress)
 }
 
 pub async fn explain(pool: &PgPool, key: &Key) -> sqlx::Result<Option<Progress>> {

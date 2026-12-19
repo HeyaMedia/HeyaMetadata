@@ -271,9 +271,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -310,9 +310,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -839,14 +839,13 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "heya-metadata"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aide",
  "anyhow",
  "axum",
  "clap",
  "flate2",
- "futures-util",
  "hex",
  "heya-metadata-api",
  "httpdate",
@@ -878,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -888,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "heya-metadata-api",
@@ -2093,9 +2092,9 @@ dependencies = [
 
 [[package]]
 name = "scalar_api_reference"
-version = "0.2.40"
+version = "0.2.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1083f47887e7b6a6a188e7cdad09252b8d4492525d211c5a62436dcf8a15e16b"
+checksum = "0c3d41161b56b8d644de78942abcda8ecffde67d7785666917f1826d006bcfdd"
 dependencies = [
  "axum",
  "axum-extra",

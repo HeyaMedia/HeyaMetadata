@@ -54,9 +54,13 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     loop {
         tokio::select! {
             result=&mut stopped => {result?; break;}
-            _=dispatch.tick() => if let Err(error)=crate::movies::dispatch(&pool,&client).await {
+            _=dispatch.tick() => {
+                if let Err(error)=crate::archive::catalog::drain(&pool).await {
+                    tracing::error!(%error, "could not publish pending catalog records");
+                }
+                if let Err(error)=crate::movies::dispatch(&pool,&client).await {
                 tracing::error!(%error, "could not dispatch deferred sources");
-            },
+            }},
             _=cleanup.tick() => if let Err(error)=crate::movies::park_abandoned(&pool).await {
                 tracing::error!(%error, "could not check expired leases");
             }

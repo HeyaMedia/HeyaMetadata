@@ -43,6 +43,23 @@ pub async fn matches(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Vec<Recor
     };
     // Use the reverse dependency index for the primary credited artist. A
     // featured guest alone must not join two unrelated recordings.
+    let mut ids = vec![id];
+    if crate::archive::catalog_enabled() {
+        // Only recordings that credit the same artist can match. Exclude
+        // unrelated albums and every other relation on the artist's page.
+        let candidates: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT d.source FROM dependency own
+             JOIN entity artist ON artist.id=own.target AND artist.kind='artist'
+             JOIN dependency d ON d.target=artist.id AND d.source<>$1
+             JOIN entity e ON e.id=d.source AND e.kind='recording' AND NOT e.retired
+             WHERE own.source=$1",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(candidates);
+    }
+    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
     let rows: Vec<Json<Record>>=sqlx::query_scalar(
         "WITH artist AS (
            SELECT (l->>'entity_id')::uuid AS id FROM projection p, jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,pos)
@@ -55,7 +72,8 @@ pub async fn matches(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Vec<Recor
          WHERE (SELECT l->>'entity_id' FROM jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,pos)
                  WHERE l->>'relation'='artist_credit' AND l->>'entity_id' IS NOT NULL ORDER BY pos LIMIT 1)=a.id::text
          ORDER BY p.entity_id,p.language LIMIT 1000")
-        .bind(id).fetch_all(pool).await?;
+        .bind(id).fetch_all(&mut *tx).await?;
+    drop(tx);
     let mut hits = Vec::new();
     for Json(row) in rows {
         let Detail::Recording(other) = &row.detail else {

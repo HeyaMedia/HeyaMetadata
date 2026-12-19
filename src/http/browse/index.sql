@@ -38,6 +38,8 @@
     FROM entries ORDER BY pos LIMIT $5 OFFSET $6
 )
 SELECT s.id,s.kind,s.title,s.year,s.sort_date,s.total,p.body->'detail' AS detail,
+    CASE WHEN pg_input_is_valid(p.body#>>'{ids,musicbrainz}','uuid')
+         THEN (p.body#>>'{ids,musicbrainz}')::uuid END AS mbid,
     p.body->>'overview' AS overview, p.body->'genres' AS genres,p.body->'ratings' AS ratings,
     coalesce((SELECT jsonb_agg(a) FROM (
         (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
