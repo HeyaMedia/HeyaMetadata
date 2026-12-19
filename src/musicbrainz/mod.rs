@@ -7,7 +7,7 @@ pub(crate) use columnar::Mirror;
 pub(crate) use direct::{enabled as clickhouse_enabled, init};
 pub(crate) use store::Relation;
 mod lookup;
-pub(crate) use lookup::{link_artists, local};
+pub(crate) use lookup::{facts, link_artists};
 mod search;
 pub(crate) use search::SearchHit;
 mod source;

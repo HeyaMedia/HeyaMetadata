@@ -794,6 +794,9 @@ footer p a { text-decoration:underline; }
 .credited { margin-top:.8rem; font-size:1.04rem; font-weight:650; }
 .credited a { color:#ffac8f; }
 .credited a:hover { text-decoration:underline; }
+.artist-progress:not(:empty) { display:block; font-size:.88rem; margin-top:.8rem; color:var(--quiet); }
+.artist-progress a { color:var(--accent); font-weight:650; }
+.artist-progress a:hover { text-decoration:underline; }
 .shelf:not([data-group]) { min-width:0; }
 
 /* Detail pages share the catalogue's type and image treatment. */
@@ -1512,13 +1515,8 @@ span.step { visibility:hidden; }
 .section-map:hover, .section-map:focus-visible { background:color-mix(in srgb,var(--accent) 12%,transparent); }
 .section-map .icon { width:.95rem; height:.95rem; }
 
-/* Read-only MusicBrainz directory and discographies. */
-.mb-link { display:inline-flex; align-items:center; gap:.45rem; color:var(--quiet); font-size:.9rem; font-weight:650; }
-.mb-link .mark { width:1.55rem; height:1.55rem; border-radius:.45rem; }
-.mb-link .icon, .mb-relations .icon { width:.95rem; height:.95rem; vertical-align:middle; }
-.mb-results { grid-column:1/-1; min-width:0; }
-.catalogue > .shelf ~ .mb-results { margin-top:1.8rem; border-top:1px solid var(--rule); padding-top:1.3rem; }
-.mb-results .title-row { margin-bottom:.45rem; }
+/* MusicBrainz releases and recording credits. */
+.mb-relations .icon { width:.95rem; height:.95rem; vertical-align:middle; }
 .mb-search { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:.65rem; max-width:48rem; margin-bottom:2rem; }
 .mb-search .studio-search { min-width:0; max-width:none; margin:0; }
 .mb-search select { min-width:0; background:var(--surface); color:var(--ink); font:inherit; border:1px solid var(--rule); border-radius:.72rem; padding:.55rem .85rem; }
@@ -1538,9 +1536,6 @@ span.step { visibility:hidden; }
 .mb-body .item-info a:hover, .mb-body .facts a:hover { text-decoration-color:currentColor; }
 .mb-body .track-no { width:auto; min-width:1.75rem; max-width:25%; }
 @media (max-width:46rem) {
-  .catalogue:has(.mb-link) .tools { align-self:start; }
-  .mb-results .title-row { justify-content:space-between; }
-  .catalogue > .shelf ~ .mb-results { margin-top:.75rem; }
   .mb-search { grid-template-columns:minmax(0,1fr) auto; margin-bottom:1.4rem; }
   .mb-search .studio-search { grid-column:1/-1; }
   .mb-list, .mb-relations .items { grid-template-columns:1fr; }

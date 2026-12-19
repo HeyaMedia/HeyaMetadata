@@ -79,45 +79,19 @@ async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiErr
         limit: LIMIT,
         ..Default::default()
     };
-    let (tiles, mirror) = tokio::join!(data::tiles(pool, &f), musicbrainz::suggestions(&f));
-    let tiles = tiles.map_err(ApiError::unavailable)?;
-    let mut results: Vec<_> = tiles
-        .iter()
+    let tiles = data::tiles(pool, &f).await.map_err(ApiError::unavailable)?;
+    Ok(tiles
+        .into_iter()
         .map(|t| Suggestion {
-            href: format!("/catalog/{}", t.id),
-            title: t.title.clone(),
+            href: t.href(),
+            title: t.title,
             kind: label(&t.kind),
-            year: t.year.clone(),
+            year: t.year,
             context: t.detail.as_deref().and_then(summary),
             image: cover(&t.art),
             shape: shape(&t.kind),
         })
-        .collect();
-    for hit in mirror {
-        if musicbrainz::duplicate(&hit, &tiles) {
-            continue;
-        }
-        let Some(kind) = musicbrainz::kind_name(&hit.kind) else {
-            continue;
-        };
-        results.push(Suggestion {
-            href: format!("/music/brainz/{}/{}", hit.kind, hit.id),
-            title: hit.title,
-            kind,
-            year: hit.date.get(..4).map(str::to_owned),
-            context: Some(if hit.description.is_empty() {
-                "MusicBrainz".into()
-            } else {
-                hit.description
-            }),
-            image: None,
-            shape: "square",
-        });
-    }
-    let low = query.to_lowercase();
-    results.sort_by_key(|s| s.title.to_lowercase() != low);
-    results.truncate(LIMIT as usize);
-    Ok(results)
+        .collect())
 }
 
 async fn saved(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
@@ -148,15 +122,38 @@ async fn saved(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> 
     } else {
         0.0
     };
+    let artist_ids: Vec<_> = hits
+        .iter()
+        .filter(|h| h.kind == "artist")
+        .map(|h| h.id)
+        .collect();
+    let mut mbids = std::collections::HashMap::new();
+    if !artist_ids.is_empty() {
+        let claims: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT entity_id,value FROM claim WHERE kind='artist' AND scheme='musicbrainz'
+               AND entity_id=ANY($1) ORDER BY value",
+        )
+        .bind(&artist_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+        for (id, value) in claims {
+            if let Ok(mbid) = Uuid::parse_str(&value) {
+                mbids.entry(id).or_insert(mbid);
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     Ok(hits
         .into_iter()
         .filter(|h| h.score >= floor)
         // Editions of one album often share a title. Show it once.
-        .filter(|h| seen.insert((h.title.clone(), h.kind.clone(), h.context.clone())))
+        .filter(|h| {
+            h.kind == "artist" || seen.insert((h.title.clone(), h.kind.clone(), h.context.clone()))
+        })
         .filter_map(|h| {
             Some(Suggestion {
-                href: format!("/catalog/{}", h.id),
+                href: format!("/catalog/{}", mbids.get(&h.id).copied().unwrap_or(h.id)),
                 title: h.title?,
                 kind: label(&h.kind),
                 year: h.year.filter(|y| !y.is_empty()),

@@ -198,9 +198,10 @@
         const c = classes.find(c => c.key === node.class);
         parts.push(make('small', null, node.label || (c ? c.name : node.class)), make('h2', null, node.title),
           make('p', null, explain(node, from, classes)));
+        const profile = node.evidence.find(item => /^\/catalog\/[a-f0-9-]{36}$/.test(item.href || '') && node.kind === 'artist' &&
+          ['membership', 'related'].includes(node.class))?.href || (node.id && '/catalog/' + node.id);
         const notes = [];
-        if (!node.id) notes.push('Not resolved to a Heya record yet, so it stays separate.');
-        else if (!node.saved) notes.push('Its own details are not saved yet. Opening it shows what links to it.');
+        if (!profile) notes.push('This credit has no confirmed artist ID yet.');
         if (node.ambiguous) notes.push('Another record here has the same name and a different ID. They stay apart until a verified link joins them.');
         for (const text of notes) parts.push(make('p', 'graph-note', text));
         const list = make('ul');
@@ -218,9 +219,9 @@
         }
         if (node.evidence.length) parts.push(list);
         const actions = make('div', 'graph-actions');
-        if (node.id) {
+        if (profile) {
           const open = make('a', 'ghost', 'Open details');
-          open.href = '/catalog/' + node.id;
+          open.href = profile;
           actions.append(open);
         }
         if (node.id && kinds.includes(node.kind) && node.from === center) {
@@ -231,9 +232,9 @@
           grow.onclick = () => done ? (children.delete(node.key), draw()) : expand(node);
           actions.append(grow);
         }
-        if (node.id && kinds.includes(node.kind)) {
+        if (profile && kinds.includes(node.kind)) {
           const go = make('a', 'action', 'Centre here');
-          go.href = '/catalog/' + node.id + '/graph';
+          go.href = profile + '/graph';
           actions.append(go);
         }
         parts.push(actions);

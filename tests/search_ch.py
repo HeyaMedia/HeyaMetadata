@@ -1,5 +1,6 @@
 """Read-only search checks with synthetic publications and an empty PG catalog."""
 import json
+import re
 from urllib.parse import urlencode
 
 from acceptance import http
@@ -92,27 +93,39 @@ def run(base, sql, settings, query):
         query(f"INSERT INTO search_test.{table} FORMAT JSONEachRow\n" +
               "\n".join(json.dumps(row) for row in rows))
 
-    def mb(batch, key, kind, name, alias="", date=""):
+    def mb(batch, key, kind, name, alias="", date="", credits=(), album_group=None):
         return dict(batch=uid(batch), sequence=batch, kind=kind, mbid=uid(key),
                     date=date, title=name, search_text=(name + "\n" + alias).lower(),
+                    credits=list(map(uid, credits)), album_group=uid(album_group) if album_group else None,
                     description="An artist" if kind == "artist" else "",
                     body=json.dumps({"id": uid(key), "name": name, "hidden": "internal"}))
 
     insert("heya_musicbrainz", [
         mb(1, 21, "artist", "Former", "Oldest alias"),
         mb(1, 22, "artist", "Café North", "Nordlys"),
-        mb(1, 23, "release-group", "North Star", date="2020-06-01"),
+        mb(1, 23, "release-group", "North Star", date="2020-06-01", credits=(21,)),
         mb(1, 24, "recording", "夜"),
         mb(1, 25, "work", "North Sky"),
         mb(1, 26, "artist", "Two Acts"),
         mb(1, 27, "artist", "Two Acts"),
+        mb(1, 28, "artist", "Future Artist"),
+        mb(1, 29, "artist", "Upcoming"),
+        mb(1, 30, "label", "North Press"),
+        mb(1, 41, "release-group", "Debut", date="2021", credits=(22,)),
+        mb(1, 42, "release", "Anniversary Edition", date="2024-01-03", album_group=41),
+        mb(1, 43, "release", "Next Edition", date="2999-01-01", album_group=41),
+        mb(1, 44, "release-group", "Scheduled Debut", date="2999-01", credits=(28, 29)),
+        mb(1, 45, "release-group", "Festival", date="2020", credits=(26, 27)),
+        mb(1, 46, "release-group", "Changed Credit", date="2025", credits=(21,)),
         mb(2, 21, "artist", "Middle", "Old alias"),
         mb(3, 21, "artist", "North", "New alias"),
+        mb(3, 46, "release-group", "Changed Credit", date="2025", credits=(28,)),
         mb(4, 21, "artist", "Uncommitted", "Staged alias"),
+        mb(4, 46, "release-group", "Changed Credit", date="2026", credits=(21,)),
     ])
     manifest = dict(version=3, checkpoint=dict(snapshot=1, sequence=3,
-                    kinds=["artist", "release-group", "recording", "work"]),
-                    batches=[dict(id=uid(i), sequence=i, delta=i > 1, records=7 if i == 1 else 1)
+                    kinds=["artist", "release-group", "release", "recording", "work", "label"]),
+                    batches=[dict(id=uid(i), sequence=i, delta=i > 1, records=(16, 1, 2)[i - 1])
                              for i in range(1, 4)], gaps={}, retired={})
     insert("heya_mb_head", [dict(id=1, version=3, manifest=json.dumps(manifest))])
 
@@ -138,10 +151,18 @@ def run(base, sql, settings, query):
         saved(33, "tv", "North River", "2005", "Drama", "tmdb", "9902"),
         saved(34, "release_group", "Northern Rain", "2010", "Rock", "deezer", "99"),
         saved(35, "tv", "Never visible", "2020", "Mystery", "tmdb", "88"),
+        saved(36, "artist", "Local Artist", "2006", "Pop", "deezer", "123"),
+        saved(37, "release", "Local Edition", "2022-05-01", "Pop", "deezer", "124"),
     ]
+    docs[0]["links"] = json.dumps([
+        dict(relation="release_group", date="2023-08-03"),
+        dict(relation="store_release", date="2999-01-01"),
+    ])
+    docs[6]["links"] = json.dumps([dict(relation="store_release", date="2020")])
+    docs[7]["links"] = json.dumps([dict(relation="artist_credit", entity_id=uid(36))])
     insert("heya_catalog_docs", docs)
     insert("heya_visible", [{key: doc[key] for key in ("token", "entity_id", "language", "version")}
-                            for doc in docs[:-1]])
+                            for doc in docs if doc["entity_id"] != uid(35)])
     for table in ("heya_catalog", "heya_musicbrainz"):
         plan = query(f"EXPLAIN indexes=1 SELECT title FROM search_test.{table} WHERE hasAllTokens(search_text,'north') "
                      "AND position(search_text,'north')>0 SETTINGS use_skip_indexes_on_data_read=0")
@@ -162,14 +183,14 @@ def run(base, sql, settings, query):
         hits = search("NORTH")
         assert len(hits) == 7, hits
         assert hits[0]["id"] == uid(31) and hits[0]["musicbrainz"] == uid(21)
-        assert not any(hit["id"] in (uid(21), uid(22), uid(23), uid(25)) for hit in hits)
+        assert not any(hit["id"] in (uid(21), uid(23), uid(25)) for hit in hits)
         assert all(set(hit) <= {"id", "kind", "date", "title", "candidate", "musicbrainz"} for hit in hits)
         assert hits == json.loads(service.cli("catalog", "search", "NORTH"))
         assert hits == sum((search("north", limit=2, offset=i) for i in range(0, 7, 2)), [])
         linked = search("new alias")[0]
         assert linked["musicbrainz"] == uid(21) and linked["id"] == uid(31)
         assert search("nordlys", kind="artist")[0]["title"] == "Café North"
-        assert search("café")[0]["id"] is None
+        assert search("café")[0]["id"] == uid(22)
         assert search("夜")[0]["musicbrainz"] == uid(24)
         assert search(uid(25))[0]["kind"] == "work"
         assert search("north", kind="release_group", year=2020)[0]["musicbrainz"] == uid(23)
@@ -181,27 +202,58 @@ def run(base, sql, settings, query):
         assert "North River" in page("/catalog?group=tv&q=north")
         assert "North Sea" in page("/catalog?provider=tmdb&genre=drama")
         assert "North Sea" in page("/catalog/tiles?group=movies&q=north")
-        assert "North Star" in page("/catalog?q=north")
+        rendered = page("/catalog?q=north")
+        assert "North Star" in rendered and "mb-results" not in rendered
+        assert '/music/brainz/label/' + uid(30) in rendered
+        assert '/catalog/' + uid(21) in rendered and '/catalog/' + uid(31) not in rendered
+        alias = page("/catalog?q=new+alias")
+        assert 'href="/catalog/' + uid(21) in alias and "North" in alias
         suggestions = api.get("/catalog/suggest?q=north")["results"]
         assert sum(hit["title"] == "North" for hit in suggestions) == 1, suggestions
+        assert any(hit["href"] == "/catalog/" + uid(21) for hit in suggestions)
         assert any(hit["href"] == "/music/brainz/release-group/" + uid(23) for hit in suggestions)
         same = api.get("/catalog/suggest?q=Two+Acts")["results"]
-        assert {hit["href"] for hit in same} == {"/music/brainz/artist/" + uid(k) for k in (26, 27)}
+        assert {hit["href"] for hit in same} == {"/catalog/" + uid(k) for k in (26, 27)}
+        assert api.get("/catalog/suggest?q=Local+Artist")["results"][0]["href"] == "/catalog/" + uid(36)
+        music = page("/catalog?group=music")
+
+        def tiles(body):
+            return re.findall(r'class="tile" href="/catalog/([^"]+)"', body)
+
+        # Current credits, edition dates, local dates and exact-ID folding
+        # determine the same order on the initial page and its fragments.
+        ordered = [28, 22, 21, 36, 27, 26, 29]
+        assert tiles(music) == [uid(k) for k in ordered], tiles(music)
+        assert '<span class="total">7</span>' in music
+        assert "Latest 2024-01-03" in music and "Latest 2023-08-03" in music
+        assert "Latest 2022-05-01" in music and "Latest 2999" not in music
+        assert sum((tiles(page(f"/catalog/tiles?group=music&limit=2&offset={i}")) for i in range(0, 7, 2)), []) == tiles(music)
+        assert tiles(page("/catalog?group=music&sort=oldest")) == [uid(k) for k in (26, 27, 36, 21, 22, 28, 29)]
+        assert tiles(page("/catalog?group=music&sort=title")) == [uid(k) for k in (22, 28, 36, 21, 26, 27, 29)]
+        assert not tiles(page("/catalog/tiles?group=music&limit=2&offset=100001"))
         assert api.get("/v1/studios?q=polar")["items"][0]["titles"] == 2
         studio = api.get("/v1/studios/tmdb/company/12?limit=1")
         assert studio["next"] == 1 and studio["items"][0]["id"] == uid(33)
         assert api.get("/v1/genres")["items"] == [dict(name="Drama", titles=2)]
-        assert api.get("/v1/genres?group=music")["items"] == [dict(name="Rock", titles=2)]
+        assert api.get("/v1/genres?group=music")["items"] == [dict(name="Pop", titles=1), dict(name="Rock", titles=2)]
         assert api.get("/v1/genres/titles?genre=drama&group=movies")["items"][0]["id"] == uid(32)
         assert "Drama" in page("/genres") and "North Sea" in page("/genres/drama")
         assert "Rock" in page("/music/genres") and "Northern Rain" in page("/music/genres/rock")
         assert "Polar Pictures" in page("/studios") and "North Sea" in page("/studios/tmdb/company/12")
         page("/")
+
+        # A newly published batch replaces the dating and aliases from the
+        # same identities. The enriched tile keeps its Heya title and MBID.
+        manifest["version"] = manifest["checkpoint"]["sequence"] = 4
+        manifest["batches"].append(dict(id=uid(4), sequence=4, delta=True, records=2))
+        insert("heya_mb_head", [dict(id=1, version=4, manifest=json.dumps(manifest))])
+        assert tiles(page("/catalog?group=music")) == [uid(k) for k in (21, 22, 36, 27, 26, 29, 28)]
+        assert search("staged alias")[0]["title"] == "North"
     assert sql("SELECT count(*) FROM projection", "search_test") == "0"
     assert sql("SELECT count(*) FROM river_job", "search_test") == "0"
     coverage_pages(service, sql, insert)
     seeded(base, sql, settings, query)
-    print("Search · indexed names, exact IDs, hourly aliases, visibility, paging, studios and genres")
+    print("Search · indexed names, canonical artist IDs, hourly aliases, unified music paging, studios and genres")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ Heya Metadata combines movie, TV, anime and music data for multiple Heya servers
 Use the [ClickHouse catalog](docs/operations.md#clickhouse-catalog) for new installations.
 ClickHouse stores and indexes metadata. PostgreSQL coordinates identities, work, and change notifications.
 The [MusicBrainz importer](docs/musicbrainz.md) publishes verified batches directly to ClickHouse.
-Open `/music/brainz` to browse imported artists, releases, and tracks without starting provider jobs.
+Open `/catalog?group=music` to browse all artists by their latest release through today.
+Opening an artist shows imported credits and links immediately. A worker adds missing provider details.
 
 ## Build
 

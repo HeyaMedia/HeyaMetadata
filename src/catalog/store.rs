@@ -228,6 +228,18 @@ pub async fn publish(
     .await?;
     ensure!(valid, "lease expired before publication");
     ensure!(!facts.ids.is_empty(), "source missing identity");
+    if key.provider == "musicbrainz"
+        && key.kind == "artist"
+        && facts
+            .metrics
+            .contains_key("musicbrainz.release_groups.through")
+        && key.external.parse::<Uuid>().is_ok()
+    {
+        sqlx::query("UPDATE source_record SET adapter=2 WHERE generation=$1 AND adapter<2")
+            .bind(generation)
+            .execute(&mut **tx)
+            .await?;
+    }
     let (owner, saved, archived, sha): SavedSource = sqlx::query_as(
         "SELECT entity_id,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha FROM source_record WHERE generation=$1",
     )

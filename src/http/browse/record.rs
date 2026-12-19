@@ -1,6 +1,7 @@
 use super::data::Node;
 use super::*;
 use crate::catalog::model::{Explanation, Link, Record, SeasonRange};
+use axum::response::IntoResponse;
 
 #[derive(Deserialize)]
 pub(super) struct View {
@@ -13,6 +14,8 @@ pub(super) struct View {
     #[serde(skip)]
     pub range: Option<SeasonRange>,
     pub from: Option<Uuid>,
+    #[serde(default)]
+    offset: i64,
     /// The country for streaming offers, when the viewer picks one.
     pub region: Option<String>,
 }
@@ -80,6 +83,7 @@ fn breadcrumb(nodes: &[Node], kind: &str, range: Option<&SeasonRange>, current: 
                     .unwrap();
                     continue;
                 }
+                let id = artist_id(parent).unwrap_or(*id);
                 let title = if matches!(parent.kind.as_str(), "recording" | "release") {
                     label(&parent.kind).into()
                 } else {
@@ -430,20 +434,20 @@ async fn header(
         let artists: Vec<_> = nodes
             .iter()
             .filter(|n| n.depth < 0 && n.kind == "artist")
-            .map(|n| format!(r#"<a href="/catalog/{}">{}</a>"#, n.id, esc(&n.title)))
+            .map(|n| {
+                format!(
+                    r#"<a href="/catalog/{}">{}</a>"#,
+                    artist_id(n).unwrap_or(n.id),
+                    esc(&n.title)
+                )
+            })
             .collect();
         if !artists.is_empty() {
             write!(out, r#"<p class="credited">{}</p>"#, artists.join(" · ")).unwrap();
         }
     }
-    if kind == "artist"
-        && let Some(mbid) = r
-            .ids
-            .get("musicbrainz")
-            .and_then(|v| v.parse::<Uuid>().ok())
-        && musicbrainz::has_artist(mbid).await
-    {
-        write!(out, r#"<p class="credited"><a class="mb-link" href="/music/brainz/artist/{mbid}">{}MusicBrainz discography{}</a></p>"#, ui::mark("musicbrainz"), icon("right")).unwrap();
+    if kind == "artist" && view.tab.as_deref().unwrap_or("overview") == "overview" {
+        write!(out, r#"<output class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}" aria-live="polite"></output>"#,r.id,item.result.revision).unwrap();
     }
     let mut description = r.overview.clone();
     if kind == "artist"
@@ -808,21 +812,48 @@ fn evidence(explained: &Explanation) -> String {
     out + "</div>"
 }
 
-pub(super) async fn detail(
-    State(pool): State<PgPool>,
-    Path(id): Path<Uuid>,
-    Query(mut view): Query<View>,
-    headers: axum::http::HeaderMap,
-) -> Result<Html<String>, ApiError> {
-    let lang = view.requested_language()?;
-    let (explained, nodes) = tokio::try_join!(
+fn artist_id(node: &Node) -> Option<Uuid> {
+    if node.kind != "artist" {
+        return None;
+    }
+    node.musicbrainz.as_deref()?.parse().ok()
+}
+
+async fn saved(
+    pool: &PgPool,
+    id: Uuid,
+    lang: &str,
+) -> Result<(Option<Explanation>, Vec<Node>), ApiError> {
+    tokio::try_join!(
         async {
-            catalog::explain(&pool, id, lang)
+            catalog::explain(pool, id, lang)
                 .await
                 .map_err(ApiError::unavailable)
         },
-        async { data::family(&pool, id).await.map_err(ApiError::unavailable) }
-    )?;
+        async { data::family(pool, id).await.map_err(ApiError::unavailable) }
+    )
+}
+
+pub(super) async fn detail(
+    State(pool): State<PgPool>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    Path(requested): Path<Uuid>,
+    Query(mut view): Query<View>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let lang = view.requested_language()?;
+    if !(0..=100_000).contains(&view.offset) {
+        return Err(invalid());
+    }
+    let id = catalog::access::open_id(&pool, requested)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let (explained, nodes) = saved(&pool, id, lang).await?;
+    if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(artist_id)
+        && mbid != requested
+    {
+        return Ok(artist::redirect(mbid, &uri).into_response());
+    }
     let Some(node) = nodes.iter().find(|n| n.id == id) else {
         let redirect: Option<Uuid> =
             sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND redirect IS NOT NULL")
@@ -831,14 +862,11 @@ pub(super) async fn detail(
                 .await
                 .map_err(ApiError::unavailable)?;
         if let Some(target) = redirect {
-            return Ok(ui::page(
-                "Moved",
-                "catalog",
-                "",
-                format!(r#"<a class="action" href="/catalog/{target}">Open updated record</a>"#),
-            ));
+            return Ok(artist::redirect(target, &uri).into_response());
         }
-        return open::preview(&pool, id, &view).await;
+        return open::preview(&pool, id, &view)
+            .await
+            .map(IntoResponse::into_response);
     };
     if let Some(item) = &explained
         && !item.result.record.ids.contains_key("thexem_order")
@@ -867,7 +895,7 @@ pub(super) async fn detail(
             String::new()
         };
         let bar = dock(&node.title, None, &node.kind, &pages, &shortcuts);
-        return Ok(ui::page_with_dock(&node.title, "catalog", "", &bar, out));
+        return Ok(ui::page_with_dock(&node.title, "catalog", "", &bar, out).into_response());
     };
     // Keep the JSON tab and provider records at their original addresses.
     let tab = view.tab.as_deref().unwrap_or("overview");
@@ -982,7 +1010,11 @@ pub(super) async fn detail(
         .unwrap();
     }
     if graph::has(&node.kind) {
-        write!(pages, r#"<a href="/catalog/{id}/graph">Connections</a>"#).unwrap();
+        write!(
+            pages,
+            r#"<a href="/catalog/{requested}/graph">Connections</a>"#
+        )
+        .unwrap();
     }
     pages.push_str("</nav>");
     // The open tab's section shortcuts join the record pages in the bar.
@@ -993,8 +1025,27 @@ pub(super) async fn detail(
     }
     let (shortcuts, body) = match tab {
         "overview" => {
-            let (shortcuts, sections, providers) =
+            let (shortcuts, mut sections, providers) =
                 sections::connections(&pool, Some(r), node, &view, &nodes).await?;
+            if node.kind == "artist"
+                && let Some(mbid) = artist_id(node)
+                && let Some(&total) = r.metrics.get("musicbrainz.release_groups.total")
+                && total > catalog::music::MAX_GROUPS
+                && let Some(mirror) = crate::musicbrainz::Mirror::published()
+                    .await
+                    .map_err(ApiError::unavailable)?
+            {
+                sections.push_str(r#"<div id="more-releases">"#);
+                musicbrainz::discography(
+                    &mut sections,
+                    &mirror,
+                    mbid,
+                    "artist",
+                    view.offset.max(catalog::music::MAX_GROUPS as i64),
+                )
+                .await?;
+                sections.push_str("</div>");
+            }
             track_form(&mut picker, &providers, &view, lang);
             let numbering = view.range.as_ref().map(|part| match &r.detail {
                 Detail::AnimeEpisode(e) => {
@@ -1057,14 +1108,7 @@ pub(super) async fn detail(
         Some(s) => song::card(s),
         None => card(r, &node.kind, photo.as_deref()),
     };
-    Ok(ui::page_with_card(
-        &r.title,
-        "catalog",
-        "",
-        &bar,
-        Some(&card),
-        out,
-    ))
+    Ok(ui::page_with_card(&r.title, "catalog", "", &bar, Some(&card), out).into_response())
 }
 
 /// How a record reads when its link is shared.
@@ -1090,7 +1134,14 @@ fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
         .join(" · "),
     };
     ui::Card {
-        path: format!("/catalog/{}", r.id),
+        path: format!(
+            "/catalog/{}",
+            r.ids
+                .get("musicbrainz")
+                .filter(|_| kind == "artist")
+                .and_then(|v| v.parse::<Uuid>().ok())
+                .unwrap_or(r.id)
+        ),
         title: r.title.clone(),
         description,
         image: photo.map(str::to_owned),

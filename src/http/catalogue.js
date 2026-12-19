@@ -105,10 +105,49 @@
       const section = a && document.getElementById(a.hash.slice(1))?.closest('details');
       if (section) section.open = true;
     });
+    // The metadata read already scheduled any missing sources. Poll only
+    // the progress endpoint and keep an active filter or open dialogue intact.
+    let updatedArtist = '';
+    async function artistProgress(output, signal) {
+      const {enrich, revision} = output.dataset;
+      const path = location.pathname + location.search;
+      try {
+        for (const delay of [400, 900, 1500, 2500, 4000, 6500, 10000, 15000, 20000]) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (signal.aborted || path !== location.pathname + location.search) return;
+          if (document.hidden) continue;
+          const response = await fetch(enrich, {signal, mode:'same-origin'});
+          if (!response.ok) break;
+          const state = await response.json();
+          if (signal.aborted) return;
+          if (state.revision > Number(revision) && (!state.pending || delay >= 2500)) {
+            if (updatedArtist !== path && !travel && scrollY < 40 && !location.hash &&
+                !document.querySelector('dialog[open], input:focus, select:focus, .synopsis[open]')) {
+              updatedArtist = path;
+              refresh();
+            } else {
+              const link = document.createElement('a');
+              link.href = location.href;
+              link.textContent = 'Show updated details';
+              output.replaceChildren(link);
+            }
+            return;
+          }
+          if (!state.pending) break;
+          output.textContent = 'Adding artist details…';
+        }
+      } catch {
+        // The current profile is usable even if the worker is offline.
+      }
+      output.textContent = '';
+    }
     // Everything tied to one page. A page swapped out in place aborts its signal,
     // which removes its listeners and stops its timers.
     function setup(signal) {
       parsed = performance.now();
+      const progress = $('[data-enrich]');
+      if (progress) artistProgress(progress, signal);
+      else updatedArtist = '';
       for (const img of document.querySelectorAll(FADE)) if (!img.complete) img.classList.add('pending');
       const load = $('[data-lookup]');
       // A song shows what is known at once and fills in, so it never waits.

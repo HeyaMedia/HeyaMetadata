@@ -1,15 +1,13 @@
-//! Browse a published snapshot directly. MusicBrainz IDs in these URLs never
-//! stand in for Heya entity IDs, and opening a page cannot enqueue a lookup.
+//! Browse published MusicBrainz records. Artist links use the shared catalogue.
 use super::*;
 use crate::{
     catalog::screen::{list, names, text},
     musicbrainz::{Mirror, Relation, SearchHit},
 };
+use axum::response::IntoResponse;
 use serde_json::Value;
-use std::time::Duration;
 
 const ROOT: &str = "/music/brainz";
-const PREVIEW_SIZE: i64 = 8;
 const MAX_OFFSET: i64 = 100_000;
 const KINDS: &[(&str, &str)] = &[
     ("artist", "Artist"),
@@ -40,50 +38,11 @@ async fn published() -> Result<Mirror, ApiError> {
         .ok_or_else(missing)
 }
 
-// Keep existing Heya pages available when the optional mirror is offline.
-pub(super) async fn has_artist(id: Uuid) -> bool {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mirror = Mirror::published().await.ok()??;
-        mirror.get("artist", id).await.ok()?
-    })
-    .await
-    .is_ok_and(|doc| doc.is_some())
-}
-
-pub(super) async fn suggestions(filter: &Filters) -> Vec<SearchHit> {
-    if filter.offset != 0
-        || !filter.genre.is_empty()
-        || !matches!(filter.provider.as_str(), "" | "musicbrainz")
-        || !matches!(filter.group.as_str(), "" | "music")
-        || filter.group.is_empty() && filter.q.is_empty()
-    {
-        return Vec::new();
-    }
-    let find = async {
-        let Some(mirror) = Mirror::published().await? else {
-            return Ok(Vec::new());
-        };
-        // One extra Heya page leaves room to remove exact duplicate IDs.
-        if filter.q.is_empty() {
-            mirror
-                .directory("artist", None, filter.limit() + PREVIEW_SIZE, false)
-                .await
-        } else {
-            mirror
-                .search(&filter.q, "", filter.limit() + PREVIEW_SIZE, 0)
-                .await
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(4), find).await {
-        Ok(Ok(hits)) => hits,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "MusicBrainz catalogue search unavailable");
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::warn!("MusicBrainz catalogue search timed out");
-            Vec::new()
-        }
+fn address(kind: &str, id: Uuid) -> String {
+    if kind == "artist" {
+        format!("/catalog/{id}")
+    } else {
+        format!("{ROOT}/{kind}/{id}")
     }
 }
 
@@ -101,19 +60,6 @@ fn directory_href(q: &str, kind: &str, page: Option<(&str, String)>) -> String {
     esc(&url.as_str()["http://localhost".len()..])
 }
 
-fn results_href(q: &str) -> String {
-    directory_href(q, if q.is_empty() { "artist" } else { "all" }, None)
-}
-
-pub(super) fn directory_link(q: &str) -> String {
-    format!(
-        r#"<a class="mb-link" href="{}">{}MusicBrainz{}</a>"#,
-        results_href(q),
-        ui::mark("musicbrainz"),
-        icon("right")
-    )
-}
-
 fn item(out: &mut String, kind: &str, id: Uuid, title: &str, description: &str, date: &str) {
     let Some(name) = kind_name(kind) else { return };
     let meta = [name, description, date]
@@ -126,41 +72,11 @@ fn item(out: &mut String, kind: &str, id: Uuid, title: &str, description: &str, 
     } else {
         poster(None, "release", false)
     };
-    write!(out, r#"<li><a href="{ROOT}/{kind}/{id}">{art}<span class="item-info"><b>{}</b><small>{}</small></span>{}</a></li>"#, esc(title), esc(&meta), icon("right")).unwrap();
+    write!(out, r#"<li><a href="{}">{art}<span class="item-info"><b>{}</b><small>{}</small></span>{}</a></li>"#, address(kind,id), esc(title), esc(&meta), icon("right")).unwrap();
 }
 
 fn hit(out: &mut String, h: &SearchHit) {
     item(out, &h.kind, h.id, &h.title, &h.description, &h.date)
-}
-
-pub(super) fn duplicate(h: &SearchHit, rows: &[data::Tile]) -> bool {
-    rows.iter().any(|r| {
-        Some(r.id) == h.heya_id || (r.mbid == Some(h.id) && r.kind.replace('_', "-") == h.kind)
-    })
-}
-
-pub(super) fn section(q: &str, hits: &[SearchHit], rows: &[data::Tile]) -> String {
-    let mut items = String::new();
-    for h in hits
-        .iter()
-        .filter(|h| !duplicate(h, rows))
-        .take(PREVIEW_SIZE as usize)
-    {
-        hit(&mut items, h);
-    }
-    if items.is_empty() {
-        return String::new();
-    }
-    let (heading, action) = if q.is_empty() {
-        ("MusicBrainz artists", "Browse all artists")
-    } else {
-        ("MusicBrainz", "View all results")
-    };
-    format!(
-        r#"<section class="mb-results"><div class="title-row"><h2>{heading}</h2><a class="reset" href="{}">{action}{}</a></div><ul class="items pairs mb-list">{items}</ul></section>"#,
-        results_href(q),
-        icon("go")
-    )
 }
 
 fn crumbs(current: &str) -> String {
@@ -322,7 +238,7 @@ fn reference(mirror: &Mirror, kind: &str, doc: &Value, name: &str) -> String {
     if mirror.has(kind)
         && let Some(id) = mbid(doc)
     {
-        format!(r#"<a href="{ROOT}/{kind}/{id}">{name}</a>"#)
+        format!(r#"<a href="{}">{name}</a>"#, address(kind, id))
     } else {
         name
     }
@@ -453,7 +369,7 @@ fn relationships(out: &mut String, mirror: &Mirror, doc: &Value) {
     }
 }
 
-async fn discography(
+pub(super) async fn discography(
     out: &mut String,
     mirror: &Mirror,
     id: Uuid,
@@ -461,7 +377,7 @@ async fn discography(
     offset: i64,
 ) -> Result<(), ApiError> {
     let (relation, child, heading) = match kind {
-        "artist" => (Relation::Groups, "release-group", "Release groups"),
+        "artist" => (Relation::Groups, "release-group", "More releases"),
         "release-group" => (Relation::Releases, "release", "Releases"),
         _ => return Ok(()),
     };
@@ -513,7 +429,15 @@ async fn discography(
         out.push_str("</ul>");
     }
     offsets(out, offset, total, |n| {
-        format!("{ROOT}/{kind}/{id}?offset={n}")
+        if kind == "artist" {
+            let from = catalog::music::MAX_GROUPS as i64;
+            if n < from {
+                return format!("/catalog/{id}#details");
+            }
+            format!("/catalog/{id}?offset={n}#more-releases")
+        } else {
+            format!("{ROOT}/{kind}/{id}?offset={n}")
+        }
     });
     out.push_str("</section>");
     Ok(())
@@ -585,15 +509,19 @@ fn nested(release: &Value, id: Uuid) -> Option<&Value> {
 }
 
 pub(super) async fn page(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path((kind, id)): Path<(String, Uuid)>,
     Query(query): Query<DetailQuery>,
-) -> Result<Html<String>, ApiError> {
+) -> Result<Response, ApiError> {
     let name = kind_name(&kind).ok_or_else(missing)?;
     if !(0..=MAX_OFFSET).contains(&query.offset)
         || (query.release.is_some() && kind != "recording")
         || (query.offset > 0 && !matches!(kind.as_str(), "artist" | "release-group"))
     {
         return Err(invalid());
+    }
+    if kind == "artist" {
+        return Ok(artist::redirect(id, &uri).into_response());
     }
     let mirror = published().await?;
     let release = if let Some(release) = query.release {
@@ -658,5 +586,5 @@ pub(super) async fn page(
     }
     relationships(&mut out, &mirror, doc);
     write!(out, "</div>{}</div>", facts(&mirror, doc, id)).unwrap();
-    Ok(ui::page(&heading, "catalog", "", out))
+    Ok(ui::page(&heading, "catalog", "", out).into_response())
 }

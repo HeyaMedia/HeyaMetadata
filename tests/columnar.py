@@ -217,10 +217,19 @@ def run(base, sql, settings, query):
         assert sql("select count(*) from source_record where archive_id is not null", "metadata") == "0"
         assert "Restored 0" in service.cli("archive", "restore")
         print("ClickHouse · offline MB, raw and normalized data, graph, history, translations, outage and lossless restore")
+    sql("CREATE DATABASE catalogue")
+    service = Service("heya-metadata", base + "/catalogue", **settings, HEYA_METADATA_CATALOG_STORAGE="clickhouse")
+    service.cli("migrate")
+    service.cli("archive", "enable")
     paging(service)
     from musicbrainz_ui import check
-    with service.run("serve", public_catalog=True) as url:
-        check(url)
+    token = service.cli("client", "add", "catalogue").strip()
+    stub = Stub()
+    with stub.serve() as origin, tempfile.TemporaryDirectory() as cache:
+        service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_ENABLED="fixture_recommendations",
+                           HEYA_METADATA_IMAGE_CACHE_DIR=cache)
+        with service.run("serve", public_catalog=True) as url:
+            check(url, service, token, stub, lambda q: sql(q, "catalogue"))
 
 
 if __name__ == "__main__":

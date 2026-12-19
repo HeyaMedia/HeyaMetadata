@@ -70,7 +70,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/search",
             get_with(search, |op| {
                 auth(op).id("search").summary("Search saved records")
-                    .description("Search saved titles, aliases and identifiers without contacting providers. A mirror-only hit has a musicbrainz ID and no catalog id. Submit that identifier in discovery ids to request the record.")
+                    .description("Search saved titles, aliases and identifiers without contacting providers. Open an artist by its catalog ID or MusicBrainz ID. For other hits without a catalog ID, submit the MusicBrainz ID in discovery ids.")
                     .response::<200, Json<Vec<Hit>>>()
             }),
         )
@@ -78,7 +78,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/catalog/{id}",
             get_with(detail, |op| {
                 auth(op).id("catalogDetail").summary("Read a record")
-                    .description("English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
+                    .description("Artists accept a Heya ID or MusicBrainz ID. Opening artist metadata schedules missing provider details. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
                     .response::<200, Json<Edition>>()
                     .response::<304, ()>()
                     .response::<308, ()>()
@@ -271,13 +271,16 @@ async fn detail(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let lang = opts.lang()?;
-    let Some(item) = catalog::read(&pool, p.id, lang)
+    let id = catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let Some(item) = catalog::read(&pool, id, lang)
         .await
         .map_err(ApiError::unavailable)?
     else {
         let retired: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND retired")
-                .bind(p.id)
+                .bind(id)
                 .fetch_optional(&pool)
                 .await
                 .map_err(ApiError::unavailable)?;
@@ -301,7 +304,7 @@ async fn detail(
           OR (provider='tmdb' AND kind='anime_season' AND external=split_part($3,'/',1)||'/1'))))
           AND language IN ($2,'und')",
     )
-    .bind(p.id)
+    .bind(id)
     .bind(&item.record.language)
     .bind(item.record.ids.get("thexem_order"))
     .fetch_one(&pool)
@@ -311,7 +314,7 @@ async fn detail(
     // different embedded translations.
     let tag = format!(
         "\"{}-{}-{}-{}\"",
-        p.id, item.record.language, lang, item.revision
+        id, item.record.language, lang, item.revision
     );
     shared::conditional(headers, tag, item, fresh)
 }
@@ -321,7 +324,11 @@ async fn sources(
     Path(p): Path<Identity>,
     Query(opts): Query<CatalogLanguage>,
 ) -> Result<Json<Explanation>, ApiError> {
-    catalog::explain(&pool, p.id, opts.lang()?)
+    let lang = opts.lang()?;
+    let id = catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    catalog::explain(&pool, id, lang)
         .await
         .map_err(ApiError::unavailable)?
         .map(Json)
@@ -386,7 +393,10 @@ async fn links(
         season: q.season,
         number: q.number,
     };
-    catalog::relations::page(&pool, p.id, lang, &filter, offset, limit)
+    let id = catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    catalog::relations::page(&pool, id, lang, &filter, offset, limit)
         .await
         .map_err(ApiError::unavailable)?
         .map(Json)
@@ -398,7 +408,10 @@ async fn discography(
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
 ) -> Result<Json<catalog::discography::Discography>, ApiError> {
-    catalog::discography::read(&pool, p.id)
+    let id = catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    catalog::discography::read(&pool, id)
         .await
         .map_err(ApiError::unavailable)?
         .map(Json)

@@ -135,9 +135,9 @@ impl Decision {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(sqlx::FromRow))]
 pub struct Hit {
-    /// Catalog UUID for a local hit.
+    /// Catalog address. An imported artist can use its MusicBrainz ID until first read.
     pub id: Option<Uuid>,
-    /// MusicBrainz identifier. A mirror-only search result has no catalog UUID or selection token.
+    /// MusicBrainz identifier. Use the returned record.id for change events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "server", sqlx(default))]
     pub musicbrainz: Option<Uuid>,

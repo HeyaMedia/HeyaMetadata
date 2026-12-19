@@ -1,6 +1,6 @@
-//! Opt-in catalogue. GETs only read saved data. Lookups require a
-//! same-origin POST for a verified link between two local identities.
+//! Public catalogue and loopback-only controls. Artist detail reads share the API enrichment path.
 use super::ApiError;
+mod artist;
 mod audio;
 mod availability;
 pub(super) mod cache;
@@ -59,6 +59,7 @@ pub fn routes(local: bool) -> Router<PgPool> {
         .route("/catalog/suggest", get(search::suggest))
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))
+        .route("/catalog/{id}/enrichment", get(artist::status))
         .route("/music/connections", get(graph::explore))
         .route("/music/brainz", get(musicbrainz::directory))
         .route("/music/brainz/{kind}/{id}", get(musicbrainz::page))
@@ -279,7 +280,7 @@ fn label(kind: &str) -> &'static str {
         "recording" => "Recording",
         "work" => "Composition",
         "person" => "Person",
-        _ => "Record",
+        _ => musicbrainz::kind_name(kind).unwrap_or("Record"),
     }
 }
 
@@ -505,7 +506,12 @@ impl Filters {
             || self.genre.len() > 80
             || !GROUPS.iter().any(|g| g.0 == self.group)
             || !SORTS.iter().any(|s| s.0 == self.sort)
-            || !(0..=100_000).contains(&self.offset)
+            || !(0..=if self.group == "music" {
+                i64::MAX - MORE
+            } else {
+                100_000
+            })
+                .contains(&self.offset)
             || !(1..=MORE).contains(&self.limit())
         {
             return Err(invalid());
@@ -679,12 +685,12 @@ fn spotlight(rows: &[data::Tile]) -> String {
             r#"<article class="slide" {hidden} aria-label="{name}">
            <img class="scene" {source}="{}" alt="">
            <div class="slide-body"><h2>{heading}</h2><div class="byline">{}</div><p>{}</p>
-           <a class="action" href="/catalog/{}">View details{}</a></div>
+           <a class="action" href="{}">View details{}</a></div>
         </article>"#,
             esc(img),
             info.join("<i></i>"),
             esc(row.overview.as_deref().unwrap_or_default()),
-            row.id,
+            row.href(),
             icon("go")
         )
         .unwrap();
@@ -715,7 +721,7 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
             .as_deref()
             .map(|s| format!(" · {}", esc(s)))
             .unwrap_or_default(),
-        None if row.kind == "artist" => " · Credit only".to_owned(),
+        None if row.kind == "artist" && row.providers == 0 => " · Credit only".to_owned(),
         _ => row
             .year
             .as_ref()
@@ -743,8 +749,8 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
         row.detail.as_deref().and_then(summary).unwrap_or_default()
     };
     format!(
-        r#"<li><a class="tile" href="/catalog/{}">{image}<span class="tile-text"><span class="caption">{}</span><span class="meta">{}{date}</span></span><span class="extra">{}</span><span class="score">{rating}</span><span class="source-count">{}{sources}</span></a></li>"#,
-        row.id,
+        r#"<li><a class="tile" href="{}">{image}<span class="tile-text"><span class="caption">{}</span><span class="meta">{}{date}</span></span><span class="extra">{}</span><span class="score">{rating}</span><span class="source-count">{}{sources}</span></a></li>"#,
+        row.href(),
         esc(&row.title),
         label(&row.kind),
         esc(&extra),
@@ -758,11 +764,9 @@ async fn index(
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
     filter.limit = PAGE;
-    let (rows, mirrored) = tokio::join!(
-        data::tiles(&pool, &filter),
-        musicbrainz::suggestions(&filter)
-    );
-    let rows = rows.map_err(ApiError::unavailable)?;
+    let rows = data::tiles(&pool, &filter)
+        .await
+        .map_err(ApiError::unavailable)?;
     let total = rows.first().map_or(0, |r| r.total);
     let searching = !filter.q.is_empty();
     let mut out = String::new();
@@ -793,14 +797,7 @@ async fn index(
         r#"<div class="catalogue" id="catalogue"><div class="title-row"><h1>{heading}</h1>"#
     )
     .unwrap();
-    if mirrored.is_empty() {
-        write!(out, r#"<span class="total">{total}</span>"#).unwrap();
-    } else {
-        if total > 0 {
-            write!(out, r#"<span class="total">{total} in Heya</span>"#).unwrap();
-        }
-        out.push_str(&musicbrainz::directory_link(&filter.q));
-    }
+    write!(out, r#"<span class="total">{total}</span>"#).unwrap();
     if !filter.genre.is_empty() {
         write!(
             out,
@@ -858,12 +855,14 @@ async fn index(
         String::new()
     };
     out.push_str(&strip);
-    if rows.is_empty() && strip.is_empty() && mirrored.is_empty() {
+    if rows.is_empty() && strip.is_empty() {
         write!(out,r#"<div class="empty">{}<h2>No records found</h2><a href="/catalog">Browse the catalogue</a></div>"#,icon("search")).unwrap();
     }
     // From the first page the browser fills in the rest as it scrolls. The
     // page links remain for browsers without scripts and later pages.
-    let more = (filter.offset == 0).then(|| filter.more());
+    // The browser's scroll placeholders cannot represent millions of tiles.
+    let more =
+        (filter.offset == 0 && (filter.group != "music" || total <= 10_000)).then(|| filter.more());
     if !rows.is_empty() {
         out.push_str(&shelf(&filter.group, &rows, total, more.as_deref()));
     }
@@ -877,7 +876,7 @@ async fn index(
             (filter.offset - PAGE, "Previous"),
             (filter.offset + PAGE, "Next"),
         ] {
-            if n >= 0 && n < total {
+            if n >= 0 && (title == "Previous" || n < total) {
                 write!(
                     out,
                     r#"<a href="{}">{title}</a>"#,
@@ -888,7 +887,6 @@ async fn index(
         }
         out.push_str("</nav>");
     }
-    out.push_str(&musicbrainz::section(&filter.q, &mirrored, &rows));
     out.push_str("</div>");
     let area = if filter.provider.is_empty() {
         "catalog"

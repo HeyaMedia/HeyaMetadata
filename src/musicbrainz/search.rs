@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
+mod rank;
+
 #[derive(Deserialize)]
 pub(crate) struct SearchHit {
     /// MusicBrainz identifier, never a Heya catalog UUID.
@@ -24,13 +26,17 @@ impl Mirror {
     // Only the hourly batches need a GROUP BY. Keep their latest sequence
     // independent of the text/date filters, which can use the snapshot index.
     fn current(&self, predicate: &str) -> String {
+        self.current_kind(predicate, "{mb_kind:String}")
+    }
+
+    fn current_kind(&self, predicate: &str, kind: &str) -> String {
         let join = if self.deltas.is_empty() {
             String::new()
         } else {
             format!(
                 "LEFT ANY JOIN (
-                    SELECT kind,mbid,max(sequence) AS latest FROM heya_musicbrainz
-                    PREWHERE batch IN ({}) AND ({{mb_kind:String}}='' OR kind={{mb_kind:String}})
+                    SELECT kind,mbid,max(sequence) AS published_sequence FROM heya_musicbrainz
+                    PREWHERE batch IN ({}) AND ({kind}='' OR kind={kind})
                     GROUP BY kind,mbid
                  ) AS updates USING (kind,mbid)",
                 self.deltas
@@ -39,11 +45,11 @@ impl Mirror {
         let latest = if self.deltas.is_empty() {
             ""
         } else {
-            "AND sequence>=ifNull(latest,0)"
+            "AND sequence>=ifNull(published_sequence,0)"
         };
         format!(
             "FROM heya_musicbrainz {join}
-             WHERE batch IN ({}) AND ({{mb_kind:String}}='' OR kind={{mb_kind:String}})
+             WHERE batch IN ({}) AND ({kind}='' OR kind={kind})
              AND ({predicate}) {latest}",
             self.batches
         )

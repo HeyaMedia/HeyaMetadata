@@ -133,9 +133,33 @@ fn provider(l: &Link) -> &str {
     )
 }
 
-pub(super) fn card(artist: Uuid, release: &DiscographyItem, art: Option<String>) -> String {
+pub(super) fn card(
+    artist: Uuid,
+    release: &DiscographyItem,
+    art: Option<String>,
+    saved: bool,
+) -> String {
     let primary = &release.versions[0];
     let id = primary.entity_id.expect("discography identity");
+    let href = if !saved
+        && !local_controls()
+        && crate::musicbrainz::read_enabled()
+        && crate::musicbrainz::clickhouse_enabled()
+        && let Some(group) = release
+            .versions
+            .iter()
+            .filter_map(|v| v.target.as_ref())
+            .find_map(|r| {
+                if r.kind == "release_group" && r.scheme == "musicbrainz" {
+                    catalog::music::mbid(&r.value)
+                } else {
+                    None
+                }
+            }) {
+        format!("/music/brainz/release-group/{group}")
+    } else {
+        format!("/catalog/{id}?from={artist}")
+    };
     let photo = art
         .or_else(|| {
             release
@@ -185,7 +209,7 @@ pub(super) fn card(artist: Uuid, release: &DiscographyItem, art: Option<String>)
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        r#"<li data-aliases="{}"><a href="/catalog/{id}?from={artist}">{image}<span class="item-info"><b>{}</b>{subtitle}<small>{date}<span class="version-count">{description}</span></small></span></a>{options}</li>"#,
+        r#"<li data-aliases="{}"><a href="{href}">{image}<span class="item-info"><b>{}</b>{subtitle}<small>{date}<span class="version-count">{description}</span></small></span></a>{options}</li>"#,
         esc(&names),
         esc(&release.title)
     )

@@ -294,9 +294,16 @@ impl Catalog {
                 offset,
                 limit,
             } => json(
-                &super::relations::page(pool, id, lang, &filter, offset, limit)
-                    .await?
-                    .context("not cached")?,
+                &super::relations::page(
+                    pool,
+                    super::access::open_id(pool, id).await?,
+                    lang,
+                    &filter,
+                    offset,
+                    limit,
+                )
+                .await?
+                .context("not cached")?,
             ),
             Action::Select { candidate } => {
                 json(&super::candidates::select(pool, &jobs, Uuid::nil(), candidate).await?)
@@ -309,9 +316,13 @@ impl Catalog {
             Action::Search { query, kind, year } => {
                 json(&super::search::all(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
-            Action::Get { id } => json(&super::read(pool, id, lang).await?.context("not cached")?),
+            Action::Get { id } => json(
+                &super::read(pool, super::access::open_id(pool, id).await?, lang)
+                    .await?
+                    .context("not cached")?,
+            ),
             Action::Discography { artist } => json(
-                &super::discography::read(pool, artist)
+                &super::discography::read(pool, super::access::open_id(pool, artist).await?)
                     .await?
                     .context("unknown artist")?,
             ),
@@ -331,7 +342,7 @@ impl Catalog {
                 )
             }
             Action::Explain { id } => json(
-                &super::explain(pool, id, lang)
+                &super::explain(pool, super::access::open_id(pool, id).await?, lang)
                     .await?
                     .context("not cached")?,
             ),

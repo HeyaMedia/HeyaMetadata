@@ -100,10 +100,10 @@ async fn connections(
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
 ) -> Result<Json<graph::Graph>, ApiError> {
-    graph::build(&pool, p.id)
-        .await?
-        .map(Json)
-        .ok_or_else(missing)
+    let id = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    graph::build(&pool, id).await?.map(Json).ok_or_else(missing)
 }
 async fn similar(
     _: Actor,

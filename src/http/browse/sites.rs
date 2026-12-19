@@ -30,6 +30,7 @@ const SITES: &[(&str, &str, &str)] = &[
     ("instagram.com", "instagram", "Instagram"),
     ("facebook.com", "facebook", "Facebook"),
     ("genius.com", "genius", "Genius"),
+    ("rapgenius.com", "genius", "Genius"),
     ("songkick.com", "songkick", "Songkick"),
     ("myspace.com", "myspace", "Myspace"),
     ("bandsintown.com", "bandsintown", "Bandsintown"),
@@ -80,7 +81,7 @@ const SITES: &[(&str, &str, &str)] = &[
 
 /// The mark and, when the site is known, its display name.
 pub(super) fn mark(url: &Url) -> (String, Option<&'static str>) {
-    let host = url.host_str().unwrap_or_default();
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
     let site = SITES.iter().find(|(suffix, ..)| {
         host == *suffix
             || host
@@ -94,4 +95,50 @@ pub(super) fn mark(url: &Url) -> (String, Option<&'static str>) {
         _ => format!(r#"<span class="site">{}</span>"#, icon("launch")),
     };
     (mark, site.map(|s| s.2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::music::relationship_url;
+
+    #[test]
+    fn music_links_use_site_names_and_domain_boundaries() {
+        for (url, name) in [
+            (
+                "https://itunes.apple.com/nl/artist/id884199",
+                Some("Apple Music"),
+            ),
+            (
+                "https://music.apple.com/nl/artist/vengaboys/884199",
+                Some("Apple Music"),
+            ),
+            ("https://www.deezer.com/artist/765", Some("Deezer")),
+            ("https://tidal.com/browse/artist/5123", Some("TIDAL")),
+            (
+                "https://open.spotify.com/artist/0123456789abcdefghijkL",
+                Some("Spotify"),
+            ),
+            (
+                "https://www.discogs.com/artist/11445-Vengaboys",
+                Some("Discogs"),
+            ),
+            ("https://open.qobuz.com/artist/123", Some("Qobuz")),
+            ("https://genius.com/artists/Vengaboys", Some("Genius")),
+            ("https://rapgenius.com/artists/Vengaboys", Some("Genius")),
+            ("https://www.last.fm./music/Vengaboys", Some("Last.fm")),
+            ("https://nl.wikipedia.org/wiki/Vengaboys", Some("Wikipedia")),
+            ("https://www.youtube.com/@Vengaboys", Some("YouTube")),
+            (
+                "https://music.youtube.com/channel/example",
+                Some("YouTube Music"),
+            ),
+            ("https://www.vengaboys.com/", None),
+            ("https://not-youtube.com/", None),
+            ("https://youtube.com.example.org/", None),
+        ] {
+            let (_, actual) = mark(&relationship_url(url).unwrap());
+            assert_eq!(actual, name, "{url}");
+        }
+    }
 }

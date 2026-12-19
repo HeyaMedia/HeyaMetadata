@@ -103,6 +103,7 @@ pub(crate) struct Query<'a> {
     pub group: &'a str,
     pub provider: &'a str,
     pub genre: &'a str,
+    pub include_directory_kinds: bool,
     pub sort: &'a str,
     pub limit: i64,
     pub offset: i64,
@@ -118,6 +119,8 @@ pub(crate) struct Row {
     pub date: String,
     pub sort_date: String,
     pub providers: i64,
+    #[serde(default)]
+    full_total: Option<i64>,
 }
 
 impl Query<'_> {
@@ -134,25 +137,20 @@ impl Query<'_> {
                 .join(",");
             predicate.push_str(&format!(" OR entity_id IN ({ids})"));
         }
-        let mut sources = "SELECT * FROM saved".to_owned();
-        if let Some(mirror) = mirror {
-            // Exclude only exact, typed MusicBrainz identities that already
-            // matched in Heya. Do this before pagination, never by title.
-            sources.push_str(&format!(
-                " UNION ALL SELECT NULL AS id,replaceAll(kind,'-','_') AS catalog_kind,
-                    mbid AS musicbrainz,title,'' AS language,date,date AS sort_date,1 AS providers,0 AS votes,
-                    multiIf(lowerUTF8(title)={{q:String}},0,
-                        has(splitByChar('\\n',search_text),{{q:String}}),1,
-                        startsWith(lowerUTF8(title),{{q:String}}),2,3) AS relevance
-                 {}
-                 AND kind IN ('artist','release-group','release','recording','work')
-                 AND ({{year:String}}='' OR left(date,4)={{year:String}})
-                 AND (catalog_kind,mbid) NOT IN (
-                     SELECT kind,musicbrainz FROM saved WHERE musicbrainz IS NOT NULL)",
-                mirror.matching_names(&q)
-            ));
-        }
+        let rank = if self.group == "music" {
+            match mirror.filter(|mirror| mirror.has("artist")) {
+                Some(mirror) => Some(mirror.rank().await?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let dates = rank.as_ref().map(|rank| rank.rows());
+        let mirror_matches = self.genre.is_empty() && matches!(self.provider, "" | "musicbrainz");
+        let music_browse = q.is_empty() && rank.is_some() && mirror_matches;
+        let music_order = music_browse && matches!(self.sort, "newest" | "oldest");
         let order = match self.sort {
+            "newest" if music_order => "sort_date DESC,",
             "newest" => "nullIf(sort_date,'') DESC NULLS LAST,",
             "oldest" => "nullIf(sort_date,'') ASC NULLS LAST,",
             "votes" => "votes DESC,",
@@ -161,10 +159,131 @@ impl Query<'_> {
             }
             _ => "",
         };
+        let tie = match (music_order, self.sort) {
+            (true, "newest") => "coalesce(musicbrainz,id) DESC,kind,id",
+            (true, "oldest") => "coalesce(musicbrainz,id),kind,id",
+            _ => "lowerUTF8(title),kind,coalesce(musicbrainz,id),id",
+        };
+        let results = if let Some(mirror) = mirror.filter(|_| !q.is_empty() && mirror_matches) {
+            predicate.push_str(" OR (kind,mbid) IN (SELECT mirror_kind,musicbrainz FROM named)");
+            let kinds = if self.include_directory_kinds {
+                ""
+            } else {
+                "AND kind IN ('artist','release-group','release','recording','work')"
+            };
+            format!(
+                "named AS (
+                    SELECT replaceAll(kind,'-','_') AS mirror_kind,mbid AS musicbrainz,
+                           title,date,
+                           multiIf(lowerUTF8(title)={{q:String}},0,
+                               has(splitByChar('\\n',search_text),{{q:String}}),1,
+                               startsWith(lowerUTF8(title),{{q:String}}),2,3) AS relevance
+                    {}
+                    {kinds}
+                    AND ({{year:String}}='' OR left(date,4)={{year:String}})
+                ),",
+                mirror.matching_names(&q)
+            )
+        } else {
+            String::new()
+        };
+
+        // Local links may contain a future release followed by an older one.
+        // Filter individual dates before taking the maximum. Check both the
+        // artist's links and any saved releases that credit the artist.
+        let local_dates = if self.group == "music" {
+            "local_dates AS (
+                SELECT artist,max(date) AS latest FROM (
+                    SELECT entity_id AS artist,JSONExtractString(link,'date') AS date
+                    FROM heya_catalog ARRAY JOIN JSONExtractArrayRaw(links) AS link
+                    WHERE deleted=0 AND kind='artist'
+                      AND JSONExtractString(link,'relation') IN ('release_group','release','store_release')
+                    UNION ALL
+                    SELECT toUUIDOrNull(JSONExtractString(link,'entity_id')) AS artist,date
+                    FROM heya_catalog ARRAY JOIN JSONExtractArrayRaw(links) AS link
+                    WHERE deleted=0 AND kind IN ('release_group','release')
+                      AND JSONExtractString(link,'relation')='artist_credit'
+                )
+                WHERE match(date,'^[0-9]{4}(-[0-9]{2}){0,2}$') AND date<=toString(toDate(now('UTC')))
+                GROUP BY artist
+             ),"
+        } else {
+            ""
+        };
+        let mut joins = String::new();
+        let mut sort_date = "c.date".to_owned();
+        if self.group == "music" {
+            joins.push_str(" LEFT ANY JOIN local_dates l ON c.id=l.artist");
+            sort_date = "if(c.kind='artist',l.latest,c.date)".to_owned();
+            if let Some(dates) = &dates {
+                joins.push_str(&format!(
+                    " LEFT ANY JOIN (SELECT mbid,latest {dates}
+                        AND mbid IN (SELECT musicbrainz FROM catalog_rows WHERE kind='artist')) m
+                      ON c.kind='artist' AND c.musicbrainz=m.mbid"
+                ));
+                sort_date = "if(c.kind='artist',greatest(l.latest,m.latest),c.date)".to_owned();
+            }
+        }
+
+        let mut sources = "SELECT * FROM saved".to_owned();
+        let mut total = None;
+        let mut paging = String::new();
+        let mut page_offset = "{offset:UInt64}";
+        if let (Some(mirror), Some(rank), true) = (mirror, &rank, music_browse) {
+            let dated = dates.as_deref().unwrap_or_default();
+            let mirror_order = match self.sort {
+                "newest" => "latest DESC,mbid DESC",
+                "oldest" => "if(latest='','9999-99-99',latest),mbid",
+                _ => "lowerUTF8(title),mbid",
+            };
+            sources.push_str(&format!(
+                " UNION ALL SELECT NULL AS id,'artist' AS kind,mbid AS musicbrainz,
+                       title,'' AS language,'' AS date,latest AS sort_date,1 AS provider_count,
+                       0 AS votes,0 AS relevance
+                  FROM (SELECT mbid,title,latest {dated}
+                  AND mbid NOT IN (SELECT musicbrainz FROM catalog_rows WHERE kind='artist' AND musicbrainz IS NOT NULL)
+                  ORDER BY {mirror_order}
+                  LIMIT ({{limit:UInt64}}+page_offset) OFFSET ({{offset:UInt64}}-page_offset))"
+            ));
+            // At most local_count saved rows can precede the requested page.
+            // Skip the earlier mirror rows in primary-key order before merging.
+            paging = ", (SELECT count() FROM catalog_rows) AS local_count,
+                      least(local_count,{offset:UInt64}) AS page_offset"
+                .to_owned();
+            page_offset = "page_offset";
+            total = Some(format!(
+                "{} + toInt64(local_count) - toInt64(({})) AS full_total",
+                rank.total,
+                mirror.artist_identity_count()
+            ));
+        } else if !results.is_empty() {
+            let (date_select, date_join) = if let Some(dates) = &dates {
+                (
+                    "if(n.mirror_kind='artist',m.latest,n.date)",
+                    format!(" LEFT ANY JOIN (SELECT mbid,latest {dates}
+                              AND mbid IN (SELECT musicbrainz FROM named WHERE mirror_kind='artist')) m
+                              ON n.mirror_kind='artist' AND n.musicbrainz=m.mbid"),
+                )
+            } else {
+                ("n.date", String::new())
+            };
+            sources.push_str(&format!(
+                " UNION ALL SELECT NULL AS id,n.mirror_kind AS kind,n.musicbrainz,n.title,
+                    '' AS language,n.date,{date_select} AS sort_date,1 AS provider_count,0 AS votes,n.relevance
+                  FROM named n {date_join}
+                  WHERE (n.mirror_kind,n.musicbrainz) NOT IN (
+                     SELECT kind,musicbrainz FROM catalog_rows WHERE musicbrainz IS NOT NULL)"
+            ));
+        }
+        let count = total.map_or_else(String::new, |total| format!(",{total}"));
+        let settings = if music_browse {
+            "max_threads=2"
+        } else {
+            "exact_rows_before_limit=1"
+        };
         let sql = format!(
-            "WITH saved AS (
+            "WITH {results} {local_dates} editions AS (
                 SELECT entity_id AS id,kind,mbid AS musicbrainz,title,language,date,
-                   if({{group:String}}='music' AND kind='artist',latest_release,date) AS sort_date,
                    length(providers) AS provider_count,votes,
                    multiIf({{q:String}}='',0,lowerUTF8(title)={{q:String}},0,
                        has(splitByChar('\\n',search_text),{{q:String}}) OR has(names,{{key:String}}),1,
@@ -183,12 +302,20 @@ impl Query<'_> {
                     kind='person','people','music'))
                 ORDER BY entity_id,language!={{lang:String}},language!='und',language!='en-US',language
                 LIMIT 1 BY entity_id
-             )
-             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers
+             ), catalog_rows AS (
+                SELECT * FROM editions ORDER BY provider_count DESC,relevance,id
+                LIMIT 1 BY kind,isNull(musicbrainz),coalesce(musicbrainz,id)
+             ), saved AS (
+                SELECT c.id AS id,c.kind AS kind,c.musicbrainz AS musicbrainz,c.title AS title,
+                    c.language AS language,c.date AS date,{sort_date} AS sort_date,
+                    c.provider_count AS provider_count,c.votes AS votes,c.relevance AS relevance
+                FROM catalog_rows c {joins}
+             ) {paging}
+             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers{count}
              FROM ({sources})
-             ORDER BY relevance,{order} isNull(id),lowerUTF8(title),kind,id,musicbrainz
-             LIMIT {{limit:UInt64}} OFFSET {{offset:UInt64}}
-             SETTINGS exact_rows_before_limit=1,output_format_json_quote_64bit_integers=0 FORMAT JSON"
+             ORDER BY relevance,{order} {tie}
+             LIMIT {{limit:UInt64}} OFFSET {page_offset}
+             SETTINGS {settings},output_format_json_quote_64bit_integers=0 FORMAT JSON"
         );
         let data = db
             .query(
@@ -215,7 +342,11 @@ impl Query<'_> {
                 vec![],
             )
             .await?;
-        Ok(serde_json::from_str(&data)?)
+        let mut page: Page<Row> = serde_json::from_str(&data)?;
+        if let Some(total) = page.data.first().and_then(|row| row.full_total) {
+            page.total = total;
+        }
+        Ok(page)
     }
 
     pub(super) async fn hits(&self, mirror: Option<&Mirror>) -> Result<Vec<Hit>> {
@@ -266,7 +397,8 @@ impl Query<'_> {
             .map(|h| Hit {
                 id: h
                     .id
-                    .or_else(|| linked.get(&(h.kind.clone(), h.musicbrainz?)).copied()),
+                    .or_else(|| linked.get(&(h.kind.clone(), h.musicbrainz?)).copied())
+                    .or_else(|| (h.kind == "artist").then_some(h.musicbrainz).flatten()),
                 musicbrainz: h.musicbrainz,
                 kind: h.kind,
                 title: h.title,

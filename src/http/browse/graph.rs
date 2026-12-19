@@ -3,14 +3,20 @@
 //! Music only for now. Later, sound similarity from Heya servers joins as
 //! another kind of evidence.
 //!
-//! Reads saved projection links only. No provider calls, jobs or global
-//! fan-out: each view starts from one record and its direct links, plus the
-//! records that link back to it. Neighbours group by resolved Heya ID, never
-//! by name, and a link without one stays a separate, unresolved node.
+//! Each view reads direct links and saved reverse credits. The catalogue also
+//! reads artist relationships from the published MusicBrainz mirror.
+mod mirror;
+
 use super::*;
-use crate::archive::{self, ClickHouse};
-use crate::catalog::model::Link;
+use crate::{
+    archive::{self, ClickHouse},
+    catalog::{model::Link, music},
+};
 use axum::Json;
+use axum::{
+    extract::OriginalUri,
+    response::{IntoResponse, Redirect},
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,6 +113,7 @@ struct Saved {
     title: String,
     art: Vec<Image>,
     links: Vec<Link>,
+    mbid: Option<Uuid>,
 }
 
 type Row = (
@@ -114,6 +121,7 @@ type Row = (
     Option<String>,
     sqlx::types::Json<Vec<Image>>,
     sqlx::types::Json<Vec<Link>>,
+    Option<String>,
 );
 
 /// A record's own saved edition, preferring English, then the original.
@@ -122,8 +130,9 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
         .await
         .map_err(ApiError::unavailable)?;
     let row: Option<Row> = sqlx::query_as(
-        "SELECT e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),coalesce(p.links,'[]')
+        "SELECT e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),coalesce(p.links,'[]'),c.value
          FROM entity e LEFT JOIN projection p ON p.entity_id=e.id
+         LEFT JOIN claim c ON c.entity_id=e.id AND c.kind='artist' AND c.scheme='musicbrainz'
          WHERE e.id=$1 AND NOT e.retired
          ORDER BY (p.language='en-US') DESC,(p.language='und') DESC,p.language LIMIT 1",
     )
@@ -131,11 +140,12 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
     .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::unavailable)?;
-    Ok(row.map(|(kind, title, art, links)| Saved {
+    Ok(row.map(|(kind, title, art, links, mbid)| Saved {
         kind,
         title: title.unwrap_or_default(),
         art: art.0,
         links: links.0,
+        mbid: mbid.as_deref().and_then(mirror::parse_id),
     }))
 }
 
@@ -222,18 +232,24 @@ fn provider_name(provider: &str) -> String {
 
 /// An artist: members and MusicBrainz relationships, artists sharing release
 /// credits, and the similar artists that music services suggest.
-fn artist_view(center: &Saved, center_id: Uuid, credited: &[Back]) -> (Vec<Node>, Vec<Class>) {
+fn artist_view(
+    center: &Saved,
+    center_id: Uuid,
+    credited: &[Back],
+    browser: bool,
+) -> (Vec<Node>, Vec<Class>) {
     let mut grouped: BTreeMap<(&'static str, String), Node> = BTreeMap::new();
     let mut ranks: BTreeMap<String, usize> = BTreeMap::new();
     for link in &center.links {
         let Some(k) = key(link) else { continue };
-        if link.entity_id == Some(center_id) {
+        let mbid = mirror::target_id(link);
+        if link.entity_id == Some(center_id) || center.mbid.is_some() && mbid == center.mbid {
             continue;
         }
         let role = link.role.clone().unwrap_or_default();
         let class = match link.relation.as_str() {
             "member" => "membership",
-            "artist" if role.contains("member") => "membership",
+            "artist" if matches!(role.as_str(), "member of band" | "member") => "membership",
             "artist" => "related",
             "similar" => "similar",
             _ => continue,
@@ -280,9 +296,15 @@ fn artist_view(center: &Saved, center_id: Uuid, credited: &[Back]) -> (Vec<Node>
                     lines.push(format!("Since {date}"));
                 }
                 node.rank = node.rank.min(if class == "membership" { 1.0 } else { 2.0 });
+                let target = mbid.filter(|_| browser).map(href);
+                let title = if target.is_some() {
+                    "MusicBrainz artist profile".into()
+                } else {
+                    provider_name(&provider)
+                };
                 node.evidence.push(Evidence {
-                    title: provider_name(&provider),
-                    href: None,
+                    title,
+                    href: target,
                     lines,
                 });
             }
@@ -370,27 +392,44 @@ fn artist_view(center: &Saved, center_id: Uuid, credited: &[Back]) -> (Vec<Node>
 
 /// Builds the view centred on one record, or None for a kind without one.
 pub(in crate::http) async fn build(pool: &PgPool, id: Uuid) -> Result<Option<Graph>, ApiError> {
-    let Some(center) = saved(pool, id).await? else {
+    let Some(center) = artist_center(pool, id).await? else {
         return Ok(None);
     };
-    if center.kind != "artist" {
+    assemble(pool, center, id, false).await.map(Some)
+}
+
+async fn artist_center(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
+    let Some(mut center) = saved(pool, id).await?.filter(|c| c.kind == "artist") else {
         return Ok(None);
-    }
-    let credited = linking(pool, id, &["release_group", "release", "recording"]).await?;
-    let (nodes, mut classes) = artist_view(&center, id, &credited);
+    };
+    mirror::relationships(pool, &mut center).await?;
+    Ok(Some(center))
+}
+
+async fn assemble(
+    pool: &PgPool,
+    center: Saved,
+    heya_id: Uuid,
+    browser: bool,
+) -> Result<Graph, ApiError> {
+    let credited = linking(pool, heya_id, &["release_group", "release", "recording"]).await?;
+    let (nodes, mut classes) = artist_view(&center, heya_id, &credited, browser);
     let (title, image) = (center.title.clone(), cover(&center.art));
     let mut nodes = cut(nodes, &mut classes);
     classes.retain(|c| c.total > 0);
     // Which neighbours have saved details of their own.
     let ids: Vec<Uuid> = nodes.iter().filter_map(|n| n.id).collect();
-    let saved: BTreeSet<Uuid> =
+    let saved: BTreeSet<Uuid> = if ids.is_empty() {
+        BTreeSet::new()
+    } else {
         sqlx::query_scalar("SELECT DISTINCT entity_id FROM projection WHERE entity_id=ANY($1)")
             .bind(&ids)
             .fetch_all(pool)
             .await
             .map_err(ApiError::unavailable)?
             .into_iter()
-            .collect();
+            .collect()
+    };
     // The same name under different IDs stays apart, and says so.
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for node in &nodes {
@@ -403,24 +442,42 @@ pub(in crate::http) async fn build(pool: &PgPool, id: Uuid) -> Result<Option<Gra
         node.saved |= node.id.is_some_and(|i| saved.contains(&i));
         node.ambiguous = names[&node.title.to_lowercase()].len() > 1;
     }
-    let mut center_node = Node::new(id.to_string(), Some(id), &center.kind, &title, "center");
+    let mut center_node = Node::new(
+        heya_id.to_string(),
+        Some(heya_id),
+        &center.kind,
+        &title,
+        "center",
+    );
     center_node.image = image;
     center_node.saved = true;
     center_node.summary = label(&center.kind).to_owned();
-    Ok(Some(Graph {
+    Ok(Graph {
         center: center_node,
         classes,
         nodes,
-    }))
+    })
+}
+
+async fn browser(pool: &PgPool, id: Uuid) -> Result<Option<(Uuid, Graph)>, ApiError> {
+    let heya_id = catalog::access::open_id(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let Some(center) = artist_center(pool, heya_id).await? else {
+        return Ok(None);
+    };
+    let canonical = center.mbid.unwrap_or(id);
+    let graph = assemble(pool, center, heya_id, true).await?;
+    Ok(Some((canonical, graph)))
 }
 
 pub(super) async fn data(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Graph>, ApiError> {
-    build(&pool, id)
+    browser(&pool, id)
         .await?
-        .map(Json)
+        .map(|(_, graph)| Json(graph))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))
 }
 
@@ -439,11 +496,20 @@ pub(super) struct Focus {
 pub(super) async fn page(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
+    OriginalUri(uri): OriginalUri,
     Query(focus): Query<Focus>,
-) -> Result<Html<String>, ApiError> {
-    let Some(graph) = build(&pool, id).await? else {
+) -> Result<Response, ApiError> {
+    let Some((canonical, graph)) = browser(&pool, id).await? else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
     };
+    if id != canonical {
+        let mut path = format!("/catalog/{canonical}/graph");
+        if let Some(query) = uri.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        return Ok(Redirect::temporary(&path).into_response());
+    }
     let title = graph.center.title.clone();
     let kind = graph.center.kind.clone();
     // The first view travels with the page; later ones are fetched.
@@ -476,13 +542,10 @@ pub(super) async fn page(
         r#"<nav class="dock-tabs" aria-label="Record pages"><a href="/catalog/{id}">Overview</a><a href="/catalog/{id}/graph" aria-current="page">Connections</a></nav>"#
     );
     let bar = record::dock(&title, graph.center.image.as_deref(), &kind, &pages, "");
-    Ok(ui::page_with_dock(
-        &format!("{title} · Connections"),
-        "catalog",
-        "",
-        &bar,
-        out,
-    ))
+    Ok(
+        ui::page_with_dock(&format!("{title} · Connections"), "catalog", "", &bar, out)
+            .into_response(),
+    )
 }
 
 /// A place to start exploring from.
@@ -500,6 +563,7 @@ type RecordRow = (
     Option<String>,
     sqlx::types::Json<Vec<Image>>,
     i64,
+    Option<String>,
 );
 
 fn cards(out: &mut String, title: &str, note: &str, starts: &[Start]) {
@@ -549,7 +613,7 @@ async fn records(
             .query(
                 &format!(
                     "WITH JSONExtractArrayRaw(links) AS edges
-                 SELECT entity_id,kind,title,{count} AS n
+                 SELECT entity_id,kind,title,{count} AS n,mbid
                  FROM heya_catalog
                  WHERE deleted=0 AND kind='artist' AND language='und'
                  ORDER BY n DESC,title,entity_id LIMIT {limit}
@@ -560,7 +624,7 @@ async fn records(
             )
             .await
             .map_err(ApiError::unavailable)?;
-        let rows: Vec<(Uuid, String, String, i64)> = rows
+        let rows: Vec<(Uuid, String, String, i64, Option<Uuid>)> = rows
             .lines()
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()
@@ -575,13 +639,14 @@ async fn records(
             .map_err(ApiError::unavailable)?;
         return Ok(rows
             .into_iter()
-            .map(|(id, kind, title, n)| {
+            .map(|(id, kind, title, n, mbid)| {
                 (
                     id,
                     kind,
                     Some(title),
                     sqlx::types::Json(art.remove(&id).unwrap_or_default()),
                     n,
+                    mbid.map(|id| id.to_string()),
                 )
             })
             .collect());
@@ -599,8 +664,8 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
     let starts = |rows: Vec<RecordRow>, what: &str| -> Vec<Start> {
         rows.into_iter()
             .filter(|r| r.4 > 0)
-            .map(|(id, _, name, art, n)| Start {
-                id,
+            .map(|(id, _, name, art, n, mbid)| Start {
+                id: mbid.as_deref().and_then(mirror::parse_id).unwrap_or(id),
                 kind: "artist",
                 image: cover(&art),
                 name: name.unwrap_or_default(),
@@ -612,8 +677,9 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
         records(
             &pool,
             "SELECT p.entity_id,e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),
-                (SELECT count(*) FROM jsonb_array_elements(p.links) l WHERE l->>'relation'='similar')
+                (SELECT count(*) FROM jsonb_array_elements(p.links) l WHERE l->>'relation'='similar'),c.value
              FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
+             LEFT JOIN claim c ON c.entity_id=e.id AND c.scheme='musicbrainz'
              WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
             "arrayCount(l -> JSONExtractString(l,'relation')='similar', edges)",
             12,
@@ -626,8 +692,9 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
             &pool,
             "SELECT p.entity_id,e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),
                 (SELECT count(DISTINCT coalesce(l->>'entity_id',l->>'title')) FROM jsonb_array_elements(p.links) l
-                 WHERE l->>'relation'='member' OR (l->>'relation'='artist' AND l->>'role' LIKE '%member%'))
+                 WHERE l->>'relation'='member' OR (l->>'relation'='artist' AND l->>'role' LIKE '%member%')),c.value
              FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
+             LEFT JOIN claim c ON c.entity_id=e.id AND c.scheme='musicbrainz'
              WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
             "arrayUniq(arrayMap(l -> coalesce(nullIf(JSONExtractString(l,'entity_id'),''),
                 JSONExtractString(l,'title')), arrayFilter(l ->
@@ -688,6 +755,7 @@ mod tests {
             kind: "artist".into(),
             title: "Ado".into(),
             art: Vec::new(),
+            mbid: None,
             links: vec![
                 similar("deezer", "Eve", Some(one), "10"),
                 similar("tidal", "Eve", Some(one), "77"),
@@ -695,7 +763,7 @@ mod tests {
                 similar("deezer", "Eve", None, "30"),
             ],
         };
-        let (nodes, _) = artist_view(&center, Uuid::from_u128(9), &[]);
+        let (nodes, _) = artist_view(&center, Uuid::from_u128(9), &[], false);
         assert_eq!(nodes.len(), 3);
         let agreed = nodes.iter().find(|n| n.id == Some(one)).unwrap();
         assert_eq!(agreed.providers, ["deezer", "tidal"]);
@@ -704,6 +772,75 @@ mod tests {
             nodes
                 .iter()
                 .any(|n| n.id.is_none() && n.key == "deezer:artist:30")
+        );
+    }
+
+    #[test]
+    fn musicbrainz_relationships_link_to_canonical_artist_profiles() {
+        let heya = Uuid::from_u128(1);
+        let center_mbid = Uuid::from_u128(2);
+        let founder = Uuid::from_u128(3);
+        let member = Uuid::from_u128(4);
+        let founder_heya = Uuid::from_u128(5);
+        let doc = serde_json::json!({"relations":[
+            {"target-type":"artist", "type":"founder", "artist":{"id":founder, "name":"Name"}},
+            {"target-type":"artist", "type":"member of band", "artist":{"id":founder, "name":"Name"}},
+            {"target-type":"artist", "type":"member of band", "artist":{"id":member, "name":"Name"}},
+            {"target-type":"artist", "type":"member of band", "artist":{"id":center_mbid, "name":"Self"}},
+        ]});
+        let fresh = music::relationship_links(&doc);
+        let mut saved = vec![fresh[0].clone()];
+        saved[0].title = "Enriched name".into();
+        mirror::merge(
+            &mut saved,
+            fresh,
+            &BTreeMap::from([(founder, founder_heya)]),
+        );
+        assert_eq!(saved.len(), 4);
+        let center = Saved {
+            kind: "artist".into(),
+            title: "Band".into(),
+            art: Vec::new(),
+            mbid: Some(center_mbid),
+            links: saved,
+        };
+        let (nodes, mut classes) = artist_view(&center, heya, &[], true);
+        let nodes = cut(nodes, &mut classes);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(
+            classes
+                .iter()
+                .find(|c| c.key == "membership")
+                .unwrap()
+                .total,
+            2
+        );
+        let founder_node = nodes.iter().find(|n| n.class == "related").unwrap();
+        assert_eq!(founder_node.id, Some(founder_heya));
+        assert_eq!(founder_node.title, "Enriched name");
+        assert_eq!(founder_node.summary, "founder");
+        assert_eq!(
+            founder_node.evidence[0].href.as_deref(),
+            Some(href(founder).as_str())
+        );
+        let member_node = nodes.iter().find(|n| n.id.is_none()).unwrap();
+        assert_eq!(member_node.key, format!("musicbrainz:artist:{member}"));
+        assert_eq!(member_node.summary, "member of band");
+        assert_eq!(
+            member_node.evidence[0].href.as_deref(),
+            Some(href(member).as_str())
+        );
+        let (api_nodes, _) = artist_view(&center, heya, &[], false);
+        assert!(
+            api_nodes
+                .iter()
+                .flat_map(|node| &node.evidence)
+                .all(|e| e.href.is_none())
+        );
+        assert!(
+            api_nodes
+                .iter()
+                .all(|n| n.id.is_none() || n.id == Some(founder_heya))
         );
     }
 }

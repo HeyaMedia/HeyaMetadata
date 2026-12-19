@@ -163,12 +163,18 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
 
 - `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000.
-- When ClickHouse catalog storage and MusicBrainz reads are enabled, `GET /v1/search` and `catalog search` also search the published mirror. A linked result can include both a Heya `id` and a `musicbrainz` UUID. A mirror-only result has a null `id` and a null `candidate`. To request that record, send its `kind` and `ids.musicbrainz` to `POST /v1/discoveries`.
+- With ClickHouse catalog storage and MusicBrainz reads, search includes imported artists. Open an artist with the returned `id`. Other imported results can have a null `id`. Send their `kind` and `ids.musicbrainz` to `POST /v1/discoveries`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - Set `upstream:true` for one remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
 - `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`.
 
 ## Read a record
+
+Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
+The first read returns the available metadata and schedules missing provider details.
+Save the returned `record.id` for change events and batch checks.
+The browser, API and catalog CLI share the same artist. Repeated reads reuse existing work.
+Search, image requests and status checks do not request artist metadata.
 
 - `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.

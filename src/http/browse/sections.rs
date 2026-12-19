@@ -61,6 +61,8 @@ fn label_for(rel: &str, kind: &str) -> String {
         "store_release" => "Store releases",
         "release" => "Editions",
         "artist_credit" => "Artist credits",
+        "artist" if kind == "artist" => "Artist relationships",
+        "event" => "Performances",
         "artist" => "Contributors",
         "recording" => "Recordings",
         "member" if kind == "collection" => "Films",
@@ -98,6 +100,27 @@ fn label_for(rel: &str, kind: &str) -> String {
 }
 
 fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
+    if link.relation == "event"
+        && let Some(id) = link
+            .external_ids
+            .get("musicbrainz")
+            .and_then(|v| catalog::music::mbid(v))
+    {
+        return Some(
+            if crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled() {
+                format!("/music/brainz/event/{id}")
+            } else {
+                format!("https://musicbrainz.org/event/{id}")
+            },
+        );
+    }
+    if let Some(target) = &link.target
+        && target.kind == "artist"
+        && target.scheme == "musicbrainz"
+        && let Some(mbid) = catalog::music::mbid(&target.value)
+    {
+        return Some(format!("/catalog/{mbid}"));
+    }
     if let Some(target) = link.entity_id.filter(|id| {
         known.contains(id) && !matches!(link.relation.as_str(), "track" | "store_track")
     }) {
@@ -107,10 +130,7 @@ fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
         return Some(format!("/catalog/{id}?from={parent}"));
     }
     if link.relation == "url" {
-        let url = reqwest::Url::parse(&link.title).ok()?;
-        if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() {
-            return Some(esc(url.as_str()));
-        }
+        return catalog::music::relationship_url(&link.title).map(|url| esc(url.as_str()));
     }
     let r = link.target.as_ref()?;
     if r.kind == "video"
@@ -134,7 +154,9 @@ fn row_html(
     let rel = &*link.relation;
     let url = href(link, parent, known);
     let person = matches!(rel, "cast" | "crew" | "guest_stars" | "creator");
-    let is_external = url.as_ref().is_some_and(|s| s.starts_with("https://"));
+    let is_external = url
+        .as_ref()
+        .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"));
     let mut line = String::new();
     if rel == "track" || rel == "store_track" {
         let num = link
@@ -474,7 +496,12 @@ impl Context<'_> {
             if is_album(key)
                 && let Some(group) = l.entity_id.and_then(|id| self.releases.get(&id))
             {
-                html.push_str(&discography::card(parent, group, art));
+                html.push_str(&discography::card(
+                    parent,
+                    group,
+                    art,
+                    l.entity_id.is_some_and(|id| self.known.contains(&id)),
+                ));
             } else if matches!(key, "studio" | "network") {
                 html.push_str(&studios::tile(l));
             } else if key == "season"
@@ -833,11 +860,13 @@ pub(super) async fn connections(
         } else {
             label_for(key, kind)
         };
-        // Similar artists can also be seen as a map, starting from this artist.
         let map = if key == "similar" && super::graph::has(&node.kind) {
             format!(
                 r#"<a class="section-map" href="/catalog/{}/graph?only={key}">{}Map</a>"#,
-                node.id,
+                node.musicbrainz
+                    .as_deref()
+                    .and_then(|v| v.parse::<Uuid>().ok())
+                    .unwrap_or(node.id),
                 icon("graph")
             )
         } else {

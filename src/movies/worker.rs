@@ -43,12 +43,11 @@ async fn mirror(
     .fetch_optional(pool)
     .await?;
     if let Some(key) = key
-        && let Ok(Ok(Some(doc))) = tokio::time::timeout(
+        && let Ok(Ok(Some(facts))) = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::musicbrainz::local(pool, &key),
+            crate::musicbrainz::facts(pool, &key),
         )
         .await
-        && let Some(facts) = crate::catalog::music::normalize(&key, &doc)
         && facts.links.len() <= 10000
     {
         return Ok(Some((

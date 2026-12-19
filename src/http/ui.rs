@@ -134,11 +134,11 @@ pub fn page_with_card(
         nav.push_str(r#"</div><div class="menu-col"><span class="menu-head">Music</span>"#);
         for (href, name, glyph) in [
             ("/catalog?group=music", "All music", "music"),
-            ("/music/brainz", "MusicBrainz", "album"),
+            ("/music/brainz?kind=release-group", "Releases", "album"),
             ("/music/genres", "Genres", "tag"),
             ("/music/connections", "Connections", "graph"),
         ] {
-            if href == "/music/brainz"
+            if href.starts_with("/music/brainz")
                 && !(crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled())
             {
                 continue;

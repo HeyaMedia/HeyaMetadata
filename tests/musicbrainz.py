@@ -160,6 +160,9 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
         "id": uid(1001), "name": "Archive <Trio>", "aliases": [{"name": "Orkestret"}, {"name": "Prolific"}],
         "disambiguation": "Danish group", "raw-field": "private fixture data",
         "relations": [{"type": "member of band", "artist": prolific},
+                      {"type": "free streaming", "url": {"resource": "https://www.deezer.com/artist/12345"}},
+                      {"type": "lyrics", "url": {"resource": "https://genius.com/artists/Archive"}},
+                      {"type": "purchase for download", "url": {"resource": "https://open.qobuz.com/artist/12345"}},
                       {"type": "official homepage", "url": {"resource": "javascript:alert(1)"}}],
     }
     albums = [{
@@ -209,12 +212,15 @@ def paging(service):
         with service.run("serve") as url, service.run("worker"):
             api = Api(url, token)
             path = "/v1/catalog/" + api.fetch("artist", {"musicbrainz": uid(1000)})
-            assert api.get(path)["record"]["counts"]["release_group"] == 100
+            # A local ClickHouse profile can include the complete discography
+            # immediately. Explicit provider pages must still be idempotent.
+            initial = 116 if service.env.get("HEYA_METADATA_MUSICBRAINZ_STORAGE") == "clickhouse" else 100
+            assert api.get(path)["record"]["counts"]["release_group"] == initial
             for section, through in (("release_groups", 100), ("release_groups:100", 116)):
                 api.wait(api.post(path + "/ensure?section=" + section, code=202))
                 record = api.get(path)["record"]
-                assert record["counts"]["release_group"] == through
-                assert record["metrics"]["musicbrainz.release_groups.through"] == through
+                assert record["counts"]["release_group"] == max(initial, through)
+                assert record["metrics"]["musicbrainz.release_groups.through"] == max(initial, through)
                 assert record["metrics"]["musicbrainz.release_groups.total"] == 116
             group = api.fetch("release_group", {"musicbrainz": uid(2115)})
             assert api.get("/v1/catalog/" + group)["record"]["counts"]["release"] == 100

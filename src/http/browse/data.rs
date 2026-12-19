@@ -4,6 +4,7 @@ use crate::{
         model::{Detail, Image, Rating},
         search,
     },
+    musicbrainz::Mirror,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -26,6 +27,8 @@ pub struct Tile {
     pub id: Uuid,
     #[sqlx(default)]
     pub mbid: Option<Uuid>,
+    #[sqlx(default)]
+    pub mirror_only: bool,
     pub kind: String,
     pub title: String,
     pub year: Option<String>,
@@ -39,6 +42,18 @@ pub struct Tile {
     pub total: i64,
 }
 
+impl Tile {
+    pub(super) fn href(&self) -> String {
+        if self.kind == "artist" {
+            format!("/catalog/{}", self.mbid.unwrap_or(self.id))
+        } else if self.mirror_only {
+            format!("/music/brainz/{}/{}", self.kind.replace('_', "-"), self.id)
+        } else {
+            format!("/catalog/{}", self.id)
+        }
+    }
+}
+
 pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
     let aliases = if !f.q.trim().is_empty() && matches!(f.group.as_str(), "" | "anime") {
         search::series_aliases(pool, &f.q).await?
@@ -46,18 +61,32 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
         Vec::new()
     };
     if archive::catalog_enabled() {
-        return published_tiles(search::Query {
+        let query = search::Query {
             q: &f.q,
             series: &aliases,
             group: &f.group,
             provider: &f.provider,
             genre: &f.genre,
+            include_directory_kinds: true,
             sort: &f.sort,
             limit: f.limit(),
             offset: f.offset,
             ..Default::default()
-        })
-        .await;
+        };
+        let mirror = if f.group == "music"
+            || f.group.is_empty()
+                && !f.q.is_empty()
+                && f.genre.is_empty()
+                && matches!(f.provider.as_str(), "" | "musicbrainz")
+        {
+            Mirror::published().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "MusicBrainz catalogue unavailable");
+                None
+            })
+        } else {
+            None
+        };
+        return query_tiles(query, mirror.as_ref()).await;
     }
     Ok(sqlx::query_as(INDEX)
         .bind(f.q.trim().to_lowercase())
@@ -83,39 +112,59 @@ struct Display {
     artwork: Vec<Image>,
 }
 
-pub(super) async fn published_tiles(mut query: search::Query<'_>) -> Result<Vec<Tile>> {
+pub(super) async fn published_tiles(query: search::Query<'_>) -> Result<Vec<Tile>> {
+    query_tiles(query, None).await
+}
+
+async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> Result<Vec<Tile>> {
     let db = ClickHouse::connect()?;
     query.language = "en-US";
-    let page = query.page(&db, None).await?;
+    let page = query.page(&db, mirror).await?;
     if page.data.is_empty() {
         return Ok(Vec::new());
     }
     let ids = search::editions(page.data.iter().filter_map(search::Row::edition));
-    let response = db
-        .query(
-            &format!(
-                "SELECT entity_id,language,body FROM heya_catalog
-            WHERE deleted=0 AND (entity_id,language) IN ({ids}) FORMAT JSONCompactEachRow"
-            ),
-            &[],
-            vec![],
-        )
-        .await?;
     let mut details = std::collections::HashMap::new();
-    for line in response.lines() {
-        let (id, language, body): (Uuid, String, String) = serde_json::from_str(line)?;
-        details.insert((id, language), serde_json::from_str::<Display>(&body)?);
+    if !ids.is_empty() {
+        let response = db
+            .query(
+                &format!(
+                    "SELECT entity_id,language,body FROM heya_catalog
+            WHERE deleted=0 AND (entity_id,language) IN ({ids}) FORMAT JSONCompactEachRow"
+                ),
+                &[],
+                vec![],
+            )
+            .await?;
+        for line in response.lines() {
+            let (id, language, body): (Uuid, String, String) = serde_json::from_str(line)?;
+            details.insert((id, language), serde_json::from_str::<Display>(&body)?);
+        }
     }
     let mut tiles = Vec::new();
     for row in page.data {
-        let id = row.id.context("missing catalog tile identifier")?;
-        // A record can retire between the summary and detail queries.
-        let Some(display) = details.remove(&(id, row.language)) else {
-            continue;
+        let id = row
+            .id
+            .or(row.musicbrainz)
+            .context("missing catalog tile identifier")?;
+        let display = match row.id {
+            // A record can retire between the summary and detail queries.
+            Some(id) => match details.remove(&(id, row.language)) {
+                Some(display) => display,
+                None => continue,
+            },
+            None => Display {
+                detail: None,
+                overview: None,
+                genres: None,
+                ratings: None,
+                artwork: Vec::new(),
+            },
         };
         tiles.push(Tile {
             id,
             mbid: row.musicbrainz,
+            mirror_only: row.id.is_none(),
             kind: row.kind,
             title: row.title,
             year: row.date.get(..4).map(str::to_owned),

@@ -3,6 +3,7 @@
     FROM credits c JOIN saved s ON s.id=c.child_id
     JOIN projection p ON (p.entity_id,p.language)=(s.id,s.language)
     WHERE $2='music' AND c.kind IN ('release_group','release')
+      AND p.body->>'date' <= to_char(CURRENT_DATE,'YYYY-MM-DD')
     GROUP BY c.artist_id
 ), entries AS (
     SELECT n.id,n.kind,n.credit,n.language,coalesce(n.credit,p.body->>'title') AS title,
@@ -10,7 +11,8 @@
         -- An artist's own date is often their birthday or formation date.
         CASE WHEN $2='music' AND n.kind='artist' THEN greatest(cd.latest, (
             SELECT max(nullif(l->>'date','')) FROM jsonb_array_elements(p.links) l
-            WHERE l->>'relation' IN ('release_group','store_release') AND l->>'entity_id' IS NOT NULL
+            WHERE l->>'relation' IN ('release_group','release','store_release')
+              AND l->>'date' <= to_char(CURRENT_DATE,'YYYY-MM-DD')
         )) ELSE nullif(p.body->>'date','') END AS sort_date,
         CASE n.kind WHEN 'movie' THEN 1 WHEN 'tv' THEN 2 WHEN 'anime' THEN 3 WHEN 'artist' THEN 4 WHEN 'person' THEN 5 ELSE 6 END AS rank
     FROM nodes n LEFT JOIN projection p ON (p.entity_id,p.language)=(n.id,n.language)
@@ -39,7 +41,9 @@
 )
 SELECT s.id,s.kind,s.title,s.year,s.sort_date,s.total,p.body->'detail' AS detail,
     CASE WHEN pg_input_is_valid(p.body#>>'{ids,musicbrainz}','uuid')
-         THEN (p.body#>>'{ids,musicbrainz}')::uuid END AS mbid,
+         THEN (p.body#>>'{ids,musicbrainz}')::uuid
+         WHEN s.kind='artist' THEN (SELECT CASE WHEN pg_input_is_valid(value,'uuid') THEN value::uuid END
+             FROM claim WHERE entity_id=s.id AND scheme='musicbrainz') END AS mbid,
     p.body->>'overview' AS overview, p.body->'genres' AS genres,p.body->'ratings' AS ratings,
     coalesce((SELECT jsonb_agg(a) FROM (
         (SELECT a FROM jsonb_array_elements(p.body->'artwork') a

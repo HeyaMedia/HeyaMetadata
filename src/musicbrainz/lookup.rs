@@ -4,13 +4,56 @@ use super::{
     columnar::Mirror,
     store::{self, Relation},
 };
-use crate::{catalog::music, movies::SourceKey};
+use crate::{
+    catalog::{model::Facts, music},
+    movies::SourceKey,
+};
 use anyhow::Result;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub(crate) async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
+/// One published snapshot for the profile and all its credited groups. Use
+/// the same upper bound as the paged provider adapter for prolific artists.
+pub(crate) async fn facts(pool: &PgPool, key: &SourceKey) -> Result<Option<Facts>> {
+    let Some(id) = Uuid::parse_str(&key.external)
+        .ok()
+        .filter(|_| key.kind == "artist" && super::clickhouse_enabled())
+    else {
+        return Ok(local(pool, key)
+            .await?
+            .and_then(|doc| music::normalize(key, &doc)));
+    };
+    let Some(mirror) = Mirror::published().await?.filter(|m| m.has("artist")) else {
+        return Ok(None);
+    };
+    let Some(mut doc) = mirror.get("artist", id).await? else {
+        return Ok(None);
+    };
+    let mut total = 0;
+    if mirror.has("release-group") {
+        let rows = mirror
+            .list(id, Relation::Groups, Some(music::MAX_GROUPS as i64), 0)
+            .await?;
+        total = rows.first().map_or(0, |row| row.0 as u64);
+        doc["release-groups"] = Value::Array(rows.into_iter().map(|(_, value)| value).collect());
+    }
+    let Some(mut facts) = music::normalize(key, &doc) else {
+        return Ok(None);
+    };
+    if total > 0 {
+        facts
+            .metrics
+            .insert("musicbrainz.release_groups.total".into(), total);
+        facts.metrics.insert(
+            "musicbrainz.release_groups.through".into(),
+            total.min(music::MAX_GROUPS),
+        );
+    }
+    Ok(Some(facts))
+}
+
+async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
     let Some((kind, _)) = music::endpoint(&key.kind) else {
         return Ok(None);
     };

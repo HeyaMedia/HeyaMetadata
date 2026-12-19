@@ -1254,7 +1254,7 @@ def catalogue_layers(service, stub, sql, api, artist, track):
         assert not linked(html("/catalog?group=anime"), tv)
         assert not linked(html("/catalog?group=tv"), anime)
         music_page = html("/catalog?group=music")
-        assert linked(music_page, artist)
+        assert linked(music_page, mbid(1)) and not linked(music_page, artist)
         assert 'Newest first' in music_page.split('aria-label="Sort catalogue">')[1].split('</summary>')[0]
         assert 'Latest 2026-03-02' in music_page
         for record in [album, release, remaster, track, work]:
