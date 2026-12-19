@@ -30,7 +30,11 @@ run=(--read-only --tmpfs /tmp --network "$network" -e HEYA_METADATA_DATABASE_URL
 docker run --rm "${run[@]}" "$image" migrate
 server=$(docker run -d "${run[@]}" -e HEYA_METADATA_IMAGE_CACHE_DIR=/tmp -p 127.0.0.1::3071 "$image" serve --public-catalog --cron --worker)
 port=$(docker port "$server" 3071/tcp)
-curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$port/health/ready"
+# Docker can accept and reset a forwarded connection before Axum binds.
+if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 --retry-max-time 60 "http://$port/health/ready"; then
+    docker logs "$server" >&2
+    exit 1
+fi
 curl -fsS -H 'Host: heya.media' "http://$port/" | grep -q 'Browse the catalogue'
 docker run --rm "${run[@]}" "$image" queue-ping
 for _ in {1..30}; do
