@@ -64,6 +64,7 @@ pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> 
         return Ok(requested);
     };
     if kind == "artist"
+        && mbid != Some(super::music::VARIOUS_ARTISTS)
         && let Err(error) = schedule(pool, id).await
     {
         tracing::warn!(%id, %error, "could not schedule artist enrichment");

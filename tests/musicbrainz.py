@@ -188,9 +188,15 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     # in the CLI listing or in either page of the local provider result.
     old = group(1)
     old["artist-credit"].append({"artist": prolific})
-    archive(sandbox, "artist", 11, [artist, prolific, unlinked])
+    various = {"id": "89ad4ac3-39f7-470e-963a-56509c546377", "name": "Various Artists"}
+    compilations = [
+        {"id": uid(5000 + i), "title": f"Sampler {i}", "first-release-date": str(1980 + i),
+         "artist-credit": [{"artist": various}], "primary-type": "Album"}
+        for i in range(25)
+    ]
+    archive(sandbox, "artist", 11, [artist, prolific, unlinked, various])
     archive(sandbox, "release", 11, [release, *editions])
-    archive(sandbox, "release-group", 11, [old, *albums])
+    archive(sandbox, "release-group", 11, [old, *albums, *compilations])
     manifest(sandbox)
     snapshot()
     assert cli("get", "artist", uid(1))["name"] == "Latest"

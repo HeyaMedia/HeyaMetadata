@@ -948,9 +948,14 @@ async fn index(
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
     filter.limit = PAGE;
-    let rows = data::tiles(&pool, &filter)
-        .await
-        .map_err(ApiError::unavailable)?;
+    let (rows, strip) = tokio::try_join!(
+        async {
+            data::tiles(&pool, &filter)
+                .await
+                .map_err(ApiError::unavailable)
+        },
+        companies::strip(&pool, &filter.q),
+    )?;
     let total = rows.first().map_or(0, |r| r.total);
     let searching = !filter.q.is_empty();
     if searching {
@@ -1036,11 +1041,6 @@ async fn index(
     write!(out,r#"</div></details><div role="group" aria-label="Catalogue layout" class="view-switch js-only"><button aria-label="Grid view" aria-pressed="true" data-view="grid">{}</button><button aria-label="List view" aria-pressed="false" data-view="list">{}</button></div></div></div>"#,icon("grid"),icon("list")).unwrap();
     // Matching studios and networks come first. A search that finds only
     // those is not empty.
-    let strip = if searching {
-        companies::strip(&pool, &filter.q).await?
-    } else {
-        String::new()
-    };
     out.push_str(&strip);
     if rows.is_empty() && strip.is_empty() {
         write!(out,r#"<div class="empty">{}<h2>No records found</h2><a href="/catalog">Browse the catalogue</a></div>"#,icon("search")).unwrap();

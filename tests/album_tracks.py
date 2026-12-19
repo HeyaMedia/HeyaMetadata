@@ -300,7 +300,11 @@ if __name__ == "__main__":
                 uid = execute(f"SELECT entity_id FROM claim WHERE scheme='musicbrainz' AND value='{mbid(identifier)}'", "metadata")
                 path = f"{host}/catalog/{uid}"
                 page, headers = http(path, headers=visitor)
-                assert headers["Cache-Control"].startswith("public"), headers["Cache-Control"]
+                if identifier == 1:
+                    assert b"data-enrich=" in page and "no-store" in headers["Cache-Control"]
+                    assert "ETag" not in headers and "X-Robots-Tag" not in headers
+                else:
+                    assert headers["Cache-Control"].startswith("public"), headers["Cache-Control"]
                 for marker in (b"data-review=", b"tab=json", b"tab=sources"):
                     assert marker not in page, marker
                 http(path + "?tab=json", 400, headers=visitor)

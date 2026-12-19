@@ -372,7 +372,9 @@ pub(super) async fn discography(
     kind: &str,
     offset: i64,
 ) -> Result<(), ApiError> {
+    let compilations = id == catalog::music::VARIOUS_ARTISTS && kind == "artist";
     let (relation, child, heading) = match kind {
+        "artist" if compilations => (Relation::Groups, "release-group", "Compilations"),
         "artist" => (Relation::Groups, "release-group", "More releases"),
         "release-group" => (Relation::Releases, "release", "Releases"),
         _ => return Ok(()),
@@ -423,6 +425,15 @@ pub(super) async fn discography(
             }
         }
         out.push_str("</ul>");
+    }
+    if compilations {
+        let link = |n: i64| format!("/catalog/{id}?offset={n}#more-releases");
+        pager(
+            out,
+            (offset > 0).then(|| link((offset - PAGE).max(0))),
+            offset.checked_add(PAGE).filter(|n| *n < total).map(link),
+        );
+        return Ok(());
     }
     offsets(out, offset, total, |n| {
         if kind == "artist" {

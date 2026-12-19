@@ -43,6 +43,7 @@ During a progressive import, an album can show tracks from a matched storefront 
 Once releases publish, opening the album also picks up its MusicBrainz editions.
 The artist page includes up to 2,000 release groups in the combined discography.
 For larger catalogs, follow the additional release pages.
+MusicBrainz uses the Various Artists credit for compilations. Heya pages through those groups directly in ClickHouse and skips automatic artist enrichment for that credit.
 
 Use `heya-metadata musicbrainz prune` to remove up to 500 abandoned or superseded batches after 24 hours.
 The command verifies active batches first and requires ClickHouse mutation privileges.

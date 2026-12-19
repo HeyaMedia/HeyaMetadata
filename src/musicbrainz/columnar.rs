@@ -16,6 +16,7 @@ pub(super) fn ids(items: impl Iterator<Item = Uuid>) -> String {
 }
 
 pub(crate) struct Mirror {
+    pub(crate) version: u64,
     pub(super) db: ClickHouse,
     pub(super) batches: String,
     pub(super) deltas: String,
@@ -32,6 +33,7 @@ impl Mirror {
             .clone();
         ensure!(!state.batches.is_empty(), "empty publication manifest");
         Ok(Self {
+            version: state.version,
             db,
             kinds,
             batches: ids(state.batches.iter().map(|b| b.id)),
@@ -62,15 +64,18 @@ impl Mirror {
         Ok(Some(Self::from_manifest(db, &state)?))
     }
 
-    /// Resolve an unmaterialized catalogue address against published keys.
-    pub(crate) async fn kind(&self, id: Uuid) -> Result<Option<String>> {
-        let names = self
-            .kinds
+    pub(super) fn published_kinds(&self) -> String {
+        self.kinds
             .iter()
             .filter(|k| super::TYPES.contains(&k.as_str()))
             .map(|k| format!("'{k}'"))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(",")
+    }
+
+    /// Resolve an unmaterialized catalogue address against published keys.
+    pub(crate) async fn kind(&self, id: Uuid) -> Result<Option<String>> {
+        let names = self.published_kinds();
         if names.is_empty() {
             return Ok(None);
         }
@@ -124,53 +129,64 @@ impl Mirror {
         offset: i64,
     ) -> Result<Vec<(i64, Value)>> {
         let kind = relation.kind();
-        let (predicate, filter) = match relation {
-            Relation::Groups => (
-                "has(argMax(credits,sequence),{id:UUID})",
-                "has(credits,{id:UUID})",
-            ),
-            Relation::Releases => (
-                "argMax(tuple(album_group),sequence).1={id:UUID}",
-                "album_group={id:UUID}",
-            ),
+        let filter = match relation {
+            Relation::Groups => "has(credits,{id:UUID})",
+            Relation::Releases => "album_group={id:UUID}",
         };
         let page = limit
             .map(|n| format!("LIMIT {n} OFFSET {offset}"))
             .unwrap_or_default();
-        // Existing snapshots kept localized names in the document but not
-        // the summary. Only read them for the credited release groups, never
-        // for full release documents (box sets can exceed 100 MiB).
-        let aliases = match relation {
-            Relation::Groups => ",argMax(JSONExtractRaw(body,'aliases'),sequence)",
-            Relation::Releases => "",
+        // Sort narrow keys first. Aggregating every summary and full JSON
+        // document before LIMIT exhausted memory on compilation credits.
+        let current = self.current_kind(filter, &format!("'{kind}'"));
+        let keys = self.db.query(
+            &format!("SELECT count() OVER (),mbid {current}
+                      ORDER BY nullIf(date,'') DESC NULLS LAST,mbid
+                      {page} SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow"),
+            &[("id", &id.to_string())], vec![]
+        ).await?;
+        let keys: Vec<(i64, Uuid)> = keys
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let Some(&(total, _)) = keys.first() else {
+            return Ok(Vec::new());
         };
-        let text = self
-            .db
-            .query(
-                &format!(
-                    "SELECT count() OVER (),argMax(summary,sequence){aliases} FROM heya_musicbrainz
-            WHERE kind='{kind}' AND batch IN ({batches}) AND mbid IN
-                (SELECT mbid FROM heya_musicbrainz WHERE kind='{kind}' AND batch IN ({batches}) AND {filter})
-            GROUP BY mbid HAVING {predicate}
-            ORDER BY nullIf(argMax(date,sequence),'') DESC NULLS LAST,mbid
-            {page} FORMAT TabSeparatedRaw",
-                    batches=self.batches
-                ),
-                &[("id", &id.to_string())],
-                vec![],
-            )
-            .await?;
-        text.lines()
-            .map(|line| {
-                let (total, item) = line.split_once('\t').context("missing relation count")?;
-                let (summary, aliases) = item.split_once('\t').unwrap_or((item, ""));
+        // The directory and compilation credit only display title, type and
+        // date. Translated aliases are used when matching real artist albums.
+        let aliases = match relation {
+            Relation::Groups if id != crate::catalog::music::VARIOUS_ARTISTS && limit.is_some() => {
+                ",argMax(JSONExtractRaw(body,'aliases'),sequence)"
+            }
+            _ => "",
+        };
+        let mut rows = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(2048) {
+            let selected = ids(chunk.iter().map(|(_, key)| *key));
+            let text = self
+                .db
+                .query(
+                    &format!(
+                        "SELECT argMax(summary,sequence){aliases} FROM heya_musicbrainz
+                     WHERE kind='{kind}' AND mbid IN ({selected}) AND batch IN ({})
+                     GROUP BY mbid ORDER BY nullIf(argMax(date,sequence),'') DESC NULLS LAST,mbid
+                     FORMAT TabSeparatedRaw",
+                        self.batches
+                    ),
+                    &[],
+                    vec![],
+                )
+                .await?;
+            for line in text.lines() {
+                let (summary, aliases) = line.split_once('\t').unwrap_or((line, ""));
                 let mut row: Value = serde_json::from_str(summary)?;
                 if !aliases.is_empty() && aliases != "[]" && aliases != "null" {
                     row["aliases"] = serde_json::from_str(aliases)?;
                 }
-                Ok((total.parse()?, row))
-            })
-            .collect()
+                rows.push((total, row));
+            }
+        }
+        Ok(rows)
     }
 
     pub async fn stats(&self) -> Result<Value> {

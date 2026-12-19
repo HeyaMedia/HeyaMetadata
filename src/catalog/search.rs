@@ -109,7 +109,7 @@ pub(crate) struct Query<'a> {
     pub offset: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Row {
     pub id: Option<Uuid>,
     pub kind: String,
@@ -162,8 +162,15 @@ impl Query<'_> {
         let tie = match (music_order, self.sort) {
             (true, "newest") => "coalesce(musicbrainz,id) DESC,kind,id",
             (true, "oldest") => "coalesce(musicbrainz,id),kind,id",
+            _ if !q.is_empty() => {
+                "lowerUTF8(title),kind,provider_count DESC,coalesce(musicbrainz,id),id"
+            }
             _ => "lowerUTF8(title),kind,coalesce(musicbrainz,id),id",
         };
+        // Alias resolution, date ranking and deduplication all read the same
+        // matches. Evaluate them once per query. Very short terms can match
+        // millions of rows, so keep those streaming.
+        let reuse = q.chars().nth(2).is_some();
         let results = if let Some(mirror) = mirror.filter(|_| !q.is_empty() && mirror_matches) {
             predicate.push_str(" OR (kind,mbid) IN (SELECT mirror_kind,musicbrainz FROM named)");
             let kinds = if self.include_directory_kinds {
@@ -171,8 +178,9 @@ impl Query<'_> {
             } else {
                 "AND kind IN ('artist','release-group','release','recording','work')"
             };
+            let materialize = if reuse { "MATERIALIZED" } else { "" };
             format!(
-                "named AS (
+                "named AS {materialize} (
                     SELECT replaceAll(kind,'-','_') AS mirror_kind,mbid AS musicbrainz,
                            title,date,
                            multiIf(lowerUTF8(title)={{q:String}},0,
@@ -278,6 +286,8 @@ impl Query<'_> {
         let count = total.map_or_else(String::new, |total| format!(",{total}"));
         let settings = if music_browse {
             "max_threads=2"
+        } else if reuse && !results.is_empty() {
+            "exact_rows_before_limit=1,enable_materialized_cte=1"
         } else {
             "exact_rows_before_limit=1"
         };

@@ -244,11 +244,25 @@ def run(base, sql, settings, query):
 
         # A newly published batch replaces the dating and aliases from the
         # same identities. The enriched tile keeps its Heya title and MBID.
+        assert not tiles(page("/catalog?q=staged+alias"))
         manifest["version"] = manifest["checkpoint"]["sequence"] = 4
         manifest["batches"].append(dict(id=uid(4), sequence=4, delta=True, records=2))
         insert("heya_mb_head", [dict(id=1, version=4, manifest=json.dumps(manifest))])
         assert tiles(page("/catalog?group=music")) == [uid(k) for k in (21, 22, 36, 27, 26, 29, 28)]
         assert search("staged alias")[0]["title"] == "North"
+        assert tiles(page("/catalog?q=staged+alias")) == [uid(21)]
+
+        # A substring still finds both namesakes. The better sourced exact
+        # match moves ahead of the other as soon as its identity is published.
+        assert tiles(page("/catalog?q=wo+ac")) == [uid(26), uid(27)]
+        assert tiles(page("/catalog?q=two+acts")) == [uid(26), uid(27)]
+        enriched = saved(39, "artist", "Two Acts", "", "Pop", "musicbrainz", uid(27), version=5)
+        enriched["providers"] += ["apple", "deezer"]
+        insert("heya_catalog_docs", [enriched])
+        insert("heya_visible", [{key: enriched[key] for key in ("token", "entity_id", "language", "version")}])
+        assert tiles(page("/catalog?q=Two+Acts")) == [uid(27), uid(26)]
+        assert tiles(page("/catalog/tiles?q=two+acts&limit=1&offset=1")) == [uid(26)]
+        assert api.get("/catalog/suggest?q=Two+Acts")["results"][0]["href"] == "/catalog/" + uid(27)
     assert sql("SELECT count(*) FROM projection", "search_test") == "0"
     assert sql("SELECT count(*) FROM river_job", "search_test") == "0"
     coverage_pages(service, sql, insert)

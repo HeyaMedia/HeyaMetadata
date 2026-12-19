@@ -21,6 +21,9 @@ pub(crate) const PAGE_SIZE: u64 = 100;
 // Includes translated release names and the primary format in artist links.
 pub(crate) const ARTIST_ADAPTER: i32 = 4;
 pub(crate) const MAX_GROUPS: u64 = 2000;
+// This MusicBrainz credit collects compilations. Treating it as a performer
+// would copy hundreds of thousands of unrelated groups into one profile.
+pub(crate) const VARIOUS_ARTISTS: Uuid = uuid::uuid!("89ad4ac3-39f7-470e-963a-56509c546377");
 pub(super) fn group_key(ids: &Claims, section: &str) -> Option<SourceKey> {
     let artist = mbid(ids.get("musicbrainz")?)?;
     let offset = if section == "release_groups" {

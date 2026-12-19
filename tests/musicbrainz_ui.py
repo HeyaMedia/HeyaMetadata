@@ -173,4 +173,12 @@ def check(url, service, token, stub, sql):
         assert http(url + preview)[0][:4] == b"RIFF"
     assert sql("SELECT count(*) FROM lookup_extra") == "0" and stub.calls["/preview"] == 1
     assert page("/catalog?group=music").count('class="tile" href="' + unlinked + '"') == 1
+    various = "/catalog/89ad4ac3-39f7-470e-963a-56509c546377"
+    first = page(various)
+    assert "Compilations <small>25</small>" in first and "Sampler 24" in first
+    assert "Sampler 0<" not in first
+    second = page(various + "?offset=24")
+    assert "Sampler 0<" in second and "Sampler 24" not in second
+    assert sql("SELECT count(*) FROM lookup_extra") == "0"
+    assert sql("SELECT count(*) FROM claim WHERE value='" + uid(5024) + "'") == "0"
     print("MusicBrainz UI · aliases, catalogue, cursors, discographies, tracks and embedded recordings")

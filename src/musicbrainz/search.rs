@@ -29,7 +29,7 @@ impl Mirror {
         self.current_kind(predicate, "{mb_kind:String}")
     }
 
-    fn current_kind(&self, predicate: &str, kind: &str) -> String {
+    pub(super) fn current_kind(&self, predicate: &str, kind: &str) -> String {
         let join = if self.deltas.is_empty() {
             String::new()
         } else {
@@ -61,7 +61,13 @@ impl Mirror {
         } else {
             search::substring(q)
         };
-        self.current(predicate)
+        // The table is partitioned by kind. Skip entire archives which have
+        // not published yet, even if they already contain millions of rows.
+        let kinds = self.published_kinds();
+        if kinds.is_empty() {
+            return self.current("0");
+        }
+        self.current(&format!("kind IN ({kinds}) AND {predicate}"))
     }
 
     pub(crate) async fn search(

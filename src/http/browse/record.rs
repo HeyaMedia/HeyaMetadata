@@ -451,6 +451,9 @@ async fn header(
         }
     }
     if kind == "artist" && view.tab.as_deref().unwrap_or("overview") == "overview" {
+        // The progress endpoint observes live revisions, including jobs that
+        // finish between reading this profile and sending the HTML.
+        changing();
         write!(out, r#"<output class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}" aria-live="polite"></output>"#,r.id,item.result.revision).unwrap();
     }
     let mut description = r.overview.clone();
@@ -851,7 +854,7 @@ pub(super) async fn detail(
         return Ok(axum::response::Redirect::permanent(&target).into_response());
     }
     let lang = view.requested_language()?;
-    if !(0..=100_000).contains(&view.offset) {
+    if view.offset < 0 || (view.offset > 100_000 && requested != catalog::music::VARIOUS_ARTISTS) {
         return Err(invalid());
     }
     if let Some(release) = view.release {
@@ -1053,8 +1056,10 @@ pub(super) async fn detail(
                 sections::connections(&pool, Some(r), node, &view, &nodes).await?;
             if node.kind == "artist"
                 && let Some(mbid) = music_id(node)
-                && let Some(&total) = r.metrics.get("musicbrainz.release_groups.total")
-                && total > catalog::music::MAX_GROUPS
+                && (mbid == catalog::music::VARIOUS_ARTISTS
+                    || r.metrics
+                        .get("musicbrainz.release_groups.total")
+                        .is_some_and(|&n| n > catalog::music::MAX_GROUPS))
                 && let Some(mirror) = crate::musicbrainz::Mirror::published()
                     .await
                     .map_err(ApiError::unavailable)?
@@ -1065,7 +1070,11 @@ pub(super) async fn detail(
                     &mirror,
                     mbid,
                     "artist",
-                    view.offset.max(catalog::music::MAX_GROUPS as i64),
+                    if mbid == catalog::music::VARIOUS_ARTISTS {
+                        view.offset
+                    } else {
+                        view.offset.max(catalog::music::MAX_GROUPS as i64)
+                    },
                 )
                 .await?;
                 sections.push_str("</div>");

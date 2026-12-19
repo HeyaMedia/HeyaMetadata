@@ -77,6 +77,7 @@ async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiErr
     let f = Filters {
         q: query.into(),
         limit: LIMIT,
+        sort: Filters::default_sort("").into(),
         ..Default::default()
     };
     let tiles = data::tiles(pool, &f).await.map_err(ApiError::unavailable)?;

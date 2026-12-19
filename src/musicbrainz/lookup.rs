@@ -31,7 +31,7 @@ pub(crate) async fn facts(pool: &PgPool, key: &SourceKey) -> Result<Option<Facts
         return Ok(None);
     };
     let mut total = 0;
-    if mirror.has("release-group") {
+    if mirror.has("release-group") && id != music::VARIOUS_ARTISTS {
         let rows = mirror
             .list(id, Relation::Groups, Some(music::MAX_GROUPS as i64), 0)
             .await?;

@@ -280,6 +280,9 @@ pub(super) async fn index(
 
 /// Studio and network cards above the catalogue's search results.
 pub(super) async fn strip(pool: &PgPool, query: &str) -> Result<String, ApiError> {
+    if query.is_empty() {
+        return Ok(String::new());
+    }
     let found = find(pool, query, 12).await?;
     if found.is_empty() {
         return Ok(String::new());

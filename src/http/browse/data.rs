@@ -11,6 +11,8 @@ use serde::Deserialize;
 use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
+mod results;
+
 const INDEX: &str = concat!(
     include_str!("saved.sql"),
     include_str!("tree.sql"),
@@ -53,12 +55,31 @@ impl Tile {
 }
 
 pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
-    let aliases = if !f.q.trim().is_empty() && matches!(f.group.as_str(), "" | "anime") {
-        search::series_aliases(pool, &f.q).await?
-    } else {
-        Vec::new()
+    let aliases = async {
+        if !f.q.trim().is_empty() && matches!(f.group.as_str(), "" | "anime") {
+            search::series_aliases(pool, &f.q).await
+        } else {
+            Ok(Vec::new())
+        }
     };
     if archive::catalog_enabled() {
+        let directory = async {
+            if f.group == "music"
+                || f.group.is_empty()
+                    && !f.q.is_empty()
+                    && f.genre.is_empty()
+                    && matches!(f.provider.as_str(), "" | "musicbrainz")
+            {
+                Mirror::published().await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "MusicBrainz catalogue unavailable");
+                    None
+                })
+            } else {
+                None
+            }
+        };
+        let (aliases, mirror) = tokio::join!(aliases, directory);
+        let aliases = aliases?;
         let query = search::Query {
             q: &f.q,
             series: &aliases,
@@ -71,21 +92,9 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
             offset: f.offset,
             ..Default::default()
         };
-        let mirror = if f.group == "music"
-            || f.group.is_empty()
-                && !f.q.is_empty()
-                && f.genre.is_empty()
-                && matches!(f.provider.as_str(), "" | "musicbrainz")
-        {
-            Mirror::published().await.unwrap_or_else(|error| {
-                tracing::warn!(%error, "MusicBrainz catalogue unavailable");
-                None
-            })
-        } else {
-            None
-        };
         return query_tiles(query, mirror.as_ref()).await;
     }
+    let aliases = aliases.await?;
     Ok(sqlx::query_as(INDEX)
         .bind(f.q.trim().to_lowercase())
         .bind(&f.group)
@@ -117,7 +126,7 @@ pub(super) async fn published_tiles(query: search::Query<'_>) -> Result<Vec<Tile
 async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> Result<Vec<Tile>> {
     let db = ClickHouse::connect()?;
     query.language = "en-US";
-    let page = query.page(&db, mirror).await?;
+    let page = results::page(&db, query, mirror).await?;
     if page.data.is_empty() {
         return Ok(Vec::new());
     }
