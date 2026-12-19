@@ -301,10 +301,10 @@ if __name__ == "__main__":
                 path = f"{host}/catalog/{uid}"
                 page, headers = http(path, headers=visitor)
                 if identifier == 1:
-                    assert b"data-enrich=" in page and "no-store" in headers["Cache-Control"]
-                    assert "ETag" not in headers and "X-Robots-Tag" not in headers
-                else:
-                    assert headers["Cache-Control"].startswith("public"), headers["Cache-Control"]
+                    assert b"data-enrich=" in page and "X-Robots-Tag" not in headers
+                    hero = page.split(b'<article class="feature artist">', 1)[1].split(b"</article>", 1)[0]
+                    assert hero.index(b"<h1") < hero.index(b'<div class="info">')
+                assert headers["Cache-Control"].startswith("public"), headers["Cache-Control"]
                 for marker in (b"data-review=", b"tab=json", b"tab=sources"):
                     assert marker not in page, marker
                 http(path + "?tab=json", 400, headers=visitor)

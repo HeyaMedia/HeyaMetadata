@@ -82,7 +82,13 @@ def check(url, service, token, stub, sql):
     assert api.get("/v1" + unlinked + "/links?relation=artist")["links"][0]["role"] == "member of band"
     assert api.get("/v1" + unlinked + "/discography")["artist_id"] == item["record"]["id"]
     assert json.loads(service.cli("catalog", "get", uid(1001))) == item
-    assert api.get(saved + "/enrichment")["pending"]
+    progress = api.get(saved + "/enrichment")
+    assert progress["pending"]
+    states = {p["name"]: p["state"] for p in progress["providers"]}
+    assert states["MusicBrainz"] == "ready" and states["Deezer"] == "waiting", states
+    assert sum(p["name"] == "Deezer" for p in progress["providers"]) == 1
+    visitor = {"Host":"heya.media", "X-Forwarded-For":"203.0.113.8", "User-Agent":"Mozilla/5.0"}
+    assert "no-store" in http(url + unlinked, headers=visitor)[1]["Cache-Control"]
     with request.urlopen(url + saved + "?language=da") as redirect:
         assert redirect.url == url + unlinked + "?lang=da"
     assert int(sql("SELECT count(*) FROM lookup_extra")) == pending
@@ -165,7 +171,13 @@ def check(url, service, token, stub, sql):
     after = api.get("/v1" + unlinked)
     assert after["revision"] > item["revision"] and after["record"]["metrics"]["deezer.fans"] == 981
     assert after["record"]["id"] == item["record"]["id"]
-    assert not api.get(saved + "/enrichment")["pending"]
+    progress = api.get(saved + "/enrichment")
+    assert not progress["pending"] and progress["revision"] == after["revision"]
+    assert http(url + unlinked, headers=visitor)[1]["Cache-Control"].startswith("public")
+    # A committed revision waiting for ClickHouse is not cacheable yet.
+    sql(f"INSERT INTO catalog_delivery(entity_id,language,token) VALUES ('{item['record']['id']}','und','{uid(7300)}')")
+    assert api.get(saved + "/enrichment")["pending"]
+    sql(f"DELETE FROM catalog_delivery WHERE token='{uid(7300)}'")
     profile = page(unlinked)
     preview = re.search(r'src="(/images/v1/[a-f0-9]{64}\.webp)"', profile)[1]
     assert sql("SELECT count(*) FROM lookup_extra") == "0"

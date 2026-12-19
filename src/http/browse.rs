@@ -145,6 +145,7 @@ pub fn routes() -> Router<PgPool> {
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))
         .route("/catalog/{id}/enrichment", get(artist::status))
+        .route("/catalog/{id}/enrichment/live", get(artist::updates))
         .route("/music/connections", get(graph::explore))
         .route("/music/brainz", get(musicbrainz::directory))
         .route("/music/brainz/{kind}/{id}", get(musicbrainz::page))

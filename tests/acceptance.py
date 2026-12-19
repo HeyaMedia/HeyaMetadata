@@ -216,7 +216,11 @@ def metadata(service, sql, calls, data):
         def expire():
             sql("UPDATE source_record SET fresh_until=now()-interval '1 day' WHERE provider='tmdb' AND kind='movie' AND external='42'", "metadata")
 
-        assert b"Browse the catalogue" in http(url)[0]
+        landing = http(url)[0]
+        assert b"Browse the catalogue" in landing
+        version = json.loads(http(url + "/openapi.json")[0])["info"]["version"]
+        for asset in ("status.css", "catalogue.js", "graph.js"):
+            assert f'"/{asset}?v={version}"'.encode() in landing
         assert b'data-stat="movies.cached"' in http(url+"/status")[0]
         assert b"text/css" in http(url + "/status.css")[1]["Content-Type"].encode()
         movie(code=401, headers={})

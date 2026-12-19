@@ -105,49 +105,101 @@
       const section = a && document.getElementById(a.hash.slice(1))?.closest('details');
       if (section) section.open = true;
     });
-    // The metadata read already scheduled any missing sources. Poll only
-    // the progress endpoint and keep an active filter or open dialogue intact.
-    let updatedArtist = '';
-    async function artistProgress(output, signal) {
+    // Progress is a passive view of the existing provider jobs. A warm
+    // profile needs one revision check and no socket.
+    function artistProgress(output, signal, alreadyUpdated) {
       const {enrich, revision} = output.dataset;
       const path = location.pathname + location.search;
-      try {
-        for (const delay of [400, 900, 1500, 2500, 4000, 6500, 10000, 15000, 20000]) {
-          await new Promise(resolve => setTimeout(resolve, delay));
-          if (signal.aborted || path !== location.pathname + location.search) return;
-          if (document.hidden) continue;
-          const response = await fetch(enrich, {signal, mode:'same-origin'});
-          if (!response.ok) break;
-          const state = await response.json();
-          if (signal.aborted) return;
-          if (state.revision > Number(revision) && (!state.pending || delay >= 2500)) {
-            if (updatedArtist !== path && !travel && scrollY < 40 && !location.hash &&
-                !document.querySelector('dialog[open], input:focus, select:focus, .synopsis[open]')) {
-              updatedArtist = path;
-              refresh();
-            } else {
-              const link = document.createElement('a');
-              link.href = location.href;
-              link.textContent = 'Show updated details';
-              output.replaceChildren(link);
-            }
+      const active = ['waiting', 'fetching', 'retrying'];
+      const labels = {ready:'Ready', waiting:'Waiting', fetching:'Fetching', retrying:'Retrying',
+        missing:'No match', failed:'Unavailable', partial:'Partial'};
+      let socket, poll, finished = false, latest;
+      const stop = () => {
+        finished = true;
+        clearTimeout(deadline);
+        clearTimeout(poll);
+        socket?.close();
+      };
+      const deadline = setTimeout(() => finish(true), 30000);
+      signal.addEventListener('abort', stop, {once:true});
+      const element = (tag, text) => {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        return el;
+      };
+      function finish(background) {
+        if (finished) return;
+        stop();
+        output.replaceChildren();
+        if (!latest || path !== location.pathname + location.search) return;
+        const newer = latest.revision > Number(revision);
+        if (!background && !newer) return;
+        // Never interrupt a filter, a review or a player. Only replace this
+        // profile once, after all providers and the ClickHouse delivery settle.
+        const apply = () => go(path, {mode:'replace', scroll:scrollY, fresh:true, artistRevision:latest.revision});
+        if (!background && !alreadyUpdated && !travel && !document.hidden && !location.hash &&
+            scrollY < 40 && !document.querySelector('dialog[open], input:focus, select:focus, .synopsis[open]')) {
+          apply();
+          return;
+        }
+        if (background) output.append(element('span','Remaining sources will finish in the background.'));
+        const button = element('button', newer ? 'Show updated details' : 'Check again');
+        button.type = 'button';
+        button.onclick = apply;
+        output.append(button);
+      }
+      function update(state) {
+        if (finished) return;
+        latest = state;
+        if (!state.pending) return finish(false);
+        const sources = state.providers || [];
+        const done = sources.filter(p => !active.includes(p.state)).length;
+        const heading = element('div', '');
+        heading.className = 'progress-heading';
+        heading.setAttribute('role','status');
+        heading.append(element('strong', done === sources.length ? 'Updating artist' : 'Fetching artist details'),
+          element('span', sources.length ? done + ' of ' + sources.length + ' checked' : 'Saving'));
+        const list = element('ul', '');
+        for (const source of sources) {
+          const row = element('li', '');
+          row.dataset.state = source.state;
+          const mark = element('i', source.state === 'ready' ? '✓' : active.includes(source.state) ? '' : '–');
+          mark.setAttribute('aria-hidden','true');
+          row.append(mark, element('span',source.name), element('small',labels[source.state] || 'Waiting'));
+          list.append(row);
+        }
+        output.replaceChildren(heading, list);
+      }
+      async function check(first) {
+        if (finished) return;
+        try {
+          const response = await fetch(enrich, {signal, mode:'same-origin', cache:'no-store'});
+          if (!response.ok) throw new Error();
+          update(await response.json());
+          if (finished) return;
+          if (first && window.WebSocket) {
+            const url = new URL(enrich + '/live', location.href);
+            url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            socket = new WebSocket(url);
+            socket.onmessage = event => update(JSON.parse(event.data));
+            socket.onclose = () => { if (!finished) poll = setTimeout(check, 750); };
             return;
           }
-          if (!state.pending) break;
-          output.textContent = 'Adding artist details…';
+        } catch {
+          // A proxy may not allow upgrades. Poll the same state until the
+          // original deadline, without starting more provider requests.
+          if (!latest) return stop();
         }
-      } catch {
-        // The current profile is usable even if the worker is offline.
+        if (!finished) poll = setTimeout(check, 1500);
       }
-      output.textContent = '';
+      check(true);
     }
     // Everything tied to one page. A page swapped out in place aborts its signal,
     // which removes its listeners and stops its timers.
-    function setup(signal, completedLookup) {
+    function setup(signal, completedLookup, artistRevision) {
       parsed = performance.now();
       const progress = $('[data-enrich]');
-      if (progress) artistProgress(progress, signal);
-      else updatedArtist = '';
+      if (progress) artistProgress(progress, signal, artistRevision);
       for (const img of document.querySelectorAll(FADE)) if (!img.complete) img.classList.add('pending');
       const load = $('[data-lookup]');
       // A song shows what is known at once and fills in, so it never waits.
@@ -1447,14 +1499,17 @@
     function refresh(completedLookup) {
       go(location.pathname + location.search, {mode: 'replace', scroll: scrollY, fresh: true, completedLookup});
     }
-    async function go(url, {mode = 'push', scroll = 0, fresh = false, completedLookup} = {}) {
+    async function go(url, {mode = 'push', scroll = 0, fresh = false, completedLookup, artistRevision} = {}) {
       travel?.abort();
       const trip = travel = new AbortController();
       const target = new URL(url, location.href);
       let doc;
       try {
         // New details must not come back from the browser's copy of the page.
-        const response = await fetch(target, {signal: trip.signal, headers: {Accept: 'text/html'},
+        const address = new URL(target);
+        // A proxy may still have the older, previously settled revision.
+        if (artistRevision) address.searchParams.set('_revision', artistRevision);
+        const response = await fetch(address, {signal: trip.signal, headers: {Accept: 'text/html'},
           cache: fresh ? 'no-cache' : 'default'});
         if (!(response.headers.get('content-type') || '').startsWith('text/html')) throw new Error();
         doc = new DOMParser().parseFromString(await response.text(), 'text/html');
@@ -1462,6 +1517,7 @@
         // Keep where a redirect led, and the fragment that was asked for.
         const hash = target.hash;
         target.href = response.url;
+        if (artistRevision) target.searchParams.delete('_revision');
         target.hash = hash;
       } catch {
         if (trip !== travel) return;
@@ -1486,7 +1542,7 @@
         for (const node of [...document.body.childNodes]) if (node !== bar) node.remove();
         document.body.prepend(...doc.body.childNodes);
         shown = location.pathname + location.search;
-        setup(page.signal, completedLookup);
+        setup(page.signal, completedLookup, artistRevision);
         relink();
         const anchor = mode === 'push' && target.hash && document.getElementById(decodeURIComponent(target.hash.slice(1)));
         if (anchor) anchor.scrollIntoView();

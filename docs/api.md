@@ -246,6 +246,14 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
 
+### Artist progress
+
+The artist page renders saved metadata immediately. While the worker fetches more details, the page shows one status per provider. The browser reads `GET /catalog/{id}/enrichment` using the saved Heya ID and follows changes on the same-origin WebSocket at `/catalog/{id}/enrichment/live`. If the connection fails, the browser polls the HTTP endpoint instead. Both endpoints are read-only.
+
+The browser watches for up to 30 seconds. When the work settles, it refreshes the profile once if a newer revision is available. If someone is using the page, **Show updated details** lets them choose when to refresh. Work continues in the background after the timer expires.
+
+An in-flight lookup, an outstanding ClickHouse delivery or a newer revision than the rendered one prevents HTML caching. A settled public page can be cached again. Image caching is independent.
+
 ### Search engines
 
 Search engines read `/robots.txt` and the sitemap index at `/sitemap.xml`. The sitemaps list saved records and browse pages only. Unsaved items, searches and records known only from the MusicBrainz mirror send `X-Robots-Tag: noindex` until they are saved. Each page has a canonical link, a preview card and schema.org JSON-LD. Scores from other sites never appear as `aggregateRating`.

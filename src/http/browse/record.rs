@@ -403,6 +403,8 @@ async fn header(
     // An episode frames its still beside the text instead of a poster.
     out.push_str(if episode {
         r#"<article class="feature episode">"#
+    } else if kind == "artist" {
+        r#"<article class="feature artist">"#
     } else {
         r#"<article class="feature">"#
     });
@@ -410,7 +412,9 @@ async fn header(
         write!(out, r#"<img class="scene" src="{}" alt="">"#, esc(&url)).unwrap();
     }
     out.push_str(&hero(photo.as_deref(), kind, &r.title));
-    out.push_str(r#"<div class="info">"#);
+    if kind != "artist" {
+        out.push_str(r#"<div class="info">"#);
+    }
     if let Detail::Episode(e) | Detail::AnimeEpisode(e) = &r.detail {
         let place = if e.season == 0 {
             format!("Special {}", e.episode)
@@ -426,11 +430,14 @@ async fn header(
     };
     write!(
         out,
-        r#"<h1{}>{heading}</h1><div class="byline">{}</div>"#,
-        language::attributes(r, "title"),
-        meta(r, kind)
+        r#"<h1{}>{heading}</h1>"#,
+        language::attributes(r, "title")
     )
     .unwrap();
+    if kind == "artist" {
+        out.push_str(r#"<div class="info">"#);
+    }
+    write!(out, r#"<div class="byline">{}</div>"#, meta(r, kind)).unwrap();
     if let Some(o) = r.original_title.as_deref().filter(|o| **o != r.title) {
         write!(out, r#"<div class="original">{}</div>"#, esc(o)).unwrap();
     }
@@ -451,10 +458,7 @@ async fn header(
         }
     }
     if kind == "artist" && view.tab.as_deref().unwrap_or("overview") == "overview" {
-        // The progress endpoint observes live revisions, including jobs that
-        // finish between reading this profile and sending the HTML.
-        changing();
-        write!(out, r#"<output class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}" aria-live="polite"></output>"#,r.id,item.result.revision).unwrap();
+        write!(out, r#"<div class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}"></div>"#,r.id,item.result.revision).unwrap();
     }
     let mut description = r.overview.clone();
     if kind == "artist"
@@ -1152,6 +1156,15 @@ pub(super) async fn detail(
         schema::song(&mut data, s);
     }
     card.data = Some(data);
+    if node.kind == "artist" {
+        // A worker may have finished while the page was being rendered.
+        // An unavailable status check must not hide a usable profile.
+        if !matches!(artist::progress(&pool, id).await, Ok(p)
+            if !p.pending && p.revision == explained.result.revision)
+        {
+            changing();
+        }
+    }
     Ok(ui::page_with_card(&title, "catalog", "", &bar, Some(&card), out).into_response())
 }
 
