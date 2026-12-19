@@ -5,6 +5,7 @@ use axum::response::IntoResponse;
 
 #[derive(Deserialize)]
 pub(super) struct View {
+    #[serde(alias = "lang")]
     language: Option<String>,
     pub track_source: Option<String>,
     tab: Option<String>,
@@ -275,7 +276,7 @@ fn language_form(out: &mut String, item: &Explanation, requested: &str, view: &V
     let note = language::coverage(&item.result.record, selected);
     write!(
         out,
-        r#"<form class="locales" method="get"><label for="record-language">Language{note}</label><select name="language" id="record-language"><option value="en-US"{}>{default}</option>"#,
+        r#"<form class="locales" method="get"><label for="record-language">Language{note}</label><select name="lang" id="record-language"><option value="en"{}>{default}</option>"#,
         if selected == "en-US" { " selected" } else { "" }
     )
     .unwrap();
@@ -290,7 +291,8 @@ fn language_form(out: &mut String, item: &Explanation, requested: &str, view: &V
         };
         write!(
             out,
-            r#"<option value="{tag}"{}>{label}</option>"#,
+            r#"<option value="{}"{}>{label}</option>"#,
+            language::param(tag),
             if selected == tag { " selected" } else { "" }
         )
         .unwrap();
@@ -353,7 +355,8 @@ fn track_form(out: &mut String, providers: &[String], view: &View, lang: &str) {
     }
     write!(
         out,
-        r#"</select><input type="hidden" name="language" value="{lang}">"#
+        r#"</select><input type="hidden" name="lang" value="{}">"#,
+        language::param(lang)
     )
     .unwrap();
     form_end(out, view);
@@ -406,7 +409,7 @@ async fn header(
     if let Some(url) = background {
         write!(out, r#"<img class="scene" src="{}" alt="">"#, esc(&url)).unwrap();
     }
-    out.push_str(&poster(photo.as_deref(), kind, false));
+    out.push_str(&hero(photo.as_deref(), kind, &r.title));
     out.push_str(r#"<div class="info">"#);
     if let Detail::Episode(e) | Detail::AnimeEpisode(e) = &r.detail {
         let place = if e.season == 0 {
@@ -844,6 +847,9 @@ pub(super) async fn detail(
     Query(mut view): Query<View>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
+    if let Some(target) = language::moved(&uri) {
+        return Ok(axum::response::Redirect::permanent(&target).into_response());
+    }
     let lang = view.requested_language()?;
     if !(0..=100_000).contains(&view.offset) {
         return Err(invalid());
@@ -1006,6 +1012,7 @@ pub(super) async fn detail(
     } else {
         vec![]
     };
+    let lq = language::query(lang);
     let mut pages = String::from(r#"<nav class="dock-tabs" aria-label="Record pages">"#);
     for (key, name) in [
         ("overview", "Overview"),
@@ -1021,7 +1028,7 @@ pub(super) async fn detail(
         }
         write!(
             pages,
-            r##"<a href="?language={lang}&amp;tab={key}{from}#details"{}>{name}</a>"##,
+            r##"<a href="?{lq}tab={key}{from}#details"{}>{name}</a>"##,
             active(key == tab)
         )
         .unwrap();
@@ -1117,15 +1124,134 @@ pub(super) async fn detail(
     )
     .unwrap();
     if operator() && tab != "json" {
-        write!(out,r##"<a class="data-link" href="?language={lang}&amp;tab=json{from}#details">Combined metadata and evidence · JSON {}</a>"##,icon("go")).unwrap();
+        write!(out,r##"<a class="data-link" href="?{lq}tab=json{from}#details">Combined metadata and evidence · JSON {}</a>"##,icon("go")).unwrap();
     }
     let photo = photo(r, &node.kind, &nodes, view.range.as_ref());
     let bar = dock(&r.title, photo.as_deref(), &node.kind, &pages, &shortcuts);
-    let card = match &song {
+    let mut card = match &song {
         Some(s) => song::card(s),
         None => card(r, &node.kind, photo.as_deref()),
     };
-    Ok(ui::page_with_card(&r.title, "catalog", "", &bar, Some(&card), out).into_response())
+    let trail = trail(&nodes, &node.kind, &r.title, &card.path);
+    let title = match &song {
+        Some(_) => card.title.clone(),
+        None => heading(r, &node.kind, &trail),
+    };
+    localize(&mut card, &explained.result.available_languages, lang);
+    let mut data = schema::record(r, &node.kind, &card.path, card.image.as_deref(), &trail);
+    if let Some(s) = &song {
+        schema::song(&mut data, s);
+    }
+    card.data = Some(data);
+    Ok(ui::page_with_card(&title, "catalog", "", &bar, Some(&card), out).into_response())
+}
+
+/// The pages above a record, as the breadcrumb shows them, ending with the
+/// record itself. Search engines read it as the page's place in the site.
+fn trail(nodes: &[Node], kind: &str, title: &str, path: &str) -> Vec<(String, String)> {
+    let key = group(kind);
+    let mut out = vec![
+        ("Catalogue".to_owned(), "/catalog".to_owned()),
+        (group_name(key).to_owned(), format!("/catalog?group={key}")),
+    ];
+    if let Some(ancestor) = nodes.iter().find(|n| n.depth < 0) {
+        for id in ancestor.path.iter().skip(1).rev() {
+            if let Some(parent) = nodes.iter().find(|n| n.id == *id) {
+                let name = if matches!(parent.kind.as_str(), "recording" | "release") {
+                    label(&parent.kind).to_owned()
+                } else {
+                    parent.title.clone()
+                };
+                out.push((
+                    name,
+                    format!("/catalog/{}", music_id(parent).unwrap_or(*id)),
+                ));
+            }
+        }
+    }
+    out.push((title.to_owned(), path.to_owned()));
+    out
+}
+
+/// The page title: the name with what it is and its year, so films, shows and
+/// albums of the same name stay apart in search results. Seasons and episodes
+/// lead with their series.
+fn heading(r: &Record, kind: &str, trail: &[(String, String)]) -> String {
+    let year = r
+        .date
+        .as_deref()
+        .and_then(|d| d.get(..4))
+        .filter(|y| y.bytes().all(|b| b.is_ascii_digit()));
+    let what = match (kind, &r.detail) {
+        ("movie", _) => Some("film"),
+        ("tv", _) => Some("TV series"),
+        ("anime", _) => Some("anime"),
+        (_, Detail::ReleaseGroup(album)) => Some(match album.primary_type.as_deref() {
+            Some("Single") => "single",
+            Some("EP") => "EP",
+            _ => "album",
+        }),
+        ("release", _) => Some("album"),
+        (_, Detail::Artist(artist)) => Some(match artist.category.as_deref() {
+            Some("Person") => "musician",
+            Some("Group") => "band",
+            _ => "artist",
+        }),
+        _ => None,
+    };
+    let series = trail
+        .get(2)
+        .map(|(name, _)| name.as_str())
+        .filter(|series| {
+            matches!(
+                kind,
+                "season" | "anime_season" | "episode" | "anime_episode"
+            ) && !r.title.starts_with(series)
+        });
+    let mut title = match (series, &r.detail) {
+        (Some(series), Detail::Episode(e) | Detail::AnimeEpisode(e)) => {
+            format!("{series} S{}E{} · {}", e.season, e.episode, r.title)
+        }
+        (Some(series), _) => format!("{series} · {}", r.title),
+        _ => r.title.clone(),
+    };
+    match (what, year) {
+        (Some(what), Some(year)) if kind != "artist" => write!(title, " ({year} {what})"),
+        (Some(what), _) => write!(title, " ({what})"),
+        _ => Ok(()),
+    }
+    .unwrap();
+    title
+}
+
+/// Each saved language has its own address with `?lang=`. English needs none
+/// and is the default for every other language. A page asked for in a
+/// language with no saved text names the English page as its own.
+fn localize(card: &mut ui::Card, available: &[String], lang: &str) {
+    let base = card.path.clone();
+    let at = |locale: &str| {
+        if locale == "en-US" {
+            base.clone()
+        } else {
+            format!("{base}?lang={}", language::param(locale))
+        }
+    };
+    let mut saved: Vec<&str> = available
+        .iter()
+        .map(String::as_str)
+        .filter(|l| *l != "und")
+        .collect();
+    saved.sort_by_key(|l| *l != "en-US");
+    if lang != "en-US" && saved.contains(&lang) {
+        card.path = at(lang);
+        card.language = Some(language::hreflang(lang));
+    }
+    if saved.len() > 1 {
+        card.alternates = saved
+            .iter()
+            .map(|l| (language::hreflang(l), at(l)))
+            .collect();
+    }
 }
 
 /// How a record reads when its link is shared.
@@ -1276,4 +1402,30 @@ pub(super) async fn sequence(
         row.items.len(),
         adjacent(Some(i + 1), "Next", "right")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_saved_language_has_its_own_address() {
+        let saved = ["ja-JP".to_owned(), "en-US".to_owned(), "und".to_owned()];
+        let mut card = ui::Card::plain("/catalog/a", "A", "");
+        localize(&mut card, &saved, "ja-JP");
+        assert_eq!(card.path, "/catalog/a?lang=ja");
+        assert_eq!(card.language.as_deref(), Some("ja"));
+        assert_eq!(
+            card.alternates,
+            [
+                ("en".to_owned(), "/catalog/a".to_owned()),
+                ("ja".to_owned(), "/catalog/a?lang=ja".to_owned())
+            ]
+        );
+        // A language with no saved text points at the English page.
+        let mut card = ui::Card::plain("/catalog/a", "A", "");
+        localize(&mut card, &saved, "da-DK");
+        assert_eq!(card.path, "/catalog/a");
+        assert_eq!(card.language, None);
+    }
 }

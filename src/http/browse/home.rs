@@ -133,7 +133,18 @@ pub(super) async fn landing(
         s.providers.len()
     )
     .unwrap();
-    Ok(ui::page("Self-hosted media server", "home", "", out).into_response())
+    let card = ui::Card {
+        data: Some(super::schema::site()),
+        ..ui::Card::plain(
+            "/",
+            "Heya",
+            "Heya is a self-hosted media server for films, shows, anime and music, with a shared metadata catalogue.",
+        )
+    };
+    Ok(
+        ui::page_with_card("Self-hosted media server", "home", "", "", Some(&card), out)
+            .into_response(),
+    )
 }
 
 pub(super) async fn download() -> Html<String> {
@@ -173,5 +184,10 @@ pub(super) async fn download() -> Html<String> {
         icon("go")
     )
     .unwrap();
-    ui::page("Download", "download", "", out)
+    let card = ui::Card::plain(
+        "/download",
+        "Download Heya",
+        "The Heya server and app for each platform, from the first alpha release.",
+    );
+    ui::page_with_card("Download", "download", "", "", Some(&card), out)
 }

@@ -258,7 +258,7 @@ pub(super) async fn preview(
     write!(
         out,
         r#"{}<div class="info"><h1>{}</h1><div class="byline">{}</div>"#,
-        poster(photo.as_deref(), kind, false),
+        hero(photo.as_deref(), kind, &title),
         esc(&title),
         meta.join("<i></i>")
     )

@@ -242,7 +242,23 @@ async fn index(pool: &PgPool, scope: Scope) -> Result<Html<String>, ApiError> {
         }
         out.push_str("</div></section>");
     }
-    Ok(ui::page(title, "catalog", "", out))
+    let card = ui::Card::plain(
+        scope.base(),
+        title,
+        if scope == Scope::Music {
+            "Browse music by genre, from MusicBrainz tags and every saved release."
+        } else {
+            "Browse films, TV and anime by genre, with every type of title in one place."
+        },
+    );
+    Ok(ui::page_with_card(
+        title,
+        "catalog",
+        "",
+        "",
+        Some(&card),
+        out,
+    ))
 }
 
 pub(super) async fn screen_tiles(
@@ -384,7 +400,7 @@ async fn page(pool: &PgPool, scope: Scope, name: &str) -> Result<Html<String>, A
     } else {
         "Genre"
     };
-    let card = ui::Card {
+    let mut card = ui::Card {
         path: genre_path(scope, &name),
         title: name.clone(),
         description: format!(
@@ -457,6 +473,13 @@ async fn page(pool: &PgPool, scope: Scope, name: &str) -> Result<Html<String>, A
     }
     shortcuts.push_str("</div></nav>");
     let bar = record::dock(&name, None, "", "", &shortcuts);
+    let items: Vec<_> = sections
+        .iter()
+        .flat_map(|s| &s.3)
+        .take(50)
+        .map(|t| (t.title.clone(), t.href()))
+        .collect();
+    card.data = Some(super::schema::list(&name, &card.path, &items));
     Ok(ui::page_with_card(
         &name,
         "catalog",

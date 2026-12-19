@@ -104,7 +104,7 @@ def scenario(api, stub, cli, sql):
         assert f'<option value="{source}" selected>' in changed
         assert f'&amp;track_source={source}#details' in changed
         assert f'name="track_source" value="{source}"' in changed
-        assert 'name="language" value="ja-JP"' in changed
+        assert 'name="lang" value="ja"' in changed
         assert changed.count(f'data-title-source="{source}"') == 3
     assert sql(state) == saved and stub.calls == calls
     audio(api, stub, sql, page(group), apple, deezer)
@@ -207,7 +207,8 @@ def song_page(api, stub, lookup, artist, apple_album, sql):
             assert 'data-artist-href="/catalog/' + artist + '"' in page
             assert 'data-href="/catalog/' + uid + '?from=' in page
             assert 'youtube.com/watch?v=match000001' in page
-            hero, details = page.split("</article>", 1)
+            # The head's structured data lists every exact ID, so the hero starts at the body.
+            hero, details = page.split("<body>", 1)[1].split("</article>", 1)
             recording = "musicbrainz.org/recording/" + mbid(11)
             assert "music.apple.com/song/101" in hero and recording not in hero
             assert recording in details and "Listen on" in hero

@@ -610,7 +610,8 @@ fn provider_seasons(
         *links = rows;
         links.sort_by_key(|l| l.position);
         return Ok(format!(
-            r##"<a class="edition" href="?language={lang}#details">{} All seasons</a><h2>{} · Season {n}</h2>"##,
+            r##"<a class="edition" href="?{}#details">{} All seasons</a><h2>{} · Season {n}</h2>"##,
+            super::language::query(lang).trim_end_matches("&amp;"),
             icon("left"),
             label(key)
         ));
@@ -648,7 +649,7 @@ fn provider_seasons(
         } else {
             format!("Season {n}")
         };
-        write!(out,r##"<a href="?language={lang}&amp;order={source}&amp;season={n}#details">{} · {name}<small>{}</small></a>"##,label(&source),rows.len()).unwrap();
+        write!(out,r##"<a href="?{}order={source}&amp;season={n}#details">{} · {name}<small>{}</small></a>"##,super::language::query(lang),label(&source),rows.len()).unwrap();
     }
     Ok(out + "</nav></details>")
 }

@@ -542,10 +542,25 @@ pub(super) async fn page(
         r#"<nav class="dock-tabs" aria-label="Record pages"><a href="/catalog/{id}">Overview</a><a href="/catalog/{id}/graph" aria-current="page">Connections</a></nav>"#
     );
     let bar = record::dock(&title, graph.center.image.as_deref(), &kind, &pages, "");
-    Ok(
-        ui::page_with_dock(&format!("{title} · Connections"), "catalog", "", &bar, out)
-            .into_response(),
+    let card = ui::Card {
+        image: graph.center.image.clone(),
+        ..ui::Card::plain(
+            format!("/catalog/{id}/graph"),
+            format!("{title} · Connections"),
+            format!(
+                "Artists connected to {title}: members, collaborators and similar artists, with the evidence for each."
+            ),
+        )
+    };
+    Ok(ui::page_with_card(
+        &format!("{title} · Connections"),
+        "catalog",
+        "",
+        &bar,
+        Some(&card),
+        out,
     )
+    .into_response())
 }
 
 /// A place to start exploring from.
@@ -724,7 +739,19 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
         "Membership from MusicBrainz and Discogs",
         &bands,
     );
-    Ok(ui::page("Connections", "catalog", "", out))
+    let card = ui::Card::plain(
+        "/music/connections",
+        "Music connections",
+        "Explore how artists connect: bands and their members, collaborators and similar artists.",
+    );
+    Ok(ui::page_with_card(
+        "Connections",
+        "catalog",
+        "",
+        "",
+        Some(&card),
+        out,
+    ))
 }
 
 #[cfg(test)]

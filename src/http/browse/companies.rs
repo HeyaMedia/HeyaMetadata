@@ -263,7 +263,19 @@ pub(super) async fn index(
         }
         out.push_str("</section>");
     }
-    Ok(ui::page("Studios", "catalog", "", out))
+    let card = ui::Card::plain(
+        "/studios",
+        "Studios and networks",
+        "Browse films and shows by the studio or network that made them.",
+    );
+    Ok(ui::page_with_card(
+        "Studios",
+        "catalog",
+        "",
+        "",
+        Some(&card),
+        out,
+    ))
 }
 
 /// Studio and network cards above the catalogue's search results.
@@ -424,5 +436,31 @@ pub(super) async fn page(
         "",
         &shortcuts,
     );
-    Ok(ui::page_with_dock(&company.name, "catalog", "", &bar, out))
+    let items: Vec<_> = sections
+        .iter()
+        .flat_map(|s| &s.3)
+        .take(50)
+        .map(|t| (t.title.clone(), t.href()))
+        .collect();
+    let card = ui::Card {
+        image: company.image(),
+        data: Some(super::schema::list(&company.name, &company.href(), &items)),
+        ..ui::Card::plain(
+            company.href(),
+            company.name.clone(),
+            format!(
+                "Films and shows from {} · {}",
+                company.name,
+                plural(company.titles, "title")
+            ),
+        )
+    };
+    Ok(ui::page_with_card(
+        &company.name,
+        "catalog",
+        "",
+        &bar,
+        Some(&card),
+        out,
+    ))
 }

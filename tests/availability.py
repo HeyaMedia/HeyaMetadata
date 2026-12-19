@@ -9,7 +9,7 @@ from flows import intent, outcome
 
 def hero(api, uid, query="", language="en-DK"):
     body, _ = http(api.base + "/catalog/" + uid + query, headers={"Accept-Language": language})
-    return body.decode().split("</article>", 1)[0]
+    return body.decode().split("<body>", 1)[1].split("</article>", 1)[0]
 
 
 def provider(number, name, rank, logo="/logo.png"):

@@ -80,6 +80,20 @@ pub struct Card {
 }
 
 impl Card {
+    /// A page that describes itself in words only.
+    pub fn plain(
+        path: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            title: title.into(),
+            description: description.into(),
+            kind: "website",
+            ..Self::default()
+        }
+    }
     pub fn url(&self) -> String {
         public(&self.path)
     }
@@ -132,12 +146,16 @@ impl Card {
             .unwrap();
         }
         if let Some(data) = &self.data {
-            // JSON never needs a literal "</", so the block cannot end early.
+            // Titles come from providers. Escaping <, > and & keeps any markup in
+            // them from ending the block or changing how HTML parses it.
             write!(
                 out,
                 r#"
   <script type="application/ld+json">{}</script>"#,
-                data.to_string().replace("</", "<\\/")
+                data.to_string()
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e")
+                    .replace('&', "\\u0026")
             )
             .unwrap();
         }
@@ -341,4 +359,26 @@ pub fn provider(name: &str) -> &str {
 }
 pub fn plural(n: impl std::fmt::Display, word: &str) -> String {
     format!("{n} {word}{}", if n.to_string() == "1" { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_data_cannot_carry_markup() {
+        let card = Card {
+            data: Some(serde_json::json!({"name": "<script>unsafe</script> & more"})),
+            ..Card::plain("/catalog", "Catalogue", "")
+        };
+        let head = card.head();
+        let data = head
+            .split(r#"<script type="application/ld+json">"#)
+            .nth(1)
+            .unwrap();
+        let data = data.strip_suffix("</script>").unwrap();
+        assert!(!data.contains(['<', '>', '&']));
+        let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["name"], "<script>unsafe</script> & more");
+    }
 }

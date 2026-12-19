@@ -314,7 +314,7 @@ pub(super) fn hero(s: &Song, ratings: &str, lookup: &str) -> String {
     write!(
         out,
         r#"<div class="sleeve">{}<span class="disc" aria-hidden="true"></span></div>"#,
-        poster(s.cover.as_deref(), "recording", false)
+        super::hero(s.cover.as_deref(), "recording", &s.title)
     )
     .unwrap();
     let mut eyebrow = String::from("Song");

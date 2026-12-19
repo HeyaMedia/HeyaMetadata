@@ -91,7 +91,19 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
             esc(task.last_run.as_deref().unwrap_or("—")),esc(task.next_run.as_deref().unwrap_or("Paused"))).unwrap();
     }
     out.push_str("</div></section>");
-    Ok(ui::page("Service status", "status", "", out))
+    let card = ui::Card::plain(
+        "/status",
+        "Heya Metadata status",
+        "The shared catalogue, its job queue and every provider, refreshed as it changes.",
+    );
+    Ok(ui::page_with_card(
+        "Service status",
+        "status",
+        "",
+        "",
+        Some(&card),
+        out,
+    ))
 }
 
 /// The state key and label shown on a provider card. The live script mirrors this.

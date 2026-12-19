@@ -65,7 +65,7 @@ def check(url, service, token, stub, sql):
     assert sql("SELECT count(*) FROM lookup_extra") == "0"
     assert sql("SELECT count(*) FROM claim WHERE value='" + uid(1001) + "'") == "0"
     with request.urlopen(url + root + "/artist/" + uid(1001) + "?language=en-US") as redirect:
-        assert redirect.url == url + unlinked + "?language=en-US"
+        assert redirect.url == url + unlinked
     profile = page(unlinked)
     assert artist in profile and "Orkestret" in profile and "Danish group" in profile
     assert "Genius" in profile and "Deezer" in profile and "Qobuz" in profile
@@ -84,7 +84,7 @@ def check(url, service, token, stub, sql):
     assert json.loads(service.cli("catalog", "get", uid(1001))) == item
     assert api.get(saved + "/enrichment")["pending"]
     with request.urlopen(url + saved + "?language=da") as redirect:
-        assert redirect.url == url + unlinked + "?language=da"
+        assert redirect.url == url + unlinked + "?lang=da"
     assert int(sql("SELECT count(*) FROM lookup_extra")) == pending
     assert not stub.calls
 

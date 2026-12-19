@@ -20,6 +20,7 @@ pub(super) use open::on_read;
 mod open;
 mod outlets;
 mod record;
+mod schema;
 mod search;
 mod sections;
 mod sites;
@@ -518,6 +519,30 @@ fn poster(url: Option<&str>, kind: &str, lazy: bool) -> String {
                 r#"<img {} src="{}" alt="">"#,
                 if lazy { "loading=\"lazy\"" } else { "" },
                 esc(url)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<span class="art {}">{}{image}</span>"#,
+        shape(kind),
+        icon(glyph(kind))
+    )
+}
+/// The large artwork at the top of a record. It loads first and is described,
+/// because no other image on the page names the record.
+fn hero(url: Option<&str>, kind: &str, title: &str) -> String {
+    let image = url
+        .map(|url| {
+            let what = match kind {
+                "artist" | "person" => "photo",
+                "release" | "release_group" | "recording" => "cover",
+                "episode" | "anime_episode" => "still",
+                _ => "poster",
+            };
+            format!(
+                r#"<img src="{}" alt="{} {what}" fetchpriority="high">"#,
+                esc(url),
+                esc(title)
             )
         })
         .unwrap_or_default();
@@ -1043,14 +1068,39 @@ async fn index(
     } else {
         "providers"
     };
-    Ok(ui::page(
-        if filter.group.is_empty() {
-            "Catalogue"
-        } else {
-            group_name(&filter.group)
-        },
+    let name = if filter.group.is_empty() {
+        "Catalogue"
+    } else {
+        group_name(&filter.group)
+    };
+    // Sort orders and searches are views of the plain listing, so its address
+    // is the one search engines keep.
+    let path = Filters {
+        provider: filter.provider.clone(),
+        genre: filter.genre.clone(),
+        ..Filters::default()
+    }
+    .url(&filter.group, "", filter.offset)
+    .replace("&amp;", "&");
+    let items: Vec<_> = rows.iter().map(|t| (t.title.clone(), t.href())).collect();
+    let card = ui::Card {
+        data: Some(schema::list(name, &path, &items)),
+        ..ui::Card::plain(
+            path.clone(),
+            name,
+            format!(
+                "{} in the Heya catalogue: {}, with details merged from TMDB, TheTVDB, AniDB, MusicBrainz and more.",
+                name,
+                plural(total, "title")
+            ),
+        )
+    };
+    Ok(ui::page_with_card(
+        name,
         area,
         &filter.q,
+        "",
+        Some(&card),
         out,
     ))
 }
@@ -1089,5 +1139,17 @@ async fn providers(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
         .unwrap();
     }
     out.push_str("</div>");
-    Ok(ui::page("Providers", "providers", "", out))
+    let card = ui::Card::plain(
+        "/providers",
+        "Metadata providers",
+        "The sources behind the Heya catalogue and how much each one contributes.",
+    );
+    Ok(ui::page_with_card(
+        "Providers",
+        "providers",
+        "",
+        "",
+        Some(&card),
+        out,
+    ))
 }

@@ -1,5 +1,7 @@
 """Translation selection and propagation using only local, synthetic data."""
 
+from urllib import request
+
 from catalog import Api, Service, Stub, mbid, postgres
 from acceptance import http
 
@@ -58,11 +60,20 @@ def movie(api, stub, sql, cli):
     assert api.get(path + "?language=zh-HK")["record"]["title"] == "花兒"
     api.get(path + "?language=zz-XX", code=400)
 
-    html = page(api, uid, "?language=da&tab=overview")
-    assert 'class="locales"' in html and 'name="language"' in html
-    assert 'value="da-DK" selected' in html and 'value="sv-SE"' not in html
+    html = page(api, uid, "?lang=da&tab=overview")
+    assert 'class="locales"' in html and 'name="lang"' in html
+    assert 'value="da" selected' in html and 'value="sv"' not in html
     assert 'name="tab" value="overview"' in html and "En dansk tekst." in html
-    assert "?language=da-DK&amp;tab=sources" in html
+    assert "?lang=da&amp;tab=sources" in html
+    # Each saved language is its own page for search engines.
+    assert f'<link rel="canonical" href="https://heya.media/catalog/{uid}?lang=da">' in html
+    assert f'hreflang="x-default" href="https://heya.media/catalog/{uid}"' in html
+    assert '<html lang="da">' in html
+    # Old addresses move to the short form, and English needs none.
+    with request.urlopen(api.base + "/catalog/" + uid + "?language=da-DK&tab=overview") as response:
+        assert response.url == api.base + "/catalog/" + uid + "?lang=da&tab=overview"
+    with request.urlopen(api.base + "/catalog/" + uid + "?language=en-US") as response:
+        assert response.url == api.base + "/catalog/" + uid
     assert 'lang="da-DK" dir="auto"' in html
     french_sources = page(api, uid, "?language=fr&tab=sources")
     assert "Language · Overview only" in french_sources and 'name="tab" value="sources"' in french_sources
@@ -108,11 +119,11 @@ def series(api, stub):
     uid = api.fetch("tv", {"tmdb": "58"})
     api.wait(api.post("/v1/catalog/" + uid + "/ensure?section=tvdb", code=202))
     html = page(api, uid, "?language=da")
-    assert '?language=da-DK&amp;order=tvdb&amp;season=1#details' in html
-    order = page(api, uid, "?language=da&order=tvdb&season=1")
-    assert '?language=da-DK#details' in order and 'name="order" value="tvdb"' in order
+    assert '?lang=da&amp;order=tvdb&amp;season=1#details' in html
+    order = page(api, uid, "?lang=da&order=tvdb&season=1")
+    assert '?lang=da#details' in order and 'name="order" value="tvdb"' in order
     assert 'name="season" value="1"' in order
-    assert '?language=da-DK&amp;tab=sources&amp;order=tvdb&amp;season=1' in order
+    assert '?lang=da&amp;tab=sources&amp;order=tvdb&amp;season=1' in order
 
 
 def music(api, stub):

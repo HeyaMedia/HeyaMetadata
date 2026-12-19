@@ -246,6 +246,12 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
 
+### Search engines
+
+Search engines read `/robots.txt` and the sitemap index at `/sitemap.xml`. The sitemaps list saved records and browse pages only. Unsaved items, searches and records known only from the MusicBrainz mirror send `X-Robots-Tag: noindex` until they are saved. Each page has a canonical link, a preview card and schema.org JSON-LD. Scores from other sites never appear as `aggregateRating`.
+
+A saved translation has its own address, such as `/catalog/{id}?lang=ja`, and each page lists the others as `hreflang` alternates. English has no parameter. A language with no saved text still renders, with English as its canonical page. The older `?language=ja-JP` form redirects permanently to `?lang=ja`.
+
 ### Artwork
 
 The browser uses a [WebP cache](operations.md#image-cache) for previews and opens originals directly. The API retains `artwork[].path` and `links[].image`. Optional `thumbnail` and `image_thumbnail` hold explicit previews. Prefix relative TMDB originals with `https://image.tmdb.org/t/p/original`.
