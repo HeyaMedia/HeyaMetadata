@@ -589,6 +589,7 @@ pub(super) async fn overview(
         }
     }
     if out.is_empty() && !links.is_empty() {
+        changing();
         out.push_str(r#"<p class="lead">No track list is saved for this album yet.</p>"#);
     }
     Ok(Overview {

@@ -143,7 +143,7 @@
     }
     // Everything tied to one page. A page swapped out in place aborts its signal,
     // which removes its listeners and stops its timers.
-    function setup(signal) {
+    function setup(signal, completedLookup) {
       parsed = performance.now();
       const progress = $('[data-enrich]');
       if (progress) artistProgress(progress, signal);
@@ -175,7 +175,7 @@
             if (signal.aborted) return;
             if (state === 'ready') {
               if (load.dataset.step === 'group') remember(location.pathname,'edition');
-              refresh();
+              refresh(load.dataset.lookup);
               return;
             }
             if (state !== 'pending') {
@@ -201,7 +201,11 @@
       // server limits each visitor and refuses crawlers, so a crawl never
       // fans out into provider lookups. Comparing editions stays a choice.
       try { sessionStorage.removeItem('heya.open'); } catch {}
-      if (load && load.dataset.step !== 'compare' && !navigator.webdriver) load.click();
+      if (load && load.dataset.lookup === completedLookup) {
+        // An older cached page can outlive its lookup. Never POST it in a loop.
+        reveal();
+        load.nextElementSibling.textContent = 'Details are ready. Reload to see them.';
+      } else if (load && load.dataset.step !== 'compare' && !navigator.webdriver) load.click();
 
 
       // The masthead stays pinned. On a record it carries a bar whose chip for
@@ -1440,10 +1444,10 @@
     let shown = location.pathname + location.search;
     const soft = () => !!bar && !bar.hidden;
     // New details are swapped into the page in place, keeping the scroll position.
-    function refresh() {
-      go(location.pathname + location.search, {mode: 'replace', scroll: scrollY, fresh: true});
+    function refresh(completedLookup) {
+      go(location.pathname + location.search, {mode: 'replace', scroll: scrollY, fresh: true, completedLookup});
     }
-    async function go(url, {mode = 'push', scroll = 0, fresh = false} = {}) {
+    async function go(url, {mode = 'push', scroll = 0, fresh = false, completedLookup} = {}) {
       travel?.abort();
       const trip = travel = new AbortController();
       const target = new URL(url, location.href);
@@ -1482,7 +1486,7 @@
         for (const node of [...document.body.childNodes]) if (node !== bar) node.remove();
         document.body.prepend(...doc.body.childNodes);
         shown = location.pathname + location.search;
-        setup(page.signal);
+        setup(page.signal, completedLookup);
         relink();
         const anchor = mode === 'push' && target.hash && document.getElementById(decodeURIComponent(target.hash.slice(1)));
         if (anchor) anchor.scrollIntoView();

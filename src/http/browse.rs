@@ -51,14 +51,24 @@ use uuid::Uuid;
 // operator, decided on each request from where it came from.
 tokio::task_local! { static OPERATOR: bool; }
 
-// A page that should stay out of search results says so while it renders.
-tokio::task_local! { static HIDDEN: std::cell::Cell<bool>; }
+// A saved album can be indexed while its track list is still arriving.
+#[derive(Default)]
+struct PagePolicy {
+    hidden: std::cell::Cell<bool>,
+    changing: std::cell::Cell<bool>,
+}
+
+tokio::task_local! { static PAGE_POLICY: PagePolicy; }
 
 /// Keep the page being rendered out of search results: an unsaved preview, a
 /// search, or a record known only from the MusicBrainz mirror. Crawlers still
 /// read it and follow its links.
 pub(super) fn noindex() {
-    let _ = HIDDEN.try_with(|hidden| hidden.set(true));
+    let _ = PAGE_POLICY.try_with(|page| page.hidden.set(true));
+}
+
+fn changing() {
+    let _ = PAGE_POLICY.try_with(|page| page.changing.set(true));
 }
 
 /// Whether the current request comes from the operator.
@@ -342,20 +352,22 @@ async fn actions(req: Request, next: Next) -> Result<Response, StatusCode> {
 async fn page_headers(req: Request, next: Next) -> Response {
     let get = req.method() == axum::http::Method::GET;
     let tag = req.headers().get(header::IF_NONE_MATCH).cloned();
-    let (mut res, hidden) = HIDDEN
-        .scope(std::cell::Cell::new(false), async {
+    let (mut res, hidden, changing) = PAGE_POLICY
+        .scope(PagePolicy::default(), async {
             let res = next.run(req).await;
-            (res, HIDDEN.with(std::cell::Cell::get))
+            PAGE_POLICY.with(|page| (res, page.hidden.get(), page.changing.get()))
         })
         .await;
     if hidden {
         res.headers_mut()
             .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
     }
-    // A preview changes as soon as its lookup lands, so only saved pages wait.
+    // A proxy can serve a cached lookup button even after the status endpoint
+    // reports ready. Keep transient HTML out of both browser and edge caches.
     let page = get
         && !operator()
         && !hidden
+        && !changing
         && res.status() == StatusCode::OK
         && res
             .headers()

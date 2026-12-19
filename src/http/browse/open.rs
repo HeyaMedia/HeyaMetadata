@@ -142,6 +142,7 @@ pub(super) async fn status(
 }
 
 pub(super) fn button(parent: Uuid, id: Uuid, name: &str, step: &str) -> String {
+    changing();
     format!(
         r#"<div class="lookup js-only"><button class="action" data-lookup="/catalog/{parent}/lookup/{id}" data-step="{step}">{name} {}</button><span role="status" aria-live="polite"></span></div>"#,
         icon("go")

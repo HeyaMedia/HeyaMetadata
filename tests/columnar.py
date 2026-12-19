@@ -131,15 +131,22 @@ def progressive(base, sql, settings, query, work, verification):
         service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_MUSICBRAINZ_READ="true")
         with service.run("serve") as url:
             album = url + "/catalog/" + group["id"]
-            assert b"No track list" in http(album)[0]
+            visitor = {"Host": "heya.media", "X-Forwarded-For": "203.0.113.8", "User-Agent": "Mozilla/5.0"}
+            early, headers = http(album, headers=visitor)
+            assert b"No track list" in early and "no-store" in headers["Cache-Control"]
             digest = large_release(folder, edition)
             manifest(folder)
             sp.run([service.binary, *args], env=service.env, check=True, timeout=120)
-            path = re.search(rb'data-lookup="([^"]+)"', http(album)[0])[1].decode()
+            loading, headers = http(album, headers=visitor)
+            assert "no-store" in headers["Cache-Control"] and "ETag" not in headers
+            assert "X-Robots-Tag" not in headers
+            path = re.search(rb'data-lookup="([^"]+)"', loading)[1].decode()
             with service.run("worker"):
                 http(url + path, method="POST", headers={"Origin": url, "X-Heya-Local": "lookup"})
                 eventually(lambda: json.loads(http(url + path)[0]) == "ready")
-            assert b"Late track" in http(album)[0] and not stub.calls
+            ready, headers = http(album, headers=visitor)
+            assert b"Late track" in ready and not stub.calls
+            assert headers["Cache-Control"].startswith("public") and "ETag" in headers
     print("Release groups opened during bootstrap pick up tracks from the completed snapshot")
     status = json.loads(cli("musicbrainz", "status"))
     assert len(status["types"]) == 11 and status["gaps"] == 0
