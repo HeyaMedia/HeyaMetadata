@@ -12,14 +12,11 @@ docker run --rm --network none --read-only "$image" openapi |
 network=$(docker network create "heya-smoke-$$")
 pg=
 server=
-# Called by the EXIT trap on success and failure.
-# shellcheck disable=SC2329
-cleanup() {
+trap '
     if [[ -n "$server" ]]; then docker rm -fv "$server" >/dev/null; fi
     if [[ -n "$pg" ]]; then docker rm -fv "$pg" >/dev/null; fi
     docker network rm "$network" >/dev/null
-}
-trap 'cleanup' EXIT
+' EXIT
 
 POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 export POSTGRES_PASSWORD
