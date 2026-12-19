@@ -872,6 +872,10 @@ def fingerprints(api, stub, sql, cli, track):
     other = Api(api.base, cli("client", "add", "fingerprints").strip())
     other.post("/v1/resolutions", private, 404)
     assert api.post("/v1/resolutions", private)["entity_id"] == track
+    from flows import intent
+    match = {**intent("recording"), **private}
+    other.post("/v1/lookups", match, 404)
+    assert api.post("/v1/lookups", match)["entity_id"] == track
     assert stub.calls["/v2/lookup"] == 1 and stub.calls["/ws/2/recording/" + mbid(7)] == 1
     assert sql("SELECT count(*) FROM fingerprint_input") == "0"
     assert marker not in sql("SELECT external,document FROM source_record WHERE provider='acoustid'")
@@ -1323,7 +1327,8 @@ def catalogue_layers(service, stub, sql, api, artist, track):
         assert linked(detail(release), track) and linked(detail(track), work)
         assert not linked(detail(artist), release) and not linked(detail(artist), remaster)
         assert linked(detail(artist), track) and linked(detail(artist), work)
-        assert linked(html("/?q=One+recording"), track)
+        assert not linked(html("/?q=One+recording"), track)
+        assert any(hit["id"]==track for hit in api.get("/v1/search?kind=recording&q=One+recording"))
         assert "No records found" in html("/?q=unknown-catalogue-fixture")
         assert "MusicBrainz" in html("/providers")
         assert "Field selection" in html(f"/catalog/{artist}?tab=sources")

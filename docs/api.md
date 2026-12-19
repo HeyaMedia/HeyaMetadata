@@ -168,14 +168,42 @@ The `wikidata` section can supply search aliases and Wikipedia links for a verif
 - Set `upstream:true` for one remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
 - `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`.
 
+### Search the catalog website
+
+The search box and suggestions cover artists, movies, TV and anime series, and people.
+Punctuation and spacing can vary. For example, `dr peacock` finds `Dr. Peacock`.
+This spelling rule also applies to aliases. It never merges two records.
+
+Open **People** for cast and crew or **Collections** for linked film collections.
+Credits can appear before a full profile is available.
+Repeated credits use one entry per identifier. Opening an entry can load its details.
+Use the MusicBrainz directory or the API's `kind` filter for albums, recordings and works.
+
 ## Read a record
 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
 With MusicBrainz reads enabled, `GET /v1/catalog/{id}` also accepts published MusicBrainz identifiers for release groups, releases, recordings and works.
 For every media kind, the first read returns the available metadata and schedules missing provider details. Each verified ID can unlock further providers for the same record.
 Save the returned `record.id` for change events and batch checks.
-The browser, API and catalog CLI share the same record. Repeated reads reuse existing work.
+The browser, API and catalog CLI share one record and one provider request.
 Search, image requests and status checks stay passive.
+
+### Loading linked records
+
+A season, episode, album or track can start as a reference on another record.
+Heya verifies that the parent still links to the requested ID before it loads the child.
+The browser shows a preview and requests the child when you open it.
+The API returns `202` and a private receipt while the worker fetches details.
+The command `heya-metadata catalog get ID` returns the pending request ID or the saved record.
+Repeat the command after the worker finishes.
+If admission is full, the API returns `429`. A paused provider returns `503`.
+A parked failure returns `409` and requires an operator retry.
+An unknown or unavailable link returns `404`.
+
+Opening a parent does not queue its children.
+A release group can request one verified edition to show its track list.
+The worker uses new provider IDs to fill gaps on the same record.
+Previous misses and failed requests follow the refresh and retry rules.
 
 - `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304. Reading a linked item that is not saved yet starts its lookup and returns 202 with the request to poll.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.

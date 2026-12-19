@@ -254,3 +254,43 @@ async fn prefixed_redirects_and_invalid_responses() {
     ));
     task.abort();
 }
+
+#[tokio::test]
+async fn linked_record_returns_a_provider_receipt_before_it_has_an_etag() {
+    let record = Uuid::from_u128(221);
+    let id = Uuid::from_u128(222);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "test-token",
+    )
+    .unwrap();
+    let app = Router::new()
+        .route(
+            &format!("/v1/catalog/{record}"),
+            get(move || async move {
+                (
+                    StatusCode::ACCEPTED,
+                    [(header::RETRY_AFTER, "2")],
+                    Json(json!({"state":"pending","request_id":id})),
+                )
+            }),
+        )
+        .route(
+            &format!("/v1/requests/{id}"),
+            get(move || async move {
+                Json(json!({"state":"ready","attempts":1,"revision":1,"entity_id":record}))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let Read::Pending(receipt) = client.record(record, None, None).await.unwrap() else {
+        panic!("expected a receipt")
+    };
+    assert_eq!(receipt.id, id);
+    assert_eq!(receipt.retry_after, Duration::from_secs(2));
+    assert_eq!(
+        client.status(receipt.id).await.unwrap().entity_id,
+        Some(record)
+    );
+    server.abort();
+}

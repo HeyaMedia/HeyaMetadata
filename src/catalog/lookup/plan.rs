@@ -1,0 +1,140 @@
+//! Resolve evidence before choosing a queue or response format. Durable
+//! requests and immediate discovery differ only in how they report progress.
+use super::{Claims, Discovery, Hit, SourceKey, Uuid, primary};
+use crate::catalog::{self, candidates};
+use anyhow::Result;
+use sqlx::{PgConnection, PgPool, types::Json};
+
+pub(in crate::catalog) enum Plan {
+    Ready(Uuid),
+    Select(Vec<Hit>),
+    Fetch(SourceKey),
+    NoMatch,
+    Invalid,
+}
+
+// Search and ranking can be expensive. Do them before taking the shared
+// admission lock. A search result never establishes an identity.
+pub(in crate::catalog) async fn local_hits(
+    pool: &PgPool,
+    d: &Discovery,
+    lang: &str,
+) -> Result<Vec<Hit>> {
+    let Some(q) = d.query.as_deref().filter(|_| d.ids.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut hits = super::search(pool, q, Some(&d.kind), lang, d.year, 20, 0).await?;
+    if let Some(hints) = &d.hints {
+        super::rank(hints, pool, &mut hits, lang).await?;
+    }
+    Ok(hits)
+}
+
+// A claim identifies a possible owner. Only a published catalogue record
+// can satisfy a request. Unfilled credits and editions remain fetchable.
+async fn known(
+    conn: &mut PgConnection,
+    kind: &str,
+    ids: &Claims,
+    lang: &str,
+) -> Result<Option<Plan>> {
+    let owners: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT DISTINCT e.id,e.retired FROM jsonb_each_text($2) x
+         JOIN claim c ON c.scheme=x.key AND c.value=x.value
+         JOIN entity e ON c.entity_id=e.id WHERE c.kind=$1 ORDER BY e.id",
+    )
+    .bind(kind)
+    .bind(Json(ids))
+    .fetch_all(&mut *conn)
+    .await?;
+    if owners.iter().any(|(_, retired)| *retired) {
+        return Ok(Some(Plan::NoMatch));
+    }
+
+    let mut hits = Vec::new();
+    let mut exact = None;
+    let mut verify_artist = false;
+    for (id, _) in owners {
+        let Some(item) = catalog::store::published(&mut *conn, id, lang).await? else {
+            continue;
+        };
+        let saved = &item.record.ids;
+        let agrees = |(k, v): (&String, &String)| saved.get(k) == Some(v);
+        if ids.iter().all(agrees) {
+            exact = Some(id)
+        }
+        // A new artist MBID can be checked against the provider's storefront
+        // links. Only the provider's response may attach a new identity.
+        verify_artist = kind == "artist"
+            && ids.contains_key("musicbrainz")
+            && !saved.contains_key("musicbrainz")
+            && ids
+                .iter()
+                .all(|(k, v)| k == "musicbrainz" || agrees((k, v)));
+        hits.push(Hit {
+            id: Some(id),
+            musicbrainz: None,
+            kind: kind.into(),
+            title: item.record.title,
+            date: item.record.date,
+            candidate: None,
+        });
+    }
+    Ok(match (hits.len(), exact) {
+        (0, _) => None,
+        (1, Some(id)) => Some(Plan::Ready(id)),
+        (1, None) if verify_artist => None,
+        _ => Some(Plan::Select(hits)),
+    })
+}
+
+pub(in crate::catalog) async fn plan(
+    conn: &mut PgConnection,
+    d: &Discovery,
+    lang: &str,
+    local: Vec<Hit>,
+) -> Result<Plan> {
+    if !d.ids.is_empty() {
+        if let Some(matched) = known(conn, &d.kind, &d.ids, lang).await? {
+            return Ok(matched);
+        }
+        if let Some(key) = primary(&d.kind, &d.ids, lang) {
+            return Ok(Plan::Fetch(key));
+        }
+    }
+    if !local.is_empty() {
+        return Ok(Plan::Select(local));
+    }
+    let query = if let Some(imdb) = d.ids.get("imdb").filter(|s| {
+        matches!(d.kind.as_str(), "movie" | "person" | "tv" | "anime")
+            && catalog::screen::valid_imdb(s, d.kind == "person")
+    }) {
+        candidates::Query {
+            query: imdb.clone(),
+            year: None,
+            imdb: true,
+        }
+    } else if let Some(q) = d.query.as_deref() {
+        if !d.upstream {
+            return Ok(Plan::NoMatch);
+        }
+        candidates::Query {
+            query: q.trim().to_lowercase(),
+            year: d.year,
+            imdb: false,
+        }
+    } else {
+        return Ok(Plan::Invalid);
+    };
+    let provider = match d.kind.as_str() {
+        "movie" | "tv" | "person" | "anime" => "tmdb",
+        kind if catalog::music::endpoint(kind).is_some() => "musicbrainz",
+        _ => return Ok(Plan::Invalid),
+    };
+    Ok(Plan::Fetch(SourceKey::new(
+        provider,
+        &format!("search_{}", d.kind),
+        &serde_json::to_string(&query)?,
+        lang,
+    )))
+}

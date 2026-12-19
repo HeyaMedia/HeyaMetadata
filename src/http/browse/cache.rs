@@ -42,6 +42,7 @@ struct Cache {
     // progress concurrently. The number of locks cannot grow with demand.
     locks: [tokio::sync::Mutex<()>; 256],
     slots: Arc<Semaphore>,
+    deezer_next: tokio::sync::Mutex<tokio::time::Instant>,
     fixture: Option<Url>,
 }
 
@@ -97,6 +98,32 @@ pub(super) fn display(url: String) -> String {
         .unwrap_or(url)
 }
 
+const DEEZER: &str = "https://api.deezer.com/artist/";
+
+pub(super) fn artist_portrait(id: u64) -> Option<String> {
+    // Keep this endpoint behind the cache. Only the image redirect is
+    // allowed, never arbitrary Deezer API routes or a client-supplied URL.
+    CURRENT.try_with(|_| ()).ok()?;
+    Some(display(format!("{DEEZER}{id}/image?size=250")))
+}
+
+fn portrait_request(url: &Url) -> bool {
+    url.as_str()
+        .strip_prefix(DEEZER)
+        .and_then(|path| path.strip_suffix("/image?size=250"))
+        .is_some_and(crate::catalog::lookup::positive)
+}
+
+fn portrait_redirect(from: &Url, to: &Url) -> bool {
+    // Deezer returns an empty artwork hash for artists without a portrait.
+    portrait_request(from)
+        && to
+            .as_str()
+            .strip_prefix("https://cdn-images.dzcdn.net/images/artist/")
+            .and_then(|path| path.strip_suffix("/250x250-000000-80-0-0.jpg"))
+            .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn location() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("HEYA_METADATA_IMAGE_CACHE_DIR") {
         return Some(PathBuf::from(dir).join("previews-v1"));
@@ -149,7 +176,11 @@ impl Cache {
             .user_agent(concat!("HeyaMetadata/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::custom(|a| {
-                if a.previous().len() < 4 && a.previous().iter().all(archive) && archive(a.url()) {
+                if matches!(a.previous(), [from] if portrait_redirect(from, a.url()))
+                    || (a.previous().len() < 4
+                        && a.previous().iter().all(archive)
+                        && archive(a.url()))
+                {
                     a.follow()
                 } else {
                     a.stop()
@@ -166,6 +197,7 @@ impl Cache {
             network,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             slots: Arc::new(Semaphore::new(5)),
+            deezer_next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             fixture,
         }))
     }
@@ -178,6 +210,7 @@ impl Cache {
             // Revalidate the scheme and exact host at the network boundary.
             let url = Url::parse(src).ok()?;
             if !src.starts_with("https://image.tmdb.org/t/p/w")
+                && !portrait_request(&url)
                 && super::images::external(src).is_none()
             {
                 return None;
@@ -230,6 +263,12 @@ impl Cache {
             return None;
         }
         let src = self.origin.lock().unwrap().get(key)?.clone();
+        if self.fixture.is_none() && src.starts_with(DEEZER) {
+            // Space cold portrait requests without holding an image slot.
+            let mut next = self.deezer_next.lock().await;
+            tokio::time::sleep_until(*next).await;
+            *next = tokio::time::Instant::now() + Duration::from_millis(1100);
+        }
         let permit = self.slots.clone().acquire_owned().await.ok()?;
         self.misses.fetch_add(1, Relaxed);
         let data = self.download(&src).await;
@@ -292,11 +331,24 @@ async fn serve(
     };
     let result = tokio::time::timeout(Duration::from_secs(40), cache.resolve(key)).await;
     let Ok(Some((data, source))) = result else {
-        // Preserve the provider's *preview* as a fallback. Never fetch the
-        // full-size modal image to repair a failed thumbnail.
-        if cache.fixture.is_none()
-            && let Some(src) = cache.origin.lock().unwrap().get(key).cloned()
-        {
+        if let Some(src) = cache.origin.lock().unwrap().get(key).cloned() {
+            // A missing portrait or front cover is normal. Cache the miss
+            // briefly instead of sending every browser to the same dead URL.
+            if src.starts_with(DEEZER)
+                || (src.starts_with("https://coverartarchive.org/release-group/")
+                    && src.ends_with("/front-250"))
+            {
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(header::CACHE_CONTROL, "private, max-age=300")],
+                )
+                    .into_response();
+            }
+            if cache.fixture.is_some() {
+                return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")])
+                    .into_response();
+            }
+            // Only redirect to the provider's preview, never the full-size image.
             return (
                 StatusCode::TEMPORARY_REDIRECT,
                 [
@@ -373,6 +425,27 @@ pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_artist_thumbnails_can_follow_deezer_redirects() {
+        let endpoint = Url::parse("https://api.deezer.com/artist/123/image?size=250").unwrap();
+        let portrait = Url::parse("https://cdn-images.dzcdn.net/images/artist/52727a5b5ac0ec49a0857e08ce4417c1/250x250-000000-80-0-0.jpg").unwrap();
+        assert!(portrait_redirect(&endpoint, &portrait));
+        for path in [
+            "/artist/123",
+            "/artist/0/image?size=250",
+            "/artist/123/image?size=xl",
+        ] {
+            assert!(!portrait_redirect(&endpoint.join(path).unwrap(), &portrait));
+        }
+        for path in [
+            "/images/artist//250x250-000000-80-0-0.jpg",
+            "//other.example/image",
+            "/images/cover/123",
+        ] {
+            assert!(!portrait_redirect(&endpoint, &portrait.join(path).unwrap()));
+        }
+    }
+
     #[test]
     fn preview_preserves_transparency_and_aspect_ratio() {
         let input = image::RgbaImage::from_pixel(460, 650, image::Rgba([180, 80, 40, 120]));

@@ -1,8 +1,15 @@
+//! Resolve metadata requests independently of the caller's transport.
+pub(crate) mod linked;
+mod plan;
+mod sections;
 use super::model::*;
 use crate::movies::{self, Admission, SourceKey};
 use anyhow::Result;
 pub use heya_metadata_api::{Decision, Discovery, Hints, Hit};
+pub(super) use plan::{Plan, local_hits, plan};
 use riverqueue::Client;
+pub use sections::primary;
+pub(super) use sections::{automatic, queued_key, section_key, valid_section};
 use sqlx::PgPool;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -126,44 +133,6 @@ pub fn positive(s: &str) -> bool {
     s.parse::<i64>().is_ok_and(|n| n > 0 && s == n.to_string())
 }
 
-pub fn primary(kind: &str, ids: &Claims, lang: &str) -> Option<SourceKey> {
-    match kind {
-        kind if super::music::endpoint(kind).is_some() && !ids.contains_key("musicbrainz") => {
-            ["apple", "deezer", "discogs", "tidal", "openopus"]
-                .into_iter()
-                .find_map(|s| super::extras::key(s, kind, ids))
-        }
-        kind if super::music::endpoint(kind).is_some() => Some(SourceKey::new(
-            "musicbrainz",
-            kind,
-            &super::music::mbid(ids.get("musicbrainz")?)?,
-            "und",
-        )),
-        "movie" | "person" | "collection" | "tv" | "anime" => {
-            if let Some(id) = ids.get("tmdb").filter(|id| positive(id)) {
-                Some(SourceKey::new("tmdb", kind, id, lang))
-            } else if kind == "tv"
-                && let Some(id) = ids.get("tvmaze").filter(|s| positive(s))
-            {
-                Some(SourceKey::new("tvmaze", kind, id, "und"))
-            } else {
-                Some(SourceKey::new(
-                    "tvdb",
-                    kind,
-                    ids.get("tvdb").filter(|s| positive(s))?,
-                    "und",
-                ))
-            }
-        }
-        "season" | "episode" | "anime_season" | "anime_episode" => {
-            let path = ids.get("tmdb_order")?;
-            super::episodic::parent_path(path, kind.ends_with("episode"))?;
-            Some(SourceKey::new("tmdb", kind, path, lang))
-        }
-        _ => None,
-    }
-}
-
 pub async fn request(
     pool: &PgPool,
     jobs: &Client,
@@ -204,14 +173,21 @@ pub async fn decision(pool: &PgPool, key: &SourceKey, result: Admission) -> Resu
 }
 
 pub(super) fn valid_evidence(d: &Discovery) -> bool {
+    // PostgreSQL text and JSONB reject NUL. Validate before any transport
+    // reaches a database query, including the CLI and selected candidates.
     heya_metadata_api::KINDS.contains(&d.kind.as_str())
         && d.ids.len() <= 10
         && d.ids.iter().all(|(k, v)| {
-            !k.trim().is_empty() && k.len() <= 32 && !v.trim().is_empty() && v.len() <= 128
+            !k.trim().is_empty()
+                && k.len() <= 32
+                && !k.contains('\0')
+                && !v.trim().is_empty()
+                && v.len() <= 128
+                && !v.contains('\0')
         })
         && d.query
             .as_deref()
-            .is_none_or(|q| !q.trim().is_empty() && q.len() <= 256)
+            .is_none_or(|q| !q.trim().is_empty() && q.len() <= 256 && !q.contains('\0'))
         && d.hints.as_ref().is_none_or(|h| h.valid())
 }
 
@@ -227,122 +203,41 @@ pub async fn discover(
     if !valid_evidence(d) {
         return Ok(Decision::state("invalid"));
     }
-    if !d.ids.is_empty() {
-        let known = super::resolve(pool, &d.kind, &d.ids).await?;
-        if !known.is_empty() {
-            let mut candidates = Vec::new();
-            let mut fetch_artist = false;
-            for id in known {
-                if let Some(item) = super::read(pool, id, lang).await? {
-                    if d.ids.iter().all(|(k, v)| item.record.ids.get(k) == Some(v)) {
-                        super::enrichment::on_read(pool, id).await;
-                        return Ok(Decision::matched(id));
-                    }
-                    // A client may supply both its original store ID and a new
-                    // MBID. Fetch the MBID independently. Only the returned
-                    // provider links can establish that these IDs belong together.
-                    fetch_artist = d.kind == "artist"
-                        && d.ids.contains_key("musicbrainz")
-                        && !item.record.ids.contains_key("musicbrainz")
-                        && d.ids
-                            .iter()
-                            .all(|(k, v)| k == "musicbrainz" || item.record.ids.get(k) == Some(v));
-                    candidates.push(Hit {
-                        id: Some(id),
-                        musicbrainz: None,
-                        kind: d.kind.clone(),
-                        title: item.record.title,
-                        date: item.record.date,
-                        candidate: None,
-                    });
-                }
-            }
-            let retired: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM claim c JOIN entity e ON c.entity_id=e.id
-                    WHERE e.retired AND c.kind=$1 AND ($2::jsonb->>c.scheme)=c.value)",
-            )
-            .bind(&d.kind)
-            .bind(sqlx::types::Json(&d.ids))
-            .fetch_one(pool)
-            .await?;
-            if retired {
-                return Ok(Decision::state("no_match"));
-            }
-            if fetch_artist
-                && candidates.len() == 1
-                && let Some(key) = primary("artist", &d.ids, lang)
-            {
-                let decision = request(pool, jobs, actor, &key, None, false).await?;
-                if decision.state != "resolved" {
-                    return Ok(decision);
-                }
-                // A concurrent publication may have won. Avoid declaring all
-                // submitted evidence verified until the caller checks again.
-            }
-            if !candidates.is_empty() {
-                return Ok(Decision {
-                    candidates,
-                    ..Decision::state("needs_selection")
-                });
-            }
-        }
-        if let Some(key) = primary(&d.kind, &d.ids, lang) {
-            return request(pool, jobs, actor, &key, None, false).await;
-        }
-    }
-    if let Some(imdb) = d.ids.get("imdb")
-        && matches!(d.kind.as_str(), "movie" | "tv" | "person")
-        && super::screen::valid_imdb(imdb, d.kind == "person")
-    {
-        return super::candidates::upstream(
-            pool,
-            jobs,
-            actor,
-            &d.kind,
-            lang,
-            super::candidates::Query {
-                query: imdb.clone(),
-                year: None,
-                imdb: true,
-            },
-        )
-        .await;
-    }
-    let Some(q) = d
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|q| !q.is_empty() && q.len() <= 256)
-    else {
-        return Ok(Decision::state("invalid"));
-    };
-    let mut candidates = search(pool, q, Some(&d.kind), lang, d.year, 20, 0).await?;
-    if let Some(hints) = &d.hints {
-        rank(hints, pool, &mut candidates, lang).await?;
-    }
-    if d.upstream {
-        return super::candidates::upstream(
-            pool,
-            jobs,
-            actor,
-            &d.kind,
-            lang,
-            super::candidates::Query {
-                query: q.to_lowercase(),
-                year: d.year,
-                imdb: false,
-            },
-        )
-        .await;
-    }
-    let state = if candidates.is_empty() {
-        "no_match"
+    // Explicit provider search asks for new choices even if a title is
+    // already saved. Durable lookups use upstream search only on a miss.
+    let local = if d.upstream {
+        Vec::new()
     } else {
-        "needs_selection"
+        local_hits(pool, d, lang).await?
     };
-    Ok(Decision {
-        candidates,
-        ..Decision::state(state)
+    if !d.ids.is_empty() {
+        crate::archive::catalog::drain(pool).await?;
+    }
+    let mut next = plan(&mut *pool.acquire().await?, d, lang, local).await?;
+    if let Plan::Fetch(key) = next {
+        let decision = request(pool, jobs, actor, &key, None, false).await?;
+        if key.kind.starts_with("search_") {
+            return super::candidates::saved(pool, actor, &key, decision).await;
+        }
+        if decision.entity_id.is_none() {
+            return Ok(decision);
+        }
+        // A concurrent publication can win between planning and admission.
+        // Check every submitted ID even on a provider cache hit.
+        crate::archive::catalog::drain(pool).await?;
+        next = plan(&mut *pool.acquire().await?, d, lang, Vec::new()).await?;
+    }
+    Ok(match next {
+        Plan::Ready(id) => {
+            super::enrichment::on_read(pool, id).await;
+            Decision::matched(id)
+        }
+        Plan::Select(candidates) => Decision {
+            candidates,
+            ..Decision::state("needs_selection")
+        },
+        Plan::Invalid => Decision::state("invalid"),
+        Plan::NoMatch | Plan::Fetch(_) => Decision::state("no_match"),
     })
 }
 
@@ -355,7 +250,16 @@ pub async fn ensure_section(
     section: &str,
     retry: bool,
 ) -> Result<Decision> {
+    // Follow published aliases just as a detail read would. Validating an
+    // explicit request must not start unrelated jobs or import a new record.
+    let id = super::access::resolve_id(pool, id, false).await?;
     let Some(item) = super::read(pool, id, lang).await? else {
+        if section == "detail"
+            && !retry
+            && let Some(link) = linked::find(pool, None, id).await?
+        {
+            return link.request_in(pool, jobs, actor, lang).await;
+        }
         return Ok(Decision::state("not_found"));
     };
     let kind: String = sqlx::query_scalar("SELECT kind FROM entity WHERE id=$1")
@@ -399,62 +303,4 @@ pub async fn ensure_section(
         return Ok(Decision::state("invalid"));
     }
     request(pool, jobs, actor, &key, Some(id), retry).await
-}
-
-pub(super) fn section_key(
-    kind: &str,
-    ids: &Claims,
-    lang: &str,
-    section: &str,
-) -> Option<SourceKey> {
-    match section {
-        "detail" => primary(kind, ids, lang),
-        "listenbrainz" | "lastfm_similar" | "apple_similar" | "trakt" => {
-            super::suggestions::key(section, kind, ids)
-        }
-        "musicbrainz" if kind == "artist" => ids
-            .get("musicbrainz")
-            .and_then(|id| super::music::mbid(id))
-            .map(|id| SourceKey::new("musicbrainz", "artist", &id, "und")),
-        s if kind == "artist" && (s == "release_groups" || s.starts_with("release_groups:")) => {
-            super::music::group_key(ids, s)
-        }
-        "artwork" if matches!(kind, "release" | "release_group" | "artist") => {
-            ids.get("musicbrainz").map(|s| {
-                SourceKey::new(
-                    if kind == "artist" {
-                        "fanart"
-                    } else {
-                        "coverart"
-                    },
-                    kind,
-                    s,
-                    "und",
-                )
-            })
-        }
-        "watch" => super::watch::key(kind, ids),
-        "numbering" if matches!(kind, "tv" | "anime") => ids
-            .get("tvdb")
-            .filter(|s| positive(s))
-            .map(|s| SourceKey::new("thexem", kind, s, "und")),
-        "tvmaze" if matches!(kind, "tv" | "anime") => super::tvmaze::key(kind, ids),
-        "tvdb" if matches!(kind, "movie" | "tv" | "person" | "anime") => ids
-            .get("tvdb")
-            .filter(|s| positive(s))
-            .map(|s| SourceKey::new("tvdb", kind, s, "und")),
-        "artwork" if matches!(kind, "movie" | "tv" | "anime") => ids
-            .get(if kind == "movie" { "tmdb" } else { "tvdb" })
-            .filter(|s| positive(s))
-            .map(|s| SourceKey::new("fanart", kind, s, "und")),
-        "anime_lists" if kind == "anime" => ids
-            .get("tvdb")
-            .filter(|s| positive(s))
-            .map(|s| SourceKey::new("anime_lists", kind, s, "und")),
-        "ratings" if super::screen::omdb_type(kind).is_some() => ids
-            .get("imdb")
-            .filter(|s| super::screen::valid_imdb(s, false))
-            .map(|v| SourceKey::new("omdb", kind, v, "und")),
-        _ => super::extras::key(section, kind, ids),
-    }
 }

@@ -1,7 +1,7 @@
 //! Fill gaps on the requested record only. Existing receipts (including
 //! misses and failures) belong to refresh and retry, never to a page view.
 use super::{
-    anime_sources, flows,
+    anime_sources, lookup,
     model::{Claims, Facts},
     music,
 };
@@ -49,16 +49,7 @@ async fn plan_record(conn: &mut PgConnection, id: Uuid, read: bool) -> Result<u6
     {
         return Ok(0);
     }
-    let mut candidates = Vec::new();
-    for section in flows::automatic(&kind) {
-        let Some(key) = flows::resolve_key(&kind, &ids, "en-US", section, None) else {
-            continue;
-        };
-        // A primary storefront detail can also be its named section.
-        if !candidates.iter().any(|(_, other)| other == &key) {
-            candidates.push((section, key));
-        }
-    }
+    let candidates = lookup::automatic(&kind, &ids);
     let count = enqueue(conn, id, candidates).await?;
     // A worker can gain credentials after an Anime Lists import. Reuse
     // existing cour mappings when the series is next opened or backfilled.

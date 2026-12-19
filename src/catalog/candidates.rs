@@ -27,10 +27,11 @@ pub struct Query {
 }
 
 pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
+    let result_type = if kind == "anime" { "tv" } else { kind };
     let matches = if v["results"].is_array() {
         &v["results"]
     } else {
-        &v[format!("{kind}_results")]
+        &v[format!("{result_type}_results")]
     };
     if !matches.is_array() {
         return None;
@@ -54,28 +55,6 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
     )
 }
 
-pub async fn upstream(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    kind: &str,
-    lang: &str,
-    query: Query,
-) -> Result<Decision> {
-    let provider = match kind {
-        "movie" | "tv" | "person" | "anime" => "tmdb",
-        k if super::music::endpoint(k).is_some() => "musicbrainz",
-        _ => return Ok(Decision::state("invalid")),
-    };
-    let key = SourceKey::new(
-        provider,
-        &format!("search_{kind}"),
-        &serde_json::to_string(&query)?,
-        lang,
-    );
-    let response = lookup::request(pool, jobs, actor, &key, None, false).await?;
-    saved(pool, actor, &key, response).await
-}
 pub async fn saved(
     pool: &PgPool,
     actor: Uuid,
@@ -133,18 +112,38 @@ pub(super) async fn tokens(
     Ok(candidates)
 }
 
-pub async fn select(pool: &PgPool, jobs: &Client, actor: Uuid, token: Uuid) -> Result<Decision> {
+pub(super) async fn choice<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    actor: Uuid,
+    token: Uuid,
+) -> Result<Option<(Choice, String)>> {
     let row:Option<(Json<Choice>,String)>=sqlx::query_as(
         "SELECT s.document->c.position,s.language FROM candidate c JOIN source_record s USING(generation)
          WHERE c.actor=$1 AND c.token=$2 AND c.expires>now() AND s.fresh_until>now() AND s.state='ready'")
-        .bind(actor).bind(token).fetch_optional(pool).await?;
-    let Some((Json(c), lang)) = row else {
+        .bind(actor).bind(token).fetch_optional(db).await?;
+    // A fingerprint search has no locale. Use the catalogue default for
+    // selection. The recording adapter still uses its neutral source key.
+    Ok(row.map(|(Json(choice), lang)| {
+        let language = if lang == "und" {
+            "en-US".to_owned()
+        } else {
+            lang
+        };
+        (choice, language)
+    }))
+}
+
+pub async fn select(pool: &PgPool, jobs: &Client, actor: Uuid, token: Uuid) -> Result<Decision> {
+    let Some((choice, lang)) = choice(pool, actor, token).await? else {
         return Ok(Decision::state("not_found"));
     };
-    let Some(key) = lookup::primary(&c.kind, &c.ids, &lang) else {
-        return Ok(Decision::state("invalid"));
+    let evidence = lookup::Discovery {
+        kind: choice.kind,
+        ids: choice.ids,
+        language: Some(lang),
+        ..Default::default()
     };
-    lookup::request(pool, jobs, actor, &key, None, false).await
+    lookup::discover(pool, jobs, actor, &evidence).await
 }
 
 pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {

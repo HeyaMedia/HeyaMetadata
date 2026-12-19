@@ -324,18 +324,63 @@ pub(crate) async fn edition(id: Uuid, lang: &str) -> Result<Option<Row>> {
     }))
 }
 
-pub(crate) async fn scope(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Tx<'static>> {
+async fn scoped(pool: &PgPool, rows: Vec<Row>) -> sqlx::Result<Tx<'static>> {
     let mut tx = pool.begin().await?;
-    if super::catalog_enabled() {
-        let db = ClickHouse::connect().map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        let rows = documents(&db, ids)
-            .await
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        sqlx::query("SELECT length(set_config('heya.documents',$1,true)),set_config('search_path','heya_read,public',true)")
-            .bind(serde_json::to_string(&rows).map_err(|e|sqlx::Error::Protocol(e.to_string()))?)
-            .execute(&mut *tx).await?;
-    }
+    sqlx::query("SELECT length(set_config('heya.documents',$1,true)),set_config('search_path','heya_read,public',true)")
+        .bind(serde_json::to_string(&rows).map_err(|e|sqlx::Error::Protocol(e.to_string()))?)
+        .execute(&mut *tx).await?;
     Ok(tx)
+}
+
+pub(crate) async fn scope(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Tx<'static>> {
+    if !super::catalog_enabled() {
+        return pool.begin().await;
+    }
+    let db = ClickHouse::connect().map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    let rows = documents(&db, ids)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    scoped(pool, rows).await
+}
+
+/// Return only the edge being checked plus the parent's title. A large cast
+/// list or discography should never cross the wire to verify one reference.
+pub(crate) async fn linked_scope(
+    pool: &PgPool,
+    owners: &[Uuid],
+    target: Uuid,
+) -> Result<Tx<'static>> {
+    if !super::catalog_enabled() {
+        return Ok(pool.begin().await?);
+    }
+    let db = ClickHouse::connect()?;
+    let mut rows = Vec::new();
+    for page in owners.chunks(256) {
+        let keys = page
+            .iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = db
+            .query(
+                &format!(
+                    "SELECT entity_id,language,revision,toJSONString(map('title',title)) AS body,
+                if(entity_id={{target:UUID}},'[]',concat('[',arrayStringConcat(arrayFilter(l ->
+                    JSONExtractString(l,'entity_id')=toString({{target:UUID}}),
+                    JSONExtractArrayRaw(p.links)),','),']')) AS links,
+                '{{}}' AS localized,[] AS names
+             FROM heya_catalog p WHERE entity_id IN ({keys}) AND deleted=0
+             SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow"
+                ),
+                &[("target", &target.to_string())],
+                vec![],
+            )
+            .await?;
+        for line in response.lines() {
+            rows.push(serde_json::from_str(line)?)
+        }
+    }
+    Ok(scoped(pool, rows).await?)
 }
 
 pub(crate) async fn family_scope(pool: &PgPool, id: Uuid) -> sqlx::Result<Tx<'static>> {

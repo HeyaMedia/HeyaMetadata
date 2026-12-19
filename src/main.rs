@@ -155,6 +155,12 @@ async fn roles(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
+        if musicbrainz::read_enabled()
+            && musicbrainz::clickhouse_enabled()
+            && archive::catalog_enabled()
+        {
+            tasks.spawn(musicbrainz::maintain_ranking(pool.clone(), stop.clone()));
+        }
     }
     if cron {
         tasks.spawn(scheduler::run(pool.clone(), stop.clone()));

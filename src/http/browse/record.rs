@@ -1,7 +1,25 @@
 use super::data::Node;
 use super::*;
 use crate::catalog::model::{Explanation, Link, Record, SeasonRange};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
+
+pub(super) fn redirect(id: Uuid, uri: &axum::http::Uri) -> Redirect {
+    Redirect::temporary(&target(id, uri))
+}
+
+/// A merged record has moved for good, so search engines move with it.
+pub(super) fn moved(id: Uuid, uri: &axum::http::Uri) -> Redirect {
+    Redirect::permanent(&target(id, uri))
+}
+
+fn target(id: Uuid, uri: &axum::http::Uri) -> String {
+    let mut href = format!("/catalog/{id}");
+    if let Some(q) = uri.query() {
+        href.push('?');
+        href.push_str(q);
+    }
+    href
+}
 
 #[derive(Deserialize)]
 pub(super) struct View {
@@ -364,7 +382,7 @@ fn track_form(out: &mut String, providers: &[String], view: &View, lang: &str) {
 
 fn progress_panel(out: &mut String, item: &Explanation, kind: &str) {
     let r = &item.result.record;
-    write!(out, r#"<div class="artist-progress" data-enrich="/catalog/{}/enrichment" data-revision="{}" data-language="{}" data-kind="{}"></div>"#,r.id,item.result.revision,esc(&r.language),esc(kind)).unwrap();
+    write!(out, r#"<div data-enrich="/catalog/{}/enrichment" data-revision="{}" data-language="{}" data-kind="{}"></div>"#,r.id,item.result.revision,esc(&r.language),esc(kind)).unwrap();
 }
 
 async fn header(
@@ -879,7 +897,7 @@ pub(super) async fn detail(
     if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(music_id)
         && mbid != requested
     {
-        return Ok(artist::redirect(mbid, &uri).into_response());
+        return Ok(redirect(mbid, &uri).into_response());
     }
     let Some(node) = nodes.iter().find(|n| n.id == id) else {
         let redirect: Option<Uuid> =
@@ -889,7 +907,7 @@ pub(super) async fn detail(
                 .await
                 .map_err(ApiError::unavailable)?;
         if let Some(target) = redirect {
-            return Ok(artist::moved(target, &uri).into_response());
+            return Ok(moved(target, &uri).into_response());
         }
         // Records not saved yet stay out of search results until they are.
         noindex();
@@ -1164,7 +1182,7 @@ pub(super) async fn detail(
     card.data = Some(data);
     // A provider can publish between the initial read and the end of rendering.
     // Avoid caching a partial or superseded revision even if the status check fails.
-    if !matches!(artist::progress(&pool,id,&r.language).await,Ok(p)
+    if !matches!(progress::snapshot(&pool,id,&r.language).await,Ok(p)
         if !p.pending && p.revision==explained.result.revision)
     {
         changing();

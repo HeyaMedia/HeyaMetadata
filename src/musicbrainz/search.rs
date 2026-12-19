@@ -6,7 +6,10 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
+mod previews;
 mod rank;
+pub(crate) use previews::ArtistPreview;
+pub(crate) use rank::maintain as maintain_ranking;
 
 #[derive(Deserialize)]
 pub(crate) struct SearchHit {
@@ -56,11 +59,7 @@ impl Mirror {
     }
 
     pub(crate) fn matching_names(&self, q: &str) -> String {
-        let predicate = if Uuid::parse_str(q).is_ok() {
-            "mbid=toUUIDOrNull({q:String})"
-        } else {
-            search::substring(q)
-        };
+        let predicate = search::mirror_predicate(q);
         // The table is partitioned by kind. Skip entire archives which have
         // not published yet, even if they already contain millions of rows.
         let kinds = self.published_kinds();
@@ -88,12 +87,11 @@ impl Mirror {
         let q = q.trim().to_lowercase();
         let sql = format!(
             "SELECT mbid AS id,kind,title,description,date {}
-             ORDER BY multiIf(lowerUTF8(title)={{q:String}},0,
-                   has(splitByChar('\\n',search_text),{{q:String}}),1,
-                   startsWith(lowerUTF8(title),{{q:String}}),2,3),
+             ORDER BY {},
                    kind!='artist',lowerUTF8(title),kind,mbid
              LIMIT {limit} OFFSET {offset} SETTINGS exact_rows_before_limit=1 FORMAT JSON",
-            self.matching_names(&q)
+            self.matching_names(&q),
+            search::relevance(&q)
         );
         self.page(&sql, kind, &q).await
     }
@@ -124,7 +122,16 @@ impl Mirror {
     async fn page(&self, sql: &str, kind: &str, q: &str) -> Result<Vec<SearchHit>> {
         let response = self
             .db
-            .query(sql, &[("mb_kind", kind), ("q", &search::param(q))], vec![])
+            .query(
+                sql,
+                &[
+                    ("mb_kind", kind),
+                    ("q", &search::param(q)),
+                    ("anchor", search::anchor(q)),
+                    ("key", &crate::catalog::lookup::name_key(q)),
+                ],
+                vec![],
+            )
             .await?;
         let mut page: search::Page<SearchHit> = serde_json::from_str(&response)?;
         for row in &mut page.data {

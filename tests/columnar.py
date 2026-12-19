@@ -319,10 +319,27 @@ def run(base, sql, settings, query):
             check(url, service, token, stub, lambda q: sql(q, "catalogue"))
 
 
+def linked_records(base, sql, settings, query):
+    from linked import run as linked
+
+    sql("CREATE DATABASE linked_test")
+    query("CREATE DATABASE linked_test")
+    stub = Stub()
+    with stub.serve() as origin:
+        service = Service("heya-metadata", base + "/linked_test", **settings,
+                          HEYA_METADATA_CLICKHOUSE_DATABASE="linked_test",
+                          HEYA_METADATA_CATALOG_STORAGE="clickhouse",
+                          HEYA_METADATA_FIXTURE_ORIGIN=origin)
+        service.cli("migrate")
+        service.cli("archive", "enable")
+        linked(service, lambda q: sql(q, "linked_test"), stub)
+
+
 if __name__ == "__main__":
     with postgres(storage="512m") as (base, sql), clickhouse() as (settings, query):
         run(base, sql, settings, query)
         from provider_storage import run as providers
         from search_ch import run as search
         providers(base, sql, settings, query)
+        linked_records(base, sql, settings, query)
         search(base, sql, settings, query)

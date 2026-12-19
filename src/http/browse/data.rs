@@ -4,7 +4,7 @@ use crate::{
         model::{Detail, Image, Rating},
         search,
     },
-    musicbrainz::Mirror,
+    musicbrainz::{ArtistPreview, Mirror},
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -29,6 +29,8 @@ pub struct Tile {
     pub id: Uuid,
     #[sqlx(default)]
     pub mbid: Option<Uuid>,
+    #[sqlx(skip)]
+    pub artist_preview: ArtistPreview,
     pub kind: String,
     pub title: String,
     pub year: Option<String>,
@@ -54,7 +56,7 @@ impl Tile {
     }
 }
 
-pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
+pub async fn tiles(pool: &PgPool, f: &super::Filters, artist_images: bool) -> Result<Vec<Tile>> {
     let aliases = async {
         if !f.q.trim().is_empty() && matches!(f.group.as_str(), "" | "anime") {
             search::series_aliases(pool, &f.q).await
@@ -86,13 +88,26 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters) -> Result<Vec<Tile>> {
             group: &f.group,
             provider: &f.provider,
             genre: &f.genre,
-            include_directory_kinds: true,
+            // The browser searches top-level records. The API and the
+            // MusicBrainz directory can still target albums and tracks.
+            kinds: match f.group.as_str() {
+                "" if !f.q.is_empty() => &["artist", "movie", "tv", "anime", "person"],
+                "music" if !f.q.is_empty() => &["artist"],
+                "tv" if !f.q.is_empty() => &["tv"],
+                "anime" if !f.q.is_empty() => &["anime"],
+                _ => &[],
+            },
+            browse: true,
             sort: &f.sort,
             limit: f.limit(),
             offset: f.offset,
             ..Default::default()
         };
-        return query_tiles(query, mirror.as_ref()).await;
+        let mut tiles = query_tiles(query, mirror.as_ref()).await?;
+        if artist_images && let Some(mirror) = mirror {
+            fill_artists(&mut tiles, &mirror).await;
+        }
+        return Ok(tiles);
     }
     let aliases = aliases.await?;
     Ok(sqlx::query_as(INDEX)
@@ -154,9 +169,9 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
             .id
             .or(row.musicbrainz)
             .context("missing catalog tile identifier")?;
-        let display = match row.id {
+        let display = match row.edition() {
             // A record can retire between the summary and detail queries.
-            Some(id) => match details.remove(&(id, row.language)) {
+            Some((id, _)) => match details.remove(&(id, row.language)) {
                 Some(display) => display,
                 None => continue,
             },
@@ -165,12 +180,26 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
                 overview: None,
                 genres: None,
                 ratings: None,
-                artwork: Vec::new(),
+                artwork: if row.photo.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::catalog::screen::image(
+                        "tmdb",
+                        if row.kind == "person" {
+                            "profile"
+                        } else {
+                            "poster"
+                        },
+                        row.photo,
+                        &serde_json::Value::Null,
+                    )]
+                },
             },
         };
         tiles.push(Tile {
             id,
             mbid: row.musicbrainz,
+            artist_preview: ArtistPreview::default(),
             kind: row.kind,
             title: row.title,
             year: row.date.get(..4).map(str::to_owned),
@@ -185,6 +214,31 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
         });
     }
     Ok(tiles)
+}
+
+// Avoid reading artist documents on each keystroke. Only the displayed cards
+// with no usable artwork need the extra batch, never the entire result window.
+async fn fill_artists(tiles: &mut [Tile], mirror: &Mirror) {
+    let artists: Vec<_> = tiles
+        .iter()
+        .filter(|t| t.kind == "artist" && super::cover(&t.art).is_none())
+        .filter_map(|t| t.mbid)
+        .collect();
+    if artists.is_empty() {
+        return;
+    }
+    let lookup = mirror.artist_previews(&artists);
+    match tokio::time::timeout(std::time::Duration::from_millis(650), lookup).await {
+        Ok(Ok(hints)) => {
+            for tile in tiles {
+                if let Some(hint) = tile.mbid.and_then(|id| hints.get(&id)) {
+                    tile.artist_preview = *hint;
+                }
+            }
+        }
+        Ok(Err(error)) => tracing::warn!(%error, "artist previews unavailable"),
+        Err(_) => tracing::debug!("artist preview lookup timed out"),
+    }
 }
 
 pub(super) async fn artwork(
@@ -237,7 +291,23 @@ impl Node {
 }
 
 pub async fn family(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Node>> {
-    let mut snapshot = crate::archive::catalog::family_scope(pool, id).await?;
+    // Bound the ClickHouse read by the same typed path the page uses.
+    // A cast member or collection does not need its parents' entire graph.
+    let mut snapshot = if archive::catalog_enabled() {
+        const IDS: &str = concat!(
+            include_str!("scope.sql"),
+            " SELECT id FROM saved LIMIT 4001"
+        );
+        let ids: Vec<Uuid> = sqlx::query_scalar(IDS).bind(id).fetch_all(pool).await?;
+        if ids.len() > 4000 {
+            return Err(sqlx::Error::Protocol(
+                "catalog relationship scope too large".into(),
+            ));
+        }
+        archive::catalog::scope(pool, &ids).await?
+    } else {
+        pool.begin().await?
+    };
     sqlx::query_as(FAMILY)
         .bind(id)
         .fetch_all(&mut *snapshot)

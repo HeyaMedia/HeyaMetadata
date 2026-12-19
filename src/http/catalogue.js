@@ -41,6 +41,13 @@
   document.addEventListener('error', event => {
     const img = event.target;
     if (!(img instanceof HTMLImageElement)) return;
+    if (img.dataset.cover) {
+      const cover = img.dataset.cover;
+      delete img.dataset.cover;
+      img.title = 'Release cover from Cover Art Archive';
+      img.src = cover;
+      return;
+    }
     reveal(img);
     if (img.classList.contains('title-logo')) {
       img.classList.remove('loaded');

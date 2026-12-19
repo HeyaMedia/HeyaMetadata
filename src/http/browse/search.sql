@@ -11,6 +11,7 @@ WITH hits AS (
 ), best AS (
     SELECT DISTINCT ON (p.entity_id) p.entity_id,e.kind,p.language,p.names,p.body
     FROM hits h JOIN entity e ON e.id=h.entity_id AND NOT e.retired
+        AND e.kind IN ('movie','tv','anime','artist','person')
     JOIN projection p ON p.entity_id=h.entity_id
     ORDER BY p.entity_id,(p.language='en-US') DESC,p.language
 ), scored AS (

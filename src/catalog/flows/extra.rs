@@ -5,74 +5,6 @@ use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-// Only primary details, never a request to follow a link to another record.
-// ClickHouse artist snapshots already include the complete first browse page.
-pub(in crate::catalog) fn automatic(kind: &str) -> impl Iterator<Item = &'static str> + '_ {
-    [
-        "detail",
-        "musicbrainz",
-        "release_groups",
-        "artwork",
-        "ratings",
-        "watch",
-        "numbering",
-        "tvdb",
-        "tvmaze",
-        "anime_lists",
-        "wikidata",
-        "listenbrainz",
-        "lastfm_similar",
-        "apple_similar",
-        "trakt",
-        "lastfm",
-        "discography",
-        "top_tracks",
-        "similar",
-        "lyrics",
-        "openopus",
-        "apple",
-        "deezer",
-        "spotify",
-        "tidal",
-        "discogs",
-    ]
-    .into_iter()
-    .filter(move |s| {
-        valid(kind, s)
-            && (*s != "detail" || kind != "artist")
-            && (*s != "release_groups" || !crate::musicbrainz::read_enabled())
-    })
-}
-
-pub(super) fn valid(kind: &str, s: &str) -> bool {
-    match s {
-        "detail" | "wikidata" => true,
-        "listenbrainz" | "lastfm_similar" => matches!(kind, "artist" | "recording"),
-        "apple_similar" => kind == "artist",
-        "trakt" => matches!(kind, "movie" | "tv" | "anime"),
-        "artwork" => matches!(
-            kind,
-            "movie" | "tv" | "anime" | "artist" | "release" | "release_group"
-        ),
-        "ratings" => crate::catalog::screen::omdb_type(kind).is_some(),
-        "anime_lists" => kind == "anime",
-        "watch" => matches!(kind, "movie" | "tv" | "anime" | "season" | "anime_season"),
-        "numbering" => matches!(kind, "tv" | "anime"),
-        "tvdb" => matches!(kind, "tv" | "anime" | "movie" | "person"),
-        "tvmaze" => matches!(kind, "tv" | "anime"),
-        "musicbrainz" | "lastfm" | "discography" | "release_groups" | "top_tracks" | "similar" => {
-            kind == "artist"
-        }
-        "lyrics" => kind == "recording",
-        "openopus" => kind == "work",
-        "apple" | "deezer" | "spotify" => {
-            matches!(kind, "artist" | "recording" | "release" | "release_group")
-        }
-        "tidal" | "discogs" => matches!(kind, "artist" | "release" | "release_group"),
-        _ => false,
-    }
-}
-
 #[derive(sqlx::FromRow)]
 struct Task {
     entity_id: Uuid,
@@ -84,35 +16,6 @@ struct Task {
     provider: Option<String>,
     cour: Option<String>,
 }
-pub(in crate::catalog) fn resolve_key(
-    kind: &str,
-    ids: &Claims,
-    language: &str,
-    section: &str,
-    mbid: Option<Uuid>,
-) -> Option<SourceKey> {
-    if section != "musicbrainz" {
-        return lookup::section_key(kind, ids, language, section);
-    }
-    if let Some(id) = ids
-        .get("musicbrainz")
-        .cloned()
-        .or_else(|| mbid.map(|m| m.to_string()))
-    {
-        return Some(SourceKey::new("musicbrainz", "artist", &id, "und"));
-    }
-    // Only a URL constructed from an existing provider claim can be used.
-    let url = if let Some(id) = ids.get("deezer").filter(|s| lookup::positive(s)) {
-        format!("https://www.deezer.com/artist/{id}")
-    } else {
-        format!(
-            "https://music.apple.com/us/artist/{}",
-            ids.get("apple").filter(|s| lookup::positive(s))?
-        )
-    };
-    Some(SourceKey::new("musicbrainz", "artist_url", &url, "und"))
-}
-
 impl Task {
     fn key(&self, ids: &Claims) -> Option<SourceKey> {
         if let Some(cour) = &self.cour {
@@ -120,7 +23,7 @@ impl Task {
             let (tvdb, _, _) = crate::catalog::anime_sources::address(&key)?;
             return (self.kind == "anime" && ids.get("tvdb")? == tvdb).then_some(key);
         }
-        let key = resolve_key(&self.kind, ids, &self.language, &self.section, self.mbid)?;
+        let key = lookup::queued_key(&self.kind, ids, &self.language, &self.section, self.mbid)?;
         self.provider
             .as_ref()
             .is_none_or(|p| p == &key.provider)

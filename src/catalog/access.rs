@@ -1,10 +1,58 @@
 //! The user-facing metadata boundary. Search, images, ingestion, rebuilds
 //! and provider workers use the passive store and cannot start another plan.
-use super::enrichment::{self, ENRICHMENT};
+use super::{
+    enrichment::{self, ENRICHMENT},
+    lookup,
+    model::Edition,
+};
 use crate::{archive, movies::SourceKey, musicbrainz};
 use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+pub enum Detail {
+    Saved(Box<Edition>),
+    Lookup(lookup::Decision),
+    Retired(Option<Uuid>),
+    Unknown,
+}
+
+/// API and CLI detail reads can start one verified linked lookup. A browser
+/// uses the same reference on its protected POST after showing a preview.
+pub async fn detail(
+    pool: &PgPool,
+    jobs: &riverqueue::Client,
+    actor: Uuid,
+    requested: Uuid,
+    lang: &str,
+) -> Result<Detail> {
+    let id = open_id(pool, requested).await?;
+    if let Some(item) = super::read(pool, id, lang).await? {
+        return Ok(Detail::Saved(Box::new(item)));
+    }
+    let retired: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND retired")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(redirect) = retired {
+        return Ok(Detail::Retired(redirect));
+    }
+    let Some(link) = lookup::linked::find(pool, None, id).await? else {
+        return Ok(Detail::Unknown);
+    };
+    let decision = link.request(pool, jobs, actor).await?;
+    // A worker can commit between the initial read and queue admission.
+    if decision.entity_id == Some(id)
+        && let Some(item) = super::read(pool, id, lang).await?
+    {
+        return Ok(Detail::Saved(Box::new(item)));
+    }
+    Ok(match decision.state.as_str() {
+        "pending" | "failed" | "full" | "paused" => Detail::Lookup(decision),
+        _ => Detail::Unknown,
+    })
+}
 
 /// The snapshot and the saved record use the same read path.
 pub async fn open_id(pool: &PgPool, requested: Uuid) -> Result<Uuid> {

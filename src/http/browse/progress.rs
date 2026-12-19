@@ -1,28 +1,10 @@
-//! Browser addresses and passive progress for record metadata.
+//! Passive progress for every catalogue record.
 use super::*;
+use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::{Json, response::Redirect};
 use serde::Serialize;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-
-pub(super) fn redirect(id: Uuid, uri: &axum::http::Uri) -> Redirect {
-    Redirect::temporary(&target(id, uri))
-}
-
-/// A merged record has moved for good, so search engines move with it.
-pub(super) fn moved(id: Uuid, uri: &axum::http::Uri) -> Redirect {
-    Redirect::permanent(&target(id, uri))
-}
-
-fn target(id: Uuid, uri: &axum::http::Uri) -> String {
-    let mut href = format!("/catalog/{id}");
-    if let Some(q) = uri.query() {
-        href.push('?');
-        href.push_str(q);
-    }
-    href
-}
 
 #[derive(Serialize, PartialEq)]
 pub(super) struct Progress {
@@ -39,9 +21,9 @@ struct Provider {
 
 // The catalogue delivery is removed only after ClickHouse acknowledges
 // publication. Never tell a browser to refresh before that point.
-pub(super) async fn progress(pool: &PgPool, id: Uuid, lang: &str) -> Result<Progress, ApiError> {
+pub(super) async fn snapshot(pool: &PgPool, id: Uuid, lang: &str) -> Result<Progress, ApiError> {
     let (revision, delivery, states): (i64, bool, sqlx::types::Json<Vec<(String, String)>>) =
-        sqlx::query_as(include_str!("artist_progress.sql"))
+        sqlx::query_as(include_str!("progress.sql"))
             .bind(id)
             .bind(lang)
             .fetch_optional(pool)
@@ -72,7 +54,7 @@ pub(super) async fn status(
     Path(id): Path<Uuid>,
     Query(view): Query<record::View>,
 ) -> Result<Json<Progress>, ApiError> {
-    progress(&pool, id, view.requested_language()?)
+    snapshot(&pool, id, view.requested_language()?)
         .await
         .map(Json)
 }
@@ -94,7 +76,7 @@ pub(super) async fn updates(
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
     let lang = view.requested_language()?;
-    let initial = progress(&pool, id, lang).await?;
+    let initial = snapshot(&pool, id, lang).await?;
     Ok(ws
         .max_message_size(1024)
         .max_frame_size(1024)
@@ -128,7 +110,7 @@ async fn stream(mut socket: WebSocket, pool: PgPool, id: Uuid, lang: &str, mut s
             _ = socket.recv() => return,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
-        let Ok(next) = progress(&pool, id, lang).await else {
+        let Ok(next) = snapshot(&pool, id, lang).await else {
             return;
         };
         state = next;

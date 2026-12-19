@@ -37,6 +37,38 @@ pub(crate) fn substring(q: &str) -> &'static str {
     }
 }
 
+// Index the longest uninterrupted word, then verify the punctuation-free
+// spelling on just those candidates. Preserve newlines between aliases.
+pub(crate) fn anchor(q: &str) -> &str {
+    q.split(|c: char| !c.is_alphanumeric())
+        .max_by_key(|s| s.chars().count())
+        .unwrap_or_default()
+}
+
+pub(crate) fn fold(column: &str) -> String {
+    format!(r"replaceRegexpAll(lowerUTF8({column}),'[^\\p{{L}}\\p{{N}}\\n]','')")
+}
+
+pub(crate) fn mirror_predicate(q: &str) -> String {
+    if Uuid::parse_str(q).is_ok() {
+        return "mbid=toUUIDOrNull({q:String})".into();
+    }
+    let key = lookup::name_key(q);
+    let word = anchor(q);
+    if key.is_empty() || key == q || word.is_empty() {
+        return substring(q).into();
+    }
+    let indexed = if word.chars().nth(1).is_some() {
+        "hasAllTokens(search_text,{anchor:String}) AND "
+    } else {
+        ""
+    };
+    format!(
+        "{indexed}position(search_text,{{anchor:String}})>0 AND position({},{{key:String}})>0",
+        fold("search_text")
+    )
+}
+
 fn names_predicate(q: &str, key: &str) -> String {
     if q.is_empty() {
         return "1".into();
@@ -46,16 +78,39 @@ fn names_predicate(q: &str, key: &str) -> String {
            OR arrayExists(name->position(name,{{q:String}})>0,names)))",
         substring(q)
     );
+    // Saved names include normalized spellings. Provider IDs still need
+    // an exact match, so never search for fragments in the ID list.
     if !key.is_empty() && key != q {
+        matches.push_str(" OR (");
         if key.chars().nth(1).is_some() {
-            matches.push_str(
-                " OR (hasAllTokens(search_text,{key:String}) AND has(names,{key:String}))",
-            );
-        } else {
-            matches.push_str(" OR has(names,{key:String})");
+            matches.push_str("hasAllTokens(search_text,{key:String}) AND ");
         }
+        matches.push_str("arrayExists(name->position(name,{key:String})>0,names))");
     }
     matches
+}
+
+pub(crate) fn relevance(q: &str) -> String {
+    if q.is_empty() {
+        return "0".into();
+    }
+    let key = lookup::name_key(q);
+    let (title, names, prefix) = if !key.is_empty() && key != q {
+        let title = fold("title");
+        let aliases = fold("search_text");
+        (
+            format!(" OR {title}={{key:String}}"),
+            format!(" OR has(splitByChar('\\n',{aliases}),{{key:String}})"),
+            format!(" OR startsWith({title},{{key:String}})"),
+        )
+    } else {
+        Default::default()
+    };
+    format!(
+        "multiIf(lowerUTF8(title)={{q:String}}{title},0,
+          has(splitByChar('\\n',search_text),{{q:String}}){names},1,
+          startsWith(lowerUTF8(title),{{q:String}}){prefix},2,3)"
+    )
 }
 
 pub(crate) async fn series_aliases(pool: &PgPool, q: &str) -> Result<Vec<Uuid>> {
@@ -103,7 +158,7 @@ pub(crate) struct Query<'a> {
     pub group: &'a str,
     pub provider: &'a str,
     pub genre: &'a str,
-    pub include_directory_kinds: bool,
+    pub browse: bool,
     pub sort: &'a str,
     pub limit: i64,
     pub offset: i64,
@@ -120,6 +175,8 @@ pub(crate) struct Row {
     pub sort_date: String,
     pub providers: i64,
     #[serde(default)]
+    pub photo: String,
+    #[serde(default)]
     full_total: Option<i64>,
 }
 
@@ -127,6 +184,12 @@ impl Query<'_> {
     pub(crate) async fn page(&self, db: &ClickHouse, mirror: Option<&Mirror>) -> Result<Page<Row>> {
         let q = self.q.trim().to_lowercase();
         let key = lookup::name_key(self.q);
+        let relevance = relevance(&q);
+        let mirror_kind = if self.browse {
+            String::from("artist")
+        } else {
+            self.kind.replace('_', "-")
+        };
         let mut predicate = names_predicate(&q, &key);
         if !self.series.is_empty() {
             let ids = self
@@ -154,6 +217,7 @@ impl Query<'_> {
             "newest" => "nullIf(sort_date,'') DESC NULLS LAST,",
             "oldest" => "nullIf(sort_date,'') ASC NULLS LAST,",
             "votes" => "votes DESC,",
+            "category" if self.group == "people" => "(photo='' AND provider_count=0),votes DESC,",
             "category" => {
                 "multiIf(kind='movie',1,kind='tv',2,kind='anime',3,kind='artist',4,kind='person',5,6),"
             }
@@ -173,8 +237,8 @@ impl Query<'_> {
         let reuse = q.chars().nth(2).is_some();
         let results = if let Some(mirror) = mirror.filter(|_| !q.is_empty() && mirror_matches) {
             predicate.push_str(" OR (kind,mbid) IN (SELECT mirror_kind,musicbrainz FROM named)");
-            let kinds = if self.include_directory_kinds {
-                ""
+            let kinds = if self.browse {
+                "AND kind='artist'"
             } else {
                 "AND kind IN ('artist','release-group','release','recording','work')"
             };
@@ -183,9 +247,7 @@ impl Query<'_> {
                 "named AS {materialize} (
                     SELECT replaceAll(kind,'-','_') AS mirror_kind,mbid AS musicbrainz,
                            title,date,
-                           multiIf(lowerUTF8(title)={{q:String}},0,
-                               has(splitByChar('\\n',search_text),{{q:String}}),1,
-                               startsWith(lowerUTF8(title),{{q:String}}),2,3) AS relevance
+                           {relevance} AS relevance
                     {}
                     {kinds}
                     AND ({{year:String}}='' OR left(date,4)={{year:String}})
@@ -201,18 +263,15 @@ impl Query<'_> {
         // artist's links and any saved releases that credit the artist.
         let local_dates = if self.group == "music" {
             "local_dates AS (
-                SELECT artist,max(date) AS latest FROM (
-                    SELECT entity_id AS artist,JSONExtractString(link,'date') AS date
-                    FROM heya_catalog ARRAY JOIN JSONExtractArrayRaw(links) AS link
-                    WHERE deleted=0 AND kind='artist'
-                      AND JSONExtractString(link,'relation') IN ('release_group','release','store_release')
-                    UNION ALL
-                    SELECT toUUIDOrNull(JSONExtractString(link,'entity_id')) AS artist,date
-                    FROM heya_catalog ARRAY JOIN JSONExtractArrayRaw(links) AS link
-                    WHERE deleted=0 AND kind IN ('release_group','release')
-                      AND JSONExtractString(link,'relation')='artist_credit'
-                )
-                WHERE match(date,'^[0-9]{4}(-[0-9]{2}){0,2}$') AND date<=toString(toDate(now('UTC')))
+                SELECT if(kind='artist',entity_id,toUUIDOrNull(link.entity_id)) AS artist,
+                       max(if(kind='artist',link.date,date)) AS latest
+                FROM heya_catalog_docs
+                ARRAY JOIN JSONExtract(links,'Array(Tuple(entity_id String, relation String, date String))') AS link
+                PREWHERE kind IN ('artist','release_group','release') AND deleted=0
+                  AND token IN (SELECT token FROM heya_visible FINAL)
+                WHERE if(kind='artist',link.relation IN ('release_group','release','store_release'),link.relation='artist_credit')
+                  AND match(if(kind='artist',link.date,date),'^[0-9]{4}(-[0-9]{2}){0,2}$')
+                  AND if(kind='artist',link.date,date)<=toString(toDate(now('UTC')))
                 GROUP BY artist
              ),"
         } else {
@@ -233,7 +292,7 @@ impl Query<'_> {
             }
         }
 
-        let mut sources = "SELECT * FROM saved".to_owned();
+        let mut sources = "SELECT *,'' AS photo FROM saved".to_owned();
         let mut total = None;
         let mut paging = String::new();
         let mut page_offset = "{offset:UInt64}";
@@ -247,7 +306,7 @@ impl Query<'_> {
             sources.push_str(&format!(
                 " UNION ALL SELECT NULL AS id,'artist' AS kind,mbid AS musicbrainz,
                        title,'' AS language,'' AS date,latest AS sort_date,1 AS provider_count,
-                       0 AS votes,0 AS relevance
+                       0 AS votes,0 AS relevance, '' AS photo
                   FROM (SELECT mbid,title,latest {dated}
                   AND mbid NOT IN (SELECT musicbrainz FROM catalog_rows WHERE kind='artist' AND musicbrainz IS NOT NULL)
                   ORDER BY {mirror_order}
@@ -277,15 +336,25 @@ impl Query<'_> {
             };
             sources.push_str(&format!(
                 " UNION ALL SELECT NULL AS id,n.mirror_kind AS kind,n.musicbrainz,n.title,
-                    '' AS language,n.date,{date_select} AS sort_date,1 AS provider_count,0 AS votes,n.relevance
+                    '' AS language,n.date,{date_select} AS sort_date,1 AS provider_count,0 AS votes,n.relevance, '' AS photo
                   FROM named n {date_join}
                   WHERE (n.mirror_kind,n.musicbrainz) NOT IN (
                      SELECT kind,musicbrainz FROM catalog_rows WHERE musicbrainz IS NOT NULL)"
             ));
         }
+        if self.browse
+            && self.genre.is_empty()
+            && self.provider.is_empty()
+            && (matches!(self.group, "people" | "collections")
+                || (self.group.is_empty() && !q.is_empty()))
+        {
+            sources.push_str(include_str!("search_credits.sql"));
+        }
         let count = total.map_or_else(String::new, |total| format!(",{total}"));
+        let share_catalog = music_browse || (reuse && !results.is_empty());
+        let materialize = if share_catalog { "MATERIALIZED" } else { "" };
         let settings = if music_browse {
-            "max_threads=2"
+            "max_threads=2,enable_materialized_cte=1"
         } else if reuse && !results.is_empty() {
             "exact_rows_before_limit=1,enable_materialized_cte=1"
         } else {
@@ -295,9 +364,7 @@ impl Query<'_> {
             "WITH {results} {local_dates} editions AS (
                 SELECT entity_id AS id,kind,mbid AS musicbrainz,title,language,date,
                    length(providers) AS provider_count,votes,
-                   multiIf({{q:String}}='',0,lowerUTF8(title)={{q:String}},0,
-                       has(splitByChar('\\n',search_text),{{q:String}}) OR has(names,{{key:String}}),1,
-                       startsWith(lowerUTF8(title),{{q:String}}),2,3) AS relevance
+                   {relevance} AS relevance
                 FROM heya_catalog
                 WHERE deleted=0 AND ({predicate})
                   AND ({{kind:String}}='' OR kind={{kind:String}})
@@ -312,7 +379,7 @@ impl Query<'_> {
                     kind='person','people','music'))
                 ORDER BY entity_id,language!={{lang:String}},language!='und',language!='en-US',language
                 LIMIT 1 BY entity_id
-             ), catalog_rows AS (
+             ), catalog_rows AS {materialize} (
                 SELECT * FROM editions ORDER BY provider_count DESC,relevance,id
                 LIMIT 1 BY kind,isNull(musicbrainz),coalesce(musicbrainz,id)
              ), saved AS (
@@ -321,7 +388,7 @@ impl Query<'_> {
                     c.provider_count AS provider_count,c.votes AS votes,c.relevance AS relevance
                 FROM catalog_rows c {joins}
              ) {paging}
-             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers{count}
+             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers,photo{count}
              FROM ({sources})
              ORDER BY relevance,{order} {tie}
              LIMIT {{limit:UInt64}} OFFSET {page_offset}
@@ -333,11 +400,12 @@ impl Query<'_> {
                 &[
                     ("q", &param(&q)),
                     ("key", &key),
+                    ("anchor", anchor(&q)),
                     ("kind", &param(self.kind)),
                     ("kinds", &self.kinds.join(",")),
                     ("company_kind", self.company.unwrap_or_default().0),
                     ("company_id", self.company.unwrap_or_default().1),
-                    ("mb_kind", &param(&self.kind.replace('_', "-"))),
+                    ("mb_kind", &param(&mirror_kind)),
                     ("lang", self.language),
                     (
                         "year",
@@ -423,7 +491,7 @@ impl Query<'_> {
 /// no edition, so never use their MusicBrainz IDs to fetch Heya content.
 impl Row {
     pub(crate) fn edition(&self) -> Option<(Uuid, &str)> {
-        Some((self.id?, &self.language))
+        (!self.language.is_empty()).then_some((self.id?, &self.language))
     }
 }
 

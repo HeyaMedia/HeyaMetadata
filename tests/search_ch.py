@@ -1,11 +1,13 @@
 """Read-only search checks with synthetic publications and an empty PG catalog."""
 import json
 import re
+import tempfile
 from urllib.parse import urlencode
 
-from acceptance import http
+from acceptance import eventually, http
 from catalog import Api, Service, Stub
 from musicbrainz import uid
+from previews import PNG
 
 
 def seeded(base, sql, settings, query):
@@ -79,6 +81,34 @@ def coverage_pages(service, sql, insert):
     assert [row["id"] for row in art["items"]] == [uid(564), uid(565)]
 
 
+def card(html, artist):
+    return html.split('class="tile" href="/catalog/' + uid(artist) + '"', 1)[1].split('</a>', 1)[0]
+
+
+def artist_previews(base, env):
+    stub = Stub()
+    with stub.serve() as origin, tempfile.TemporaryDirectory() as cache:
+        server = Service("heya-metadata", base + "/search_test", **env,
+                         HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_IMAGE_CACHE_DIR=cache)
+        with server.run("serve") as host:
+            page = http(host + "/catalog?group=music")[0].decode()
+            portrait = card(page, 22)
+            assert "Artist image from Deezer" in portrait and 'data-cover=' in portrait
+            assert "Release cover from Cover Art Archive" in card(page, 26)  # conflicting IDs
+            assert "Deezer" not in card(page, 21)  # retired URL and unpublished replacement
+            assert "<img" not in card(page, 29)  # only a future credit
+            assert not stub.calls and "api.deezer.com" not in page
+            image, cover = re.findall(r'(?:src|data-cover)="(/images/v1/[a-f0-9]{64}\.webp)"', portrait)
+            stub.routes["/preview"] = 404, b""
+            for _ in range(2):
+                assert "max-age=300" in http(host + image, 404)[1]["Cache-Control"]
+            stub.routes["/preview"] = 200, PNG
+            for expected in ["miss", "hit"]:
+                data, headers = http(host + cover)
+                assert data[8:12] == b"WEBP" and headers["X-Heya-Image-Cache"] == expected
+            assert stub.calls == {"/preview": 2}, stub.calls
+
+
 def run(base, sql, settings, query):
     sql("CREATE DATABASE search_test")
     query("CREATE DATABASE search_test")
@@ -93,22 +123,24 @@ def run(base, sql, settings, query):
         query(f"INSERT INTO search_test.{table} FORMAT JSONEachRow\n" +
               "\n".join(json.dumps(row) for row in rows))
 
-    def mb(batch, key, kind, name, alias="", date="", credits=(), album_group=None):
+    def mb(batch, key, kind, name, alias="", date="", credits=(), album_group=None, deezer=()):
+        urls = [{"target-type": "url", "type": "free streaming",
+                 "url": {"resource": f"https://www.deezer.com/artist/{n}"}} for n in deezer]
         return dict(batch=uid(batch), sequence=batch, kind=kind, mbid=uid(key),
                     date=date, title=name, search_text=(name + "\n" + alias).lower(),
                     credits=list(map(uid, credits)), album_group=uid(album_group) if album_group else None,
                     description="An artist" if kind == "artist" else "",
-                    body=json.dumps({"id": uid(key), "name": name, "hidden": "internal"}))
+                    body=json.dumps({"id": uid(key), "name": name, "hidden": "internal", "relations": urls}))
 
     insert("heya_musicbrainz", [
-        mb(1, 21, "artist", "Former", "Oldest alias"),
-        mb(1, 22, "artist", "Café North", "Nordlys"),
+        mb(1, 21, "artist", "Former", "Oldest alias", deezer=(91,)),
+        mb(1, 22, "artist", "Café North", "Nordlys", deezer=(92,)),
         mb(1, 23, "release-group", "North Star", date="2020-06-01", credits=(21,)),
         mb(1, 24, "recording", "夜"),
         mb(1, 25, "work", "North Sky"),
-        mb(1, 26, "artist", "Two Acts"),
-        mb(1, 27, "artist", "Two Acts"),
-        mb(1, 28, "artist", "Future Artist"),
+        mb(1, 26, "artist", "Two Acts", deezer=(93, 94)),
+        mb(1, 27, "artist", "Two Acts", deezer=(95,)),
+        mb(1, 28, "artist", "Future Artist", "Dr. Peacock"),
         mb(1, 29, "artist", "Upcoming"),
         mb(1, 30, "label", "North Press"),
         mb(1, 41, "release-group", "Debut", date="2021", credits=(22,)),
@@ -120,7 +152,7 @@ def run(base, sql, settings, query):
         mb(2, 21, "artist", "Middle", "Old alias"),
         mb(3, 21, "artist", "North", "New alias"),
         mb(3, 46, "release-group", "Changed Credit", date="2025", credits=(28,)),
-        mb(4, 21, "artist", "Uncommitted", "Staged alias"),
+        mb(4, 21, "artist", "Uncommitted", "Staged alias", deezer=(96,)),
         mb(4, 46, "release-group", "Changed Credit", date="2026", credits=(21,)),
     ])
     manifest = dict(version=3, checkpoint=dict(snapshot=1, sequence=3,
@@ -128,6 +160,15 @@ def run(base, sql, settings, query):
                     batches=[dict(id=uid(i), sequence=i, delta=i > 1, records=(16, 1, 2)[i - 1])
                              for i in range(1, 4)], gaps={}, retired={})
     insert("heya_mb_head", [dict(id=1, version=3, manifest=json.dumps(manifest))])
+
+    # Warm the release-date order before the first visitor. Serving the
+    # same publication in a separate process must reuse the completed build.
+    markers = "SELECT total FROM search_test.heya_mb_artist_rank_v2 WHERE marker=1"
+    with service.run("worker"):
+        eventually(lambda: query("EXISTS TABLE search_test.heya_mb_artist_rank_v2") == "1"
+                   and query(markers) == "6")
+    assert query(f"SELECT cover_group FROM search_test.heya_mb_artist_rank_v2 WHERE mbid='{uid(22)}'") == uid(41)
+    assert query(f"SELECT cover_group FROM search_test.heya_mb_artist_rank_v2 WHERE mbid='{uid(28)}'") == uid(46)
 
     def saved(key, kind, title, year, genre, provider, external, version=1):
         links = [] if provider != "tmdb" else [
@@ -163,6 +204,7 @@ def run(base, sql, settings, query):
     insert("heya_catalog_docs", docs)
     insert("heya_visible", [{key: doc[key] for key in ("token", "entity_id", "language", "version")}
                             for doc in docs if doc["entity_id"] != uid(35)])
+    artist_previews(base, env)
     for table in ("heya_catalog", "heya_musicbrainz"):
         plan = query(f"EXPLAIN indexes=1 SELECT title FROM search_test.{table} WHERE hasAllTokens(search_text,'north') "
                      "AND position(search_text,'north')>0 SETTINGS use_skip_indexes_on_data_read=0")
@@ -203,19 +245,24 @@ def run(base, sql, settings, query):
         assert "North Sea" in page("/catalog?provider=tmdb&genre=drama")
         assert "North Sea" in page("/catalog/tiles?group=movies&q=north")
         rendered = page("/catalog?q=north")
-        assert "North Star" in rendered and "mb-results" not in rendered
-        assert '/catalog/' + uid(30) in rendered
+        # Browser search is scoped to top-level records. The API can still
+        # search releases, recordings and works, as verified above.
+        assert "North Star" not in rendered and "mb-results" not in rendered
+        assert '/catalog/' + uid(30) not in rendered
+        assert 'Northern Rain' not in rendered
+        assert 'North Sea' in rendered and 'North River' in rendered
         assert '/catalog/' + uid(21) in rendered and '/catalog/' + uid(31) not in rendered
         alias = page("/catalog?q=new+alias")
         assert 'href="/catalog/' + uid(21) in alias and "North" in alias
         suggestions = api.get("/catalog/suggest?q=north")["results"]
         assert sum(hit["title"] == "North" for hit in suggestions) == 1, suggestions
         assert any(hit["href"] == "/catalog/" + uid(21) for hit in suggestions)
-        assert any(hit["href"] == "/catalog/" + uid(23) for hit in suggestions)
+        assert not any(hit["href"] == "/catalog/" + uid(23) for hit in suggestions)
         same = api.get("/catalog/suggest?q=Two+Acts")["results"]
         assert {hit["href"] for hit in same} == {"/catalog/" + uid(k) for k in (26, 27)}
         assert api.get("/catalog/suggest?q=Local+Artist")["results"][0]["href"] == "/catalog/" + uid(36)
         music = page("/catalog?group=music")
+        assert query(markers) == "6"
 
         def tiles(body):
             return re.findall(r'class="tile" href="/catalog/([^"]+)"', body)
@@ -224,6 +271,11 @@ def run(base, sql, settings, query):
         # determine the same order on the initial page and its fragments.
         ordered = [28, 22, 21, 36, 27, 26, 29]
         assert tiles(music) == [uid(k) for k in ordered], tiles(music)
+        for q in ["dr peacock", "dr. peacock", "DR-PEACOCK", "Dr.  Peacock"]:
+            assert tiles(page("/catalog?" + urlencode({"q": q}))) == [uid(28)], q
+            assert search(q, kind="artist")[0]["musicbrainz"] == uid(28)
+            assert api.get("/catalog/suggest?" + urlencode({"q": q}))["results"][0]["href"] == "/catalog/" + uid(28)
+        assert tiles(page("/catalog?group=music&q=dr+peacock")) == [uid(28)]
         assert '<span class="total">7</span>' in music
         assert "Latest 2024-01-03" in music and "Latest 2023-08-03" in music
         assert "Latest 2022-05-01" in music and "Latest 2999" not in music
@@ -248,7 +300,10 @@ def run(base, sql, settings, query):
         manifest["version"] = manifest["checkpoint"]["sequence"] = 4
         manifest["batches"].append(dict(id=uid(4), sequence=4, delta=True, records=2))
         insert("heya_mb_head", [dict(id=1, version=4, manifest=json.dumps(manifest))])
-        assert tiles(page("/catalog?group=music")) == [uid(k) for k in (21, 22, 36, 27, 26, 29, 28)]
+        updated = page("/catalog?group=music")
+        assert tiles(updated) == [uid(k) for k in (21, 22, 36, 27, 26, 29, 28)]
+        assert "Artist image from Deezer" in card(updated, 21)
+        assert "<img" not in card(updated, 28)
         assert search("staged alias")[0]["title"] == "North"
         assert tiles(page("/catalog?q=staged+alias")) == [uid(21)]
 
@@ -258,9 +313,15 @@ def run(base, sql, settings, query):
         assert tiles(page("/catalog?q=two+acts")) == [uid(26), uid(27)]
         enriched = saved(39, "artist", "Two Acts", "", "Pop", "musicbrainz", uid(27), version=5)
         enriched["providers"] += ["apple", "deezer"]
+        body = json.loads(enriched["body"])
+        body["artwork"] = [dict(id="saved", source="fanart", category="artistthumb",
+                                path="https://assets.fanart.tv/fanart/portrait.jpg")]
+        enriched["body"] = json.dumps(body)
         insert("heya_catalog_docs", [enriched])
         insert("heya_visible", [{key: enriched[key] for key in ("token", "entity_id", "language", "version")}])
         assert tiles(page("/catalog?q=Two+Acts")) == [uid(27), uid(26)]
+        saved_card = card(page("/catalog?group=music"), 27)
+        assert "<img" in saved_card and "Deezer" not in saved_card and "data-cover=" not in saved_card
         assert tiles(page("/catalog/tiles?q=two+acts&limit=1&offset=1")) == [uid(26)]
         assert api.get("/catalog/suggest?q=Two+Acts")["results"][0]["href"] == "/catalog/" + uid(27)
     assert sql("SELECT count(*) FROM projection", "search_test") == "0"

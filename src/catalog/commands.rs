@@ -132,7 +132,7 @@ enum Action {
         #[arg(long)]
         year: Option<i32>,
     },
-    /// Read the combined snapshot.
+    /// Read a saved record or start a lookup for a verified link.
     Get { id: Uuid },
     /// Inspect grouped releases, original UUIDs and the matching evidence.
     Discography { artist: Uuid },
@@ -319,11 +319,16 @@ impl Catalog {
             Action::Search { query, kind, year } => {
                 json(&super::search::all(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
-            Action::Get { id } => json(
-                &super::read(pool, super::access::open_id(pool, id).await?, lang)
-                    .await?
-                    .context("not cached")?,
-            ),
+            Action::Get { id } => {
+                use super::access::Detail;
+                match super::access::detail(pool, &jobs, Uuid::nil(), id, lang).await? {
+                    Detail::Saved(item) => json(&*item),
+                    Detail::Lookup(decision) => json(&decision),
+                    Detail::Retired(Some(next)) => anyhow::bail!("record moved to {next}"),
+                    Detail::Retired(None) => anyhow::bail!("retired"),
+                    _ => anyhow::bail!("not cached"),
+                }
+            }
             Action::Discography { artist } => json(
                 &super::discography::read(pool, super::access::open_id(pool, artist).await?)
                     .await?

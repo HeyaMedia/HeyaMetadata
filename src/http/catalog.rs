@@ -78,12 +78,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/catalog/{id}",
             get_with(detail, |op| {
                 auth(op).id("catalogDetail").summary("Read a record")
-                    .description("Artists accept a Heya ID or MusicBrainz ID. Opening artist metadata schedules missing provider details. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
+                    .description("Use a Heya ID or the MusicBrainz ID of an imported music record. A detail read schedules missing sections for every configured provider with a verified ID. A linked item can return 202 during its first lookup. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
                     .response::<200, Json<Edition>>()
                     .response::<202, Json<shared::PendingDecision>>()
                     .response::<304, ()>()
                     .response::<308, ()>()
+                    .response::<409, Json<Problem>>()
                     .response::<410, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
@@ -203,7 +205,6 @@ async fn discover(
     Extension(jobs): Extension<Client>,
     Json(d): Json<Discovery>,
 ) -> Result<Response, ApiError> {
-    shared::validate_evidence(&d)?;
     reply(
         lookup::discover(&pool, &jobs, actor, &d)
             .await
@@ -273,40 +274,27 @@ async fn detail(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let lang = opts.lang()?;
-    let id = catalog::access::open_id(&pool, p.id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let Some(item) = catalog::read(&pool, id, lang)
+    use catalog::access::Detail;
+    let item = match catalog::access::detail(&pool, &jobs, actor, p.id, lang)
         .await
         .map_err(ApiError::unavailable)?
-    else {
-        let retired: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND retired")
-                .bind(id)
-                .fetch_optional(&pool)
-                .await
-                .map_err(ApiError::unavailable)?;
-        return match retired {
-            Some(Some(id)) => Ok((
+    {
+        Detail::Saved(item) => *item,
+        Detail::Retired(Some(id)) => {
+            return Ok((
                 StatusCode::PERMANENT_REDIRECT,
                 [(
                     header::LOCATION,
                     format!("/v1/catalog/{id}?language={lang}"),
                 )],
             )
-                .into_response()),
-            Some(None) => Err(ApiError::new(StatusCode::GONE, "retired")),
-            // A linked item that nobody has loaded yet starts loading on its
-            // first read. Poll the request, then read the record again.
-            None => match super::browse::on_read(&pool, &jobs, actor, id).await? {
-                Some(d) if d.state == "pending" => Ok(shared::pending_decision(
-                    "requests",
-                    d.request_id.ok_or_else(invalid)?,
-                )),
-                _ => Err(absent()),
-            },
-        };
+                .into_response());
+        }
+        Detail::Retired(None) => return Err(ApiError::new(StatusCode::GONE, "retired")),
+        Detail::Lookup(d) => return reply(d),
+        Detail::Unknown => return Err(absent()),
     };
+    let id = item.record.id;
     let fresh: bool = sqlx::query_scalar(
         "SELECT coalesce(bool_and(state='ready' AND fresh_until>now()),false)
         FROM source_record WHERE (entity_id=$1 OR ($3::text IS NOT NULL AND (

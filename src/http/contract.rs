@@ -378,6 +378,7 @@ fn is_submission(id: &str) -> bool {
         id,
         "discover"
             | "resolveCandidate"
+            | "catalogDetail"
             | "catalogEnsure"
             | "matchFingerprint"
             | "ensureMovie"

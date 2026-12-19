@@ -1,61 +1,17 @@
 use super::*;
-use crate::{catalog::model::Link, movies::SourceKey};
+use crate::catalog::lookup::linked::{self, Reference};
 use axum::{Extension, Json};
 use riverqueue::Client;
-
-#[derive(sqlx::FromRow)]
-struct Reference {
-    parent: Uuid,
-    title: String,
-    link: sqlx::types::Json<Link>,
-    saved: bool,
-}
-
-impl Reference {
-    fn key(&self) -> Option<SourceKey> {
-        let target = self.link.target.as_ref()?;
-        catalog::lookup::primary(
-            &target.kind,
-            &[(target.scheme.clone(), target.value.clone())].into(),
-            "en-US",
-        )
-    }
-}
 
 fn missing() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_cached")
 }
 
-// The browser supplies no provider, IDs in that provider's namespace, or URL.
-// Recheck the live parent link and claim, including after editorial corrections.
 async fn reference(pool: &PgPool, parent: Option<Uuid>, id: Uuid) -> Result<Reference, ApiError> {
-    find(pool, parent, id).await?.ok_or_else(missing)
-}
-
-async fn find(
-    pool: &PgPool,
-    parent: Option<Uuid>,
-    id: Uuid,
-) -> Result<Option<Reference>, ApiError> {
-    let mut snapshot = crate::archive::catalog::family_scope(pool, id)
+    linked::find(pool, parent, id)
         .await
-        .map_err(ApiError::unavailable)?;
-    sqlx::query_as(
-        "SELECT p.entity_id AS parent,p.body->>'title' AS title,l AS link,
-            EXISTS(SELECT FROM projection WHERE entity_id=$2) AS saved
-        FROM dependency d JOIN projection p ON p.entity_id=d.source
-        JOIN entity e ON e.id=d.target AND NOT e.retired
-        CROSS JOIN LATERAL jsonb_array_elements(p.links) l
-        JOIN claim c ON c.entity_id=e.id AND c.scheme=l#>>'{target,scheme}'
-            AND c.value=l#>>'{target,value}' AND c.kind=l#>>'{target,kind}'
-        WHERE ($1::uuid IS NULL OR d.source=$1) AND d.target=$2 AND l->>'entity_id'=$2::text
-        ORDER BY (l->>'relation'='episode') DESC,(p.language='en-US') DESC,(p.language='und') DESC,p.entity_id LIMIT 1",
-    )
-    .bind(parent)
-    .bind(id)
-    .fetch_optional(&mut *snapshot)
-    .await
-    .map_err(ApiError::unavailable)
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(missing)
 }
 
 pub(super) async fn request(
@@ -64,53 +20,23 @@ pub(super) async fn request(
     Path((parent, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<String>, ApiError> {
     let item = reference(&pool, Some(parent), id).await?;
-    if item.saved {
-        return Ok(Json("ready".into()));
-    }
-    let key = item.key().ok_or_else(invalid)?;
-    let decision = catalog::lookup::request(&pool, &jobs, Uuid::nil(), &key, None, false)
+    let decision = item
+        .request(&pool, &jobs, Uuid::nil())
         .await
         .map_err(ApiError::unavailable)?;
-    if decision.entity_id == Some(id) {
-        return visible(&pool, parent, id).await.map(Json);
+    match decision.state.as_str() {
+        "invalid" => Err(invalid()),
+        "resolved" => reply(&pool, &item).await,
+        _ => Ok(Json(decision.state)),
     }
-    Ok(Json(decision.state))
 }
 
-/// A saved lookup reaches readers once its delivery is published. Publish any
-/// waiting deliveries, and report the item as pending until it shows, so the
-/// page never reloads into the same preview.
-async fn visible(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<String, ApiError> {
-    crate::archive::catalog::drain(pool)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let saved = find(pool, Some(parent), id)
-        .await?
-        .is_some_and(|item| item.saved);
-    Ok(if saved { "ready" } else { "pending" }.into())
-}
-
-/// Start loading an item Heya knows only from a link on another record when
-/// an API client first reads it. Gives the lookup's decision, or nothing when
-/// the item is saved or is not a linked item. The provider budgets and the
-/// lookup queue's deduplication apply as for a page view.
-pub(in crate::http) async fn on_read(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    id: Uuid,
-) -> Result<Option<catalog::lookup::Decision>, ApiError> {
-    let Some(key) = find(pool, None, id)
-        .await?
-        .filter(|item| !item.saved)
-        .and_then(|item| item.key())
-    else {
-        return Ok(None);
-    };
-    catalog::lookup::request(pool, jobs, actor, &key, None, false)
-        .await
-        .map(Some)
-        .map_err(ApiError::unavailable)
+async fn reply(pool: &PgPool, item: &Reference) -> Result<Json<String>, ApiError> {
+    let state = item.status(pool).await.map_err(ApiError::unavailable)?;
+    if state == "invalid" {
+        return Err(invalid());
+    }
+    Ok(Json(state))
 }
 
 pub(super) async fn status(
@@ -118,27 +44,7 @@ pub(super) async fn status(
     Path((parent, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<String>, ApiError> {
     let item = reference(&pool, Some(parent), id).await?;
-    if item.saved {
-        return Ok(Json("ready".into()));
-    }
-    let key = item.key().ok_or_else(invalid)?;
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT CASE WHEN state IN ('queued','running') THEN 'pending'
-            WHEN state='ready' THEN 'ready'
-            WHEN state='missing' THEN 'no_match' ELSE 'failed' END
-         FROM source_record WHERE (provider,kind,external,language)=($1,$2,$3,$4)",
-    )
-    .bind(key.provider)
-    .bind(key.kind)
-    .bind(key.external)
-    .bind(key.language)
-    .fetch_optional(&pool)
-    .await
-    .map_err(ApiError::unavailable)?;
-    match state.as_deref() {
-        Some("ready") => visible(&pool, parent, id).await.map(Json),
-        _ => Ok(Json(state.unwrap_or_else(|| "unknown".into()))),
-    }
+    reply(&pool, &item).await
 }
 
 pub(super) fn button(parent: Uuid, id: Uuid, name: &str, step: &str) -> String {
@@ -150,16 +56,12 @@ pub(super) fn button(parent: Uuid, id: Uuid, name: &str, step: &str) -> String {
 }
 
 pub(super) async fn credit(pool: &PgPool, id: Uuid) -> Result<String, ApiError> {
-    let parent: Option<Uuid> =
-        sqlx::query_scalar("SELECT source FROM dependency WHERE target=$1 ORDER BY source LIMIT 1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .map_err(ApiError::unavailable)?;
-    if let Some(parent) = parent
-        && reference(pool, Some(parent), id).await?.key().is_some()
+    if let Some(item) = linked::find(pool, None, id)
+        .await
+        .map_err(ApiError::unavailable)?
+        && item.key().is_some()
     {
-        return Ok(button(parent, id, "Load artist", "detail"));
+        return Ok(button(item.parent, id, "Load artist", "detail"));
     }
     Ok(String::new())
 }

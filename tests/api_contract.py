@@ -246,6 +246,15 @@ def run(service, sql, stub):
                     "state": "resolved", "entity_id": entity
                 }
                 detail, headers = api.send("catalogDetail", path={"id": entity})
+                # Every kind resolves to the same owner across all entry points.
+                assert json.loads(service.cli("catalog", "get", entity)) == detail
+                again = {"key": str(uuid4()), "evidence": instructions[kind]}
+                lookup = api.send("submitLookup", body=again)[0]
+                assert lookup["state"] == "ready" and lookup["entity_id"] == entity, kind
+                assert api.send("catalogEnsure", path={"id": entity})[0]["entity_id"] == entity, kind
+                mbid = instructions[kind]["ids"].get("musicbrainz")
+                if mbid:
+                    assert api.send("catalogEnsure", path={"id": mbid})[0]["entity_id"] == entity
                 record = detail["record"]
                 fields = edition_samples[kind]["value"]["record"]
                 assert set(record) == set(fields), (kind, record.keys() ^ fields.keys())
@@ -309,6 +318,18 @@ def run(service, sql, stub):
             api.send("submitLookup", 409, body={**intent, "evidence": {"kind": "collection"}})
             assert dict(stub.calls) == {path: 1 for path, _ in fixtures.values()}
             selection_and_artist_section(api, other, stub, ids, instructions)
+
+            # A TMDB find returns TV results for both namespaces. Keep the requested kind.
+            stub.routes["/3/find/tt8080808"] = {"tv_results": [{"id": 555, "name": "Choice"}]}
+            evidence = {"kind": "anime", "ids": {"imdb": "tt8080808"}}
+            pending, _ = api.send("discover", 202, body=evidence)
+            ready(api, pending["request_id"])
+            choices = api.send("discover", body=evidence)[0]
+            saved = api.send("submitLookup", body={"key": str(uuid4()), "evidence": evidence})[0]
+            assert saved["state"] == choices["state"] == "needs_selection"
+            assert saved["candidates"] == choices["candidates"]
+            assert saved["candidates"][0]["kind"] == "anime"
+            assert stub.calls["/3/find/tt8080808"] == 1
     print("API contract · CLI and HTTP parity, 14 kinds, 14 completions, ETags, selection and artist release groups")
 
 

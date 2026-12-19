@@ -678,9 +678,19 @@ impl LocalEdition {
 }
 
 pub async fn read(pool: &PgPool, id: Uuid, language: &str) -> Result<Option<Edition>> {
+    crate::archive::catalog::drain(pool).await?;
+    published(pool, id, language).await
+}
+
+// Share the caller's connection when resolving conflicting identifiers. Do
+// not check out another connection while holding the admission lock.
+pub(super) async fn published<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    id: Uuid,
+    language: &str,
+) -> Result<Option<Edition>> {
     if crate::archive::catalog_enabled() {
         use crate::archive::catalog::{edition, localized_text};
-        crate::archive::catalog::drain(pool).await?;
         let Some(row) = edition(id, language).await? else {
             return Ok(None);
         };
@@ -734,7 +744,7 @@ pub async fn read(pool: &PgPool, id: Uuid, language: &str) -> Result<Option<Edit
          FROM projection p JOIN entity e ON p.entity_id=e.id
          WHERE p.entity_id=$1 AND NOT e.retired AND e.redirect IS NULL
          ORDER BY (language=$2) DESC, (language='und') DESC, (language='en-US') DESC,language LIMIT 1")
-        .bind(id).bind(language).fetch_optional(pool).await?;
+        .bind(id).bind(language).fetch_optional(db).await?;
     Ok(row.map(|item| item.select(language)))
 }
 

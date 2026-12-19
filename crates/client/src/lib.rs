@@ -55,8 +55,17 @@ pub enum Submission<T = Decision> {
 /// ETag for conditional reads and preserve the original UUID on a redirect.
 #[derive(Debug)]
 pub enum Read<T> {
-    Found { value: T, etag: String, fresh: bool },
-    Unchanged { etag: String, fresh: bool },
+    /// An unsaved linked record is being fetched. Poll with Client::status.
+    Pending(Pending),
+    Found {
+        value: T,
+        etag: String,
+        fresh: bool,
+    },
+    Unchanged {
+        etag: String,
+        fresh: bool,
+    },
     Redirect(Uuid),
 }
 
@@ -160,7 +169,7 @@ impl Client {
         get(self.http.get(self.url(&format!("requests/{id}")))).await
     }
 
-    /// Wait for a provider receipt from discovery, resolution, fingerprint or ensure.
+    /// Wait for a provider receipt from a record read, discovery, resolution, fingerprint or ensure.
     /// For durable lookups use lookup_status or completions.
     /// Missing and failed outcomes are returned unchanged. Nothing is resubmitted.
     pub async fn wait(&self, receipt: &Pending, budget: Duration) -> Result<Progress> {
@@ -285,20 +294,26 @@ async fn get<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
     Ok(res.json().await?)
 }
 
+async fn receipt(res: Response) -> Result<Pending> {
+    let seconds = value(&res, "retry-after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .ok_or(Error::Protocol)?;
+    let receipt: Receipt = res.json().await?;
+    if receipt.request_id.is_nil() {
+        return Err(Error::Protocol);
+    }
+    Ok(Pending {
+        id: receipt.request_id,
+        retry_after: Duration::from_secs(seconds),
+    })
+}
+
 async fn submit<T: DeserializeOwned>(req: RequestBuilder) -> Result<Submission<T>> {
     let res = checked(req).await?;
     match res.status() {
         StatusCode::OK => Ok(Submission::Complete(res.json().await?)),
-        StatusCode::ACCEPTED => {
-            let seconds = value(&res, "retry-after")
-                .and_then(|s| s.parse().ok())
-                .ok_or(Error::Protocol)?;
-            let receipt: Receipt = res.json().await?;
-            Ok(Submission::Pending(Pending {
-                id: receipt.request_id,
-                retry_after: Duration::from_secs(seconds),
-            }))
-        }
+        StatusCode::ACCEPTED => Ok(Submission::Pending(receipt(res).await?)),
         _ => Err(Error::Protocol),
     }
 }
@@ -313,6 +328,9 @@ async fn read<T: DeserializeOwned>(
         None => req,
     };
     let res = checked(req).await?;
+    if res.status() == StatusCode::ACCEPTED {
+        return Ok(Read::Pending(receipt(res).await?));
+    }
     if res.status() == StatusCode::PERMANENT_REDIRECT {
         let id = value(&res, "location")
             .and_then(|location| {

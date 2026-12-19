@@ -1,6 +1,6 @@
 use super::{
     ApiError, Problem,
-    shared::{Actor, PendingDecision, authenticated, pending_decision, validate_evidence},
+    shared::{Actor, PendingDecision, authenticated, pending_decision},
 };
 use crate::catalog::flows::{self, Submission};
 use aide::axum::{
@@ -47,7 +47,6 @@ async fn submit(
     Extension(jobs): Extension<riverqueue::Client>,
     Json(input): Json<Lookup>,
 ) -> Result<Response, ApiError> {
-    validate_evidence(&input.evidence)?;
     match flows::submit(&pool, &jobs, client, input)
         .await
         .map_err(ApiError::unavailable)?

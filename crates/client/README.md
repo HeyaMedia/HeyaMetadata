@@ -16,7 +16,10 @@ heya metadata links "$ID" --relation release_group
 heya metadata discography "$ID"
 ```
 
-These commands read saved results without admitting provider work or connecting to Heya's own database.
+These commands use the metadata service without connecting to Heya's own database.
+A record read can queue missing details for verified provider IDs.
+For an uncached linked record, `heya metadata get` returns the pending request ID and retry delay.
+Search and status checks stay passive.
 
 ## Durable library requests
 
@@ -70,4 +73,4 @@ async fn discover(client: &Client) -> heya_metadata_client::Result<()> {
 
 `Submission::Complete` contains a decision. A resolved decision carries an entity UUID. For `needs_selection`, a local hit has an `id`, while a remote hit has an expiring opaque `candidate` for `Client::resolve`. A timeout stops polling and leaves the server job alone. The client never resubmits automatically.
 
-`Client::record` accepts a saved ETag. Handle `Read::Found`, `Read::Unchanged` and `Read::Redirect` separately. The client does not follow arbitrary redirect URLs. Keep each ETag with its requested locale. Use `available_languages` to choose another [saved translation](../../docs/api.md#languages). Keep `record.language` and `revision` together for batch comparison even when an embedded translation supplies some of the text. Use `Client::changes` to advance a stored cursor and `Client::batch` to reconcile revisions after `reset_cursor`. A service error carries the HTTP status, machine-readable code and request ID when available.
+`Client::record` accepts a saved ETag. An uncached linked item can return `Read::Pending`. Use `Client::wait` on its receipt and read the record again when ready. Handle `Read::Found`, `Read::Unchanged` and `Read::Redirect` separately. The client does not follow arbitrary redirect URLs. Keep each ETag with its requested locale. Use `available_languages` to choose another [saved translation](../../docs/api.md#languages). Keep `record.language` and `revision` together for batch comparison even when an embedded translation supplies some of the text. Use `Client::changes` to advance a stored cursor and `Client::batch` to reconcile revisions after `reset_cursor`. A service error carries the HTTP status, machine-readable code and request ID when available.

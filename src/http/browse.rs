@@ -1,6 +1,5 @@
 //! The catalogue website. Record detail reads share the API enrichment path.
 use super::ApiError;
-mod artist;
 mod audio;
 mod availability;
 pub(super) mod cache;
@@ -16,9 +15,9 @@ mod language;
 mod limits;
 mod musicbrainz;
 use images::{backdrop, original, preview, thumbnail, tmdb};
-pub(super) use open::on_read;
 mod open;
 mod outlets;
+mod progress;
 mod record;
 mod schema;
 mod search;
@@ -144,8 +143,8 @@ pub fn routes() -> Router<PgPool> {
         .route("/catalog/suggest", get(search::suggest))
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))
-        .route("/catalog/{id}/enrichment", get(artist::status))
-        .route("/catalog/{id}/enrichment/live", get(artist::updates))
+        .route("/catalog/{id}/enrichment", get(progress::status))
+        .route("/catalog/{id}/enrichment/live", get(progress::updates))
         .route("/music/connections", get(graph::explore))
         .route("/music/brainz", get(musicbrainz::directory))
         .route("/music/brainz/{kind}/{id}", get(musicbrainz::page))
@@ -515,15 +514,45 @@ fn cover(art: &[Image]) -> Option<String> {
         .map(|(_, url)| url)
 }
 fn vinyl(name: &str) -> String {
+    sleeve(name, "")
+}
+
+fn sleeve(name: &str, image: &str) -> String {
     let initials: String = name
         .split_whitespace()
         .filter_map(|word| word.chars().next())
         .take(3)
         .collect();
     format!(
-        r#"<span class="art square vinyl" aria-hidden="true"><span>{}</span></span>"#,
+        r#"<span class="art square vinyl" aria-hidden="true"><span>{}</span>{image}</span>"#,
         esc(&initials)
     )
+}
+
+fn artist_sleeve(row: &data::Tile, lazy: bool) -> String {
+    let hint = row.artist_preview;
+    let portrait = hint.deezer.and_then(cache::artist_portrait);
+    let release = hint
+        .group
+        .and_then(|id| sections::archive("release_group", "musicbrainz", &id.to_string()));
+    let loading = if lazy { r#" loading="lazy""# } else { "" };
+    let image = match (portrait, release) {
+        (Some(src), fallback) => {
+            let alternate = fallback
+                .map(|url| format!(r#" data-cover="{}""#, esc(&url)))
+                .unwrap_or_default();
+            format!(
+                r#"<img{loading} src="{}" alt="" title="Artist image from Deezer"{alternate}>"#,
+                esc(&src)
+            )
+        }
+        (None, Some(src)) => format!(
+            r#"<img{loading} src="{}" alt="" title="Release cover from Cover Art Archive">"#,
+            esc(&src)
+        ),
+        _ => return vinyl(&row.title),
+    };
+    sleeve(&row.title, &image)
 }
 fn poster(url: Option<&str>, kind: &str, lazy: bool) -> String {
     let image = url
@@ -804,7 +833,7 @@ async fn more(
     Query(mut filter): Query<Filters>,
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
-    let rows = data::tiles(&pool, &filter)
+    let rows = data::tiles(&pool, &filter, true)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(fragment(&rows, &filter.group))
@@ -919,13 +948,15 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
         .and_then(|v| score(v))
         .map(score_html)
         .unwrap_or_default();
-    let sources = if row.providers == 0 {
+    let sources = if row.providers == 0 && row.kind == "collection" {
+        String::from("From films")
+    } else if row.providers == 0 {
         String::from("Credit only")
     } else {
         plural(row.providers, "source")
     };
     let image = match cover(&row.art) {
-        None if row.kind == "artist" => vinyl(&row.title),
+        None if row.kind == "artist" => artist_sleeve(row, lazy),
         cover => poster(cover.as_deref(), &row.kind, lazy),
     };
     let extra = if row.kind == "artist" {
@@ -951,11 +982,18 @@ async fn index(
     filter.limit = PAGE;
     let (rows, strip) = tokio::try_join!(
         async {
-            data::tiles(&pool, &filter)
+            data::tiles(&pool, &filter, true)
                 .await
                 .map_err(ApiError::unavailable)
         },
-        companies::strip(&pool, &filter.q),
+        companies::strip(
+            &pool,
+            if matches!(filter.group.as_str(), "movies" | "tv" | "anime") {
+                &filter.q
+            } else {
+                ""
+            }
+        ),
     )?;
     let total = rows.first().map_or(0, |r| r.total);
     let searching = !filter.q.is_empty();

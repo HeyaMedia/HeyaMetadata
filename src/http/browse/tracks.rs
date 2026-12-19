@@ -542,14 +542,9 @@ pub(super) async fn overview(
             .filter(|l| l.relation == "release")
             .filter_map(|l| l.entity_id)
             .collect::<Vec<_>>();
-        let target: Option<Uuid> = sqlx::query_scalar(
-            "SELECT c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired
-             WHERE c.entity_id=ANY($1) AND c.kind='release' AND c.scheme='musicbrainz'
-               AND NOT EXISTS(SELECT FROM projection WHERE entity_id=c.entity_id)
-               AND NOT EXISTS(SELECT FROM source_record s WHERE s.kind=c.kind AND s.provider=c.scheme
-                            AND s.external=c.value AND s.state IN ('failed','missing'))
-             ORDER BY array_position($1,c.entity_id) LIMIT 1"
-        ).bind(targets).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        let target = catalog::lookup::linked::edition(pool, id, &targets, &["musicbrainz"])
+            .await
+            .map_err(ApiError::unavailable)?;
         if let Some(child) = target {
             out.push_str(&if rows.is_empty() {
                 open::button(id, child, "Load tracks", "edition")
@@ -575,15 +570,9 @@ pub(super) async fn overview(
             .filter(|v| v.relation == "store_release")
             .filter_map(|v| v.entity_id)
             .collect::<Vec<_>>();
-        let target: Option<Uuid> = sqlx::query_scalar(
-            "SELECT c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired
-             JOIN dependency d ON d.target=e.id AND d.source=$2
-             WHERE c.entity_id=ANY($1) AND c.kind='release' AND c.scheme IN ('deezer','apple')
-               AND NOT EXISTS(SELECT FROM projection WHERE entity_id=c.entity_id)
-               AND NOT EXISTS(SELECT FROM source_record s WHERE s.kind=c.kind AND s.provider=c.scheme
-                            AND s.external=c.value AND s.state IN ('failed','missing'))
-             ORDER BY (c.scheme='deezer') DESC, array_position($1,c.entity_id) LIMIT 1"
-        ).bind(choices).bind(parent).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        let target = catalog::lookup::linked::edition(pool, parent, &choices, &["deezer", "apple"])
+            .await
+            .map_err(ApiError::unavailable)?;
         if let Some(edition) = target {
             out.push_str(&open::button(parent, edition, "Load tracks", "edition"));
         }

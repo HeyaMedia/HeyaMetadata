@@ -77,7 +77,7 @@ check:
 	@cargo test --locked --workspace
 
 SUITES := acceptance catalog optional languages availability album_tracks flows readiness \
-          coverage api_contract enrichment recommendations musicbrainz scheduler previews
+          coverage api_contract linked enrichment recommendations musicbrainz scheduler previews
 
 acceptance: build
 	@set -e; for suite in $(SUITES); do python3 -u tests/$$suite.py; done

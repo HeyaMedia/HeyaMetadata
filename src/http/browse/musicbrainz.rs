@@ -527,7 +527,7 @@ pub(super) async fn page(
     {
         return Err(invalid());
     }
-    Ok(artist::redirect(id, &uri).into_response())
+    Ok(record::redirect(id, &uri).into_response())
 }
 
 pub(super) async fn unpublished_kind(id: Uuid) -> Result<Option<String>, ApiError> {

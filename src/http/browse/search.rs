@@ -53,22 +53,9 @@ pub(super) async fn suggest(
             results: Vec::new(),
         }));
     }
-    let mut results = if crate::archive::catalog_enabled() {
-        published(&pool, &query).await?
-    } else {
-        saved(&pool, &query).await?
-    };
-    // Studios and networks follow the records.
-    for company in companies::find(&pool, &query, 3).await? {
-        results.push(Suggestion {
-            href: company.href(),
-            image: company.image(),
-            kind: company.label(),
-            context: Some(plural(company.titles, "title")),
-            title: company.name,
-            year: None,
-            shape: "logo",
-        });
+    let mut results = published(&pool, &query).await?;
+    if results.is_empty() && !crate::archive::catalog_enabled() {
+        results = saved(&pool, &query).await?;
     }
     Ok(Json(Suggestions { query, results }))
 }
@@ -80,7 +67,9 @@ async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiErr
         sort: Filters::default_sort("").into(),
         ..Default::default()
     };
-    let tiles = data::tiles(pool, &f).await.map_err(ApiError::unavailable)?;
+    let tiles = data::tiles(pool, &f, false)
+        .await
+        .map_err(ApiError::unavailable)?;
     Ok(tiles
         .into_iter()
         .map(|t| Suggestion {

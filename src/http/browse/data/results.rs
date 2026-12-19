@@ -22,6 +22,9 @@ const TTL: Duration = Duration::from_secs(60);
 #[derive(Eq, Hash, PartialEq)]
 struct Key {
     term: String,
+    group: String,
+    sort: String,
+    day: u64,
     series: Vec<Uuid>,
     catalog: u64,
     mirror: u64,
@@ -48,19 +51,17 @@ pub(super) async fn page(
     mut query: Query<'_>,
     mirror: Option<&Mirror>,
 ) -> Result<Page<Row>> {
-    // Only the default global browser search has identical ranking across
-    // suggestions and tiles. Filters and deep pages keep using direct SQL.
-    let Some(snapshot) = mirror.filter(|_| {
-        !query.q.is_empty()
-            && query.group.is_empty()
-            && query.provider.is_empty()
-            && query.genre.is_empty()
-            && query.include_directory_kinds
-            && query.sort == "category"
-            && query.offset <= WINDOW - query.limit
-    }) else {
+    // Cache ranked IDs only. Every filter that can affect this window
+    // is part of the key. A new publication or UTC day invalidates it.
+    if !query.browse
+        || !query.provider.is_empty()
+        || !query.genre.is_empty()
+        || query.offset > WINDOW - query.limit
+        || !matches!(query.group, "" | "music" | "people" | "collections")
+        || (query.group.is_empty() && query.q.is_empty())
+    {
         return query.page(db, mirror).await;
-    };
+    }
     let catalog = db
         .query(
             "SELECT max(version) FROM heya_visible FORMAT TabSeparated",
@@ -70,9 +71,15 @@ pub(super) async fn page(
         .await?;
     let cell = entry(Key {
         term: query.q.to_lowercase(),
+        group: query.group.to_owned(),
+        sort: query.sort.to_owned(),
+        day: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            / 86400,
         series: query.series.to_vec(),
         catalog: catalog.trim().parse()?,
-        mirror: snapshot.version,
+        mirror: mirror.map_or(0, |m| m.version),
     });
     let (start, count) = (query.offset as usize, query.limit as usize);
     query.offset = 0;

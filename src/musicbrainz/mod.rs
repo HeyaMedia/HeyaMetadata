@@ -9,7 +9,7 @@ pub(crate) use store::Relation;
 mod lookup;
 pub(crate) use lookup::{facts, link_artists};
 mod search;
-pub(crate) use search::SearchHit;
+pub(crate) use search::{ArtistPreview, SearchHit, maintain_ranking};
 mod source;
 mod store;
 

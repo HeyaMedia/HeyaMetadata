@@ -30,13 +30,24 @@ Use the default atomic publication for routine reconciliation.
 Open `/catalog?group=music` to see imported and locally identified artists together.
 The default order uses the latest release through the current UTC date.
 Future releases do not hide an earlier release. Artists without a dated release appear last.
-ClickHouse caches release dates for each published snapshot and day.
+ClickHouse caches release dates and the corresponding release group for each published snapshot and day.
+
+Artist cards prefer saved artwork. If MusicBrainz links to a single Deezer artist,
+the image cache can request a 250-pixel portrait directly. If no portrait is available,
+the card tries the latest eligible release group's [front cover](https://musicbrainz.org/doc/Cover_Art_Archive/API).
+Hover over the image to see its source. A missing cover leaves the artist's initials in place.
+These previews stay on the card. They never become profile artwork or start a metadata lookup.
 
 Open `/catalog/{musicbrainz_id}` to read an artist or release group.
 Old MusicBrainz detail URLs redirect to the catalog. Entries without a MusicBrainz identifier keep their Heya address.
 The first read publishes verified local links and credits through the same catalog as other providers.
 The worker uses confirmed identifiers to request missing details and artwork.
 Search, lists, image requests and progress checks cannot start this work.
+
+The worker checks the artist release-date index every five minutes.
+It prepares a new index after a publication or a new UTC day and renews the index before it expires.
+A page can also build a missing index if the worker has not prepared it yet.
+The catalog reuses recently ranked identifiers for up to a minute. A new publication invalidates that cache.
 
 Use `/music/brainz?kind=release-group` to browse release groups, editions and track credits.
 During a progressive import, an album can show tracks from a matched storefront edition.

@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use heya_metadata_api::Discovery;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -47,20 +46,6 @@ impl FromRequestParts<PgPool> for Actor {
             .map(Self)
             .ok_or_else(unauthorized)
     }
-}
-
-pub(super) fn validate_evidence(input: &Discovery) -> Result<(), ApiError> {
-    // PostgreSQL text and JSONB reject NUL. Catch it before catalogue queries
-    // or admission so malformed input stays a client error.
-    if input.query.as_deref().is_some_and(|q| q.contains('\0'))
-        || input
-            .ids
-            .iter()
-            .any(|(scheme, id)| scheme.contains('\0') || id.contains('\0'))
-    {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters"));
-    }
-    Ok(())
 }
 
 pub(super) fn conditional(
