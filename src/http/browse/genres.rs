@@ -400,6 +400,7 @@ async fn page(pool: &PgPool, scope: Scope, name: &str) -> Result<Html<String>, A
             .flat_map(|s| &s.3)
             .find_map(|r| cover(&r.art)),
         kind: "website",
+        ..Default::default()
     };
     let mut out = scope.crumbs();
     write!(

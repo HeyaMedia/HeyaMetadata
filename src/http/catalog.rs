@@ -80,6 +80,7 @@ pub fn routes() -> ApiRouter<PgPool> {
                 auth(op).id("catalogDetail").summary("Read a record")
                     .description("Artists accept a Heya ID or MusicBrainz ID. Opening artist metadata schedules missing provider details. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
                     .response::<200, Json<Edition>>()
+                    .response::<202, Json<shared::PendingDecision>>()
                     .response::<304, ()>()
                     .response::<308, ()>()
                     .response::<410, Json<Problem>>()
@@ -264,8 +265,9 @@ async fn search(
         .map_err(ApiError::unavailable)
 }
 async fn detail(
-    _: Actor,
+    Actor(actor): Actor,
     State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(opts): Query<CatalogLanguage>,
     headers: HeaderMap,
@@ -294,7 +296,15 @@ async fn detail(
             )
                 .into_response()),
             Some(None) => Err(ApiError::new(StatusCode::GONE, "retired")),
-            None => Err(absent()),
+            // A linked item that nobody has loaded yet starts loading on its
+            // first read. Poll the request, then read the record again.
+            None => match super::browse::on_read(&pool, &jobs, actor, id).await? {
+                Some(d) if d.state == "pending" => Ok(shared::pending_decision(
+                    "requests",
+                    d.request_id.ok_or_else(invalid)?,
+                )),
+                _ => Err(absent()),
+            },
         };
     };
     let fresh: bool = sqlx::query_scalar(

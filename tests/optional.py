@@ -246,7 +246,7 @@ def run(api, service, calls, sql):
     assert calls["/httpapi"] == 1
     assert "fake-" not in sql("SELECT document FROM source_record UNION ALL SELECT args FROM river_job")
     before = calls.copy()
-    with service.run("serve", local_catalog=True) as local:
+    with service.run("serve") as local:
         body, headers = http(local + "/catalog?group=music")
         assert b"&lt;script&gt;unsafe&lt;/script&gt;" in body and b"<script>" not in body
         assert headers["Cache-Control"] == "private, no-store"
@@ -265,8 +265,10 @@ def run(api, service, calls, sql):
         assert b"Example Expedition" in http(local + "/catalog?q=Expedition")[0]
         assert b'data-stat="movies.cached"' in http(local + "/status")[0]
         http(local + "/v1/catalog/" + artist, 401)
-        http(local + "/", 403, headers={"Host": "invalid.example"})
-    http(api.base + "/catalog/" + artist, 404)
+        visitor = {"Host": "heya.media", "X-Forwarded-For": "203.0.113.8"}
+        public = http(local + "/catalog/" + artist, headers=visitor)[0]
+        assert b"artist-logo.png" in public and b"Combined metadata" not in public
+    assert b"Combined metadata" in http(api.base + "/catalog/" + artist)[0]
     assert b"unsafe" not in http(api.base + "/")[0]
     assert calls == before
     print(
@@ -284,7 +286,6 @@ if __name__ == "__main__":
             HEYA_METADATA_FIXTURE_ORIGIN=origin,
         )
         service.cli("migrate")
-        service.cli("serve", "--local-catalog", "--listen", "0.0.0.0:0", success=False)
         token = service.cli("client", "add", "test").strip()
         with service.run("serve") as url, service.run("worker"):
             run(Api(url, token), service, calls, lambda query: execute(query, "metadata"))

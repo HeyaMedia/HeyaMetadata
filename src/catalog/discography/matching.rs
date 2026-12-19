@@ -117,6 +117,15 @@ impl Candidate {
             .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
     }
     fn format(&self) -> &'static str {
+        // Soundtrack and remix describe the contents. A MusicBrainz
+        // single still matches the store single with that title.
+        if self.category != "live" {
+            match self.row.link.release_type.as_deref() {
+                Some("Single" | "EP") => return "short",
+                Some("Album") => return "album",
+                _ => {}
+            }
+        }
         match self.category {
             "singles" | "eps" => "short",
             "live" => "live",

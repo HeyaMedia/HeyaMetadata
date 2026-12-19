@@ -235,7 +235,7 @@ impl Relation {
                 "SELECT count(*) OVER (), CASE WHEN $2::bigint IS NULL THEN
                     jsonb_build_object('id',mbid,'title',body->'title','date',body->'first-release-date')
                  ELSE jsonb_build_object('id',mbid,'title',body->'title','artist-credit',body->'artist-credit',
-                    'primary-type',body->'primary-type','secondary-types',body->'secondary-types',
+                    'primary-type',body->'primary-type','secondary-types',body->'secondary-types','aliases',body->'aliases',
                     'first-release-date',body->'first-release-date') END
                  FROM mb_index.document WHERE kind='release-group' AND (body->'artist-credit') @> $1
                  ORDER BY nullif(body->>'first-release-date','') DESC NULLS LAST,mbid

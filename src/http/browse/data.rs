@@ -27,8 +27,6 @@ pub struct Tile {
     pub id: Uuid,
     #[sqlx(default)]
     pub mbid: Option<Uuid>,
-    #[sqlx(default)]
-    pub mirror_only: bool,
     pub kind: String,
     pub title: String,
     pub year: Option<String>,
@@ -44,10 +42,10 @@ pub struct Tile {
 
 impl Tile {
     pub(super) fn href(&self) -> String {
-        if self.kind == "artist" {
+        if self.kind == "artist"
+            || self.kind == "release_group" && crate::musicbrainz::read_enabled()
+        {
             format!("/catalog/{}", self.mbid.unwrap_or(self.id))
-        } else if self.mirror_only {
-            format!("/music/brainz/{}/{}", self.kind.replace('_', "-"), self.id)
         } else {
             format!("/catalog/{}", self.id)
         }
@@ -164,7 +162,6 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
         tiles.push(Tile {
             id,
             mbid: row.musicbrainz,
-            mirror_only: row.id.is_none(),
             kind: row.kind,
             title: row.title,
             year: row.date.get(..4).map(str::to_owned),

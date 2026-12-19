@@ -50,7 +50,7 @@ cron: build .env.clickhouse-password
 	@$(METADATA) cron
 
 all-in-one: build .env.clickhouse-password
-	@$(METADATA) serve --local-catalog --worker --cron
+	@$(METADATA) serve --worker --cron
 
 meta: build .env.clickhouse-password
 	@$(METADATA) $(ARGS)

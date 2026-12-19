@@ -72,7 +72,6 @@ def run(worker, *, workspace=ROOT, packages=None, name="heya-metadata"):
     command = [target / "debug" / name, "worker" if worker else "serve"]
     if name == "heya-metadata" and not worker:
         env["HEYA_METADATA_DEV_ASSETS"] = "1"
-        command.append("--local-catalog")
     child = None
     seen = None
     check_at = None

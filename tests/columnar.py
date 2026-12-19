@@ -1,6 +1,7 @@
 """Exercise hybrid storage and recovery with disposable ClickHouse and PostgreSQL."""
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -9,7 +10,8 @@ import secrets
 import subprocess as sp
 import tarfile
 import tempfile
-from urllib import request, error
+import threading
+from urllib import request, error, parse
 from catalog import Api, Service, Stub, eventually, postgres
 from musicbrainz import archive, manifest, paging, run as mirror, uid
 
@@ -40,6 +42,57 @@ def large_release(folder):
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def lost_insert_responses(service):
+    """Lose one request and one acknowledgement in a disposable snapshot."""
+    origin = service.env["HEYA_METADATA_CLICKHOUSE_URL"]
+    assert origin.startswith("http://127.0.0.1:")
+    attempts = []
+    receipts = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            sql = parse.parse_qs(parse.urlsplit(self.path).query).get("query", [""])[0]
+            inserting = "heya-chunk-" in sql
+            if inserting:
+                attempts.append(sql)
+                if len(attempts) == 1:
+                    return  # Failed before reaching ClickHouse.
+            if b"uniqExact(mbid) FROM heya_musicbrainz" in body and b"mbid IN" in body:
+                receipts.append(body)
+            headers = {k:v for k,v in self.headers.items() if k.lower().startswith("x-clickhouse-")}
+            req = request.Request(origin + self.path, body, headers=headers)
+            try:
+                response = request.urlopen(req, timeout=30)
+            except error.HTTPError as exc:
+                response = exc
+            with response:
+                result = response.read()
+                if inserting and len(attempts) == 2 and response.status == 200:
+                    return  # ClickHouse committed. The client never saw the reply.
+                self.send_response(response.status)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        service.env["HEYA_METADATA_CLICKHOUSE_URL"] = f"http://127.0.0.1:{server.server_port}"
+        try:
+            yield
+        finally:
+            service.env["HEYA_METADATA_CLICKHOUSE_URL"] = origin
+            server.shutdown()
+            thread.join()
+    assert len(receipts) == 2 and attempts[0] == attempts[1] and attempts[1] != attempts[2]
+    print("ClickHouse · retried a lost insert and verified a lost acknowledgement without duplication")
+
+
 def progressive(base, sql, settings, query, work, verification):
     sql("CREATE DATABASE direct")
     query("CREATE DATABASE direct")
@@ -56,7 +109,8 @@ def progressive(base, sql, settings, query, work, verification):
         archive(folder, kind, 42, [dict(id=uid(i + 1), name=kind)], schema=2 if kind == "release" else 1)
     manifest(folder)
     args = ("musicbrainz", "snapshot", "--progressive", "--directory", str(folder), "--types", "all")
-    cli(*args, success=False)
+    with lost_insert_responses(service):
+        cli(*args, success=False, timeout=90)
     status = json.loads(cli("musicbrainz", "status"))
     assert set(status["checkpoint"]["kinds"]) == set(kinds.split(",")) - {"release"}, status
     assert json.loads(cli("musicbrainz", "get", "artist", uid(2)))["name"] == "artist"
@@ -228,7 +282,7 @@ def run(base, sql, settings, query):
     with stub.serve() as origin, tempfile.TemporaryDirectory() as cache:
         service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_ENABLED="fixture_recommendations",
                            HEYA_METADATA_IMAGE_CACHE_DIR=cache)
-        with service.run("serve", public_catalog=True) as url:
+        with service.run("serve") as url:
             check(url, service, token, stub, lambda q: sql(q, "catalogue"))
 
 

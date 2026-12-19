@@ -52,7 +52,7 @@ fn main() {
     env["CARGO_NET_OFFLINE"] = "true"
     env["CARGO_TARGET_DIR"] = str(directory / "target")
     env["INFISICAL_TEST_PROBE"] = "fixture"
-    env["HEYA_TEST_ARGS"] = "worker" if worker else ("serve --local-catalog" if service == "metadata" else "serve")
+    env["HEYA_TEST_ARGS"] = "worker" if worker else "serve"
     subprocess.run(["cargo", "generate-lockfile"], cwd=base, env=env, check=True)
 
     def pid():

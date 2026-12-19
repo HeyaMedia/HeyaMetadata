@@ -4,12 +4,21 @@ use axum::{Json, response::Redirect};
 use serde::Serialize;
 
 pub(super) fn redirect(id: Uuid, uri: &axum::http::Uri) -> Redirect {
+    Redirect::temporary(&target(id, uri))
+}
+
+/// A merged record has moved for good, so search engines move with it.
+pub(super) fn moved(id: Uuid, uri: &axum::http::Uri) -> Redirect {
+    Redirect::permanent(&target(id, uri))
+}
+
+fn target(id: Uuid, uri: &axum::http::Uri) -> String {
     let mut href = format!("/catalog/{id}");
     if let Some(q) = uri.query() {
         href.push('?');
         href.push_str(q);
     }
-    Redirect::temporary(&href)
+    href
 }
 
 #[derive(Serialize)]

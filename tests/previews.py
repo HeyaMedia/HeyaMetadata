@@ -26,7 +26,7 @@ def run(base, origin, folder, stub):
     stub.routes["/preview"] = preview
     stub.routes["/3/movie/77"] = dict(id=77, title="Private film", poster_path="/poster.jpg",
                                       backdrop_path="/background.jpg")
-    with service.run("serve", local_catalog=True) as host:
+    with service.run("serve") as host:
         api = Api(host, token)
         with service.run("worker"):
             entity = api.fetch("movie", {"tmdb": "77"})
@@ -45,7 +45,6 @@ def run(base, origin, folder, stub):
         assert len(urls) >= 2
         url = urls[0]
         http(host + "/images/v1/" + "f" * 64 + ".webp", 404)
-        http(host + url, 403, headers={"Host": "invalid.example"})
         assert stub.calls["/preview"] == 0
         with ThreadPoolExecutor(max_workers=8) as clients:
             responses = list(clients.map(lambda _: http(host + url), range(8)))
@@ -63,14 +62,15 @@ def run(base, origin, folder, stub):
         usage = json.loads(http(host + "/stats")[0])["image_cache"]
         assert usage == {"files":1,"bytes":len(first),"limit_bytes":5_000_000_000,
                          "hits":8,"misses":2,"failures":1}, usage
-    with service.run("serve", local_catalog=True) as host:
+    with service.run("serve") as host:
         assert http(host + url)[0] == first
         usage = json.loads(http(host + "/stats")[0])["image_cache"]
         assert usage["files"] == usage["hits"] == 1 and usage["misses"] == 0
         assert stub.calls["/preview"] == 2
     with service.run("serve") as public:
-        http(public + url, 404)
-        feed = json.loads(http(public + "/stats/activity")[0])
+        visitor = {"Host": "heya.media", "X-Forwarded-For": "203.0.113.8"}
+        assert http(public + url, headers=visitor)[0] == first
+        feed = json.loads(http(public + "/stats/activity", headers=visitor)[0])
         assert all(j["entity_id"] is None and j["title"] is None for j in feed["jobs"])
     print("Previews · one cold call, eight readers, WebP, revalidation, restart, bad data, activity visibility")
 

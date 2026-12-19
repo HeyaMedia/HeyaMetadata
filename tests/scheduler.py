@@ -37,7 +37,7 @@ def run(base, execute, provider, origin):
     service.env.update(HEYA_METADATA_CRON="true", HEYA_METADATA_WORKER="true")
     cli("cron", "resume", "refresh")
     sql("update task_schedule set next_run=now()-interval '1 day' where name='cleanup'")
-    with service.run("serve", local_catalog=True) as url:
+    with service.run("serve") as url:
         api = Api(url, token)
         assert b'Scheduled work' in http(url + '/status')[0]
         eventually(lambda: sql("select count(*) from task_run where outcome='completed'") == "2")

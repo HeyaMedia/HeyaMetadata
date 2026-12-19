@@ -234,9 +234,7 @@ fn render(
             write!(out, r#"<span class="song">{text}</span>"#).unwrap();
         }
         out.push_str(r#"<span class="track-services">"#);
-        if local_controls()
-            && let Some(p) = &playback
-        {
+        if let Some(p) = &playback {
             let preview = p
                 .preview
                 .as_ref()
@@ -558,6 +556,36 @@ pub(super) async fn overview(
             } else {
                 open::button(id, child, "Check MusicBrainz tracks", "compare")
             });
+        }
+    }
+    // A group can be published before its MusicBrainz editions. Offer
+    // one verified store edition from this artist's combined discography.
+    if out.is_empty()
+        && !links.is_empty()
+        && let Some(parent) = artist
+        && let Some(item) = group(pool, Some(parent), id).await?
+        && item
+            .versions
+            .iter()
+            .any(|v| v.entity_id == Some(id) && v.relation == "release_group")
+    {
+        let choices = item
+            .versions
+            .iter()
+            .filter(|v| v.relation == "store_release")
+            .filter_map(|v| v.entity_id)
+            .collect::<Vec<_>>();
+        let target: Option<Uuid> = sqlx::query_scalar(
+            "SELECT c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired
+             JOIN dependency d ON d.target=e.id AND d.source=$2
+             WHERE c.entity_id=ANY($1) AND c.kind='release' AND c.scheme IN ('deezer','apple')
+               AND NOT EXISTS(SELECT FROM projection WHERE entity_id=c.entity_id)
+               AND NOT EXISTS(SELECT FROM source_record s WHERE s.kind=c.kind AND s.provider=c.scheme
+                            AND s.external=c.value AND s.state IN ('failed','missing'))
+             ORDER BY (c.scheme='deezer') DESC, array_position($1,c.entity_id) LIMIT 1"
+        ).bind(choices).bind(parent).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        if let Some(edition) = target {
+            out.push_str(&open::button(parent, edition, "Load tracks", "edition"));
         }
     }
     if out.is_empty() && !links.is_empty() {

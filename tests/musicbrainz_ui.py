@@ -37,9 +37,9 @@ def check(url, service, token, stub, sql):
     root = "/music/brainz"
     artist = "/catalog/" + uid(1000)
     unlinked = "/catalog/" + uid(1001)
-    group = root + "/release-group/" + uid(2115)
-    release = root + "/release/" + uid(3102)
-    recording = root + "/recording/" + uid(4001)
+    group = "/catalog/" + uid(2115)
+    release = "/catalog/" + uid(3102)
+    recording = "/catalog/" + uid(4001)
     nested = recording + "?release=" + uid(3102)
 
     artists = page(root)
@@ -56,6 +56,12 @@ def check(url, service, token, stub, sql):
     assert "No records found" not in page("/catalog?group=music&q=Orkestret")
     search = page("/catalog?q=Prolific")
     assert search.count('class="tile" href="' + artist + '"') == 1 and unlinked in search
+    assert sql("SELECT count(*) FROM lookup_extra") == "0"
+    assert sql("SELECT count(*) FROM claim WHERE value='" + uid(1001) + "'") == "0"
+    crawler = request.Request(url + unlinked, headers={"Host": "heya.media",
+        "X-Forwarded-For": "203.0.113.8", "User-Agent": "Googlebot/2.1"})
+    with request.urlopen(crawler) as response:
+        assert b"Orkestret" in response.read()
     assert sql("SELECT count(*) FROM lookup_extra") == "0"
     assert sql("SELECT count(*) FROM claim WHERE value='" + uid(1001) + "'") == "0"
     with request.urlopen(url + root + "/artist/" + uid(1001) + "?language=en-US") as redirect:
@@ -86,8 +92,8 @@ def check(url, service, token, stub, sql):
     groups = page(root + "?kind=release-group")
     more = follow(groups, "next")
     assert groups == follow(more, "prev")
-    assert set(re.findall(r'href="(/music/brainz/release-group/[^"]+)"', groups)).isdisjoint(
-        re.findall(r'href="(/music/brainz/release-group/[^"]+)"', more))
+    assert set(re.findall(r'href="(/catalog/[0-9a-f-]{36})"', groups)).isdisjoint(
+        re.findall(r'href="(/catalog/[0-9a-f-]{36})"', more))
     albums = page(root + "?kind=release-group&q=Album")
     assert "<small>116</small>" in albums
     assert "Album" in follow(albums, "next")
@@ -95,15 +101,36 @@ def check(url, service, token, stub, sql):
     overview = page(artist)
     assert "Album 0" in overview and "Album 115" in overview and "Filter discography" in overview
     assert "Album 0" in page(artist + "?offset=96")
+    assert group in overview and "/music/brainz/release-group/" not in overview
+    with request.urlopen(url + root + "/release-group/" + uid(2115)) as legacy:
+        assert legacy.url == url + group
     editions = page(group)
-    assert artist in editions and release in editions and "Releases <small>103</small>" in editions
-    assert "Edition 0" in page(group + "?offset=96")
+    assert artist in editions and "Load tracks" in editions and 'class="feature"' in editions
+    assert "mb-header" not in editions and "/music/brainz/release/" not in editions
+    assert api.get("/v1" + group)["record"]["ids"]["musicbrainz"] == uid(2115)
+    with request.urlopen(url + "/sitemaps/music.xml") as sitemap:
+        urls = sitemap.read().decode()
+        assert group in urls and unlinked in urls and saved not in urls
+    endpoint = re.search(r'data-lookup="([^"]+)"', editions)[1]
+    assert api.get(endpoint) == "unknown"
+    # The source can be ready just before its edition is in ClickHouse.
+    # Simulate that interval, then publish the edition through the reader.
+    sql(f"""INSERT INTO source_record(provider,kind,external,language,generation,
+                 requested_by,state,deadline,document,revision,entity_id,fresh_until)
+            VALUES('musicbrainz','release','{uid(3102)}','und',gen_random_uuid(),
+                 gen_random_uuid(),'ready',now()+interval '10 minutes','{{}}',1,
+                 '{endpoint.split('/')[-1]}',now()+interval '1 hour')""")
+    assert api.get(endpoint) == "pending"
+    sql(f"DELETE FROM source_record WHERE external='{uid(3102)}' AND kind='release'")
     tracks = page(release)
-    assert group in tracks and nested in tracks and "First &lt;track&gt;" in tracks and "3:05" in tracks
+    assert api.get(endpoint) == "ready" and "First &lt;track&gt;" in page(group)
+    assert group in tracks and "First &lt;track&gt;" in tracks and "3:05" in tracks
     song = page(nested)
     assert "Studio &amp; Live" in song and "First work" in song and "DKXXX0400001" in song
     assert artist in song and release in song
-    page(recording, 404)  # No standalone recording file in this fixture.
+    # The song page can also use its saved release credit before a standalone
+    # recording snapshot exists. An explicit release must still match.
+    assert "First &lt;track&gt;" in page(recording)
     page(recording + "?release=" + uid(3101), 404)
     page(root + "/recording/" + uid(4000) + "?release=" + uid(3102), 404)
     page(root + "/artist/" + uid(2), 404)

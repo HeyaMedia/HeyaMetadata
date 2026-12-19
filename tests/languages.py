@@ -170,7 +170,7 @@ if __name__ == "__main__":
         service = Service("heya-metadata", base + "/metadata", HEYA_METADATA_FIXTURE_ORIGIN=origin)
         service.cli("migrate")
         token = service.cli("client", "add", "languages").strip()
-        with service.run("serve", local_catalog=True) as host, service.run("worker"):
+        with service.run("serve") as host, service.run("worker"):
             api = Api(host, token)
             movie(api, stub, lambda query: execute(query, "metadata"), service.cli)
             series(api, stub)

@@ -108,7 +108,7 @@ fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
     {
         return Some(
             if crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled() {
-                format!("/music/brainz/event/{id}")
+                format!("/catalog/{id}")
             } else {
                 format!("https://musicbrainz.org/event/{id}")
             },
@@ -496,12 +496,7 @@ impl Context<'_> {
             if is_album(key)
                 && let Some(group) = l.entity_id.and_then(|id| self.releases.get(&id))
             {
-                html.push_str(&discography::card(
-                    parent,
-                    group,
-                    art,
-                    l.entity_id.is_some_and(|id| self.known.contains(&id)),
-                ));
+                html.push_str(&discography::card(group, art));
             } else if matches!(key, "studio" | "network") {
                 html.push_str(&studios::tile(l));
             } else if key == "season"

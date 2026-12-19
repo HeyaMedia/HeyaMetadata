@@ -32,7 +32,7 @@ pub(super) async fn review(
 }
 
 pub(super) fn controls(artist: Uuid, releases: &BTreeMap<Uuid, DiscographyItem>) -> String {
-    if !local_controls() {
+    if !operator() {
         return String::new();
     }
     let mut groups: Vec<_> = releases.values().collect();
@@ -133,33 +133,22 @@ fn provider(l: &Link) -> &str {
     )
 }
 
-pub(super) fn card(
-    artist: Uuid,
-    release: &DiscographyItem,
-    art: Option<String>,
-    saved: bool,
-) -> String {
+pub(super) fn card(release: &DiscographyItem, art: Option<String>) -> String {
     let primary = &release.versions[0];
     let id = primary.entity_id.expect("discography identity");
-    let href = if !saved
-        && !local_controls()
-        && crate::musicbrainz::read_enabled()
-        && crate::musicbrainz::clickhouse_enabled()
-        && let Some(group) = release
-            .versions
-            .iter()
-            .filter_map(|v| v.target.as_ref())
-            .find_map(|r| {
-                if r.kind == "release_group" && r.scheme == "musicbrainz" {
-                    catalog::music::mbid(&r.value)
-                } else {
-                    None
-                }
-            }) {
-        format!("/music/brainz/release-group/{group}")
-    } else {
-        format!("/catalog/{id}?from={artist}")
-    };
+    let canonical =
+        if crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled() {
+            release
+                .versions
+                .iter()
+                .filter_map(|v| v.target.as_ref())
+                .find(|t| t.kind == "release_group" && t.scheme == "musicbrainz")
+                .and_then(|t| t.value.parse::<Uuid>().ok())
+                .unwrap_or(id)
+        } else {
+            id
+        };
+    let href = format!("/catalog/{canonical}");
     let photo = art
         .or_else(|| {
             release

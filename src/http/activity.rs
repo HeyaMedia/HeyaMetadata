@@ -2,14 +2,11 @@
 //! search text, fingerprints, external identifiers or raw error messages.
 use super::{ApiError, browse};
 use crate::archive::{self, ClickHouse};
-use axum::{Extension, Json, extract::State, http::HeaderMap};
+use axum::{Json, extract::State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json as DbJson};
 use uuid::Uuid;
-
-#[derive(Clone, Copy)]
-pub(super) struct LocalCatalogue(pub bool);
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub(super) struct Activity {
@@ -22,7 +19,7 @@ struct Job {
     provider: String,
     kind: String,
     state: String,
-    /// Available only on the local catalogue listener with a loopback Host.
+    /// Available only to the operator, at the server itself.
     entity_id: Option<Uuid>,
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
@@ -40,12 +37,8 @@ struct Throughput {
     completed_1h: i64,
 }
 
-pub(super) async fn recent(
-    State(pool): State<PgPool>,
-    Extension(local): Extension<LocalCatalogue>,
-    headers: HeaderMap,
-) -> Result<Json<Activity>, ApiError> {
-    let details = local.0 && browse::local_host(&headers).is_some();
+pub(super) async fn recent(State(pool): State<PgPool>) -> Result<Json<Activity>, ApiError> {
+    let details = browse::operator();
     let DbJson(mut result): DbJson<Activity> = sqlx::query_scalar(include_str!("activity.sql"))
         .bind(details)
         .fetch_one(&pool)
@@ -59,8 +52,8 @@ pub(super) async fn recent(
     Ok(Json(result))
 }
 
-// Activity is public. Read titles only for the loopback listener after the
-// Host check. Never include request data or provider payloads.
+// Activity is public. Read titles only for the operator. Never include request
+// data or provider payloads.
 async fn published_titles(jobs: &mut [Job]) -> anyhow::Result<()> {
     let keys = jobs
         .iter()

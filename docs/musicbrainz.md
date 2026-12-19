@@ -14,6 +14,9 @@ PostgreSQL serializes writers with an advisory lock.
 
 The importer checks each compressed file against the signed inventory.
 It streams the original JSON directly to ClickHouse in bounded batches.
+If the connection drops, the importer checks whether ClickHouse is still writing the batch.
+It accepts a complete batch and retries an absent batch with bounded backoff.
+Partial or duplicate writes stop publication.
 After processing the archive, it checks the schema, sequence, row count, and unique identities.
 Only the ClickHouse manifest publishes those rows.
 
@@ -29,13 +32,15 @@ The default order uses the latest release through the current UTC date.
 Future releases do not hide an earlier release. Artists without a dated release appear last.
 ClickHouse caches release dates for each published snapshot and day.
 
-Open `/catalog/{musicbrainz_id}` to read an artist.
-Old artist URLs redirect to this page. Artists without a MusicBrainz identifier keep their Heya address.
+Open `/catalog/{musicbrainz_id}` to read an artist or release group.
+Old MusicBrainz detail URLs redirect to the catalog. Entries without a MusicBrainz identifier keep their Heya address.
 The first read publishes verified local links and credits through the same catalog as other providers.
 The worker uses confirmed identifiers to request missing details and artwork.
 Search, lists, image requests and progress checks cannot start this work.
 
 Use `/music/brainz?kind=release-group` to browse release groups, editions and track credits.
+During a progressive import, an album can show tracks from a matched storefront edition.
+Once releases publish, opening the album also picks up its MusicBrainz editions.
 The artist page includes up to 2,000 release groups in the combined discography.
 For larger catalogs, follow the additional release pages.
 

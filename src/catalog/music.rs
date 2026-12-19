@@ -18,6 +18,8 @@ pub fn mbid(value: &str) -> Option<String> {
 // Artist detail embeds only a short list. Each explicit browse page has
 // its own source key and 24-hour cache, without replacing artist detail.
 pub(crate) const PAGE_SIZE: u64 = 100;
+// Includes translated release names and the primary format in artist links.
+pub(crate) const ARTIST_ADAPTER: i32 = 4;
 pub(crate) const MAX_GROUPS: u64 = 2000;
 pub(super) fn group_key(ids: &Claims, section: &str) -> Option<SourceKey> {
     let artist = mbid(ids.get("musicbrainz")?)?;
@@ -133,6 +135,12 @@ fn link(value: &Value, kind: &str, relation: &str) -> Option<Link> {
     Some(Link {
         relation: relation.into(),
         title,
+        release_type: text(&value["primary-type"]),
+        titles: list(&value["aliases"])
+            .iter()
+            .filter(|a| a["primary"] == true)
+            .filter_map(|a| Some((text(&a["locale"])?, text(&a["name"])?)))
+            .collect(),
         target: Some(Reference {
             kind: kind.into(),
             scheme: "musicbrainz".into(),

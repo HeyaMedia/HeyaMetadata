@@ -84,7 +84,7 @@ def main():
             full = list(scans(plan["Plan"]))
             print(f"{label} · {size} rows, {plan['Execution Time']:.2f} ms, whole-table scans {full}")
             assert not full, (label, full)
-        with service.run("serve", local_catalog=True) as host:
+        with service.run("serve") as host:
             paths = [f"{host}/catalog/{ids[i]}" for i in [0, 1, 2, 3, 5, 7]]
             start = monotonic()
             with ThreadPoolExecutor(max_workers=8) as clients:

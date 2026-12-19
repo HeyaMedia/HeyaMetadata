@@ -27,6 +27,72 @@ fn row(id: u128, source: &str, name: &str, date: &str, role: &str) -> Row {
 }
 
 #[test]
+fn primary_format_and_localized_names_keep_store_editions_together() {
+    let mut group_track = row(10, "musicbrainz", "新時代", "2022-06-08", "Soundtrack");
+    group_track.link.release_type = Some("Single".into());
+    group_track
+        .link
+        .titles
+        .insert("en".into(), "New Genesis".into());
+    let mut playlist = row(
+        12,
+        "musicbrainz",
+        "Ready For My Show Playlist",
+        "2024-02-06",
+        "Compilation",
+    );
+    playlist.link.release_type = Some("Album".into());
+    let mut remix = row(
+        14,
+        "musicbrainz",
+        "Stay Gold (Jax Jones Remix)",
+        "2025-08-15",
+        "Remix",
+    );
+    remix.link.release_type = Some("Single".into());
+    let mut zanmu = row(17, "musicbrainz", "残夢", "2024-07-09", "Album");
+    zanmu.link.titles.insert("en".into(), "Zanmu".into());
+    let groups = group(vec![
+        group_track,
+        row(11, "apple", "New Genesis - Single", "2022-06-08", "Album"),
+        playlist,
+        row(
+            13,
+            "apple",
+            "Ready For My Show Playlist",
+            "2024-02-06",
+            "Album",
+        ),
+        remix,
+        row(
+            15,
+            "deezer",
+            "Stay Gold (Jax Jones remix)",
+            "2025-08-15",
+            "single",
+        ),
+        row(16, "deezer", "Stay Gold", "2025-08-15", "single"),
+        zanmu,
+        row(18, "apple", "Zanmu", "2024-07-10", "Album"),
+        row(19, "deezer", "Zanmu", "2024-07-09", "album"),
+    ]);
+    assert_eq!(groups.len(), 5);
+    for (name, category, count) in [
+        ("New Genesis", "soundtracks", 2),
+        ("Ready For My Show Playlist", "collections", 2),
+        ("Stay Gold", "singles", 1),
+        ("Zanmu", "albums", 3),
+    ] {
+        let album = groups.iter().find(|r| r.title == name).unwrap();
+        assert_eq!(album.category, category);
+        assert_eq!(album.versions.len(), count);
+    }
+    let album = groups.iter().find(|r| r.title == "Zanmu").unwrap();
+    assert!(album.grouped_by.contains(&Basis::LocalizedAlias));
+    assert!(album.aliases.contains(&"残夢".to_owned()));
+}
+
+#[test]
 fn newest_first_respects_precision_title_ties_and_missing_dates() {
     let mut undated = row(1, "apple", "Unknown", "", "Album");
     undated.link.date = None;

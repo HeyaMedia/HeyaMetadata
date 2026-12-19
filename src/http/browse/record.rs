@@ -14,6 +14,7 @@ pub(super) struct View {
     #[serde(skip)]
     pub range: Option<SeasonRange>,
     pub from: Option<Uuid>,
+    release: Option<Uuid>,
     #[serde(default)]
     offset: i64,
     /// The country for streaming offers, when the viewer picks one.
@@ -83,7 +84,7 @@ fn breadcrumb(nodes: &[Node], kind: &str, range: Option<&SeasonRange>, current: 
                     .unwrap();
                     continue;
                 }
-                let id = artist_id(parent).unwrap_or(*id);
+                let id = music_id(parent).unwrap_or(*id);
                 let title = if matches!(parent.kind.as_str(), "recording" | "release") {
                     label(&parent.kind).into()
                 } else {
@@ -437,7 +438,7 @@ async fn header(
             .map(|n| {
                 format!(
                     r#"<a href="/catalog/{}">{}</a>"#,
-                    artist_id(n).unwrap_or(n.id),
+                    music_id(n).unwrap_or(n.id),
                     esc(&n.title)
                 )
             })
@@ -474,7 +475,7 @@ async fn header(
     out.push_str(&ratings(r));
     // The buttons and where to watch or listen sit together in the bottom right corner.
     let mut actions = String::from(r#"<div class="hero-actions">"#);
-    if local_controls() && matches!(kind, "release" | "release_group" | "artist") {
+    if matches!(kind, "release" | "release_group" | "artist") {
         let mut url = format!("/catalog/{}/queue", r.id);
         let mut params = Vec::new();
         if let Some(from) = view.from {
@@ -812,8 +813,10 @@ fn evidence(explained: &Explanation) -> String {
     out + "</div>"
 }
 
-fn artist_id(node: &Node) -> Option<Uuid> {
-    if node.kind != "artist" {
+fn music_id(node: &Node) -> Option<Uuid> {
+    if node.kind != "artist"
+        && !(node.kind == "release_group" && crate::musicbrainz::read_enabled())
+    {
         return None;
     }
     node.musicbrainz.as_deref()?.parse().ok()
@@ -845,11 +848,19 @@ pub(super) async fn detail(
     if !(0..=100_000).contains(&view.offset) {
         return Err(invalid());
     }
-    let id = catalog::access::open_id(&pool, requested)
+    if let Some(release) = view.release {
+        noindex();
+        return musicbrainz::supplement(requested, "recording", view.offset, Some(release)).await;
+    }
+    let agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let id = catalog::access::resolve_id(&pool, requested, operator() || !limits::crawler(agent))
         .await
         .map_err(ApiError::unavailable)?;
     let (explained, nodes) = saved(&pool, id, lang).await?;
-    if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(artist_id)
+    if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(music_id)
         && mbid != requested
     {
         return Ok(artist::redirect(mbid, &uri).into_response());
@@ -862,7 +873,14 @@ pub(super) async fn detail(
                 .await
                 .map_err(ApiError::unavailable)?;
         if let Some(target) = redirect {
-            return Ok(artist::redirect(target, &uri).into_response());
+            return Ok(artist::moved(target, &uri).into_response());
+        }
+        // Records not saved yet stay out of search results until they are.
+        noindex();
+        if requested == id
+            && let Some(kind) = musicbrainz::unpublished_kind(requested).await?
+        {
+            return musicbrainz::supplement(id, &kind, view.offset, None).await;
         }
         return open::preview(&pool, id, &view)
             .await
@@ -879,10 +897,9 @@ pub(super) async fn detail(
     };
     let mut out = breadcrumb(&nodes, &node.kind, view.range.as_ref(), &current);
     let Some(mut explained) = explained else {
+        noindex();
         write!(out,r#"<article class="feature credited-only">{}<div class="info"><h1>{}</h1><p class="synopsis">Artist credit · No biography saved</p></div></article>"#,vinyl(&node.title),esc(&node.title)).unwrap();
-        if local_controls() {
-            out.push_str(&open::credit(&pool, id).await?);
-        }
+        out.push_str(&open::credit(&pool, id).await?);
         let (shortcuts, sections, _) =
             sections::connections(&pool, None, node, &view, &nodes).await?;
         out.push_str(&sections);
@@ -899,7 +916,7 @@ pub(super) async fn detail(
     };
     // Keep the JSON tab and provider records at their original addresses.
     let tab = view.tab.as_deref().unwrap_or("overview");
-    if !local_controls() && matches!(tab, "json" | "sources") {
+    if !operator() && matches!(tab, "json" | "sources") {
         return Err(invalid());
     }
     let original = (tab == "json")
@@ -996,7 +1013,7 @@ pub(super) async fn detail(
         ("sources", "Sources"),
         ("json", "JSON"),
     ] {
-        if !local_controls() && matches!(key, "json" | "sources") {
+        if !operator() && matches!(key, "json" | "sources") {
             continue;
         }
         if key == "artwork" && !has_art && portraits.is_empty() {
@@ -1028,7 +1045,7 @@ pub(super) async fn detail(
             let (shortcuts, mut sections, providers) =
                 sections::connections(&pool, Some(r), node, &view, &nodes).await?;
             if node.kind == "artist"
-                && let Some(mbid) = artist_id(node)
+                && let Some(mbid) = music_id(node)
                 && let Some(&total) = r.metrics.get("musicbrainz.release_groups.total")
                 && total > catalog::music::MAX_GROUPS
                 && let Some(mirror) = crate::musicbrainz::Mirror::published()
@@ -1099,7 +1116,7 @@ pub(super) async fn detail(
         r#"<div class="record-body" id="details">{tools}{body}</div>"#
     )
     .unwrap();
-    if local_controls() && tab != "json" {
+    if operator() && tab != "json" {
         write!(out,r##"<a class="data-link" href="?language={lang}&amp;tab=json{from}#details">Combined metadata and evidence · JSON {}</a>"##,icon("go")).unwrap();
     }
     let photo = photo(r, &node.kind, &nodes, view.range.as_ref());
@@ -1138,7 +1155,8 @@ fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
             "/catalog/{}",
             r.ids
                 .get("musicbrainz")
-                .filter(|_| kind == "artist")
+                .filter(|_| kind == "artist"
+                    || kind == "release_group" && crate::musicbrainz::read_enabled())
                 .and_then(|v| v.parse::<Uuid>().ok())
                 .unwrap_or(r.id)
         ),
@@ -1154,6 +1172,7 @@ fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
             "artist" | "person" => "profile",
             _ => "website",
         },
+        ..Default::default()
     }
 }
 

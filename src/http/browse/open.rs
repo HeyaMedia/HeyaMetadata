@@ -29,6 +29,14 @@ fn missing() -> ApiError {
 // The browser supplies no provider, IDs in that provider's namespace, or URL.
 // Recheck the live parent link and claim, including after editorial corrections.
 async fn reference(pool: &PgPool, parent: Option<Uuid>, id: Uuid) -> Result<Reference, ApiError> {
+    find(pool, parent, id).await?.ok_or_else(missing)
+}
+
+async fn find(
+    pool: &PgPool,
+    parent: Option<Uuid>,
+    id: Uuid,
+) -> Result<Option<Reference>, ApiError> {
     let mut snapshot = crate::archive::catalog::family_scope(pool, id)
         .await
         .map_err(ApiError::unavailable)?;
@@ -47,8 +55,7 @@ async fn reference(pool: &PgPool, parent: Option<Uuid>, id: Uuid) -> Result<Refe
     .bind(id)
     .fetch_optional(&mut *snapshot)
     .await
-    .map_err(ApiError::unavailable)?
-    .ok_or_else(missing)
+    .map_err(ApiError::unavailable)
 }
 
 pub(super) async fn request(
@@ -64,11 +71,46 @@ pub(super) async fn request(
     let decision = catalog::lookup::request(&pool, &jobs, Uuid::nil(), &key, None, false)
         .await
         .map_err(ApiError::unavailable)?;
-    Ok(Json(if decision.entity_id == Some(id) {
-        "ready".into()
-    } else {
-        decision.state
-    }))
+    if decision.entity_id == Some(id) {
+        return visible(&pool, parent, id).await.map(Json);
+    }
+    Ok(Json(decision.state))
+}
+
+/// A saved lookup reaches readers once its delivery is published. Publish any
+/// waiting deliveries, and report the item as pending until it shows, so the
+/// page never reloads into the same preview.
+async fn visible(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<String, ApiError> {
+    crate::archive::catalog::drain(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let saved = find(pool, Some(parent), id)
+        .await?
+        .is_some_and(|item| item.saved);
+    Ok(if saved { "ready" } else { "pending" }.into())
+}
+
+/// Start loading an item Heya knows only from a link on another record when
+/// an API client first reads it. Gives the lookup's decision, or nothing when
+/// the item is saved or is not a linked item. The provider budgets and the
+/// lookup queue's deduplication apply as for a page view.
+pub(in crate::http) async fn on_read(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    id: Uuid,
+) -> Result<Option<catalog::lookup::Decision>, ApiError> {
+    let Some(key) = find(pool, None, id)
+        .await?
+        .filter(|item| !item.saved)
+        .and_then(|item| item.key())
+    else {
+        return Ok(None);
+    };
+    catalog::lookup::request(pool, jobs, actor, &key, None, false)
+        .await
+        .map(Some)
+        .map_err(ApiError::unavailable)
 }
 
 pub(super) async fn status(
@@ -82,6 +124,7 @@ pub(super) async fn status(
     let key = item.key().ok_or_else(invalid)?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT CASE WHEN state IN ('queued','running') THEN 'pending'
+            WHEN state='ready' THEN 'ready'
             WHEN state='missing' THEN 'no_match' ELSE 'failed' END
          FROM source_record WHERE (provider,kind,external,language)=($1,$2,$3,$4)",
     )
@@ -92,13 +135,13 @@ pub(super) async fn status(
     .fetch_optional(&pool)
     .await
     .map_err(ApiError::unavailable)?;
-    Ok(Json(state.unwrap_or_else(|| "unknown".into())))
+    match state.as_deref() {
+        Some("ready") => visible(&pool, parent, id).await.map(Json),
+        _ => Ok(Json(state.unwrap_or_else(|| "unknown".into()))),
+    }
 }
 
 pub(super) fn button(parent: Uuid, id: Uuid, name: &str, step: &str) -> String {
-    if !local_controls() {
-        return String::new();
-    }
     format!(
         r#"<div class="lookup js-only"><button class="action" data-lookup="/catalog/{parent}/lookup/{id}" data-step="{step}">{name} {}</button><span role="status" aria-live="polite"></span></div>"#,
         icon("go")
@@ -226,7 +269,7 @@ pub(super) async fn preview(
     for credit in &l.credits {
         write!(out, r#"<p class="credited">{}</p>"#, esc(&credit.name)).unwrap();
     }
-    let loading = local_controls() && item.key().is_some();
+    let loading = item.key().is_some();
     if loading {
         out.push_str(&button(
             item.parent,
@@ -332,7 +375,7 @@ async fn song_preview(
         Some((l, item.parent, &item.title)),
     )
     .await?;
-    let loading = local_controls() && item.key().is_some();
+    let loading = item.key().is_some();
     let lookup = if loading {
         button(item.parent, id, "Load details", "detail")
     } else {

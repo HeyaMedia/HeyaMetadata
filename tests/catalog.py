@@ -1008,7 +1008,7 @@ def split_anime(service, stub, api):
     service.cli("catalog","rebuild",second_id)
     assert api.get(split)["revision"] == revision
     assert page == api.get(path + "/links?order=thexem&season=2")
-    with service.run("serve", local_catalog=True) as host:
+    with service.run("serve") as host:
         def detail(key):
             return http(host + "/catalog/" + key)[0].decode()
         overview = detail(anime)
@@ -1218,7 +1218,7 @@ def catalogue_layers(service, stub, sql, api, artist, track):
         assert backend("anime-titles","探検")[0]["series"]==[anime]
         assert backend("recording-matches",track)==api.get(f"/v1/catalog/{track}/recordings")
     checkpoint = sql(state)
-    with service.run("serve", local_catalog=True) as url:
+    with service.run("serve") as url:
         def html(path):
             body, headers = http(url + path)
             assert headers["Cache-Control"] == "private, no-store"
@@ -1339,7 +1339,7 @@ def local_lookups(service, stub, sql, api, artist):
 
     edition = sql("SELECT entity_id FROM claim WHERE kind='release' AND scheme='apple' AND value='900'")
     endpoint = f"/catalog/{artist}/lookup/{edition}"
-    http(api.base + endpoint, 404, "POST")
+    http(api.base + endpoint, 403, "POST")
     album = {
         "wrapperType": "collection", "collectionId": 900, "collectionName": "Digital edition",
         "artistId": 5678, "artistName": "Ado",
@@ -1359,7 +1359,7 @@ def local_lookups(service, stub, sql, api, artist):
         return {"results": [tracks[-1]]}
 
     stub.routes["/lookup"] = apple
-    with service.run("serve", local_catalog=True) as host:
+    with service.run("serve") as host:
         before = stub.calls.copy()
         headers = {"Origin": host, "X-Heya-Local": "lookup"}
         preview = http(f"{host}/catalog/{edition}?from={artist}")[0]

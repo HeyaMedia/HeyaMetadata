@@ -82,18 +82,14 @@ class Service:
         self.env.update(RUST_LOG="info", **settings)
         self.env[binary.upper().replace("-", "_") + "_DATABASE_URL"] = url
 
-    def cli(self, *args, success=True):
-        result = sp.run([self.binary, *args], env=self.env, text=True, capture_output=True, timeout=15)
+    def cli(self, *args, success=True, timeout=15):
+        result = sp.run([self.binary, *args], env=self.env, text=True, capture_output=True, timeout=timeout)
         assert (result.returncode == 0) == success, (args, result.stderr)
         return result.stdout
 
     @contextlib.contextmanager
-    def run(self, role, *, crash=False, local_catalog=False, public_catalog=False):
+    def run(self, role, *, crash=False):
         args = ["serve", "--listen", "127.0.0.1:0"] if role == "serve" else [role]
-        if local_catalog:
-            args.append("--local-catalog")
-        if public_catalog:
-            args.append("--public-catalog")
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "service.log"
             with log.open("w") as stream:
@@ -220,7 +216,8 @@ def metadata(service, sql, calls, data):
         def expire():
             sql("UPDATE source_record SET fresh_until=now()-interval '1 day' WHERE provider='tmdb' AND kind='movie' AND external='42'", "metadata")
 
-        assert b'data-stat="movies.cached"' in http(url)[0]
+        assert b"Browse the catalogue" in http(url)[0]
+        assert b'data-stat="movies.cached"' in http(url+"/status")[0]
         assert b"text/css" in http(url + "/status.css")[1]["Content-Type"].encode()
         movie(code=401, headers={})
         movie(code=400, lang="xx")

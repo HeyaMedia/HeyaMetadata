@@ -59,6 +59,9 @@ pub struct Link {
     pub titles: Claims,
     pub relation: String,
     pub title: String,
+    /// Primary release format, independent of classifications such as soundtrack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_type: Option<String>,
     /// Provider reference. Use its scheme and value as an entry in discovery ids.
     pub target: Option<Reference>,
     /// Catalog UUID if assigned. The target may still require an explicit fetch.

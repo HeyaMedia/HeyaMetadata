@@ -2,7 +2,7 @@
 
 [Setup](../README.md) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/flows.py)
 
-[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Local catalogue](#local-catalogue)
+[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Catalogue website](#catalogue-website)
 
 Use `Authorization: Bearer <installation-token>` for every `/v1` request. Each deployment shares a catalogue and change feed across its installations. Request outcomes and candidate tokens are private. Use separate deployments for different data access rights.
 
@@ -171,12 +171,13 @@ The `wikidata` section can supply search aliases and Wikipedia links for a verif
 ## Read a record
 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
+With MusicBrainz reads enabled, `GET /v1/catalog/{id}` also accepts published MusicBrainz identifiers for release groups, releases, recordings and works.
 The first read returns the available metadata and schedules missing provider details.
 Save the returned `record.id` for change events and batch checks.
 The browser, API and catalog CLI share the same artist. Repeated reads reuse existing work.
 Search, image requests and status checks do not request artist metadata.
 
-- `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304.
+- `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304. Reading a linked item that is not saved yet starts its lookup and returns 202 with the request to poll.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
 - `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work. These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
 - `GET /v1/catalog/{id}/links` accepts `relation`, `offset`, `limit` up to 100, `order`, `season`, `number` and `language`. Follow `next` while the page revision stays constant. A referenced ID can be a stub. Pass its provider reference to discovery to load detail explicitly. A filtered order can return multiple placements.
@@ -241,9 +242,9 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
 
-## Local catalogue
+## Catalogue website
 
-`serve --local-catalog` adds the loopback browser. Following a reference can trigger a same-origin POST to load that item. Direct visits offer a manual button. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
+`serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
 
 ### Artwork
 

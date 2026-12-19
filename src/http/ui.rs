@@ -32,22 +32,37 @@ pub fn page_with_dock(
 /// The public site's address for a path. Heya shares these links, so they
 /// point at the public catalogue rather than wherever this server runs.
 pub fn public(path: &str) -> String {
-    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if path.starts_with("https://") || path.starts_with("http://") {
         return path.to_owned();
     }
-    let base = BASE.get_or_init(|| {
+    format!("{}{path}", public_base())
+}
+
+/// The public site's scheme, host and port, as browsers send it in `Origin`.
+pub fn public_origin() -> &'static str {
+    static ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(|| {
+        let base = public_base();
+        let host = base.find("://").map_or(0, |i| i + 3);
+        base[..base[host..].find('/').map_or(base.len(), |i| host + i)].to_owned()
+    })
+}
+
+fn public_base() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
         std::env::var("HEYA_METADATA_PUBLIC_URL")
             .ok()
             .map(|url| url.trim_end_matches('/').to_owned())
             .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
             .unwrap_or_else(|| "https://heya.media".into())
-    });
-    format!("{base}{path}")
+    })
 }
 
-/// How a page appears when its link is shared: its public address and the
-/// preview card that chat apps and social sites draw from it.
+/// How a page appears when its link is shared or found: its public address,
+/// the preview card that chat apps and social sites draw from it, and what
+/// search engines read about it.
+#[derive(Default)]
 pub struct Card {
     pub path: String,
     pub title: String,
@@ -55,6 +70,13 @@ pub struct Card {
     pub image: Option<String>,
     /// The Open Graph type, such as music.song or video.movie.
     pub kind: &'static str,
+    /// The page's language as an `hreflang` value. English when absent.
+    pub language: Option<String>,
+    /// The same page in each saved language: its `hreflang` value and path.
+    /// The first is the default for every other language.
+    pub alternates: Vec<(String, String)>,
+    /// What the page describes, as schema.org JSON-LD.
+    pub data: Option<serde_json::Value>,
 }
 
 impl Card {
@@ -73,15 +95,49 @@ impl Card {
   <meta property="og:url" content="{url}">
   <meta property="og:title" content="{title}">
   <meta property="og:description" content="{description}">
-  <meta name="twitter:card" content="summary">"#,
-            self.kind
+  <meta name="twitter:card" content="{}">"#,
+            self.kind,
+            // Films and shows share a wide backdrop. Music and people share a square.
+            if self.kind.starts_with("video.") && self.image.is_some() {
+                "summary_large_image"
+            } else {
+                "summary"
+            }
         );
+        for (i, (language, path)) in self.alternates.iter().enumerate() {
+            let href = esc(&public(path));
+            if i == 0 {
+                write!(
+                    out,
+                    r#"
+  <link rel="alternate" hreflang="x-default" href="{href}">"#
+                )
+                .unwrap();
+            }
+            write!(
+                out,
+                r#"
+  <link rel="alternate" hreflang="{}" href="{href}">"#,
+                esc(language)
+            )
+            .unwrap();
+        }
         if let Some(image) = &self.image {
             write!(
                 out,
                 r#"
   <meta property="og:image" content="{}">"#,
                 esc(&public(image))
+            )
+            .unwrap();
+        }
+        if let Some(data) = &self.data {
+            // JSON never needs a literal "</", so the block cannot end early.
+            write!(
+                out,
+                r#"
+  <script type="application/ld+json">{}</script>"#,
+                data.to_string().replace("</", "<\\/")
             )
             .unwrap();
         }
@@ -98,66 +154,62 @@ pub fn page_with_card(
     card: Option<&Card>,
     content: String,
 ) -> Html<String> {
-    let local = area != "public";
-
     let mut nav = String::new();
-    if local {
-        // Catalogue opens on click and offers its sections on hover or focus.
+    // Catalogue opens on click and offers its sections on hover or focus.
+    write!(
+        nav,
+        r#"<div class="nav-menu"><a href="/catalog"{}>{}Catalogue{}</a><div class="menu split">"#,
+        active(area == "catalog"),
+        icon("catalog"),
+        icon("down")
+    )
+    .unwrap();
+    // Two columns: everything on screen, then music, which has its own genres.
+    nav.push_str(r#"<div class="menu-col"><span class="menu-head">Everything</span>"#);
+    for (key, name, glyph) in super::browse::GROUPS {
+        if key == "music" {
+            continue;
+        }
+        let href = if key.is_empty() {
+            "/catalog".to_owned()
+        } else {
+            format!("/catalog?group={key}")
+        };
+        write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
+    }
+    nav.push_str(r#"<span class="menu-rule" aria-hidden="true"></span>"#);
+    for (href, name, glyph) in [
+        ("/genres", "Genres", "tag"),
+        ("/studios", "Studios", "studio"),
+    ] {
+        write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
+    }
+    nav.push_str(r#"</div><div class="menu-col"><span class="menu-head">Music</span>"#);
+    for (href, name, glyph) in [
+        ("/catalog?group=music", "All music", "music"),
+        ("/music/brainz?kind=release-group", "Releases", "album"),
+        ("/music/genres", "Genres", "tag"),
+        ("/music/connections", "Connections", "graph"),
+    ] {
+        if href.starts_with("/music/brainz")
+            && !(crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled())
+        {
+            continue;
+        }
+        write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
+    }
+    nav.push_str("</div></div></div>");
+    for (path, name, key, glyph) in [
+        ("/providers", "Providers", "providers", "layers"),
+        ("/status", "Status", "status", "pulse"),
+    ] {
         write!(
             nav,
-            r#"<div class="nav-menu"><a href="/catalog"{}>{}Catalogue{}</a><div class="menu split">"#,
-            active(area == "catalog"),
-            icon("catalog"),
-            icon("down")
+            r#"<a href="{path}"{}>{}{name}</a>"#,
+            active(key == area),
+            icon(glyph)
         )
         .unwrap();
-        // Two columns: everything on screen, then music, which has its own genres.
-        nav.push_str(r#"<div class="menu-col"><span class="menu-head">Everything</span>"#);
-        for (key, name, glyph) in super::browse::GROUPS {
-            if key == "music" {
-                continue;
-            }
-            let href = if key.is_empty() {
-                "/catalog".to_owned()
-            } else {
-                format!("/catalog?group={key}")
-            };
-            write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
-        }
-        nav.push_str(r#"<span class="menu-rule" aria-hidden="true"></span>"#);
-        for (href, name, glyph) in [
-            ("/genres", "Genres", "tag"),
-            ("/studios", "Studios", "studio"),
-        ] {
-            write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
-        }
-        nav.push_str(r#"</div><div class="menu-col"><span class="menu-head">Music</span>"#);
-        for (href, name, glyph) in [
-            ("/catalog?group=music", "All music", "music"),
-            ("/music/brainz?kind=release-group", "Releases", "album"),
-            ("/music/genres", "Genres", "tag"),
-            ("/music/connections", "Connections", "graph"),
-        ] {
-            if href.starts_with("/music/brainz")
-                && !(crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled())
-            {
-                continue;
-            }
-            write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();
-        }
-        nav.push_str("</div></div></div>");
-        for (path, name, key, glyph) in [
-            ("/providers", "Providers", "providers", "layers"),
-            ("/status", "Status", "status", "pulse"),
-        ] {
-            write!(
-                nav,
-                r#"<a href="{path}"{}>{}{name}</a>"#,
-                active(key == area),
-                icon(glyph)
-            )
-            .unwrap();
-        }
     }
     write!(
         nav,
@@ -165,30 +217,23 @@ pub fn page_with_card(
         icon("launch")
     )
     .unwrap();
-    let search = if local {
-        format!(
-            r#"<form class="search" role="search" action="/catalog">
+    let search = format!(
+        r#"<form class="search" role="search" action="/catalog">
           <button aria-label="Search" title="Search">{}</button>
           <input type="search" name="q" value="{}" placeholder="Search catalogue…" aria-label="Search catalogue" maxlength="256" autocomplete="off">
           <kbd aria-hidden="true" class="js-only">/</kbd>
         </form>"#,
-            icon("search"),
-            esc(query)
-        )
-    } else {
-        String::new()
-    };
-    let download = if local {
-        format!(
-            r#"<a class="get" href="/download"{}>{}<span>Download</span></a>"#,
-            active(area == "download"),
-            icon("download")
-        )
-    } else {
-        String::new()
-    };
+        icon("search"),
+        esc(query)
+    );
+    let download = format!(
+        r#"<a class="get" href="/download"{}>{}<span>Download</span></a>"#,
+        active(area == "download"),
+        icon("download")
+    );
     Html(format!(
         include_str!("index.html"),
+        lang = esc(card.and_then(|c| c.language.as_deref()).unwrap_or("en")),
         title = esc(title),
         head = card.map(Card::head).unwrap_or_default(),
         nav = nav,

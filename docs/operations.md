@@ -22,7 +22,7 @@ Other combinations include `serve --cron` with a separate worker and `worker --c
 
 For local development, `make dev` runs the watched loopback catalogue with cron enabled. Start `make worker` separately. Set `HEYA_METADATA_CRON=false` on the watched process to split it out with `make cron`. Use `make all-in-one` to run all roles together without a watcher. These Make targets always point to local Compose.
 
-For deployment, run the binary directly. The workspace Make targets select the development database. The default listener is `127.0.0.1:3071`. Set `HEYA_METADATA_LISTEN` to override it and `HEYA_METADATA_PUBLIC_URL` to set the base for shared links. Terminate TLS at the network boundary and keep health, stats and docs on a trusted network. The unauthenticated `--local-catalog` preview allows edits and requires loopback.
+For deployment, run the binary directly. The workspace Make targets select the development database. The default listener is `127.0.0.1:3071`. Set `HEYA_METADATA_LISTEN` to override it and `HEYA_METADATA_PUBLIC_URL` to set the base for shared links. Terminate TLS at the network boundary and keep health, stats and docs on a trusted network. Only the operator can review editions and read the evidence tabs. The operator sends requests from the server itself to a loopback address, without proxy forwarding headers.
 
 Use `/health/live` for HTTP, `/health/ready` for database and migration checks, and `/stats` for provider and queue activity. Use `--log-json` for structured logs and `RUST_LOG` for filtering.
 
@@ -42,7 +42,9 @@ docker run --rm --env-file "$HEYA_ENV_FILE" -p 127.0.0.1:3071:3071 "$image" serv
 
 Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers and [ClickHouse](#hybrid-storage) on all participating processes.
 
-Use `serve --public-catalog` to serve the website on a network listener. Opening an artist automatically schedules missing provider details. The public website omits the local lookup, editing, evidence and playback controls. All `/v1` routes still require an installation token. Give the process a writable `HEYA_METADATA_IMAGE_CACHE_DIR` for preview images. The editable `--local-catalog` mode remains restricted to loopback.
+`serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. All `/v1` routes still require an installation token.
+
+Give the process a writable `HEYA_METADATA_IMAGE_CACHE_DIR` for preview images. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 
 For a native development build, run `docker build -t heya-metadata:local .` and `scripts/smoke-image heya-metadata:local`. The smoke test creates a disposable database, verifies the embedded OpenAPI document, applies migrations and checks readiness and queue processing.
 
@@ -80,6 +82,7 @@ The status page and `/stats` show the next slot, last dispatch, latest outcome a
 ## ClickHouse catalog
 
 Start with empty, dedicated PostgreSQL and ClickHouse databases.
+For a private ClickHouse certificate authority, set `HEYA_METADATA_CLICKHOUSE_CA_PEM` to its PEM certificate.
 Use ClickHouse 26.8 with [full-text indexes](https://clickhouse.com/docs/engines/table-engines/mergetree-family/textindexes).
 The service rejects a change of catalog storage on a populated PostgreSQL database.
 
@@ -157,7 +160,7 @@ After restoring both stores, run `heya-metadata migrate`, `heya-metadata archive
 
 ## Image cache
 
-`serve --local-catalog` serves same-origin WebP previews under `/images/v1/{digest}.webp`. It chooses [provider sizes](../src/http/browse/images.rs) where available and downscales larger AniList posters. Identical concurrent requests share one conversion.
+The catalogue serves same-origin WebP previews under `/images/v1/{digest}.webp`. It chooses [provider sizes](../src/http/browse/images.rs) where available and downscales larger AniList posters. Identical concurrent requests share one conversion.
 
 - Browsers cache each ETag for seven days with `private, max-age=604800, immutable`. A conditional request can return 304.
 - The [disk cache](../src/http/browse/cache/disk.rs) caps WebP payloads at 5 GB, evicts the least recently used files and expires previews after 30 days. Each server locks its own directory.
@@ -207,7 +210,7 @@ Review `plan.json` before running `make meta ARGS='catalog seed plan.json'`. It 
 
 ### Review editions
 
-On an artist page expand **Review editions**, search by release or provider, select the editions, enter a reason and choose **Group selected**, **Separate** or **Use automatic matching**. The local browser records the actor as `local-catalog`. Use the CLI for an individually named reviewer. This control is only available to the loopback preview and requires a same-origin request. Anyone with access to that local preview can review the catalogue.
+On an artist page expand **Review editions**, search by release or provider, select the editions, enter a reason and choose **Group selected**, **Separate** or **Use automatic matching**. The local browser records the actor as `local-catalog`. Use the CLI for an individually named reviewer. Only the operator can use this control, and it requires a same-origin request. Anyone with a shell on the server can review the catalogue.
 
 Operators can inspect the UUIDs and correct one artist's grouping with the metadata CLI. Set `ARTIST` to the artist UUID and `A` and `B` to the release or release-group UUIDs returned in `versions`.
 

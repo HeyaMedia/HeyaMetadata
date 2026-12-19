@@ -9,49 +9,53 @@ use uuid::Uuid;
 // No bearer credential. A digest of zero bytes cannot match a SHA-256 token.
 const ENRICHMENT: Uuid = Uuid::from_u128(0xad16b746_32a0_4362_987a_f978bf4aeb59);
 
-/// Resolve either address of an artist, publish local evidence on first use
-/// and let the existing provider dispatcher fill missing sections.
+/// The snapshot and the saved record use the same read path. Only an
+/// explicit artist read can create a plan for outside providers.
 pub async fn open_id(pool: &PgPool, requested: Uuid) -> Result<Uuid> {
+    resolve_id(pool, requested, true).await
+}
+
+/// A crawler may follow an existing alias, but cannot create a record or
+/// start enrichment just by walking the public catalogue.
+pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> Result<Uuid> {
     if requested.is_nil() {
         return Ok(requested);
     }
-    // A real Heya ID (including a retired ID) has precedence over aliases.
-    let identity: Option<(String, bool, Option<String>)> = sqlx::query_as(
-        "SELECT e.kind,e.retired,c.value FROM entity e LEFT JOIN claim c
-         ON c.entity_id=e.id AND c.scheme='musicbrainz' WHERE e.id=$1",
-    )
-    .bind(requested)
-    .fetch_optional(pool)
-    .await?;
-    let (id, mbid) = match identity {
-        Some((kind, false, value)) if kind == "artist" => {
-            (Some(requested), value.and_then(|s| s.parse().ok()))
-        }
-        Some(_) => return Ok(requested),
+    // Preserve legacy UUIDs and the tombstones for retired entities. An
+    // external identifier can also refer to an unfilled credit or edition.
+    let identity: Option<(Uuid, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT e.id,e.kind,e.retired,c.value FROM entity e LEFT JOIN claim c
+         ON c.entity_id=e.id AND c.scheme='musicbrainz' WHERE e.id=$1
+         UNION ALL
+         SELECT e.id,e.kind,e.retired,c.value FROM claim c JOIN entity e ON c.entity_id=e.id
+         WHERE c.scheme='musicbrainz' AND c.value=$2 AND c.kind IN ('artist','release_group','release','recording','work')
+         LIMIT 1",
+    ).bind(requested).bind(requested.to_string()).fetch_optional(pool).await?;
+    let (id, kind, mbid) = match identity {
+        Some((_, _, true, _)) => return Ok(requested),
+        Some((id, _, _, _)) if !enrich => return Ok(id),
+        None if !enrich => return Ok(requested),
+        Some((id, kind, false, value)) => (Some(id), kind, value.and_then(|s| s.parse().ok())),
         None => {
-            let linked = if archive::catalog_enabled() {
-                let db = archive::ClickHouse::connect()?;
-                super::search::identities(&db, std::iter::once(requested))
-                    .await?
-                    .remove(&("artist".to_owned(), requested))
-            } else {
-                sqlx::query_scalar(
-                    "SELECT entity_id FROM claim JOIN entity ON entity_id=id
-                     WHERE claim.kind='artist' AND scheme='musicbrainz' AND value=$1 AND NOT retired",
-                ).bind(requested.to_string()).fetch_optional(pool).await?
+            let Some(mirror) = musicbrainz::Mirror::published().await? else {
+                return Ok(requested);
             };
-            (linked, Some(requested))
+            let Some(kind) = mirror.kind(requested).await? else {
+                return Ok(requested);
+            };
+            (None, kind.replace('-', "_"), Some(requested))
         }
     };
     let mut resolved = id;
     if let Some(mbid) = mbid
         && musicbrainz::read_enabled()
+        && super::music::endpoint(&kind).is_some()
     {
-        match publish_artist(pool, mbid).await {
+        match publish_snapshot(pool, &kind, mbid).await {
             Ok(Some(owner)) => resolved = Some(owner),
             Ok(None) => {}
             Err(error) if id.is_some() => {
-                tracing::warn!(%error, "using saved artist without mirror")
+                tracing::warn!(%error, "using saved record without mirror")
             }
             Err(error) => return Err(error),
         }
@@ -59,20 +63,29 @@ pub async fn open_id(pool: &PgPool, requested: Uuid) -> Result<Uuid> {
     let Some(id) = resolved else {
         return Ok(requested);
     };
-    if let Err(error) = schedule(pool, id).await {
+    if kind == "artist"
+        && let Err(error) = schedule(pool, id).await
+    {
         tracing::warn!(%id, %error, "could not schedule artist enrichment");
     }
     Ok(id)
 }
 
-async fn publish_artist(pool: &PgPool, mbid: Uuid) -> Result<Option<Uuid>> {
+async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Option<Uuid>> {
+    let mut adapter = match kind {
+        "artist" => super::music::ARTIST_ADAPTER,
+        "release_group" => 2,
+        _ => 1,
+    };
     let external = mbid.to_string();
     let existing: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT entity_id,(state='ready' AND adapter<2) OR (state='queued' AND document IS NULL)
+        "SELECT entity_id,(state='ready' AND adapter<$3) OR (state='queued' AND document IS NULL)
          FROM source_record WHERE provider='musicbrainz'
-         AND kind='artist' AND external=$1 AND language='und'",
+         AND kind=$2 AND external=$1 AND language='und'",
     )
     .bind(&external)
+    .bind(kind)
+    .bind(adapter)
     .fetch_optional(pool)
     .await?;
     if let Some((owner, upgrade)) = existing
@@ -80,8 +93,20 @@ async fn publish_artist(pool: &PgPool, mbid: Uuid) -> Result<Option<Uuid>> {
     {
         return Ok(owner);
     }
+    // The progressive import publishes groups before editions. Re-read
+    // those early groups once, when their edition list becomes available.
+    if kind == "release_group"
+        && !musicbrainz::Mirror::published()
+            .await?
+            .is_some_and(|m| m.has("release"))
+    {
+        if let Some((Some(owner), _)) = existing {
+            return Ok(Some(owner));
+        }
+        adapter = 1;
+    }
     // No HTTP here. Read the published snapshot outside the publication lock.
-    let key = SourceKey::new("musicbrainz", "artist", &external, "und");
+    let key = SourceKey::new("musicbrainz", kind, &external, "und");
     let Some(facts) = musicbrainz::facts(pool, &key)
         .await?
         .filter(|f| f.links.len() <= 10_000)
@@ -94,15 +119,15 @@ async fn publish_artist(pool: &PgPool, mbid: Uuid) -> Result<Option<Uuid>> {
     // answer it before the worker starts. Never take a running worker's lease.
     let lease: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO source_record AS s(provider,kind,external,language,generation,requested_by,state,deadline,lease_until,adapter)
-         VALUES ('musicbrainz','artist',$1,'und',$2,$3,'running',now()+interval '1 minute',now()+interval '1 minute',2)
+         VALUES ('musicbrainz',$4,$1,'und',$2,$3,'running',now()+interval '1 minute',now()+interval '1 minute',$5)
          ON CONFLICT (provider,kind,external,language) DO UPDATE SET state='running',
-             deadline=excluded.deadline, lease_until=excluded.lease_until,adapter=2
-         WHERE (s.adapter<2 AND s.state='ready') OR (s.state='queued' AND s.document IS NULL)
+             deadline=excluded.deadline, lease_until=excluded.lease_until,adapter=excluded.adapter
+         WHERE (s.adapter<excluded.adapter AND s.state='ready') OR (s.state='queued' AND s.document IS NULL)
          RETURNING generation",
     )
     .bind(&external)
     .bind(generation)
-    .bind(ENRICHMENT)
+    .bind(ENRICHMENT).bind(kind).bind(adapter)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(lease) = lease
@@ -113,9 +138,10 @@ async fn publish_artist(pool: &PgPool, mbid: Uuid) -> Result<Option<Uuid>> {
     }
     let (owner, ready): (Option<Uuid>, bool) = sqlx::query_as(
         "SELECT entity_id,state='ready' FROM source_record WHERE provider='musicbrainz'
-         AND kind='artist' AND external=$1 AND language='und'",
+         AND kind=$2 AND external=$1 AND language='und'",
     )
     .bind(&external)
+    .bind(kind)
     .fetch_one(&mut *tx)
     .await?;
     if !ready {

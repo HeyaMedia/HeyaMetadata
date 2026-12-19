@@ -3,20 +3,13 @@ use super::{
     ui::{self, esc, icon},
 };
 use crate::stats::Provider;
-use axum::{
-    extract::{OriginalUri, State},
-    response::Html,
-};
+use axum::{extract::State, response::Html};
 use sqlx::PgPool;
 use std::fmt::Write;
 
 // The page renders a complete snapshot. With JavaScript it refreshes in place
 // from /stats and /stats/activity through the data-stat and data-field hooks.
-pub async fn index(
-    State(pool): State<PgPool>,
-    OriginalUri(uri): OriginalUri,
-) -> Result<Html<String>, ApiError> {
-    let local = uri.path() == "/status";
+pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
     let s = crate::stats::read(&pool)
         .await
         .map_err(ApiError::unavailable)?;
@@ -37,14 +30,9 @@ pub async fn index(
         ("Anime", "anime", s.catalog.anime),
         ("Music", "music", s.catalog.music),
     ] {
-        let name = if local {
-            format!(r#"<a href="/catalog?group={key}">{name}</a>"#)
-        } else {
-            name.into()
-        };
         write!(
             out,
-            r#"<span>{name}<b data-stat="catalog.{key}">{n}</b></span>"#
+            r#"<span><a href="/catalog?group={key}">{name}</a><b data-stat="catalog.{key}">{n}</b></span>"#
         )
         .unwrap();
     }
@@ -84,8 +72,7 @@ pub async fn index(
     }
     write!(
         out,
-        r#"</div></section><section class="activity"><div class="title-row"><h2>Recent activity</h2><a class="reset" href="/stats/activity">Activity JSON</a></div><ol class="feed"{}><li class="feed-empty">Lookups appear here as the worker runs them.</li></ol></section></div>"#,
-        if local { " data-local" } else { "" }
+        r#"</div></section><section class="activity"><div class="title-row"><h2>Recent activity</h2><a class="reset" href="/stats/activity">Activity JSON</a></div><ol class="feed" data-local><li class="feed-empty">Lookups appear here as the worker runs them.</li></ol></section></div>"#
     )
     .unwrap();
     out.push_str(r#"<section class="task-list"><div class="title-row"><h2>Scheduled work</h2><small>UTC</small></div><div class="queue-grid">"#);
@@ -104,12 +91,7 @@ pub async fn index(
             esc(task.last_run.as_deref().unwrap_or("—")),esc(task.next_run.as_deref().unwrap_or("Paused"))).unwrap();
     }
     out.push_str("</div></section>");
-    Ok(ui::page(
-        "Service status",
-        if local { "status" } else { "public" },
-        "",
-        out,
-    ))
+    Ok(ui::page("Service status", "status", "", out))
 }
 
 /// The state key and label shown on a provider card. The live script mirrors this.

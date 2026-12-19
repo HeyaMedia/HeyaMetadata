@@ -1,0 +1,133 @@
+//! Allowances for the actions that start provider work. Each visitor has a
+//! small allowance per minute, and the whole site has a ceiling, because a
+//! forwarded address can be forged when a request skips the proxy. Provider
+//! budgets and queue limits still apply behind both.
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const WINDOW: Duration = Duration::from_secs(60);
+/// Forget the oldest windows rather than grow without bound.
+const VISITORS: usize = 20_000;
+
+/// Requests per minute for one visitor, then for everyone together.
+fn allowance(action: &str) -> (u32, u32) {
+    match action {
+        "youtube" | "preview" => (60, 1200),
+        "queue" => (12, 240),
+        _ => (30, 600),
+    }
+}
+
+struct Window {
+    start: Instant,
+    used: u32,
+}
+
+impl Window {
+    fn take(&mut self, now: Instant, limit: u32) -> bool {
+        if now.duration_since(self.start) >= WINDOW {
+            self.start = now;
+            self.used = 0;
+        }
+        self.used += 1;
+        self.used <= limit
+    }
+}
+
+#[derive(Default)]
+struct Ledger {
+    visitors: HashMap<(String, &'static str), Window>,
+    site: HashMap<&'static str, Window>,
+}
+
+static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+
+/// Count one action and say whether it is still within both allowances.
+pub(super) fn allow(visitor: &str, action: &'static str) -> bool {
+    allow_at(visitor, action, Instant::now())
+}
+
+fn allow_at(visitor: &str, action: &'static str, now: Instant) -> bool {
+    let (each, all) = allowance(action);
+    let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let ledger = ledger.get_or_insert_with(Ledger::default);
+    if ledger.visitors.len() >= VISITORS {
+        ledger
+            .visitors
+            .retain(|_, w| now.duration_since(w.start) < WINDOW);
+        if ledger.visitors.len() >= VISITORS {
+            ledger.visitors.clear();
+        }
+    }
+    let fresh = || Window {
+        start: now,
+        used: 0,
+    };
+    ledger
+        .visitors
+        .entry((visitor.to_owned(), action))
+        .or_insert_with(fresh)
+        .take(now, each)
+        && ledger
+            .site
+            .entry(action)
+            .or_insert_with(fresh)
+            .take(now, all)
+}
+
+/// Search engines and link previews read pages but never start lookups.
+pub(super) fn crawler(agent: &str) -> bool {
+    let agent = agent.to_ascii_lowercase();
+    agent.is_empty()
+        || [
+            "bot",
+            "crawl",
+            "spider",
+            "slurp",
+            "facebookexternalhit",
+            "embedly",
+            "preview",
+            "headless",
+            "lighthouse",
+            "curl/",
+            "wget/",
+            "python-",
+            "go-http-client",
+        ]
+        .iter()
+        .any(|word| agent.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_visitor_has_an_allowance_that_renews_every_minute() {
+        let start = Instant::now();
+        for _ in 0..12 {
+            assert!(allow_at("203.0.113.7", "queue", start));
+        }
+        assert!(!allow_at("203.0.113.7", "queue", start));
+        assert!(allow_at("203.0.113.8", "queue", start));
+        assert!(allow_at("203.0.113.7", "queue", start + WINDOW));
+    }
+
+    #[test]
+    fn crawlers_and_scripts_never_start_lookups() {
+        for agent in [
+            "",
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0)",
+            "facebookexternalhit/1.1",
+            "Mozilla/5.0 HeadlessChrome/120.0",
+            "curl/8.4.0",
+        ] {
+            assert!(crawler(agent), "{agent}");
+        }
+        assert!(!crawler(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15"
+        ));
+    }
+}

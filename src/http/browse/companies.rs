@@ -217,6 +217,9 @@ pub(super) async fn index(
     if q.len() > 256 {
         return Err(invalid());
     }
+    if !q.is_empty() {
+        noindex();
+    }
     let mut out = format!(
         r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/catalog">{}Catalogue</a>{}<span aria-current="page">Studios</span></nav><div class="title-row"><h1>Studios and networks</h1></div><form class="studio-search" role="search" action="/studios">{}<input type="search" name="q" value="{}" placeholder="Find a studio or network…" aria-label="Find a studio or network" maxlength="256" autocomplete="off"></form>"#,
         icon("catalog"),

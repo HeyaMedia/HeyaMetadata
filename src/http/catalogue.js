@@ -197,12 +197,11 @@
         reveal();
         load.disabled = false;
       };
-      try {
-        const intent = JSON.parse(sessionStorage.getItem('heya.open'));
-        sessionStorage.removeItem('heya.open');
-        if (load && load.dataset.step !== 'compare' && intent?.path === location.pathname && Date.now()-intent.at < 15000 &&
-            (intent.step === 'open' || intent.step === load.dataset.step)) load.click();
-      } catch {}
+      // Viewing an item that is not saved yet loads it, for every visitor. The
+      // server limits each visitor and refuses crawlers, so a crawl never
+      // fans out into provider lookups. Comparing editions stays a choice.
+      try { sessionStorage.removeItem('heya.open'); } catch {}
+      if (load && load.dataset.step !== 'compare' && !navigator.webdriver) load.click();
 
 
       // The masthead stays pinned. On a record it carries a bar whose chip for
@@ -238,7 +237,7 @@
         if (!strip) return;
         const line = mast.getBoundingClientRect().bottom + 24;
         let now = null;
-        for (const a of strip.children) {
+        for (const a of strip.querySelectorAll('a[href^="#"]')) {
           const section = !a.hidden && document.getElementById(a.hash.slice(1));
           if (section && !section.hidden && section.getBoundingClientRect().top <= line) now = a;
         }
@@ -1442,15 +1441,17 @@
     const soft = () => !!bar && !bar.hidden;
     // New details are swapped into the page in place, keeping the scroll position.
     function refresh() {
-      go(location.pathname + location.search, {mode: 'replace', scroll: scrollY});
+      go(location.pathname + location.search, {mode: 'replace', scroll: scrollY, fresh: true});
     }
-    async function go(url, {mode = 'push', scroll = 0} = {}) {
+    async function go(url, {mode = 'push', scroll = 0, fresh = false} = {}) {
       travel?.abort();
       const trip = travel = new AbortController();
       const target = new URL(url, location.href);
       let doc;
       try {
-        const response = await fetch(target, {signal: trip.signal, headers: {Accept: 'text/html'}});
+        // New details must not come back from the browser's copy of the page.
+        const response = await fetch(target, {signal: trip.signal, headers: {Accept: 'text/html'},
+          cache: fresh ? 'no-cache' : 'default'});
         if (!(response.headers.get('content-type') || '').startsWith('text/html')) throw new Error();
         doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         if (!doc.querySelector('main#content')) throw new Error();

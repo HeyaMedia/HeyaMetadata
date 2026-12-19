@@ -7,7 +7,7 @@ pub(crate) fn catalog_enabled() -> bool {
 
 mod client;
 pub(crate) mod evidence;
-pub(crate) use client::ClickHouse;
+pub(crate) use client::{ClickHouse, transient};
 
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;

@@ -235,8 +235,9 @@ pub async fn publish(
             .contains_key("musicbrainz.release_groups.through")
         && key.external.parse::<Uuid>().is_ok()
     {
-        sqlx::query("UPDATE source_record SET adapter=2 WHERE generation=$1 AND adapter<2")
+        sqlx::query("UPDATE source_record SET adapter=$2 WHERE generation=$1 AND adapter<$2")
             .bind(generation)
+            .bind(super::music::ARTIST_ADAPTER)
             .execute(&mut **tx)
             .await?;
     }

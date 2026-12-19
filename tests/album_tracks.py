@@ -1,5 +1,6 @@
 """One album page across published stores and a late MusicBrainz release."""
 
+from html import unescape
 import re
 from concurrent.futures import ThreadPoolExecutor
 from catalog import Api, Service, Stub, mbid, postgres
@@ -283,24 +284,39 @@ if __name__ == "__main__":
         service = Service("heya-metadata", base + "/metadata", HEYA_METADATA_FIXTURE_ORIGIN=origin)
         service.cli("migrate")
         token = service.cli("client", "add", "albums").strip()
-        with service.run("serve", local_catalog=True) as host, service.run("worker"):
+        with service.run("serve") as host, service.run("worker"):
             scenario(Api(host, token), stub, service.cli, lambda s: execute(s, "metadata"))
         before = stub.calls.copy()
-        with service.run("serve", public_catalog=True) as host:
-            public = {"Host": "heya.media"}
-            assert b"Browse the catalogue" in http(host + "/", headers=public)[0]
-            http(host + "/v1/search?q=singer", 401, headers=public)
+        with service.run("serve") as host:
+            # A visitor behind the proxy sees the same pages and playback as the
+            # operator, but never edition review or the evidence tabs.
+            visitor = {"Host": "heya.media", "X-Forwarded-For": "203.0.113.9",
+                       "User-Agent": "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15"}
+            assert b"Browse the catalogue" in http(host + "/", headers=visitor)[0]
+            http(host + "/v1/search?q=singer", 401, headers=visitor)
+            played = 0
             for identifier in (1, 2):
                 uid = execute(f"SELECT entity_id FROM claim WHERE scheme='musicbrainz' AND value='{mbid(identifier)}'", "metadata")
                 path = f"{host}/catalog/{uid}"
-                page = http(path, headers=public)[0]
-                for marker in (b"data-queue=", b"data-review=", b"data-lookup=", b"data-youtube=", b"tab=json", b"tab=sources"):
+                page, headers = http(path, headers=visitor)
+                assert headers["Cache-Control"].startswith("public"), headers["Cache-Control"]
+                for marker in (b"data-review=", b"tab=json", b"tab=sources"):
                     assert marker not in page, marker
-                http(path + "?tab=json", 400, headers=public)
-                # Spoofing loopback must never restore a local-only action.
-                for route, action in [("grouping", "review"), ("queue", "queue"), (f"lookup/{uid}", "lookup"),
-                                      (f"youtube/{uid}", "youtube"), (f"preview/{uid}", "preview")]:
-                    http(f"{path}/{route}", 404, method="POST", headers={"Origin": host, "X-Heya-Local": action})
+                http(path + "?tab=json", 400, headers=visitor)
+                # Spoofing loopback through the proxy never makes a visitor the operator.
+                spoofed = {**visitor, "Host": host.split("//")[1], "Origin": host, "X-Heya-Local": "review"}
+                http(f"{path}/grouping", 403, method="POST", headers=spoofed)
+                queue = re.search(rb'data-queue="([^"]+)"', page)
+                if not queue:
+                    continue
+                played += 1
+                url = host + unescape(queue.group(1).decode())
+                ask = {**visitor, "Origin": "https://heya.media", "X-Heya-Local": "queue"}
+                http(url, method="POST", headers=ask)
+                # Another site's page and crawlers start nothing.
+                http(url, 403, method="POST", headers={**ask, "Origin": "https://elsewhere.example"})
+                http(url, 403, method="POST", headers={**ask, "User-Agent": "Googlebot/2.1"})
+            assert played
         assert stub.calls == before
-    print("Public catalogue · read-only pages, private API, no lookup, review or playback actions")
+    print("Catalogue · one mode: visitors play, only the operator reviews editions")
     print("Album · late MusicBrainz publication, protected store IDs, unified tracks and source links")

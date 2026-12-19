@@ -38,12 +38,8 @@ async fn published() -> Result<Mirror, ApiError> {
         .ok_or_else(missing)
 }
 
-fn address(kind: &str, id: Uuid) -> String {
-    if kind == "artist" {
-        format!("/catalog/{id}")
-    } else {
-        format!("{ROOT}/{kind}/{id}")
-    }
+fn address(_kind: &str, id: Uuid) -> String {
+    format!("/catalog/{id}")
 }
 
 fn directory_href(q: &str, kind: &str, page: Option<(&str, String)>) -> String {
@@ -436,7 +432,7 @@ pub(super) async fn discography(
             }
             format!("/catalog/{id}?offset={n}#more-releases")
         } else {
-            format!("{ROOT}/{kind}/{id}?offset={n}")
+            format!("/catalog/{id}?offset={n}")
         }
     });
     out.push_str("</section>");
@@ -475,7 +471,7 @@ fn tracks(out: &mut String, mirror: &Mirror, release: &Value, id: Uuid) {
                 artists = credits(mirror, recording);
             }
             let name = if let Some(rid) = mbid(recording) {
-                format!(r#"<a href="{ROOT}/recording/{rid}?release={id}">{name}</a>"#)
+                format!(r#"<a href="/catalog/{rid}?release={id}">{name}</a>"#)
             } else {
                 name
             };
@@ -513,16 +509,32 @@ pub(super) async fn page(
     Path((kind, id)): Path<(String, Uuid)>,
     Query(query): Query<DetailQuery>,
 ) -> Result<Response, ApiError> {
-    let name = kind_name(&kind).ok_or_else(missing)?;
+    kind_name(&kind).ok_or_else(missing)?;
     if !(0..=MAX_OFFSET).contains(&query.offset)
         || (query.release.is_some() && kind != "recording")
         || (query.offset > 0 && !matches!(kind.as_str(), "artist" | "release-group"))
     {
         return Err(invalid());
     }
-    if kind == "artist" {
-        return Ok(artist::redirect(id, &uri).into_response());
-    }
+    Ok(artist::redirect(id, &uri).into_response())
+}
+
+pub(super) async fn unpublished_kind(id: Uuid) -> Result<Option<String>, ApiError> {
+    let Some(mirror) = Mirror::published().await.map_err(ApiError::unavailable)? else {
+        return Ok(None);
+    };
+    mirror.kind(id).await.map_err(ApiError::unavailable)
+}
+
+pub(super) async fn supplement(
+    id: Uuid,
+    kind: &str,
+    offset: i64,
+    release: Option<Uuid>,
+) -> Result<Response, ApiError> {
+    let name = kind_name(kind).ok_or_else(missing)?;
+    super::noindex();
+    let query = DetailQuery { offset, release };
     let mirror = published().await?;
     let release = if let Some(release) = query.release {
         Some(
@@ -539,8 +551,8 @@ pub(super) async fn page(
         .as_ref()
         .map(|r| nested(r, id).ok_or_else(missing))
         .transpose()?;
-    let full = if mirror.has(&kind) {
-        mirror.get(&kind, id).await.map_err(ApiError::unavailable)?
+    let full = if mirror.has(kind) {
+        mirror.get(kind, id).await.map_err(ApiError::unavailable)?
     } else {
         None
     };
@@ -580,7 +592,7 @@ pub(super) async fn page(
         .unwrap();
     }
     out.push_str(r#"</div></article><div class="split mb-body"><div class="body">"#);
-    discography(&mut out, &mirror, id, &kind, query.offset).await?;
+    discography(&mut out, &mirror, id, kind, query.offset).await?;
     if kind == "release" {
         tracks(&mut out, &mirror, doc, id);
     }

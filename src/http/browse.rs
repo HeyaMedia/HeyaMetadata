@@ -1,4 +1,4 @@
-//! Public catalogue and loopback-only controls. Artist detail reads share the API enrichment path.
+//! The catalogue website. Artist detail reads share the API enrichment path.
 use super::ApiError;
 mod artist;
 mod audio;
@@ -13,8 +13,10 @@ pub(super) mod graph;
 mod home;
 mod images;
 mod language;
+mod limits;
 mod musicbrainz;
 use images::{backdrop, original, preview, thumbnail, tmdb};
+pub(super) use open::on_read;
 mod open;
 mod outlets;
 mod record;
@@ -43,15 +45,87 @@ use sqlx::PgPool;
 use std::fmt::Write;
 use uuid::Uuid;
 
-// Visibility of local-only controls follows the router, never a request header.
-// Actions themselves are only registered on the loopback router.
-tokio::task_local! { static LOCAL_CONTROLS: bool; }
+// One catalogue for every deployment. Playback, previews and lookups work for
+// every visitor. Reviewing editions and reading the evidence tabs are for the
+// operator, decided on each request from where it came from.
+tokio::task_local! { static OPERATOR: bool; }
 
-fn local_controls() -> bool {
-    LOCAL_CONTROLS.try_with(|local| *local).unwrap_or(false)
+// A page that should stay out of search results says so while it renders.
+tokio::task_local! { static HIDDEN: std::cell::Cell<bool>; }
+
+/// Keep the page being rendered out of search results: an unsaved preview, a
+/// search, or a record known only from the MusicBrainz mirror. Crawlers still
+/// read it and follow its links.
+pub(super) fn noindex() {
+    let _ = HIDDEN.try_with(|hidden| hidden.set(true));
 }
 
-pub fn routes(local: bool) -> Router<PgPool> {
+/// Whether the current request comes from the operator.
+pub(super) fn operator() -> bool {
+    OPERATOR.try_with(|operator| *operator).unwrap_or(false)
+}
+
+/// Mark each request as the operator's or a visitor's for the handlers below.
+/// The operator sits at the server itself: a loopback connection to a loopback
+/// Host with no proxy in between. Proxies add their own forwarding headers.
+pub(super) async fn identify(req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback());
+    let operator = peer
+        && local_host(req.headers()).is_some()
+        && !FORWARDED
+            .iter()
+            .any(|name| req.headers().contains_key(*name));
+    OPERATOR.scope(operator, next.run(req)).await
+}
+
+const FORWARDED: [&str; 5] = [
+    "cf-connecting-ip",
+    "cf-ray",
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+];
+
+/// A request sent by one of the catalogue's own pages: its origin is the host
+/// it asked, or the public site.
+fn same_site(headers: &axum::http::HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| {
+            origin == format!("http://{host}") || origin == format!("https://{host}")
+        })
+        || origin == ui::public_origin()
+}
+
+/// Who is asking, for the per-visitor allowance: the address the proxy saw, or
+/// the connecting address.
+fn visitor(req: &Request) -> String {
+    let forwarded = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    forwarded("cf-connecting-ip")
+        .or_else(|| forwarded("x-forwarded-for"))
+        .or_else(|| {
+            req.extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|peer| peer.0.ip().to_string())
+        })
+        .unwrap_or_default()
+}
+
+pub fn routes() -> Router<PgPool> {
     let pages = Router::new()
         .route("/", get(home::landing))
         .route("/catalog", get(index))
@@ -78,35 +152,28 @@ pub fn routes(local: bool) -> Router<PgPool> {
             "/studios/{scheme}/{kind}/{value}/tiles",
             get(companies::tiles),
         );
-    let router = if local {
-        pages
-            .route("/catalog/{id}/queue", axum::routing::post(tracks::queue))
-            .route(
-                "/catalog/{parent}/youtube/{id}",
-                get(youtube::status).post(youtube::request),
-            )
-            .route(
-                "/catalog/{parent}/preview/{id}",
-                get(audio::status).post(audio::request),
-            )
-            .route(
-                "/catalog/{id}/grouping",
-                axum::routing::post(discography::review),
-            )
-            .route(
-                "/catalog/{parent}/lookup/{id}",
-                get(open::status).post(open::request),
-            )
-            .route_layer(middleware::from_fn(local_only))
-    } else {
-        pages
-    };
-    router.route_layer(middleware::from_fn(
-        move |req: Request, next: Next| async move {
-            let response = LOCAL_CONTROLS.scope(local, next.run(req)).await;
-            page_headers(response)
-        },
-    ))
+    let actions = Router::new()
+        .route("/catalog/{id}/queue", axum::routing::post(tracks::queue))
+        .route(
+            "/catalog/{parent}/youtube/{id}",
+            get(youtube::status).post(youtube::request),
+        )
+        .route(
+            "/catalog/{parent}/preview/{id}",
+            get(audio::status).post(audio::request),
+        )
+        .route(
+            "/catalog/{id}/grouping",
+            axum::routing::post(discography::review),
+        )
+        .route(
+            "/catalog/{parent}/lookup/{id}",
+            get(open::status).post(open::request),
+        )
+        .route_layer(middleware::from_fn(actions));
+    pages
+        .merge(actions)
+        .route_layer(middleware::from_fn(page_headers))
 }
 
 pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::uri::Authority> {
@@ -129,7 +196,6 @@ pub(super) async fn errors(req: Request, next: Next) -> Response {
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/html"));
-    let local = local_host(req.headers()).is_some();
     let response = next.run(req).await;
     let status = response.status();
     let json = response
@@ -148,7 +214,7 @@ pub(super) async fn errors(req: Request, next: Next) -> Response {
     let code = serde_json::from_slice::<super::Problem>(&body)
         .map(|p| p.code)
         .unwrap_or_default();
-    let mut page = axum::response::IntoResponse::into_response(error_page(status, &code, local));
+    let mut page = axum::response::IntoResponse::into_response(error_page(status, &code));
     *page.status_mut() = status;
     let headers = page.headers_mut();
     headers.insert(
@@ -166,7 +232,7 @@ pub(super) async fn errors(req: Request, next: Next) -> Response {
     page
 }
 
-fn error_page(status: StatusCode, code: &str, local: bool) -> Html<String> {
+fn error_page(status: StatusCode, code: &str) -> Html<String> {
     let (title, text) = match status.as_u16() {
         404 => (
             "Nothing here",
@@ -178,7 +244,11 @@ fn error_page(status: StatusCode, code: &str, local: bool) -> Html<String> {
         ),
         403 => (
             "Not available here",
-            "This page is only open on the local catalogue.",
+            "This action is not open to this request.",
+        ),
+        429 => (
+            "Slow down a little",
+            "Too many requests came from here in a short time. Try again in a while.",
         ),
         408 | 504 => (
             "That took too long",
@@ -203,56 +273,133 @@ fn error_page(status: StatusCode, code: &str, local: bool) -> Html<String> {
             format!(" · {}", esc(&code.replace('_', " ")))
         }
     );
-    if local {
-        write!(
-            out,
-            r#"<form class="studio-search" role="search" action="/catalog">{}<input type="search" name="q" placeholder="Search the catalogue…" aria-label="Search the catalogue" maxlength="256" autocomplete="off"></form><div class="error-actions"><a class="action" href="/catalog">Browse the catalogue</a><a class="ghost" href="/">Go home</a></div>"#,
-            icon("search")
-        )
-        .unwrap();
-    } else {
-        out.push_str(r#"<div class="error-actions"><a class="action" href="/docs">Read the API docs</a></div>"#);
-    }
+    write!(
+        out,
+        r#"<form class="studio-search" role="search" action="/catalog">{}<input type="search" name="q" placeholder="Search the catalogue…" aria-label="Search the catalogue" maxlength="256" autocomplete="off"></form><div class="error-actions"><a class="action" href="/catalog">Browse the catalogue</a><a class="ghost" href="/">Go home</a></div>"#,
+        icon("search")
+    )
+    .unwrap();
     out.push_str("</div></section>");
     let title = format!(
         "{} {}",
         status.as_u16(),
         status.canonical_reason().unwrap_or("Error")
     );
-    ui::page(&title, if local { "" } else { "public" }, "", out)
+    ui::page(&title, "", "", out)
 }
 
-async fn local_only(req: Request, next: Next) -> Result<Response, StatusCode> {
-    let host = local_host(req.headers()).ok_or(StatusCode::FORBIDDEN)?;
-    if req.method() == axum::http::Method::POST
-        && (req
-            .headers()
-            .get(header::ORIGIN)
-            .is_none_or(|o| o != format!("http://{host}").as_str())
-            || req.headers().get("x-heya-local").is_none_or(|h| {
-                h != if req.uri().path().ends_with("/grouping") {
-                    "review"
-                } else if req.uri().path().contains("/youtube/") {
-                    "youtube"
-                } else if req.uri().path().ends_with("/queue") {
-                    "queue"
-                } else if req.uri().path().contains("/preview/") {
-                    "preview"
-                } else {
-                    "lookup"
-                }
-            }))
-    {
+/// Actions start provider work, so each needs a request from one of the
+/// catalogue's own pages, with the header a plain form or link cannot send.
+/// Visitors have an allowance on top of the provider budgets, and crawlers
+/// start nothing. Reviewing groupings changes the catalogue, so only the
+/// operator may do it.
+async fn actions(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let path = req.uri().path();
+    let action = if path.ends_with("/grouping") {
+        "review"
+    } else if path.contains("/youtube/") {
+        "youtube"
+    } else if path.ends_with("/queue") {
+        "queue"
+    } else if path.contains("/preview/") {
+        "preview"
+    } else {
+        "lookup"
+    };
+    if action == "review" && !operator() {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if req.method() == axum::http::Method::POST {
+        if !same_site(req.headers())
+            || req
+                .headers()
+                .get("x-heya-local")
+                .is_none_or(|h| h != action)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !operator() {
+            let agent = req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if limits::crawler(agent) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if !limits::allow(&visitor(&req), action) {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
     }
     Ok(next.run(req).await)
 }
 
-fn page_headers(mut res: Response) -> Response {
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, no-store"),
-    );
+/// Visitors' saved pages may be cached for a few minutes, by browsers and by
+/// the proxy, and revalidated by their tag. Previews, pages for the operator
+/// and action states change at any moment, so none of them is stored.
+async fn page_headers(req: Request, next: Next) -> Response {
+    let get = req.method() == axum::http::Method::GET;
+    let tag = req.headers().get(header::IF_NONE_MATCH).cloned();
+    let (mut res, hidden) = HIDDEN
+        .scope(std::cell::Cell::new(false), async {
+            let res = next.run(req).await;
+            (res, HIDDEN.with(std::cell::Cell::get))
+        })
+        .await;
+    if hidden {
+        res.headers_mut()
+            .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
+    }
+    // A preview changes as soon as its lookup lands, so only saved pages wait.
+    let page = get
+        && !operator()
+        && !hidden
+        && res.status() == StatusCode::OK
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+    if page {
+        let (mut parts, body) = res.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap_or_default();
+        let etag = format!(
+            "W/\"{}\"",
+            hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..12])
+        );
+        let fresh = tag.as_ref().is_some_and(|t| {
+            t.to_str().is_ok_and(|t| {
+                t.split(',')
+                    .any(|t| t.trim() == "*" || t.trim().trim_start_matches("W/") == &etag[2..])
+            })
+        });
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, max-age=300, stale-while-revalidate=86400"),
+        );
+        // Watch offers follow the visitor's region.
+        parts.headers.insert(
+            header::VARY,
+            header::HeaderValue::from_static("Accept-Language"),
+        );
+        parts
+            .headers
+            .insert(header::ETAG, header::HeaderValue::from_str(&etag).unwrap());
+        res = if fresh {
+            parts.status = StatusCode::NOT_MODIFIED;
+            parts.headers.remove(header::CONTENT_TYPE);
+            Response::from_parts(parts, axum::body::Body::empty())
+        } else {
+            Response::from_parts(parts, axum::body::Body::from(body))
+        };
+    } else {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, no-store"),
+        );
+    }
     res.headers_mut().insert(
         header::REFERRER_POLICY,
         header::HeaderValue::from_static("no-referrer"),
@@ -769,6 +916,9 @@ async fn index(
         .map_err(ApiError::unavailable)?;
     let total = rows.first().map_or(0, |r| r.total);
     let searching = !filter.q.is_empty();
+    if searching {
+        noindex();
+    }
     let mut out = String::new();
     let heading = if searching {
         format!("Results for “{}”", esc(&filter.q))

@@ -1,6 +1,35 @@
 use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
 use reqwest::{Client, Url, header::HeaderValue};
 use std::time::Duration;
+
+// Keep the error classification without logging a query URL or body.
+#[derive(Debug)]
+struct Transport(&'static str);
+impl std::fmt::Display for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClickHouse transport error ({})", self.0)
+    }
+}
+impl std::error::Error for Transport {}
+
+fn transport(err: reqwest::Error) -> anyhow::Error {
+    if err.is_timeout() {
+        Transport("timeout").into()
+    } else if err.is_connect() {
+        Transport("connection").into()
+    } else if err.is_body() || err.is_decode() {
+        Transport("incomplete response").into()
+    } else if err.is_request() {
+        Transport("request interrupted").into()
+    } else {
+        anyhow::anyhow!("invalid ClickHouse request")
+    }
+}
+
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    error.is::<Transport>()
+}
 
 pub(crate) struct ClickHouse {
     client: Client,
@@ -51,12 +80,18 @@ impl ClickHouse {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "invalid ClickHouse database name"
         );
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(120))
-            .build()?;
+            .timeout(Duration::from_secs(120));
+        if let Ok(pem) = std::env::var("HEYA_METADATA_CLICKHOUSE_CA_PEM") {
+            ensure!(endpoint.scheme() == "https", "ClickHouse CA requires HTTPS");
+            let ca = reqwest::Certificate::from_pem(pem.as_bytes())
+                .context("invalid ClickHouse CA certificate")?;
+            builder = builder.tls_certs_only([ca]);
+        }
+        let client = builder.build()?;
         let (username, password) = if local {
             (
                 "heya".to_string(),
@@ -92,6 +127,16 @@ impl ClickHouse {
         data: Vec<u8>,
         limit: usize,
     ) -> Result<String> {
+        self.send(sql, params, data.into(), limit).await
+    }
+
+    async fn send(
+        &self,
+        sql: &str,
+        params: &[(&str, &str)],
+        data: Bytes,
+        limit: usize,
+    ) -> Result<String> {
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -109,11 +154,7 @@ impl ClickHouse {
         } else {
             request.query(&[("query", sql)]).body(data)
         };
-        let mut response = request
-            .send()
-            .await
-            .ok()
-            .context("ClickHouse request failed")?;
+        let mut response = request.send().await.map_err(transport)?;
         ensure!(
             response.status().is_success()
                 && !response
@@ -123,12 +164,7 @@ impl ClickHouse {
             response.status().as_u16()
         );
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .ok()
-            .context("incomplete ClickHouse response")?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
             ensure!(
                 body.len() + chunk.len() <= limit,
                 "ClickHouse response too large"
@@ -138,8 +174,14 @@ impl ClickHouse {
         String::from_utf8(body).context("invalid ClickHouse response")
     }
     pub async fn execute(&self, sql: &str, body: Vec<u8>) -> Result<()> {
+        self.execute_bytes(sql, body.into()).await
+    }
+    pub(crate) async fn execute_bytes(&self, sql: &str, body: Bytes) -> Result<()> {
         ensure!(
-            self.query(sql, &[], body).await?.trim().is_empty(),
+            self.send(sql, &[], body, 128 << 20)
+                .await?
+                .trim()
+                .is_empty(),
             "unexpected ClickHouse write response"
         );
         Ok(())

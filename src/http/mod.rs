@@ -9,6 +9,7 @@ mod health;
 mod movies;
 mod page;
 mod recommendations;
+mod seo;
 mod shared;
 mod ui;
 
@@ -27,7 +28,7 @@ use axum::{
     routing::get,
 };
 use sqlx::PgPool;
-use tower_http::timeout::TimeoutLayer;
+use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
@@ -112,20 +113,22 @@ macro_rules! asset {
             } else {
                 bytes
             };
-            ([("content-type", $mime)], bytes)
+            // Asset addresses carry no content hash, so caches check back hourly.
+            (
+                [
+                    ("content-type", $mime),
+                    (
+                        "cache-control",
+                        "public, max-age=3600, stale-while-revalidate=86400",
+                    ),
+                ],
+                bytes,
+            )
         })
     };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Catalogue {
-    Disabled,
-    Local,
-    Public,
-}
-
-pub fn router(pool: PgPool, catalog: Catalogue) -> anyhow::Result<Router> {
-    let local_catalog = catalog == Catalogue::Local;
+pub fn router(pool: PgPool) -> anyhow::Result<Router> {
     let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
@@ -135,15 +138,13 @@ pub fn router(pool: PgPool, catalog: Catalogue) -> anyhow::Result<Router> {
             "showDeveloperTools": "never", "agent": { "disabled": true },
         }),
     );
-    let api = if catalog != Catalogue::Disabled {
-        api.merge(browse::routes(local_catalog))
-            .route("/status", get(page::index))
-    } else {
-        api.route("/", get(page::index))
-    };
     let app = api
+        .merge(browse::routes())
+        .merge(seo::routes())
+        .route("/status", get(page::index))
         .route("/icons.svg", asset!("icons.svg", "image/svg+xml"))
         .route("/mark.svg", asset!("mark.svg", "image/svg+xml"))
+        .route("/favicon.ico", asset!("mark.svg", "image/svg+xml"))
         .route("/providers.svg", asset!("providers.svg", "image/svg+xml"))
         .route(
             "/graph.js",
@@ -164,21 +165,19 @@ pub fn router(pool: PgPool, catalog: Catalogue) -> anyhow::Result<Router> {
         )
         .with_state(pool)
         .layer(axum::Extension(jobs))
-        .layer(axum::Extension(activity::LocalCatalogue(local_catalog)))
         .route("/openapi.json", get(move || async move { Json(spec) }))
         .merge(docs)
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") })
         .layer(middleware::from_fn(browse::errors))
+        .layer(middleware::from_fn(browse::identify))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),
         ))
-        .layer(middleware::from_fn(access_log));
-    if catalog != Catalogue::Disabled {
-        browse::cache::attach(app, local_catalog)
-    } else {
-        Ok(app)
-    }
+        .layer(middleware::from_fn(access_log))
+        // Brotli or gzip for every client, local or behind the proxy.
+        .layer(CompressionLayer::new());
+    browse::cache::attach(app)
 }
 
 async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {
@@ -243,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn live_and_docs_are_available_without_a_database() {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let app = router(pool, Catalogue::Disabled).unwrap();
+        let app = router(pool).unwrap();
         for path in [
             "/health/live",
             "/docs",

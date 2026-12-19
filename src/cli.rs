@@ -33,16 +33,16 @@ pub enum Command {
     Musicbrainz(crate::musicbrainz::Command),
     /// Discover, inspect and rebuild shared metadata.
     Catalog(crate::catalog::commands::Catalog),
-    /// Serve the API and local documentation.
+    /// Serve the API, its documentation and the catalogue website.
     Serve {
         /// HTTP socket address.
         #[arg(long, env = "HEYA_METADATA_LISTEN", default_value = "127.0.0.1:3071")]
         listen: SocketAddr,
-        /// Allow the local catalog and on-demand reference lookups on loopback.
-        #[arg(long)]
+        /// Retired. The catalogue is always served, so this does nothing.
+        #[arg(long, hide = true)]
         local_catalog: bool,
-        /// Serve the catalogue with automatic artist enrichment and no local editing controls.
-        #[arg(long, conflicts_with = "local_catalog")]
+        /// Retired. The catalogue is always served, so this does nothing.
+        #[arg(long, hide = true)]
         public_catalog: bool,
         /// Run the scheduler alongside HTTP.
         #[arg(long, env = "HEYA_METADATA_CRON")]

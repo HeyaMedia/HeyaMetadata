@@ -39,7 +39,7 @@ def seeded(base, sql, settings, query):
         plan = json.loads(service.cli("catalog", "coverage-plan", "--id", first,
                                       "--limit", "10", "--provider", "fanart"))
         assert plan["entries"][0]["id"] == first and plan["entries"][0]["gap"] == "artwork"
-        with service.run("serve", local_catalog=True) as host:
+        with service.run("serve") as host:
             api = Api(host, token)
             assert [r["id"] for r in api.get("/v1/search?q=field")] == [first, second]
             ranked = api.post("/v1/discoveries", dict(kind="movie", query="Field", hints={"cast": "Featured Actor"}))
@@ -168,7 +168,7 @@ def run(base, sql, settings, query):
                      "AND position(search_text,'north')>0 SETTINGS use_skip_indexes_on_data_read=0")
         assert "Name: ft" in plan, plan
 
-    with service.run("serve", local_catalog=True) as host:
+    with service.run("serve") as host:
         api = Api(host, token)
 
         def search(q, **params):
@@ -204,14 +204,14 @@ def run(base, sql, settings, query):
         assert "North Sea" in page("/catalog/tiles?group=movies&q=north")
         rendered = page("/catalog?q=north")
         assert "North Star" in rendered and "mb-results" not in rendered
-        assert '/music/brainz/label/' + uid(30) in rendered
+        assert '/catalog/' + uid(30) in rendered
         assert '/catalog/' + uid(21) in rendered and '/catalog/' + uid(31) not in rendered
         alias = page("/catalog?q=new+alias")
         assert 'href="/catalog/' + uid(21) in alias and "North" in alias
         suggestions = api.get("/catalog/suggest?q=north")["results"]
         assert sum(hit["title"] == "North" for hit in suggestions) == 1, suggestions
         assert any(hit["href"] == "/catalog/" + uid(21) for hit in suggestions)
-        assert any(hit["href"] == "/music/brainz/release-group/" + uid(23) for hit in suggestions)
+        assert any(hit["href"] == "/catalog/" + uid(23) for hit in suggestions)
         same = api.get("/catalog/suggest?q=Two+Acts")["results"]
         assert {hit["href"] for hit in same} == {"/catalog/" + uid(k) for k in (26, 27)}
         assert api.get("/catalog/suggest?q=Local+Artist")["results"][0]["href"] == "/catalog/" + uid(36)

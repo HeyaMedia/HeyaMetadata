@@ -1,7 +1,6 @@
 //! A bounded cache for local catalogue previews. The client supplies a
 //! digest, never an upstream URL, a filesystem path or resize parameters.
 mod disk;
-use super::local_host;
 use axum::{
     Router,
     body::Bytes,
@@ -284,13 +283,10 @@ fn encode(data: &[u8], width: u32) -> Option<Vec<u8>> {
 }
 
 async fn serve(
-    State((cache, local_only)): State<(Shared, bool)>,
+    State(cache): State<Shared>,
     Path(file): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if local_only && local_host(&headers).is_none() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let Some(key) = file.strip_suffix(".webp").filter(|s| valid(s)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -333,11 +329,24 @@ async fn serve(
     }
 }
 
-pub(crate) fn attach(app: Router, local_only: bool) -> anyhow::Result<Router> {
+pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
     let Some(dir) = location() else {
         return Ok(app);
     };
-    let cache = Cache::new(dir)?;
+    let cache = match Cache::new(dir) {
+        Ok(cache) => cache,
+        // Another server on this host owns the folder. Pages then link the
+        // providers' images directly rather than refuse to start.
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            tracing::warn!(%error, "image cache in use by another process; serving without it");
+            return Ok(app);
+        }
+        Err(error) => return Err(error),
+    };
     let previews = Router::new()
         .route("/images/v1/{file}", get(serve))
         .layer(middleware::map_response(
@@ -350,7 +359,7 @@ pub(crate) fn attach(app: Router, local_only: bool) -> anyhow::Result<Router> {
                 response
             },
         ))
-        .with_state((cache.clone(), local_only));
+        .with_state(cache.clone());
     Ok(app
         .layer(middleware::from_fn(
             move |request: axum::extract::Request, next: Next| {

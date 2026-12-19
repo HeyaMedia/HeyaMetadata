@@ -62,6 +62,35 @@ impl Mirror {
         Ok(Some(Self::from_manifest(db, &state)?))
     }
 
+    /// Resolve an unmaterialized catalogue address against published keys.
+    pub(crate) async fn kind(&self, id: Uuid) -> Result<Option<String>> {
+        let names = self
+            .kinds
+            .iter()
+            .filter(|k| super::TYPES.contains(&k.as_str()))
+            .map(|k| format!("'{k}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let result = self
+            .db
+            .query(
+                &format!(
+                    "SELECT DISTINCT kind FROM heya_musicbrainz WHERE kind IN ({names})
+                AND mbid={{id:UUID}} AND batch IN ({}) LIMIT 2 FORMAT TSV",
+                    self.batches
+                ),
+                &[("id", &id.to_string())],
+                vec![],
+            )
+            .await?;
+        let mut rows = result.lines();
+        let first = rows.next().map(str::to_owned);
+        Ok(first.filter(|_| rows.next().is_none()))
+    }
+
     pub async fn get(&self, kind: &str, id: Uuid) -> Result<Option<Value>> {
         let text = self
             .db
@@ -108,11 +137,18 @@ impl Mirror {
         let page = limit
             .map(|n| format!("LIMIT {n} OFFSET {offset}"))
             .unwrap_or_default();
+        // Existing snapshots kept localized names in the document but not
+        // the summary. Only read them for the credited release groups, never
+        // for full release documents (box sets can exceed 100 MiB).
+        let aliases = match relation {
+            Relation::Groups => ",argMax(JSONExtractRaw(body,'aliases'),sequence)",
+            Relation::Releases => "",
+        };
         let text = self
             .db
             .query(
                 &format!(
-                    "SELECT count() OVER (),argMax(summary,sequence) FROM heya_musicbrainz
+                    "SELECT count() OVER (),argMax(summary,sequence){aliases} FROM heya_musicbrainz
             WHERE kind='{kind}' AND batch IN ({batches}) AND mbid IN
                 (SELECT mbid FROM heya_musicbrainz WHERE kind='{kind}' AND batch IN ({batches}) AND {filter})
             GROUP BY mbid HAVING {predicate}
@@ -127,7 +163,12 @@ impl Mirror {
         text.lines()
             .map(|line| {
                 let (total, item) = line.split_once('\t').context("missing relation count")?;
-                Ok((total.parse()?, serde_json::from_str(item)?))
+                let (summary, aliases) = item.split_once('\t').unwrap_or((item, ""));
+                let mut row: Value = serde_json::from_str(summary)?;
+                if !aliases.is_empty() && aliases != "[]" && aliases != "null" {
+                    row["aliases"] = serde_json::from_str(aliases)?;
+                }
+                Ok((total.parse()?, row))
             })
             .collect()
     }

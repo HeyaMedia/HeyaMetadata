@@ -89,7 +89,7 @@ def run(service, sql, stub):
         stub.routes[f"/3/movie/{n}"] = {"id": n, "title": f"Movie {n}",
             "recommendations": {"results": [{"id":73,"title":"Shared"}]},
             "similar": {"results": [{"id":73,"title":"Shared"},{"id":74,"title":"Other"}]}}
-    with service.run("serve", local_catalog=True) as url, service.run("worker"):
+    with service.run("serve") as url, service.run("worker"):
         api = Api(url, token)
         a, b = [api.fetch("artist", {"musicbrainz": x}) for x in (first, second)]
         for seed in [a,b]:
