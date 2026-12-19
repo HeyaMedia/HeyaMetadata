@@ -458,7 +458,7 @@ async fn header(
     out.push_str(&ratings(r));
     // The buttons and where to watch or listen sit together in the bottom right corner.
     let mut actions = String::from(r#"<div class="hero-actions">"#);
-    if matches!(kind, "release" | "release_group" | "artist") {
+    if local_controls() && matches!(kind, "release" | "release_group" | "artist") {
         let mut url = format!("/catalog/{}/queue", r.id);
         let mut params = Vec::new();
         if let Some(from) = view.from {
@@ -836,7 +836,9 @@ pub(super) async fn detail(
     let mut out = breadcrumb(&nodes, &node.kind, view.range.as_ref(), &current);
     let Some(mut explained) = explained else {
         write!(out,r#"<article class="feature credited-only">{}<div class="info"><h1>{}</h1><p class="synopsis">Artist credit · No biography saved</p></div></article>"#,vinyl(&node.title),esc(&node.title)).unwrap();
-        out.push_str(&open::credit(&pool, id).await?);
+        if local_controls() {
+            out.push_str(&open::credit(&pool, id).await?);
+        }
         let (shortcuts, sections, _) =
             sections::connections(&pool, None, node, &view, &nodes).await?;
         out.push_str(&sections);
@@ -853,6 +855,9 @@ pub(super) async fn detail(
     };
     // Keep the JSON tab and provider records at their original addresses.
     let tab = view.tab.as_deref().unwrap_or("overview");
+    if !local_controls() && matches!(tab, "json" | "sources") {
+        return Err(invalid());
+    }
     let original = (tab == "json")
         .then(|| serde_json::to_string_pretty(&explained))
         .transpose()
@@ -947,6 +952,9 @@ pub(super) async fn detail(
         ("sources", "Sources"),
         ("json", "JSON"),
     ] {
+        if !local_controls() && matches!(key, "json" | "sources") {
+            continue;
+        }
         if key == "artwork" && !has_art && portraits.is_empty() {
             continue;
         }
@@ -1024,7 +1032,7 @@ pub(super) async fn detail(
         r#"<div class="record-body" id="details">{tools}{body}</div>"#
     )
     .unwrap();
-    if tab != "json" {
+    if local_controls() && tab != "json" {
         write!(out,r##"<a class="data-link" href="?language={lang}&amp;tab=json{from}#details">Combined metadata and evidence · JSON {}</a>"##,icon("go")).unwrap();
     }
     let photo = photo(r, &node.kind, &nodes, view.range.as_ref());

@@ -361,7 +361,9 @@ pub(super) fn hero(s: &Song, ratings: &str, lookup: &str) -> String {
     .unwrap();
     // The buttons and where to listen sit together in the bottom right corner.
     let mut actions = String::from(r#"<div class="hero-actions">"#);
-    if let Some(p) = &s.play {
+    if local_controls()
+        && let Some(p) = &s.play
+    {
         let optional = |name: &str, value: Option<&str>| {
             value
                 .map(|v| format!(r#" data-{name}="{}""#, esc(v)))

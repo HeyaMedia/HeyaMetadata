@@ -41,6 +41,9 @@ pub enum Command {
         /// Allow the local catalog and on-demand reference lookups on loopback.
         #[arg(long)]
         local_catalog: bool,
+        /// Serve a read-only catalogue. Lookup, preview and edit routes stay disabled.
+        #[arg(long, conflicts_with = "local_catalog")]
+        public_catalog: bool,
         /// Run the scheduler alongside HTTP.
         #[arg(long, env = "HEYA_METADATA_CRON")]
         cron: bool,

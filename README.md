@@ -15,7 +15,9 @@ cargo run --locked --bin heya-metadata -- openapi > openapi.json
 
 ## Container
 
-Pushes to `main` publish the tested Linux AMD64 image to `ghcr.io/heyamedia/heyametadata:latest` and `sha-<full-commit>`. Use the commit tag or a digest to pin a deployment. Version tags such as `v1.2.3` publish a matching image tag. Pull requests and manual checks never publish.
+Pushes to `main` and pull requests run lightweight checks. Only a numeric version tag matching the workspace version, such as `0.1.0`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heyametadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
+
+CI caches the verified check tools and advisory data. The audit still refreshes advisories. The Docker dependency layer uses a separate `buildcache` tag so other release tags can reuse compiled crates.
 
 The [operations guide](docs/operations.md#container) covers migrations and process roles.
 
@@ -64,8 +66,8 @@ Set `HEYA_METADATA_TOKEN` on the Heya media server. Its default service address 
 Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit). Run `make hooks` once per clone. This sets the repository's local `core.hooksPath` to `.githooks`.
 
 - Commits check staged content for whitespace errors, secret files, leaked credentials and Rust formatting.
-- Pushes scan outgoing history and check the exact committed files with rustfmt, strict Clippy, Rust tests and RustSec. The advisory update requires network access.
-- Run `make secrets`, `make check` and `make audit` manually as needed. CI also runs [integration tests](docs/operations.md#verification) and checks the container.
+- Pushes scan outgoing history and check the exact committed files with rustfmt and RustSec. Version tag pushes also run strict Clippy and Rust tests. The advisory update requires network access.
+- Run `make secrets`, `make check` and `make audit` manually as needed. Release CI also runs [integration tests](docs/operations.md#verification) and checks the container.
 
 ## Guides
 

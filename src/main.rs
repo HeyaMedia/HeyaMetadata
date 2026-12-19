@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
         Command::Serve {
             listen,
             local_catalog,
+            public_catalog,
             worker,
             cron,
         } => {
@@ -60,13 +61,14 @@ async fn main() -> Result<()> {
             let dev_cron = local_catalog
                 && std::env::var("HEYA_METADATA_DEV_ASSETS").as_deref() == Ok("1")
                 && std::env::var_os("HEYA_METADATA_CRON").is_none();
-            roles(
-                &pool,
-                Some((listen, local_catalog)),
-                worker,
-                cron || dev_cron,
-            )
-            .await?;
+            let catalog = if local_catalog {
+                http::Catalogue::Local
+            } else if public_catalog {
+                http::Catalogue::Public
+            } else {
+                http::Catalogue::Disabled
+            };
+            roles(&pool, Some((listen, catalog)), worker, cron || dev_cron).await?;
         }
         Command::Worker { cron } => roles(&pool, None, true, cron).await?,
         Command::Cron { action: None } => roles(&pool, None, false, true).await?,
@@ -128,21 +130,21 @@ async fn shutdown() {
 
 async fn roles(
     pool: &sqlx::PgPool,
-    http: Option<(std::net::SocketAddr, bool)>,
+    http: Option<(std::net::SocketAddr, http::Catalogue)>,
     worker: bool,
     cron: bool,
 ) -> Result<()> {
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-    if let Some((listen, local_catalog)) = http {
+    if let Some((listen, catalog)) = http {
         anyhow::ensure!(
-            !local_catalog || listen.ip().is_loopback(),
+            catalog != http::Catalogue::Local || listen.ip().is_loopback(),
             "local catalog requires loopback"
         );
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
-        let router = http::router(pool.clone(), local_catalog)?;
+        let router = http::router(pool.clone(), catalog)?;
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
         let done = stop.clone().cancelled_owned();
         tasks.spawn(async move {

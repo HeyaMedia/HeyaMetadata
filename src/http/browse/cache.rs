@@ -284,11 +284,11 @@ fn encode(data: &[u8], width: u32) -> Option<Vec<u8>> {
 }
 
 async fn serve(
-    State(cache): State<Shared>,
+    State((cache, local_only)): State<(Shared, bool)>,
     Path(file): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if local_host(&headers).is_none() {
+    if local_only && local_host(&headers).is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(key) = file.strip_suffix(".webp").filter(|s| valid(s)) else {
@@ -333,7 +333,7 @@ async fn serve(
     }
 }
 
-pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
+pub(crate) fn attach(app: Router, local_only: bool) -> anyhow::Result<Router> {
     let Some(dir) = location() else {
         return Ok(app);
     };
@@ -350,7 +350,7 @@ pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
                 response
             },
         ))
-        .with_state(cache.clone());
+        .with_state((cache.clone(), local_only));
     Ok(app
         .layer(middleware::from_fn(
             move |request: axum::extract::Request, next: Next| {

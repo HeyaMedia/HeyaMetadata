@@ -93,6 +93,9 @@ pub(super) async fn status(
 }
 
 pub(super) fn button(parent: Uuid, id: Uuid, name: &str, step: &str) -> String {
+    if !local_controls() {
+        return String::new();
+    }
     format!(
         r#"<div class="lookup js-only"><button class="action" data-lookup="/catalog/{parent}/lookup/{id}" data-step="{step}">{name} {}</button><span role="status" aria-live="polite"></span></div>"#,
         icon("go")
@@ -210,7 +213,7 @@ pub(super) async fn preview(
     for credit in &l.credits {
         write!(out, r#"<p class="credited">{}</p>"#, esc(&credit.name)).unwrap();
     }
-    let loading = item.key().is_some();
+    let loading = local_controls() && item.key().is_some();
     if loading {
         out.push_str(&button(
             item.parent,
@@ -316,7 +319,7 @@ async fn song_preview(
         Some((l, item.parent, &item.title)),
     )
     .await?;
-    let loading = item.key().is_some();
+    let loading = local_controls() && item.key().is_some();
     let lookup = if loading {
         button(item.parent, id, "Load details", "detail")
     } else {

@@ -32,6 +32,9 @@ pub(super) async fn review(
 }
 
 pub(super) fn controls(artist: Uuid, releases: &BTreeMap<Uuid, DiscographyItem>) -> String {
+    if !local_controls() {
+        return String::new();
+    }
     let mut groups: Vec<_> = releases.values().collect();
     groups.sort_by_key(|g| {
         (

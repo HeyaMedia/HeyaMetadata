@@ -1,4 +1,4 @@
-//! Opt-in local catalogue. GETs only read saved data. Lookups require a
+//! Opt-in catalogue. GETs only read saved data. Lookups require a
 //! same-origin POST for a verified link between two local identities.
 use super::ApiError;
 mod audio;
@@ -42,34 +42,25 @@ use sqlx::PgPool;
 use std::fmt::Write;
 use uuid::Uuid;
 
-pub fn routes() -> Router<PgPool> {
-    Router::new()
+// Visibility of local-only controls follows the router, never a request header.
+// Actions themselves are only registered on the loopback router.
+tokio::task_local! { static LOCAL_CONTROLS: bool; }
+
+fn local_controls() -> bool {
+    LOCAL_CONTROLS.try_with(|local| *local).unwrap_or(false)
+}
+
+pub fn routes(local: bool) -> Router<PgPool> {
+    let pages = Router::new()
         .route("/", get(home::landing))
         .route("/catalog", get(index))
         .route("/download", get(home::download))
         .route("/catalog/suggest", get(search::suggest))
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))
-        .route("/catalog/{id}/queue", axum::routing::post(tracks::queue))
         .route("/music/connections", get(graph::explore))
         .route("/catalog/{id}/graph", get(graph::page))
         .route("/catalog/{id}/graph.json", get(graph::data))
-        .route(
-            "/catalog/{parent}/youtube/{id}",
-            get(youtube::status).post(youtube::request),
-        )
-        .route(
-            "/catalog/{parent}/preview/{id}",
-            get(audio::status).post(audio::request),
-        )
-        .route(
-            "/catalog/{id}/grouping",
-            axum::routing::post(discography::review),
-        )
-        .route(
-            "/catalog/{parent}/lookup/{id}",
-            get(open::status).post(open::request),
-        )
         .route("/providers", get(providers))
         .route("/genres", get(genres::screen))
         .route("/genres/{name}", get(genres::screen_genre))
@@ -82,8 +73,36 @@ pub fn routes() -> Router<PgPool> {
         .route(
             "/studios/{scheme}/{kind}/{value}/tiles",
             get(companies::tiles),
-        )
-        .route_layer(middleware::from_fn(local))
+        );
+    let router = if local {
+        pages
+            .route("/catalog/{id}/queue", axum::routing::post(tracks::queue))
+            .route(
+                "/catalog/{parent}/youtube/{id}",
+                get(youtube::status).post(youtube::request),
+            )
+            .route(
+                "/catalog/{parent}/preview/{id}",
+                get(audio::status).post(audio::request),
+            )
+            .route(
+                "/catalog/{id}/grouping",
+                axum::routing::post(discography::review),
+            )
+            .route(
+                "/catalog/{parent}/lookup/{id}",
+                get(open::status).post(open::request),
+            )
+            .route_layer(middleware::from_fn(local_only))
+    } else {
+        pages
+    };
+    router.route_layer(middleware::from_fn(
+        move |req: Request, next: Next| async move {
+            let response = LOCAL_CONTROLS.scope(local, next.run(req)).await;
+            page_headers(response)
+        },
+    ))
 }
 
 pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::uri::Authority> {
@@ -199,7 +218,7 @@ fn error_page(status: StatusCode, code: &str, local: bool) -> Html<String> {
     ui::page(&title, if local { "" } else { "public" }, "", out)
 }
 
-async fn local(req: Request, next: Next) -> Result<Response, StatusCode> {
+async fn local_only(req: Request, next: Next) -> Result<Response, StatusCode> {
     let host = local_host(req.headers()).ok_or(StatusCode::FORBIDDEN)?;
     if req.method() == axum::http::Method::POST
         && (req
@@ -222,7 +241,10 @@ async fn local(req: Request, next: Next) -> Result<Response, StatusCode> {
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut res = next.run(req).await;
+    Ok(next.run(req).await)
+}
+
+fn page_headers(mut res: Response) -> Response {
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, no-store"),
@@ -235,7 +257,7 @@ async fn local(req: Request, next: Next) -> Result<Response, StatusCode> {
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(CSP),
     );
-    Ok(res)
+    res
 }
 
 fn label(kind: &str) -> &'static str {

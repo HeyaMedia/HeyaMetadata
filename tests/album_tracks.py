@@ -285,4 +285,22 @@ if __name__ == "__main__":
         token = service.cli("client", "add", "albums").strip()
         with service.run("serve", local_catalog=True) as host, service.run("worker"):
             scenario(Api(host, token), stub, service.cli, lambda s: execute(s, "metadata"))
+        before = stub.calls.copy()
+        with service.run("serve", public_catalog=True) as host:
+            public = {"Host": "heya.media"}
+            assert b"Browse the catalogue" in http(host + "/", headers=public)[0]
+            http(host + "/v1/search?q=singer", 401, headers=public)
+            for identifier in (1, 2):
+                uid = execute(f"SELECT entity_id FROM claim WHERE scheme='musicbrainz' AND value='{mbid(identifier)}'", "metadata")
+                path = f"{host}/catalog/{uid}"
+                page = http(path, headers=public)[0]
+                for marker in (b"data-queue=", b"data-review=", b"data-lookup=", b"data-youtube=", b"tab=json", b"tab=sources"):
+                    assert marker not in page, marker
+                http(path + "?tab=json", 400, headers=public)
+                # Spoofing loopback must never restore a local-only action.
+                for route, action in [("grouping", "review"), ("queue", "queue"), (f"lookup/{uid}", "lookup"),
+                                      (f"youtube/{uid}", "youtube"), (f"preview/{uid}", "preview")]:
+                    http(f"{path}/{route}", 404, method="POST", headers={"Origin": host, "X-Heya-Local": action})
+        assert stub.calls == before
+    print("Public catalogue · read-only pages, private API, no lookup, review or playback actions")
     print("Album · late MusicBrainz publication, protected store IDs, unified tracks and source links")

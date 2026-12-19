@@ -234,7 +234,9 @@ fn render(
             write!(out, r#"<span class="song">{text}</span>"#).unwrap();
         }
         out.push_str(r#"<span class="track-services">"#);
-        if let Some(p) = &playback {
+        if local_controls()
+            && let Some(p) = &playback
+        {
             let preview = p
                 .preview
                 .as_ref()

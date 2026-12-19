@@ -39,7 +39,7 @@ docker run --rm -e HEYA_METADATA_DATABASE_URL "$image" migrate
 docker run --rm -e HEYA_METADATA_DATABASE_URL -p 127.0.0.1:3071:3071 "$image" serve
 ```
 
-Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers and [ClickHouse](#hybrid-storage) on all participating processes. The editable local catalogue remains restricted to loopback listeners.
+Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers and [ClickHouse](#hybrid-storage) on all participating processes. Use `serve --public-catalog` to serve the website and read-only catalogue on a network listener. The public website omits the local lookup, editing, evidence and playback controls. All `/v1` routes still require an installation token. Give the process a writable `HEYA_METADATA_IMAGE_CACHE_DIR` for preview images. The editable `--local-catalog` mode remains restricted to loopback.
 
 For a native development build, run `docker build -t heya-metadata:local .` and `scripts/smoke-image heya-metadata:local`. The smoke test creates a disposable database, verifies the embedded OpenAPI document, applies migrations and checks readiness and queue processing.
 

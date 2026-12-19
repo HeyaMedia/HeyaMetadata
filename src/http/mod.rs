@@ -117,7 +117,15 @@ macro_rules! asset {
     };
 }
 
-pub fn router(pool: PgPool, local_catalog: bool) -> anyhow::Result<Router> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Catalogue {
+    Disabled,
+    Local,
+    Public,
+}
+
+pub fn router(pool: PgPool, catalog: Catalogue) -> anyhow::Result<Router> {
+    let local_catalog = catalog == Catalogue::Local;
     let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
@@ -127,8 +135,8 @@ pub fn router(pool: PgPool, local_catalog: bool) -> anyhow::Result<Router> {
             "showDeveloperTools": "never", "agent": { "disabled": true },
         }),
     );
-    let api = if local_catalog {
-        api.merge(browse::routes())
+    let api = if catalog != Catalogue::Disabled {
+        api.merge(browse::routes(local_catalog))
             .route("/status", get(page::index))
     } else {
         api.route("/", get(page::index))
@@ -166,8 +174,8 @@ pub fn router(pool: PgPool, local_catalog: bool) -> anyhow::Result<Router> {
             Duration::from_secs(10),
         ))
         .layer(middleware::from_fn(access_log));
-    if local_catalog {
-        browse::cache::attach(app)
+    if catalog != Catalogue::Disabled {
+        browse::cache::attach(app, local_catalog)
     } else {
         Ok(app)
     }
@@ -235,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn live_and_docs_are_available_without_a_database() {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let app = router(pool, false).unwrap();
+        let app = router(pool, Catalogue::Disabled).unwrap();
         for path in [
             "/health/live",
             "/docs",

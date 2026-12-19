@@ -28,9 +28,10 @@ done
 export HEYA_METADATA_DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@db/postgres"
 run=(--read-only --tmpfs /tmp --network "$network" -e HEYA_METADATA_DATABASE_URL)
 docker run --rm "${run[@]}" "$image" migrate
-server=$(docker run -d "${run[@]}" -p 127.0.0.1::3071 "$image" serve --cron --worker)
+server=$(docker run -d "${run[@]}" -e HEYA_METADATA_IMAGE_CACHE_DIR=/tmp -p 127.0.0.1::3071 "$image" serve --public-catalog --cron --worker)
 port=$(docker port "$server" 3071/tcp)
 curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$port/health/ready"
+curl -fsS -H 'Host: heya.media' "http://$port/" | grep -q 'Browse the catalogue'
 docker run --rm "${run[@]}" "$image" queue-ping
 for _ in {1..30}; do
     if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM river_job WHERE kind='probe'" | grep -qx completed; then

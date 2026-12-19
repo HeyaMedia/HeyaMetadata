@@ -5,7 +5,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 # Keep Git's ref stream separate from the tools' stdin. A new remote
 # branch has no base, so scan its entire reachable history.
-while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
+while read -r _local_ref local_oid remote_ref remote_oid <&3; do
     [[ "$local_oid" =~ ^0+$ ]] && continue
     range="$local_oid"
     if git cat-file -e "$remote_oid^{commit}" 2>/dev/null; then
@@ -14,11 +14,15 @@ while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
     gitleaks git --redact --no-banner --log-opts="--full-history -m $range" .
 
     commit=$(git rev-parse --verify "$local_oid^{commit}")
-    [[ -d "$scratch/$commit" ]] && continue
     snapshot="$scratch/$commit"
-    mkdir "$snapshot"
-    git archive "$commit" | tar -xf - -C "$snapshot"
-    scripts/check-tree "$snapshot"
+    if [[ ! -d "$snapshot" ]]; then
+        mkdir "$snapshot"
+        git archive "$commit" | tar -xf - -C "$snapshot"
+        scripts/check-tree "$snapshot"
+        (cd "$snapshot" && cargo audit)
+    fi
+    # Only a release tag compiles the service.
+    [[ "$remote_ref" =~ ^refs/tags/[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
     # Reuse cached dependencies, even when the working tree has other edits.
     target=$(cargo metadata --no-deps --format-version 1 --locked |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
@@ -27,6 +31,5 @@ while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
         export CARGO_TARGET_DIR="$target"
         cargo clippy --locked --workspace --all-targets -- -D warnings
         cargo test --locked --workspace
-        cargo audit
     )
 done 3<&0

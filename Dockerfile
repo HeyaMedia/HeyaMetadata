@@ -3,15 +3,32 @@ FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92c
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
+# Preserve compiled dependencies as an exportable layer across version tags.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        amd64) arch=x86_64; checksum=70ef940ef90d04d122f0176fdb8d6c39069191b484a1eaa29b327370c2e1c3c0 ;; \
+        arm64) arch=aarch64; checksum=a47e13fba89c2895f5a5c3d0844acd2a5fd416eceb3a6f9dfb26e28155099f4e ;; \
+        *) exit 1 ;; \
+    esac \
+    && archive="cargo-chef-$arch-unknown-linux-gnu" \
+    && curl --retry 3 -fsSL "https://github.com/LukeMathWalker/cargo-chef/releases/download/v0.1.78/$archive.tar.xz" -o /tmp/chef.tar.xz \
+    && echo "$checksum  /tmp/chef.tar.xz" | sha256sum --check \
+    && tar -xJf /tmp/chef.tar.xz -C /usr/local/cargo/bin --strip-components=1 "$archive/cargo-chef" \
+    && rm /tmp/chef.tar.xz
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+
+FROM build AS planner
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates/ crates/
-COPY migrations/ migrations/
 COPY src/ src/
-ENV CARGO_PROFILE_RELEASE_STRIP=symbols
-ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=metadata-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --locked --release --bin heya-metadata \
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM build AS server
+COPY --from=planner /src/recipe.json ./
+RUN cargo chef cook --release --locked --bin heya-metadata --recipe-path recipe.json
+COPY --from=planner /src/ ./
+COPY migrations/ migrations/
+RUN cargo build --locked --release --bin heya-metadata \
     && install -m 0755 target/release/heya-metadata /usr/local/bin/heya-metadata
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -19,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 heya \
     && useradd --uid 10001 --gid heya --create-home --shell /usr/sbin/nologin heya
-COPY --from=build /usr/local/bin/heya-metadata /usr/local/bin/
+COPY --from=server /usr/local/bin/heya-metadata /usr/local/bin/
 LABEL org.opencontainers.image.title="Heya Metadata" \
       org.opencontainers.image.source="https://github.com/HeyaMedia/HeyaMetadata"
 USER 10001:10001

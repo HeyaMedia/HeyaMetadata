@@ -88,10 +88,12 @@ class Service:
         return result.stdout
 
     @contextlib.contextmanager
-    def run(self, role, *, crash=False, local_catalog=False):
+    def run(self, role, *, crash=False, local_catalog=False, public_catalog=False):
         args = ["serve", "--listen", "127.0.0.1:0"] if role == "serve" else [role]
         if local_catalog:
             args.append("--local-catalog")
+        if public_catalog:
+            args.append("--public-catalog")
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "service.log"
             with log.open("w") as stream:
