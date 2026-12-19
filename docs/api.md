@@ -20,13 +20,16 @@ sequenceDiagram
     participant M as Heya Metadata
     participant Q as Provider workers
     participant DB as PostgreSQL
+    participant C as ClickHouse
     H->>H: Parse local tags, title, year and IDs
     H->>H: Save a durable intent and random key
     H->>M: POST /v1/lookups with artist evidence for Ado
-    M->>DB: Look up IDs and saved candidates
+    M->>DB: Resolve identity claims
+    M->>C: Search published names and identifiers
     alt Verified and readable
         M-->>H: 200 ready · entity fdsa1234 and Location
         H->>M: GET /v1/catalog/fdsa1234
+        M->>C: Read the current document
         M-->>H: Current snapshot and ETag
     else Unknown or incomplete
         M->>DB: Save private request and join or enqueue shared work
@@ -35,7 +38,9 @@ sequenceDiagram
         Q->>Q: Search or fetch by a supplied provider ID
         Q-->>M: Provider result
         alt Usable verified identity
-            M->>DB: Commit rev 1, change, completion and optional sections
+            M->>C: Write and verify the source and combined document
+            M->>DB: Commit revision 1, events, delivery token and optional work
+            M->>C: Publish the committed token
             Note over Q,DB: Deezer is ready. MusicBrainz can wait.
             H->>M: GET /v1/completions or /v1/lookups/asdf1234
             M-->>H: asdf1234 ready · entity fdsa1234
@@ -60,7 +65,7 @@ sequenceDiagram
 ```json
 {
   "key": "00000000-0000-4000-8000-000000000001",
-  "evidence": {"kind":"artist","ids":{"deezer":"155448802"},"language":"en-US"},
+  "evidence": {"kind":"artist","ids":{"deezer":"121146382"},"language":"en-US"},
   "sections": ["musicbrainz","apple","discography","lastfm","artwork"]
 }
 ```
@@ -79,12 +84,15 @@ sequenceDiagram
     participant H as Heya server
     participant M as Heya Metadata
     participant Q as Provider workers
-    participant DB as Catalogue and feed
+    participant DB as PostgreSQL
+    participant C as ClickHouse
     Note over H,DB: asdf1234 is closed. Heya follows fdsa1234.
     Q-->>M: MusicBrainz returns release groups and a verified store link
     M->>M: Verify identity and combine saved sources
     alt Published data changed
-        M->>DB: Commit revision 2 and upsert event in one transaction
+        M->>C: Write and verify the updated document
+        M->>DB: Commit revision 2, the delivery token and the upsert event
+        M->>C: Publish the committed token
     else Unchanged, conflicting or unavailable
         M->>DB: Record source status and retain the good snapshot
     end
@@ -95,6 +103,7 @@ sequenceDiagram
         H->>H: Commit refresh tasks, redirects, deletes and cursor together
         opt fdsa1234 needs a refresh
             H->>M: GET /v1/catalog/fdsa1234 with If-None-Match
+            M->>C: Read the published edition
             M-->>H: 200 latest revision or 304 unchanged
         end
         H->>H: Save returned language, revision and ETag

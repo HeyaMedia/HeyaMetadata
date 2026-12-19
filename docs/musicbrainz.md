@@ -1,6 +1,9 @@
 # MusicBrainz source mirror
 
-The optional `heya-metadata musicbrainz` commands import [MusicBrainz JSON snapshots](https://musicbrainz.org/doc/Development/JSON_Data_Dumps) and [MetaBrainz hourly JSON packets](https://metabrainz.org/api/) into the configured storage backend. There is no MusicBrainz server to run. The ordinary Heya worker continues to use its existing providers by default. See [operations](operations.md) for deployment and scheduling. Importing the mirror does not publish titles, alter Heya UUIDs or enqueue requests.
+The `heya-metadata musicbrainz` commands import [MusicBrainz JSON snapshots](https://musicbrainz.org/doc/Development/JSON_Data_Dumps) and [MetaBrainz hourly JSON packets](https://metabrainz.org/api/).
+You can browse published records without running a MusicBrainz server.
+The import preserves existing Heya identifiers and creates no provider requests.
+See [operations](operations.md) for deployment and scheduling.
 
 ## Storage
 
@@ -36,13 +39,18 @@ Use the same storage setting for all roles.
 
 ## First run
 
-Use PostgreSQL 18 with LZ4 support and a database owned by Heya Metadata. Use a separate database for a trial. The role needs permission to create a schema and temporary tables. Run directly against PostgreSQL or through session pooling. The importer holds a session advisory lock and uses temporary tables across transactions.
+Configure both databases as described in [ClickHouse catalog](operations.md#clickhouse-catalog).
+Use separate databases for a trial.
+Connect to PostgreSQL directly or through session pooling to preserve the advisory lock.
+Only the standalone PostgreSQL mirror requires temporary tables across transactions.
 
 Build from the repository root and install the binary on the server. Provide `HEYA_METADATA_DATABASE_URL` using the service's secret configuration. Use the binary directly on the target machine. The development Makefile selects the local Compose database.
 
 ```sh
 cargo build --locked --release -p heya-metadata
 export PATH="$PWD/target/release:$PATH"
+export HEYA_METADATA_CATALOG_STORAGE=clickhouse
+export HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse
 heya-metadata migrate
 heya-metadata archive enable
 heya-metadata musicbrainz status
@@ -82,7 +90,7 @@ Set `HEYA_METADATA_METABRAINZ_TOKEN` from the account's secret store in the sync
 - Run `heya-metadata musicbrainz sync` hourly from a timer. It attempts up to 24 consecutive sequences per run. Use `--max-packets 72` during catch-up. The upper limit is 168.
 - Run `heya-metadata musicbrainz sync --follow` under a supervisor. It releases the connection and lock between polls, waits an hour after each pass and exits on errors. Use a restart delay and alert on persistent failures.
 
-`replication-info` gives an upper bound. Each hourly file needs its detached signature and the expected replication number. A missing file in the newest two sequences pauses the pass with the checkpoint unchanged for that hour. Older missing files may mean a quiet hour. If at least one selected type has a signed archive, the CLI records each such HTTP 404 in `mb_index.gap` and advances. If all selected types are missing, the command stops. Select active streams alongside sparse ones. A failed signature, missing signature, unexpected schema or other HTTP failure stops the import. The last committed packet remains queryable.
+`replication-info` gives an upper bound. Each hourly file needs its detached signature and the expected replication number. A missing file in the newest two sequences pauses the pass with the checkpoint unchanged for that hour. Older missing files may mean a quiet hour. If one selected type has a signed archive, the importer records the other missing files as gaps and advances. ClickHouse stores gaps in the publication manifest. If all selected types are missing, the command stops. Select active streams alongside sparse ones. A failed signature, missing signature, unexpected schema or other HTTP failure stops the import. The last committed packet remains queryable.
 
 Inspect `status` for the first 20 unconfirmed gaps and their total. The sequence alone does not establish completeness. For an offline replay, place `replication-info` and `json-dumps/json-dump-N/{kind}.tar.xz` plus matching `.asc` files under a directory and run `sync --directory /path/to/spool`. To apply one packet or repair all missing types at one sequence, run `heya-metadata musicbrainz apply 191282 /path/to/json-dump-191282`. Replaying an already covered hour is a no-op. Skipping ahead is refused.
 
