@@ -1,0 +1,15 @@
+# Only files needed to compile the release binary enter the build context.
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!crates/*/Cargo.toml
+!crates/*/src/**
+!crates/client/README.md
+!migrations/**
+!src/**
+**/.env*
+**/*.key
+**/*.pem
+**/.DS_Store
+**/__pycache__

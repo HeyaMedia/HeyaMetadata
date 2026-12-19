@@ -1,0 +1,68 @@
+, credit_dates AS (
+    SELECT c.artist_id, max(nullif(p.body->>'date','')) AS latest
+    FROM credits c JOIN saved s ON s.id=c.child_id
+    JOIN projection p ON (p.entity_id,p.language)=(s.id,s.language)
+    WHERE $2='music' AND c.kind IN ('release_group','release')
+    GROUP BY c.artist_id
+), entries AS (
+    SELECT n.id,n.kind,n.credit,n.language,coalesce(n.credit,p.body->>'title') AS title,
+        left(p.body->>'date',4) AS year,
+        -- An artist's own date is often their birthday or formation date.
+        CASE WHEN $2='music' AND n.kind='artist' THEN greatest(cd.latest, (
+            SELECT max(nullif(l->>'date','')) FROM jsonb_array_elements(p.links) l
+            WHERE l->>'relation' IN ('release_group','store_release') AND l->>'entity_id' IS NOT NULL
+        )) ELSE nullif(p.body->>'date','') END AS sort_date,
+        CASE n.kind WHEN 'movie' THEN 1 WHEN 'tv' THEN 2 WHEN 'anime' THEN 3 WHEN 'artist' THEN 4 WHEN 'person' THEN 5 ELSE 6 END AS rank
+    FROM nodes n LEFT JOIN projection p ON (p.entity_id,p.language)=(n.id,n.language)
+    LEFT JOIN credit_dates cd ON cd.artist_id=n.id
+    -- $9 is a genre in lower case.
+    WHERE ($1<>'' OR $3<>'' OR n.kind IN ('movie','tv','anime','artist','person','collection'))
+      AND ($9='' OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(p.body->'genres') g WHERE lower(g)=$9))
+      AND ($1='' OR n.id=ANY($7) OR strpos(lower(n.credit),$1)>0 OR EXISTS (
+          SELECT 1 FROM projection lang CROSS JOIN LATERAL unnest(lang.names) a
+          WHERE lang.entity_id=n.id AND (strpos(a,$1)>0 OR a=$8))
+          OR EXISTS(SELECT 1 FROM claim WHERE entity_id=n.id AND lower(value)=$1) OR n.id::text=$1)
+      AND ($2='' OR (CASE
+          WHEN n.kind='movie' THEN 'movies' WHEN n.kind='collection' THEN 'collections'
+          WHEN n.kind IN ('tv','season','episode') THEN 'tv'
+          WHEN n.kind IN ('anime','anime_season','anime_episode') THEN 'anime'
+          WHEN n.kind='person' THEN 'people' ELSE 'music' END)=$2)
+      AND ($3='' OR EXISTS(SELECT 1 FROM source_record r WHERE r.entity_id=n.id AND r.provider=$3 AND r.document IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM imported_source i WHERE i.entity_id=n.id AND i.provider=$3))
+), page AS (
+    SELECT *,count(*) OVER () AS total,row_number() OVER (ORDER BY
+        CASE WHEN $4='category' THEN rank END,
+        CASE WHEN $4='newest' THEN sort_date END DESC NULLS LAST,
+        CASE WHEN $4='oldest' THEN sort_date END ASC NULLS LAST,
+        lower(title),id) AS pos
+    FROM entries ORDER BY pos LIMIT $5 OFFSET $6
+)
+SELECT s.id,s.kind,s.title,s.year,s.sort_date,s.total,p.body->'detail' AS detail,
+    p.body->>'overview' AS overview, p.body->'genres' AS genres,p.body->'ratings' AS ratings,
+    coalesce((SELECT jsonb_agg(a) FROM (
+        (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
+        WHERE a->>'category' IN ('poster','movieposter','tvposter','still','front','cover','profile','artistthumb')
+        ORDER BY CASE WHEN a->>'language' IN ('en','en-US') THEN 0 WHEN a->>'language' IS NULL THEN 1 ELSE 2 END,
+            coalesce((a->>'likes')::bigint,0) DESC,
+            CASE a->>'source' WHEN 'deezer' THEN 0 WHEN 'tidal' THEN 1 WHEN 'tmdb' THEN 2 WHEN 'discogs' THEN 4 ELSE 3 END,
+            (a->>'width')::bigint DESC NULLS LAST,a->>'id' LIMIT 8)
+        UNION ALL
+        (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
+        WHERE a->>'category' IN ('backdrop','artistbackground','artist4kbackground','moviebackground','movie4kbackground','showbackground','show4kbackground')
+          AND a->>'language' IS NULL
+        ORDER BY (a->>'source'='tmdb') DESC,coalesce((a->>'likes')::bigint,0) DESC,
+            (a->>'width')::bigint DESC NULLS LAST,a->>'id' LIMIT 8)
+        UNION ALL
+        -- Only the unfiltered first page has a spotlight. Give logos a
+        -- separate bound so a long artwork list cannot displace the poster.
+        (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
+        WHERE $1='' AND $2='' AND $3='' AND $9='' AND $4='category' AND $6=0
+          AND (a->>'category' LIKE '%logo' OR a->>'path' LIKE '%/clearlogo%/%')
+          AND coalesce(a->>'language','') IN ('en','en-US','','und','00','xx')
+        ORDER BY CASE WHEN a->>'language' IN ('en','en-US') THEN 0 ELSE 1 END,
+            coalesce((a->>'likes')::bigint,0) DESC, (a->>'category' LIKE 'hd%') DESC,
+            (a->>'width')::bigint DESC NULLS LAST,a->>'id' LIMIT 24)
+    ) art),'[]'::jsonb) AS art,
+    (SELECT count(*) FROM (SELECT provider FROM source_record WHERE entity_id=s.id AND document IS NOT NULL
+        UNION SELECT provider FROM imported_source WHERE entity_id=s.id) providers) AS providers
+FROM page s LEFT JOIN projection p ON (p.entity_id,p.language)=(s.id,s.language) ORDER BY s.pos

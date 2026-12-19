@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>{title} · Heya</title>
+  {head}
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/dm.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/status.css">
+  <script src="/graph.js"></script>
+  <script src="/catalogue.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="mast"><div class="wrap bar">
+    <a class="brand" href="/"><img width="34" height="34" src="/mark.svg" alt="">Heya</a>
+    <nav class="primary" aria-label="Main">{nav}</nav>
+    {search}
+    {download}
+    <button class="theme icon-btn js-only" aria-label="Switch colour theme" title="Switch colour theme">{theme}</button>
+  </div>{dock}</header>
+  <main class="wrap" id="content">{content}</main>
+  <footer class="wrap">
+    <div><span>Heya Metadata · v{version}</span>
+    <nav aria-label="Service links"><a href="/stats">Stats JSON</a><a href="/openapi.json">OpenAPI</a><a href="/health/ready">Readiness</a></nav></div>
+    <p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming availability by <a href="https://www.justwatch.com/">JustWatch</a>. Additional data from <a href="https://www.tvmaze.com/">TVmaze</a>, <a href="https://thetvdb.com/">TheTVDB</a> and <a href="https://musicbrainz.org/">MusicBrainz</a>.</p>
+  </footer>
+</body>
+</html>

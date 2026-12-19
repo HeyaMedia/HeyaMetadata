@@ -1,0 +1,1181 @@
+use super::data::Node;
+use super::*;
+use crate::catalog::model::{Explanation, Link, Record, SeasonRange};
+
+#[derive(Deserialize)]
+pub(super) struct View {
+    language: Option<String>,
+    pub track_source: Option<String>,
+    tab: Option<String>,
+    pub relation: Option<String>,
+    pub order: Option<String>,
+    pub season: Option<i32>,
+    #[serde(skip)]
+    pub range: Option<SeasonRange>,
+    pub from: Option<Uuid>,
+    /// The country for streaming offers, when the viewer picks one.
+    pub region: Option<String>,
+}
+
+impl View {
+    pub(super) fn requested_language(&self) -> Result<&'static str, ApiError> {
+        catalog::lookup::read_locale(self.language.as_deref()).ok_or_else(invalid)
+    }
+}
+
+fn mapped_range(
+    nodes: &[Node],
+    detail: &Detail,
+    view: &View,
+) -> Result<Option<SeasonRange>, ApiError> {
+    let order = nodes
+        .iter()
+        .filter(|n| n.depth < 0)
+        .find_map(|n| match n.detail.as_deref() {
+            Some(Detail::Anime(series)) if !series.season_order.is_empty() => {
+                Some(&series.season_order)
+            }
+            _ => None,
+        });
+    let Some(order) = order else { return Ok(None) };
+    let range = match detail {
+        Detail::AnimeEpisode(e) if e.season == 1 => order.iter().find(|r| r.contains(e.episode)),
+        Detail::AnimeSeason(s) if s.number == 1 && view.order.as_deref() == Some("thexem") => {
+            let season = view.season.unwrap_or(1);
+            Some(
+                order
+                    .iter()
+                    .find(|r| r.season == season)
+                    .ok_or_else(invalid)?,
+            )
+        }
+        _ => None,
+    };
+    Ok(range.cloned())
+}
+
+fn breadcrumb(nodes: &[Node], kind: &str, range: Option<&SeasonRange>, current: &str) -> String {
+    let key = group(kind);
+    let glyph = GROUPS.iter().find(|g| g.0 == key).map_or("grid", |g| g.2);
+    let mut out = format!(
+        r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/catalog">{}Catalogue</a>{}<a href="/catalog?group={key}">{}{}</a>"#,
+        icon("catalog"),
+        icon("right"),
+        icon(glyph),
+        group_name(key)
+    );
+    if let Some(ancestor) = nodes.iter().find(|n| n.depth < 0) {
+        for id in ancestor.path.iter().skip(1).rev() {
+            if let Some(parent) = nodes.iter().find(|n| n.id == *id) {
+                if parent.kind == "anime_season"
+                    && let Some(part) = range
+                    && part.entity_id != Some(*id)
+                {
+                    write!(
+                        out,
+                        r#"{1}<a href="/catalog/{id}?order=thexem&amp;season={0}">Season {0}</a>"#,
+                        part.season,
+                        icon("right")
+                    )
+                    .unwrap();
+                    continue;
+                }
+                let title = if matches!(parent.kind.as_str(), "recording" | "release") {
+                    label(&parent.kind).into()
+                } else {
+                    esc(&parent.title)
+                };
+                write!(
+                    out,
+                    r#"{0}<a href="/catalog/{id}">{title}</a>"#,
+                    icon("right")
+                )
+                .unwrap();
+            }
+        }
+    }
+    write!(
+        out,
+        r#"{}<span aria-current="page">{}</span></nav>"#,
+        icon("right"),
+        esc(current)
+    )
+    .unwrap();
+    out
+}
+fn meta(r: &Record, kind: &str) -> String {
+    let episode = kind.ends_with("episode");
+    // A season or an episode already names itself in its heading or eyebrow.
+    let mut fields = if episode || kind.ends_with("season") {
+        Vec::new()
+    } else {
+        vec![label(kind).to_string()]
+    };
+    if let Some(d) = &r.date {
+        fields.push(esc(&if episode {
+            long_date(d)
+        } else {
+            d.chars().take(4).collect()
+        }))
+    }
+    if !episode && let Some(s) = summary(&r.detail) {
+        fields.push(esc(&s))
+    }
+    if let Detail::Episode(e) | Detail::AnimeEpisode(e) = &r.detail
+        && let Some(n) = e.runtime
+    {
+        fields.push(time(n))
+    }
+    let scope = genre_scope(kind);
+    fields.extend(r.genres.iter().take(3).map(|g| genre_link(scope, g)));
+    fields.join("<i></i>")
+}
+/// 2025-07-18 as 18 Jul 2025. Partial dates stay as they are.
+fn long_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = date.splitn(3, '-');
+    match (
+        parts.next(),
+        parts.next().and_then(|m| m.parse::<usize>().ok()),
+        parts.next().and_then(|d| d.parse::<u32>().ok()),
+    ) {
+        (Some(year), Some(month @ 1..=12), Some(day)) => {
+            format!("{day} {} {year}", MONTHS[month - 1])
+        }
+        _ => date.to_owned(),
+    }
+}
+fn ratings(r: &Record) -> String {
+    if r.ratings.is_empty() {
+        return String::new();
+    }
+    // Each score is a ring filled to its share of the scale and coloured by it.
+    let mut out = String::from(r#"<div class="ratings">"#);
+    for rating in &r.ratings {
+        let name = if rating.system == "Internet Movie Database" {
+            "IMDb"
+        } else {
+            &rating.system
+        };
+        let share = (rating.value / rating.scale * 100.0).clamp(0.0, 100.0);
+        let tier = match share {
+            s if s >= 75.0 => "high",
+            s if s >= 60.0 => "good",
+            s if s >= 45.0 => "mixed",
+            _ => "low",
+        };
+        let shown = if rating.scale == 100.0 {
+            let suffix = if rating.system == "Rotten Tomatoes" {
+                "%"
+            } else {
+                ""
+            };
+            format!("{:.0}{suffix}", rating.value)
+        } else if rating.scale <= 5.0 {
+            let v = format!("{:.2}", rating.value);
+            v.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            format!("{:.1}", rating.value)
+        };
+        let note = rating.votes.map_or_else(
+            || format!("out of {}", rating.scale),
+            |n| match n {
+                0..1_000 => plural(n, "vote"),
+                1_000..1_000_000 => format!("{:.1}k votes", n as f64 / 1e3).replace(".0k", "k"),
+                _ => format!("{:.1}M votes", n as f64 / 1e6),
+            },
+        );
+        write!(
+            out,
+            r#"<div class="ring" data-tier="{tier}"><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.5"/><circle cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="{share:.1} 100" transform="rotate(-90 18 18)"/></svg><b>{shown}</b><span>{}<small>{note}</small></span></div>"#,
+            esc(name)
+        )
+        .unwrap();
+    }
+    out + "</div>"
+}
+
+/// The record's picture, borrowing a parent's when it has none.
+fn photo(r: &Record, kind: &str, nodes: &[Node], range: Option<&SeasonRange>) -> Option<String> {
+    let parent_art = || {
+        nodes
+            .iter()
+            .filter(|n| n.depth < 0 && matches!(n.kind.as_str(), "release" | "release_group"))
+            .filter_map(|n| {
+                n.cover()
+                    .map(|url| ((n.art.is_none(), n.kind != "release_group"), url))
+            })
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, url)| url)
+    };
+    range
+        .filter(|_| kind == "anime_season")
+        .and_then(|part| preview(part.poster.as_deref()?))
+        .or_else(|| cover(&r.artwork))
+        .or_else(|| {
+            if kind.ends_with("season") {
+                nodes
+                    .iter()
+                    .find(|n| n.depth < 0 && matches!(n.kind.as_str(), "anime" | "tv"))
+                    .and_then(Node::cover)
+            } else {
+                None
+            }
+        })
+        .or_else(parent_art)
+        .or_else(|| sections::archive(kind, "musicbrainz", r.ids.get("musicbrainz")?))
+}
+
+/// The bar pinned under the masthead: title, record pages and the open tab's section shortcuts.
+pub(super) fn dock(
+    title: &str,
+    photo: Option<&str>,
+    kind: &str,
+    pages: &str,
+    shortcuts: &str,
+) -> String {
+    let thumb = photo
+        .map(|url| format!(r#"<img class="{}" src="{}" alt="">"#, shape(kind), esc(url)))
+        .unwrap_or_default();
+    format!(
+        r##"<div class="dock"><div class="wrap dock-row"><a class="dock-title" href="#content" title="Back to top">{thumb}<span>{}</span></a>{pages}{shortcuts}</div></div>"##,
+        esc(title)
+    )
+}
+
+fn language_form(out: &mut String, item: &Explanation, requested: &str, view: &View) {
+    // The preference belongs to this page only. Keep the current tab and
+    // episode address without setting a cookie or changing library defaults.
+    let locales = &item.result.available_languages;
+    if locales.iter().all(|l| l == "en-US") {
+        return;
+    }
+    let mut choices = locales
+        .iter()
+        .map(|locale| (super::language::name(locale), locale.as_str()))
+        .collect::<Vec<_>>();
+    choices.sort_unstable();
+    let default = if locales.iter().any(|l| l == "en-US") {
+        "English"
+    } else {
+        "Default"
+    };
+    let selected = if locales.iter().any(|l| l == requested) {
+        requested
+    } else {
+        "en-US"
+    };
+    let note = language::coverage(&item.result.record, selected);
+    write!(
+        out,
+        r#"<form class="locales" method="get"><label for="record-language">Language{note}</label><select name="language" id="record-language"><option value="en-US"{}>{default}</option>"#,
+        if selected == "en-US" { " selected" } else { "" }
+    )
+    .unwrap();
+    for (name, tag) in choices {
+        if tag == "en-US" {
+            continue;
+        }
+        let label = if tag == "und" {
+            name.to_owned()
+        } else {
+            format!("{name} · {tag}")
+        };
+        write!(
+            out,
+            r#"<option value="{tag}"{}>{label}</option>"#,
+            if selected == tag { " selected" } else { "" }
+        )
+        .unwrap();
+    }
+    out.push_str("</select>");
+    if let Some(source) = &view.track_source {
+        write!(
+            out,
+            r#"<input type="hidden" name="track_source" value="{}">"#,
+            esc(source)
+        )
+        .unwrap();
+    }
+    form_end(out, view);
+}
+
+fn form_end(out: &mut String, view: &View) {
+    for (field, value) in [
+        ("tab", view.tab.clone()),
+        ("region", outlets::chosen(view.region.as_deref())),
+        ("order", view.order.clone()),
+        ("from", view.from.map(|v| v.to_string())),
+        ("season", view.season.map(|v| v.to_string())),
+    ] {
+        if let Some(value) = value {
+            write!(
+                out,
+                r#"<input type="hidden" name="{field}" value="{}">"#,
+                esc(&value)
+            )
+            .unwrap();
+        }
+    }
+    out.push_str(r#"<button type="submit">Apply</button></form>"#);
+}
+
+fn track_form(out: &mut String, providers: &[String], view: &View, lang: &str) {
+    if providers.len() < 2 {
+        return;
+    }
+    let selected = view
+        .track_source
+        .as_ref()
+        .filter(|s| providers.contains(s))
+        .unwrap_or(&providers[0]);
+    out.push_str(r##"<form class="locales track-source" method="get" action="#rel-track"><label for="track-source">Track titles</label><select name="track_source" id="track-source">"##);
+    for provider in providers {
+        let attr = if provider == selected {
+            " selected"
+        } else {
+            ""
+        };
+        write!(
+            out,
+            r#"<option value="{}"{attr}>{}</option>"#,
+            esc(provider),
+            esc(ui::provider(provider))
+        )
+        .unwrap();
+    }
+    write!(
+        out,
+        r#"</select><input type="hidden" name="language" value="{lang}">"#
+    )
+    .unwrap();
+    form_end(out, view);
+}
+
+async fn header(
+    pool: &PgPool,
+    item: &Explanation,
+    kind: &str,
+    nodes: &[Node],
+    view: &View,
+    requested: &str,
+    region: &str,
+) -> Result<String, ApiError> {
+    let range = view.range.as_ref();
+    let r = &item.result.record;
+    let photo = photo(r, kind, nodes, range);
+    let episode = kind.ends_with("episode");
+    let mut background = backdrop(&r.artwork);
+    // Seasons and episodes rarely have backdrops of their own. Borrow the show's.
+    if background.is_none()
+        && (episode || kind.ends_with("season"))
+        && let Some(show) = nodes
+            .iter()
+            .find(|n| matches!(n.kind.as_str(), "tv" | "anime"))
+    {
+        let art: Option<sqlx::types::Json<Vec<Image>>> = sqlx::query_scalar(
+            "SELECT body->'artwork' FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
+        )
+        .bind(show.id)
+        .bind(&r.language)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+        background = art.and_then(|a| backdrop(&a));
+    }
+    let background =
+        background.or_else(|| photo.clone().filter(|_| group(kind) == "music" || episode));
+    let mut out = ambient(background.as_deref().or(photo.as_deref()));
+    // An episode frames its still beside the text instead of a poster.
+    out.push_str(if episode {
+        r#"<article class="feature episode">"#
+    } else {
+        r#"<article class="feature">"#
+    });
+    if let Some(url) = background {
+        write!(out, r#"<img class="scene" src="{}" alt="">"#, esc(&url)).unwrap();
+    }
+    out.push_str(&poster(photo.as_deref(), kind, false));
+    out.push_str(r#"<div class="info">"#);
+    if let Detail::Episode(e) | Detail::AnimeEpisode(e) = &r.detail {
+        let place = if e.season == 0 {
+            format!("Special {}", e.episode)
+        } else {
+            format!("Season {} · Episode {}", e.season, e.episode)
+        };
+        write!(out, r#"<p class="eyebrow">{place}</p>"#).unwrap();
+    }
+    let heading = if requested == "und" {
+        esc(&r.title)
+    } else {
+        gallery::heading(&r.title, kind, requested, &r.artwork, false)
+    };
+    write!(
+        out,
+        r#"<h1{}>{heading}</h1><div class="byline">{}</div>"#,
+        language::attributes(r, "title"),
+        meta(r, kind)
+    )
+    .unwrap();
+    if let Some(o) = r.original_title.as_deref().filter(|o| **o != r.title) {
+        write!(out, r#"<div class="original">{}</div>"#, esc(o)).unwrap();
+    }
+    if group(kind) == "music" && kind != "artist" {
+        let artists: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.depth < 0 && n.kind == "artist")
+            .map(|n| format!(r#"<a href="/catalog/{}">{}</a>"#, n.id, esc(&n.title)))
+            .collect();
+        if !artists.is_empty() {
+            write!(out, r#"<p class="credited">{}</p>"#, artists.join(" · ")).unwrap();
+        }
+    }
+    let mut description = r.overview.clone();
+    if kind == "artist"
+        && description
+            .as_ref()
+            .is_none_or(|s| s.starts_with("* [") || s.starts_with('['))
+    {
+        let bio:Option<String>=sqlx::query_scalar("SELECT coalesce(document#>>'{descriptions,en}',document#>>'{descriptions,und}')
+            FROM source_record WHERE entity_id=$1 AND provider IN ('discogs','lastfm') AND document IS NOT NULL
+            AND coalesce(document#>>'{descriptions,en}',document#>>'{descriptions,und}') IS NOT NULL
+            ORDER BY (provider='lastfm') DESC LIMIT 1").bind(r.id).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+        description = bio.or(description)
+    }
+    if let Some(text) = description {
+        let attrs = language::attributes(r, "overview");
+        let trimmed = text.split("<a href=").next().unwrap_or(&text).trim();
+        if trimmed.chars().count() > 330 {
+            let excerpt = trimmed.chars().take(302).collect::<String>();
+            let excerpt = excerpt.rsplit_once(' ').map_or(excerpt.as_str(), |v| v.0);
+            write!(out,r#"<details class="synopsis"><summary><span{attrs}>{}…</span> <b>Read more</b></summary><p{attrs}>{}</p></details>"#,esc(excerpt),esc(trimmed)).unwrap();
+        } else {
+            write!(out, r#"<p class="synopsis"{attrs}>{}</p>"#, esc(trimmed)).unwrap();
+        }
+    }
+    out.push_str(&ratings(r));
+    // The buttons and where to watch or listen sit together in the bottom right corner.
+    let mut actions = String::from(r#"<div class="hero-actions">"#);
+    if matches!(kind, "release" | "release_group" | "artist") {
+        let mut url = format!("/catalog/{}/queue", r.id);
+        let mut params = Vec::new();
+        if let Some(from) = view.from {
+            params.push(format!("from={from}"));
+        }
+        if let Some(source) = &view.track_source {
+            params.push(format!("track_source={source}"));
+        }
+        if !params.is_empty() {
+            url.push('?');
+            url.push_str(&params.join("&"));
+        }
+        let what = if kind == "artist" { "artist" } else { "album" };
+        write!(actions,r#"<button type="button" class="action play-all js-only" data-queue="{}" data-title="{}">{} Play {what}</button>"#,esc(&url),esc(&r.title),icon("play")).unwrap();
+    }
+    let watchable = matches!(
+        kind,
+        "movie" | "tv" | "anime" | "season" | "anime_season" | "episode" | "anime_episode"
+    );
+    if watchable && let Some((video, title)) = availability::trailer(pool, r.id).await? {
+        actions.push_str(&outlets::trailer(&video, &title));
+    }
+    actions.push_str(&outlets::share(&card(r, kind, photo.as_deref())));
+    actions.push_str("</div>");
+    let mut rows = String::new();
+    if watchable {
+        // Without offers where the viewer is, show the US ones and say so.
+        let mut offers = availability::watch(pool, r.id, region).await?;
+        let mut shown = region;
+        if offers.is_empty() && region != "US" {
+            offers = availability::watch(pool, r.id, "US").await?;
+            shown = "US";
+        }
+        rows.push_str(&outlets::offers(&offers, shown));
+    }
+    // Links straight to the services that carry it.
+    let links: Option<sqlx::types::Json<Vec<Link>>> = sqlx::query_scalar(
+        "SELECT links FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
+    )
+    .bind(r.id)
+    .bind(&r.language)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let urls = links
+        .iter()
+        .flat_map(|l| l.iter())
+        .filter(|l| l.relation == "url")
+        .filter_map(|l| outlets::web(&l.title))
+        .chain(outlets::from_ids(kind, r.ids.iter()))
+        .chain(if matches!(kind, "release" | "release_group") {
+            outlets::editions(pool, nodes, r.id).await?
+        } else {
+            Vec::new()
+        });
+    let label = if group(kind) == "music" {
+        "Listen on"
+    } else {
+        "Watch on"
+    };
+    rows.push_str(&outlets::row(label, &outlets::services(urls)));
+    let where_to = if watchable {
+        "Where to watch"
+    } else {
+        "Where to listen"
+    };
+    write!(
+        out,
+        r#"</div><div class="hero-side">{actions}{}</div></article>"#,
+        outlets::dock(where_to, &rows)
+    )
+    .unwrap();
+    Ok(out)
+}
+
+/// `numbering` is a TheXEM split's address in the original TMDB season.
+/// `picker` is the record's language form, shown at the end of the card.
+fn metadata(
+    r: &Record,
+    revision: i64,
+    numbering: Option<String>,
+    picker: &str,
+    song: Option<&song::Song>,
+) -> String {
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = &r.date {
+        rows.push((
+            match r.detail {
+                Detail::Person(_) => "Born",
+                Detail::Artist(_) => "Started",
+                Detail::Tv(_) | Detail::Anime(_) => "First aired",
+                Detail::Episode(_) | Detail::AnimeEpisode(_) => "Aired",
+                _ => "Release date",
+            },
+            v.clone(),
+        ))
+    }
+    fn add<'a>(rows: &mut Vec<(&'a str, String)>, key: &'a str, value: &Option<String>) {
+        if let Some(v) = value {
+            rows.push((key, v.clone()))
+        }
+    }
+    match &r.detail {
+        Detail::Movie(m) => {
+            add(&mut rows, "Status", &m.status);
+            add(&mut rows, "Tagline", &m.tagline);
+            if !m.countries.is_empty() {
+                rows.push(("Countries", m.countries.join(", ")))
+            }
+            if !m.languages.is_empty() {
+                rows.push(("Languages", m.languages.join(", ")))
+            }
+            for (key, n) in [("Budget", m.budget), ("Box office", m.revenue)] {
+                if let Some(n) = n.filter(|n| *n > 0) {
+                    rows.push((key, format!("${}", number(n))))
+                }
+            }
+        }
+        Detail::Person(p) => {
+            add(&mut rows, "Born in", &p.birth_place);
+            add(&mut rows, "Died", &p.died);
+            add(&mut rows, "Known for", &p.department);
+        }
+        Detail::Tv(s) | Detail::Anime(s) => {
+            add(&mut rows, "Last aired", &s.last_air_date);
+            add(&mut rows, "Status", &s.status);
+            if let Some(b) = &s.broadcast {
+                add(&mut rows, "Network", &b.network);
+                add(&mut rows, "Web channel", &b.web_channel);
+            }
+            if let Some(n) = s.episodes {
+                rows.push(("Episodes", n.to_string()))
+            }
+            add(&mut rows, "Original language", &s.original_language);
+            if !s.countries.is_empty() {
+                rows.push(("Countries", s.countries.join(", ")))
+            }
+            if let Some(rating) = s.certifications.get("US") {
+                rows.push(("US rating", rating.clone()))
+            }
+        }
+        Detail::Season(s) | Detail::AnimeSeason(s) => {
+            if let Some(n) = s.episode_count {
+                rows.push(("Episodes", n.to_string()))
+            }
+        }
+        Detail::Episode(e) | Detail::AnimeEpisode(e) => {
+            // Every regular episode is "standard". Only name the exceptions.
+            add(
+                &mut rows,
+                "Type",
+                &e.category.clone().filter(|c| c != "standard"),
+            );
+            add(&mut rows, "Production code", &e.production_code);
+        }
+        Detail::Artist(a) => {
+            add(&mut rows, "Type", &a.category);
+            add(&mut rows, "Area", &a.area);
+            add(&mut rows, "Ended", &a.end_date);
+            add(&mut rows, "Description", &a.disambiguation);
+            for (key, name) in [
+                ("lastfm.listeners", "Last.fm listeners"),
+                ("deezer.fans", "Deezer fans"),
+            ] {
+                if let Some(n) = r.metrics.get(key) {
+                    rows.push((name, number(*n)))
+                }
+            }
+        }
+        Detail::ReleaseGroup(a) => {
+            add(&mut rows, "Type", &a.primary_type);
+            if !a.secondary_types.is_empty() {
+                rows.push(("Also filed as", a.secondary_types.join(", ")));
+            }
+            add(&mut rows, "Description", &a.disambiguation);
+        }
+        Detail::Release(e) => {
+            if e.country.as_deref() == Some("XW") {
+                rows.push(("Region", "Worldwide".into()));
+            } else {
+                add(&mut rows, "Country", &e.country);
+            }
+            add(&mut rows, "Status", &e.status);
+            add(&mut rows, "Barcode", &e.barcode);
+            for medium in &e.media {
+                if let Some(format) = &medium.format {
+                    rows.push(("Medium", format.clone()))
+                }
+            }
+        }
+        Detail::Recording(t) => {
+            if let Some(ms) = t.duration_ms {
+                rows.push(("Duration", duration(ms)))
+            }
+            add(&mut rows, "Version", &t.disambiguation);
+            if !t.isrcs.is_empty() {
+                rows.push(("ISRC", t.isrcs.join(", ")))
+            }
+            if let Some(l) = &r.lyrics {
+                rows.push((
+                    "LRCLIB",
+                    if l.instrumental {
+                        "Instrumental"
+                    } else if l.synced_sha256.is_some() {
+                        "Synced lyrics"
+                    } else {
+                        "Plain lyrics"
+                    }
+                    .into(),
+                ))
+            }
+        }
+        Detail::Work(w) => {
+            add(&mut rows, "Type", &w.category);
+            if !w.iswcs.is_empty() {
+                rows.push(("ISWC", w.iswcs.join(", ")))
+            }
+        }
+        Detail::Collection => {}
+    }
+    let mut out = format!(
+        r#"<aside class="facts"><h2>{}Details</h2><dl>"#,
+        icon("docs")
+    );
+    for (name, value) in rows {
+        write!(out, "<div><dt>{name}</dt><dd>{}</dd></div>", esc(&value)).unwrap();
+    }
+    if let Some(address) = numbering {
+        write!(out, "<div><dt>TMDB numbering</dt><dd>{address}</dd></div>").unwrap();
+    }
+    if let Some(song) = song {
+        song::recording_link(&mut out, song);
+    }
+    if let Detail::Tv(s) | Detail::Anime(s) = &r.detail
+        && let Some(b) = &s.broadcast
+    {
+        availability::schedule(&mut out, b);
+    }
+    if !r.genres.is_empty() {
+        let scope = match r.detail {
+            Detail::Artist(_)
+            | Detail::ReleaseGroup(_)
+            | Detail::Release(_)
+            | Detail::Recording(_)
+            | Detail::Work(_) => genres::Scope::Music,
+            _ => genres::Scope::Screen,
+        };
+        out.push_str(r#"<div class="wide"><dt>Genres</dt><dd class="chips">"#);
+        for genre in &r.genres {
+            out.push_str(&genre_link(scope, genre));
+        }
+        out.push_str("</dd></div>");
+    }
+    write!(
+        out,
+        r#"</dl><h3>{}Identifiers</h3><dl class="ids">"#,
+        icon("box")
+    )
+    .unwrap();
+    for (scheme, value) in &r.ids {
+        write!(
+            out,
+            "<div><dt>{}</dt><dd>{}</dd></div>",
+            esc(ui::provider(scheme)),
+            esc(value)
+        )
+        .unwrap();
+    }
+    write!(out, "<div><dt>Revision</dt><dd>{revision}</dd></div></dl>").unwrap();
+    if !r.aliases.is_empty() {
+        write!(
+            out,
+            r#"<details><summary>Other names<small>{}</small>{}</summary><ul>"#,
+            r.aliases.len(),
+            icon("right")
+        )
+        .unwrap();
+        for alias in &r.aliases {
+            write!(out, "<li>{}</li>", esc(alias)).unwrap();
+        }
+        out.push_str("</ul></details>");
+    }
+    if !picker.is_empty() {
+        write!(out, r#"<div class="facts-language">{picker}</div>"#).unwrap();
+    }
+    out + "</aside>"
+}
+fn number(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',')
+        }
+        out.push(c)
+    }
+    out
+}
+
+fn evidence(explained: &Explanation) -> String {
+    let mut out = String::from(r#"<h2>Source records</h2><div class="sources">"#);
+    for s in &explained.sources {
+        let status = if s.state == "ready" && !s.fresh {
+            "stale"
+        } else {
+            &s.state
+        };
+        let reason = match s.error_code.as_deref() {
+            Some("identity_conflict") => " · Conflicting provider ID. Data withheld.".to_owned(),
+            Some("incomplete_response") => {
+                " · Incomplete response. Previous data retained.".to_owned()
+            }
+            Some("not_found") => " · No result for this ID.".to_owned(),
+            Some(code) => format!(" · {}", esc(&code.replace('_', " "))),
+            None => String::new(),
+        };
+        write!(out,r#"<div><b>{}</b><span>{}</span><span>{}</span><span class="state">{}{reason}</span></div>"#,esc(ui::provider(&s.provider)),esc(&s.external),esc(&s.language),esc(status)).unwrap();
+    }
+    out.push_str("</div><h2>Field selection</h2><div class=\"sources\">");
+    for (field, e) in &explained.result.record.evidence {
+        write!(
+            out,
+            "<div><b>{}</b><span>{}</span><span>{}</span><span>{}</span></div>",
+            esc(field),
+            esc(ui::provider(&e.source)),
+            esc(e.language.as_deref().unwrap_or("—")),
+            esc(&e.rule.replace('_', " "))
+        )
+        .unwrap();
+    }
+    out + "</div>"
+}
+
+pub(super) async fn detail(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Query(mut view): Query<View>,
+    headers: axum::http::HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    let lang = view.requested_language()?;
+    let (explained, nodes) = tokio::try_join!(
+        async {
+            catalog::explain(&pool, id, lang)
+                .await
+                .map_err(ApiError::unavailable)
+        },
+        async { data::family(&pool, id).await.map_err(ApiError::unavailable) }
+    )?;
+    let Some(node) = nodes.iter().find(|n| n.id == id) else {
+        let redirect: Option<Uuid> =
+            sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND redirect IS NOT NULL")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(ApiError::unavailable)?;
+        if let Some(target) = redirect {
+            return Ok(ui::page(
+                "Moved",
+                "catalog",
+                "",
+                format!(r#"<a class="action" href="/catalog/{target}">Open updated record</a>"#),
+            ));
+        }
+        return open::preview(&pool, id, &view).await;
+    };
+    if let Some(item) = &explained
+        && !item.result.record.ids.contains_key("thexem_order")
+    {
+        view.range = mapped_range(&nodes, &item.result.record.detail, &view)?;
+    }
+    let current = match &view.range {
+        Some(part) if node.kind == "anime_season" => format!("Season {}", part.season),
+        _ => node.title.clone(),
+    };
+    let mut out = breadcrumb(&nodes, &node.kind, view.range.as_ref(), &current);
+    let Some(mut explained) = explained else {
+        write!(out,r#"<article class="feature credited-only">{}<div class="info"><h1>{}</h1><p class="synopsis">Artist credit · No biography saved</p></div></article>"#,vinyl(&node.title),esc(&node.title)).unwrap();
+        out.push_str(&open::credit(&pool, id).await?);
+        let (shortcuts, sections, _) =
+            sections::connections(&pool, None, node, &view, &nodes).await?;
+        out.push_str(&sections);
+        // People known only from credits still have connections to explore.
+        let pages = if graph::has(&node.kind) {
+            format!(
+                r#"<nav class="dock-tabs" aria-label="Record pages"><a href="/catalog/{id}" aria-current="page">Overview</a><a href="/catalog/{id}/graph">Connections</a></nav>"#
+            )
+        } else {
+            String::new()
+        };
+        let bar = dock(&node.title, None, &node.kind, &pages, &shortcuts);
+        return Ok(ui::page_with_dock(&node.title, "catalog", "", &bar, out));
+    };
+    // Keep the JSON tab and provider records at their original addresses.
+    let tab = view.tab.as_deref().unwrap_or("overview");
+    let original = (tab == "json")
+        .then(|| serde_json::to_string_pretty(&explained))
+        .transpose()
+        .map_err(ApiError::unavailable)?;
+    if let Some(part) = &view.range {
+        let display = &mut explained.result.record;
+        match &mut display.detail {
+            Detail::AnimeSeason(s) => {
+                display.title = format!("Season {}", part.season);
+                display.original_title = None;
+                display.date.clone_from(&part.date);
+                display.overview = None;
+                s.number = part.season;
+                s.episode_count = Some(part.episode_count());
+            }
+            Detail::AnimeEpisode(e) => {
+                e.season = part.season;
+                e.episode -= part.first_episode - 1;
+            }
+            _ => {}
+        }
+    }
+    let r = &explained.result.record;
+    // A song gathers what other providers already know about it too.
+    let song = if node.kind == "recording" {
+        Some(song::gather(&pool, id, view.from, &nodes, Some(r), None).await?)
+    } else {
+        None
+    };
+    match &song {
+        Some(s) => out.push_str(&song::hero(s, &ratings(r), "")),
+        None => out.push_str(
+            &header(
+                &pool,
+                &explained,
+                &node.kind,
+                &nodes,
+                &view,
+                lang,
+                &outlets::chosen(view.region.as_deref())
+                    .unwrap_or_else(|| outlets::region(&headers)),
+            )
+            .await?,
+        ),
+    }
+    if matches!(
+        node.kind.as_str(),
+        "episode" | "anime_episode" | "recording"
+    ) {
+        out.push_str(&sequence(&pool, r.id, &r.language, view.from, view.range.as_ref()).await?);
+    }
+    let mut from = view
+        .from
+        .map(|id| format!("&amp;from={id}"))
+        .unwrap_or_default();
+    if let Some(code) = outlets::chosen(view.region.as_deref()) {
+        write!(from, "&amp;region={code}").unwrap();
+    }
+    if let Some(source) = &view.track_source {
+        if source.is_empty()
+            || source.len() > 32
+            || !source.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            return Err(invalid());
+        }
+        write!(from, "&amp;track_source={source}").unwrap();
+    }
+    if let Some(order) = view
+        .order
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        write!(from, "&amp;order={order}").unwrap();
+        if let Some(n) = view.season {
+            write!(from, "&amp;season={n}").unwrap();
+        }
+    }
+    let has_art = r.artwork.iter().any(|a| thumbnail(a).is_some());
+    // Load the cast gallery only on demand. A record without other art
+    // also needs this check to avoid offering an empty Artwork tab.
+    let portraits = if (tab == "artwork" || !has_art)
+        && (r.counts.contains_key("cast") || r.counts.contains_key("guest_stars"))
+    {
+        gallery::portraits(&pool, id, &r.language).await?
+    } else {
+        vec![]
+    };
+    let mut pages = String::from(r#"<nav class="dock-tabs" aria-label="Record pages">"#);
+    for (key, name) in [
+        ("overview", "Overview"),
+        ("artwork", "Artwork"),
+        ("sources", "Sources"),
+        ("json", "JSON"),
+    ] {
+        if key == "artwork" && !has_art && portraits.is_empty() {
+            continue;
+        }
+        write!(
+            pages,
+            r##"<a href="?language={lang}&amp;tab={key}{from}#details"{}>{name}</a>"##,
+            active(key == tab)
+        )
+        .unwrap();
+    }
+    if graph::has(&node.kind) {
+        write!(pages, r#"<a href="/catalog/{id}/graph">Connections</a>"#).unwrap();
+    }
+    pages.push_str("</nav>");
+    // The open tab's section shortcuts join the record pages in the bar.
+    // The language picker sits in the Details card, or above the other tabs.
+    let mut picker = String::new();
+    if !matches!((&r.detail, &view.range), (Detail::AnimeSeason(_), Some(_))) {
+        language_form(&mut picker, &explained, lang, &view);
+    }
+    let (shortcuts, body) = match tab {
+        "overview" => {
+            let (shortcuts, sections, providers) =
+                sections::connections(&pool, Some(r), node, &view, &nodes).await?;
+            track_form(&mut picker, &providers, &view, lang);
+            let numbering = view.range.as_ref().map(|part| match &r.detail {
+                Detail::AnimeEpisode(e) => {
+                    format!("S01 E{:02}", part.first_episode + e.episode - 1)
+                }
+                _ => format!("S01 E{:02}–{:02}", part.first_episode, part.last_episode),
+            });
+            let facts = metadata(
+                r,
+                explained.result.revision,
+                numbering,
+                &picker,
+                song.as_ref(),
+            );
+            (
+                shortcuts,
+                format!(r#"<div class="split"><div class="body">{sections}</div>{facts}</div>"#),
+            )
+        }
+        "artwork" => gallery::render(&r.artwork, &portraits),
+        "sources" => {
+            let mut body = evidence(&explained);
+            if matches!(node.kind.as_str(), "release_group" | "release") {
+                body.push_str(
+                    &tracks::sources(&pool, node, &nodes, tracks::artist(&nodes, view.from))
+                        .await?,
+                );
+            }
+            (String::new(), body)
+        }
+        "json" => {
+            let json = original.as_deref().ok_or_else(invalid)?;
+            (
+                String::new(),
+                format!(
+                    r#"<div class="title-row"><h2>Combined metadata and evidence</h2><button class="copy js-only">{}<span>Copy JSON</span></button></div><pre>{}</pre>"#,
+                    icon("copy"),
+                    esc(json)
+                ),
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    let tools = if tab == "overview" || picker.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="tab-tools">{picker}</div>"#)
+    };
+    write!(
+        out,
+        r#"<div class="record-body" id="details">{tools}{body}</div>"#
+    )
+    .unwrap();
+    if tab != "json" {
+        write!(out,r##"<a class="data-link" href="?language={lang}&amp;tab=json{from}#details">Combined metadata and evidence · JSON {}</a>"##,icon("go")).unwrap();
+    }
+    let photo = photo(r, &node.kind, &nodes, view.range.as_ref());
+    let bar = dock(&r.title, photo.as_deref(), &node.kind, &pages, &shortcuts);
+    let card = match &song {
+        Some(s) => song::card(s),
+        None => card(r, &node.kind, photo.as_deref()),
+    };
+    Ok(ui::page_with_card(
+        &r.title,
+        "catalog",
+        "",
+        &bar,
+        Some(&card),
+        out,
+    ))
+}
+
+/// How a record reads when its link is shared.
+fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
+    let description = match r
+        .overview
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    {
+        Some(text) if text.chars().count() > 200 => {
+            let cut: String = text.chars().take(197).collect();
+            format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |c| c.0))
+        }
+        Some(text) => text.to_owned(),
+        None => [
+            Some(label(kind).to_owned()),
+            r.date.as_ref().map(|d| d.chars().take(4).collect()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · "),
+    };
+    ui::Card {
+        path: format!("/catalog/{}", r.id),
+        title: r.title.clone(),
+        description,
+        image: photo.map(str::to_owned),
+        kind: match kind {
+            "movie" => "video.movie",
+            "tv" | "anime" => "video.tv_show",
+            "episode" | "anime_episode" => "video.episode",
+            "release" | "release_group" => "music.album",
+            "recording" => "music.song",
+            "artist" | "person" => "profile",
+            _ => "website",
+        },
+    }
+}
+
+// A recording may occur on multiple editions. Prefer the actual track list
+// used to open it. A recording's own "appears on" links are not a track list.
+pub(super) async fn sequence(
+    pool: &PgPool,
+    id: Uuid,
+    language: &str,
+    from: Option<Uuid>,
+    range: Option<&SeasonRange>,
+) -> Result<String, ApiError> {
+    #[derive(sqlx::FromRow)]
+    struct Sequence {
+        parent: Uuid,
+        title: String,
+        items: sqlx::types::Json<Vec<Link>>,
+    }
+    let row:Option<Sequence>=sqlx::query_as(
+        "SELECT p.entity_id AS parent,p.body->>'title' AS title,
+            (SELECT jsonb_agg(l ORDER BY (l->>'medium')::int,(l->>'position')::int,ord)
+             FROM jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,ord)
+             WHERE l->>'relation' IN ('episode','track','store_track')) AS items
+         FROM dependency d JOIN entity e ON e.id=d.source
+         JOIN projection p ON p.entity_id=d.source
+         WHERE d.target=$1 AND NOT e.retired AND e.kind IN ('season','anime_season','release')
+           AND EXISTS(SELECT FROM jsonb_array_elements(p.links) l
+                WHERE l->>'relation' IN ('episode','track','store_track') AND l->>'entity_id'=$1::text)
+         ORDER BY (p.body->'ids' ? 'thexem_order') DESC,(p.entity_id=$2) DESC,(p.language=$3) DESC,p.entity_id,p.language LIMIT 1")
+        .bind(id).bind(from).bind(language).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+    let Some(mut row) = row else {
+        return Ok(String::new());
+    };
+    let mut parent_url = format!("/catalog/{}", row.parent);
+    if let Some(part) = range
+        && part.entity_id != Some(row.parent)
+    {
+        row.items
+            .retain(|l| l.position.is_some_and(|n| part.contains(n)));
+        for link in &mut row.items.0 {
+            link.position = link.position.map(|n| n - part.first_episode + 1);
+        }
+        row.title = format!("Season {}", part.season);
+        write!(parent_url, "?order=thexem&amp;season={}", part.season).unwrap();
+    }
+    let Some(i) = row.items.iter().position(|l| l.entity_id == Some(id)) else {
+        return Ok(String::new());
+    };
+    let link = &row.items[i];
+    let track = link.relation != "episode";
+    let name = if track { "Track" } else { "Episode" };
+    let disc = link
+        .medium
+        .filter(|d| *d > 1)
+        .map(|d| format!("Disc {d} · "))
+        .unwrap_or_default();
+    let number = |n: usize| {
+        let l = &row.items[n];
+        l.track_number
+            .as_deref()
+            .map(esc)
+            .unwrap_or_else(|| l.position.unwrap_or(n as i32 + 1).to_string())
+    };
+    // Neighbours show their still or cover so the next step is recognisable.
+    let adjacent = |idx: Option<usize>, action: &str, arrow: &str| {
+        if let Some(n) = idx
+            && let Some(l) = row.items.get(n)
+            && let Some(id) = l.entity_id
+        {
+            let thumb = sections::link_image(l)
+                .map(|url| {
+                    format!(
+                        r#"<span class="art {}"><img src="{}" alt="" loading="lazy"></span>"#,
+                        if track { "square" } else { "still" },
+                        esc(&url)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"<a class="step step-{}" href="/catalog/{id}?from={}" aria-label="{action}: {}">{}{thumb}<span><small>{action} · {name} {}</small><b>{}</b></span></a>"#,
+                action.to_lowercase(),
+                row.parent,
+                esc(&l.title),
+                icon(arrow),
+                number(n),
+                esc(&l.title)
+            )
+        } else {
+            r#"<span class="step"></span>"#.into()
+        }
+    };
+    Ok(format!(
+        r#"<nav class="sequence" aria-label="{name} navigation">{}<a class="step-home" href="{parent_url}"><small>{}</small><b>{disc}{name} {} of {}</b></a>{}</nav>"#,
+        adjacent(i.checked_sub(1), "Previous", "left"),
+        esc(&row.title),
+        number(i),
+        row.items.len(),
+        adjacent(Some(i + 1), "Next", "right")
+    ))
+}

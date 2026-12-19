@@ -1,0 +1,83 @@
+[workspace]
+members = ["crates/api", "crates/client"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query"] }
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }
+scalar_api_reference = { version = "0.2.40", features = ["axum"] }
+schemars = { version = "1", features = ["uuid1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[package]
+name = "heya-metadata"
+description = "Heya metadata"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heya-metadata-api = { path = "crates/api", features = ["server"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+webp = { version = "0.3", default-features = false }
+lru = "0.18"
+sha2 = "0.11"
+hex = "0.4"
+flate2 = "1"
+futures-util = "0.3"
+liblzma = "0.4"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+httpdate = "1"
+unicode-normalization = "0.1"
+wana_kana = { version = "5", default-features = false }
+quick-xml = { version = "0.42", features = ["serialize"] }
+aide.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+riverqueue.workspace = true
+scalar_api_reference.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+
+[dependencies.reqwest]
+version = "0.13"
+default-features = false
+features = ["rustls", "query", "gzip"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+# On macOS unpacked debug information leaves a new set of object files
+# behind on every edit. Keep incremental compilation and the dependency
+# cache, and omit debug info just for the frequently relinked server.
+[profile.dev.package.heya-metadata]
+debug = 0

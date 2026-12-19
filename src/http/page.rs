@@ -1,0 +1,156 @@
+use super::{
+    ApiError,
+    ui::{self, esc, icon},
+};
+use crate::stats::Provider;
+use axum::{
+    extract::{OriginalUri, State},
+    response::Html,
+};
+use sqlx::PgPool;
+use std::fmt::Write;
+
+// The page renders a complete snapshot. With JavaScript it refreshes in place
+// from /stats and /stats/activity through the data-stat and data-field hooks.
+pub async fn index(
+    State(pool): State<PgPool>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Html<String>, ApiError> {
+    let local = uri.path() == "/status";
+    let s = crate::stats::read(&pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let deferred: i64 = s.providers.iter().map(|p| p.deferred).sum();
+    let mut out = String::from(
+        r#"<div class="status-head"><div><h1>Service status</h1><p class="lead">The shared catalogue, its job queue and every provider, refreshed as it changes.</p></div><span class="live" data-live><i></i><span data-live-text>Database ready</span></span></div><div class="kpis">"#,
+    );
+    write!(
+        out,
+        r#"<section class="kpi"><h2>{}Published records</h2><b class="big" data-stat="catalog.total">{}</b><p class="kpi-note">Including seasons, episodes and people.</p><div class="kpi-split">"#,
+        icon("catalog"),
+        s.catalog.total
+    )
+    .unwrap();
+    for (name, key, n) in [
+        ("Movies", "movies", s.catalog.movies),
+        ("TV", "tv", s.catalog.tv),
+        ("Anime", "anime", s.catalog.anime),
+        ("Music", "music", s.catalog.music),
+    ] {
+        let name = if local {
+            format!(r#"<a href="/catalog?group={key}">{name}</a>"#)
+        } else {
+            name.into()
+        };
+        write!(
+            out,
+            r#"<span>{name}<b data-stat="catalog.{key}">{n}</b></span>"#
+        )
+        .unwrap();
+    }
+    write!(
+        out,
+        r#"</div></section><section class="kpi"><h2>{}Job queue</h2><div class="kpi-pair"><div><b class="big" data-stat="queue.running">{}</b><small>running</small></div><div><b class="big" data-stat="queue.waiting">{}</b><small>waiting</small></div></div><svg class="spark js-only" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill"/><path class="spark-line"/></svg><p class="kpi-note">Deferred <b data-stat="deferred">{deferred}</b> · Discarded <b data-stat="queue.discarded">{}</b></p></section>"#,
+        icon("pulse"),
+        s.queue.running,
+        s.queue.waiting,
+        s.queue.discarded
+    )
+    .unwrap();
+    write!(
+        out,
+        r#"<section class="kpi"><h2>{}Throughput</h2><b class="big" data-stat="activity.completed_5m">–</b><small>lookups finished in the last 5 minutes</small><p class="kpi-note"><b data-stat="activity.completed_1h">–</b> in the last hour · <b class="bad" data-stat="activity.failed_5m">–</b> failed in 5 minutes</p></section>"#,
+        icon("check")
+    )
+    .unwrap();
+    write!(
+        out,
+        r#"<section class="kpi"><h2>{}Caches</h2><dl class="kpi-list"><div><dt>Movie versions</dt><dd data-stat="movies.cached">{}</dd></div><div><dt>Fresh</dt><dd data-stat="movies.fresh">{}</dd></div><div><dt>Cached misses</dt><dd data-stat="movies.missing">{}</dd></div><div><dt>Failed lookups</dt><dd data-stat="movies.failed">{}</dd></div><div data-image-cache hidden><dt>Images</dt><dd data-stat="image_cache.size">–</dd></div><div data-image-cache hidden><dt>Image hit rate</dt><dd data-stat="image_cache.rate">–</dd></div></dl></section></div>"#,
+        icon("picture"),
+        s.movies.cached,
+        s.movies.fresh,
+        s.movies.missing,
+        s.movies.failed
+    )
+    .unwrap();
+    write!(
+        out,
+        r#"<div class="status-grid"><section><div class="title-row"><h2>Providers</h2><span class="total">{}</span><a class="reset" href="/stats">Stats JSON</a></div><div class="queue-grid">"#,
+        s.providers.len()
+    )
+    .unwrap();
+    for p in &s.providers {
+        out.push_str(&queue_card(p));
+    }
+    write!(
+        out,
+        r#"</div></section><section class="activity"><div class="title-row"><h2>Recent activity</h2><a class="reset" href="/stats/activity">Activity JSON</a></div><ol class="feed"{}><li class="feed-empty">Lookups appear here as the worker runs them.</li></ol></section></div>"#,
+        if local { " data-local" } else { "" }
+    )
+    .unwrap();
+    out.push_str(r#"<section class="task-list"><div class="title-row"><h2>Scheduled work</h2><small>UTC</small></div><div class="queue-grid">"#);
+    for task in s.schedules {
+        let title = match task.name.as_str() {
+            "musicbrainz_sync" => "MusicBrainz updates",
+            "musicbrainz_snapshot" => "Snapshot reconciliation",
+            "cleanup" => "Maintenance",
+            "refresh" => "Catalogue refresh",
+            "anidb_titles" => "AniDB titles",
+            "clickhouse_flush" => "ClickHouse delivery",
+            _ => continue,
+        };
+        write!(out,r#"<article class="queue-card" data-schedule="{}"><div class="q-name"><b>{title}</b><small data-cron>{}</small></div><span class="pill" data-result>{}</span><dl class="q-counts"><div><dt>Last queued</dt><dd data-last>{}</dd></div><div><dt>Next run</dt><dd data-next>{}</dd></div></dl></article>"#,
+            esc(&task.name),esc(&task.expression),esc(task.state.as_deref().unwrap_or("No runs")),
+            esc(task.last_run.as_deref().unwrap_or("—")),esc(task.next_run.as_deref().unwrap_or("Paused"))).unwrap();
+    }
+    out.push_str("</div></section>");
+    Ok(ui::page(
+        "Service status",
+        if local { "status" } else { "public" },
+        "",
+        out,
+    ))
+}
+
+/// The state key and label shown on a provider card. The live script mirrors this.
+fn state(p: &Provider) -> (&'static str, String) {
+    if p.paused {
+        ("paused", "Paused".into())
+    } else if p.cooldown_seconds > 0 {
+        ("cooldown", format!("Cooldown · {}s", p.cooldown_seconds))
+    } else if p.pending > 0 {
+        ("active", "Active".into())
+    } else {
+        ("idle", "Idle".into())
+    }
+}
+
+fn queue_card(p: &Provider) -> String {
+    let (key, label) = state(p);
+    let gap = f64::from(p.interval_ms) / 1000.0;
+    let pace = if p.slots > 1 {
+        format!("{} slots · {gap:.1} s apart", p.slots)
+    } else {
+        format!("1 slot · {gap:.1} s apart")
+    };
+    let mut out = format!(
+        r#"<article class="queue-card" data-provider="{0}" data-state="{key}">{1}<div class="q-name"><b>{2}</b><small>{pace}</small></div><span class="pill" data-field="state">{label}</span><dl class="q-counts"><div><dt>Pending</dt><dd data-field="pending">{3}</dd></div><div><dt>Deferred</dt><dd data-field="deferred">{4}</dd></div><div><dt>Failed</dt><dd data-field="failed">{5}</dd></div></dl>"#,
+        esc(&p.provider),
+        ui::mark(&p.provider),
+        esc(ui::provider(&p.provider)),
+        p.pending,
+        p.deferred,
+        p.failed
+    );
+    if let (Some(limit), Some(used)) = (p.quota_limit, p.quota_used) {
+        let share = (used * 100 / i64::from(limit.max(1))).clamp(0, 100);
+        let period = p.quota_period.as_deref().unwrap_or("period");
+        write!(
+            out,
+            r#"<div class="quota"><svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="4" rx="2"/><rect data-field="quota-bar" width="{share}" height="4" rx="2"/></svg><small data-field="quota-text">{used} of {limit} this {}</small></div>"#,
+            esc(period)
+        )
+        .unwrap();
+    }
+    out + "</article>"
+}

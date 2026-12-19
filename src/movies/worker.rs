@@ -1,0 +1,434 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use riverqueue::{
+    InsertOpts, Job, WorkContext, WorkOutcome, database::begin_postgres, jiff::Timestamp,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{FetchSource, Provider, SourceKey, provider::Outcome};
+
+#[derive(sqlx::FromRow)]
+struct Claim {
+    #[sqlx(flatten)]
+    key: SourceKey,
+    attempts: i32,
+    expired: bool,
+    continuation: Option<String>,
+}
+
+enum Start {
+    Stop,
+    Wait(Duration),
+    Claimed(SourceKey, i32, Option<String>),
+}
+
+// Inspect the mirror without holding the admission lock. A miss or timeout
+// always goes through the normal provider rate limit before a network call.
+async fn mirror(
+    pool: &PgPool,
+    args: &FetchSource,
+) -> Result<Option<(SourceKey, super::provider::Reply)>> {
+    if !crate::musicbrainz::read_enabled() {
+        return Ok(None);
+    }
+    let key: Option<SourceKey> = sqlx::query_as(
+        "SELECT provider,kind,external,language FROM source_record WHERE generation=$1
+           AND state='queued' AND NOT deferred AND attempts=$2 AND provider='musicbrainz'
+           AND deadline>now() AND continuation IS NULL",
+    )
+    .bind(args.generation)
+    .bind(args.previous_attempts)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(key) = key
+        && let Ok(Ok(Some(doc))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::musicbrainz::local(pool, &key),
+        )
+        .await
+        && let Some(facts) = crate::catalog::music::normalize(&key, &doc)
+        && facts.links.len() <= 10000
+    {
+        return Ok(Some((
+            key,
+            super::provider::Reply {
+                outcome: Outcome::Found(Box::new(super::provider::Payload { movie: None, facts })),
+                hold: None,
+                raw: None,
+            },
+        )));
+    }
+    Ok(None)
+}
+
+async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) -> Result<Start> {
+    let mut tx = begin_postgres(pool).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(27090342)")
+        .execute(&mut *tx)
+        .await?;
+    let Some((paused,wait_ms,slots,interval)):Option<(bool,i64,i32,i32)>=sqlx::query_as(
+        "SELECT paused, ceil(extract(epoch FROM next_start-clock_timestamp())*1000)::bigint,slots,interval_ms
+         FROM provider_gate WHERE provider=(SELECT provider FROM source_record WHERE generation=$1) FOR UPDATE",
+    )
+    .bind(args.generation).fetch_optional(&mut *tx).await? else {return Ok(Start::Stop);};
+    let row: Option<Claim> = sqlx::query_as(
+        "SELECT provider,kind,external,language,attempts,continuation,deadline<=now() AS expired FROM source_record
+         WHERE generation=$1 AND state='queued' AND NOT deferred AND attempts=$2 FOR UPDATE",
+    )
+    .bind(args.generation)
+    .bind(args.previous_attempts)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Start::Stop);
+    };
+    if row.expired || row.attempts >= 3 {
+        sqlx::query("UPDATE source_record SET state='failed', error_code='budget_exhausted' WHERE generation=$1")
+            .bind(args.generation).execute(&mut *tx).await?;
+        crate::catalog::flows::settled(&mut tx, args.generation).await?;
+        tx.commit().await?;
+        return Ok(Start::Stop);
+    }
+    let local = cached.is_some();
+    anyhow::ensure!(
+        cached.is_none_or(|k| k == &row.key),
+        "source changed during mirror read"
+    );
+    if paused || (!local && wait_ms > 0) {
+        return Ok(Start::Wait(if paused {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(wait_ms as u64)
+        }));
+    }
+    let (busy,total):(i64,i64)=sqlx::query_as(
+        "SELECT count(*) FILTER(WHERE provider=$1),count(*) FROM source_record WHERE state='running'")
+        .bind(&row.key.provider).fetch_one(&mut *tx).await?;
+    if (!local && busy >= i64::from(slots)) || total >= 4 {
+        return Ok(Start::Wait(Duration::from_secs(1)));
+    }
+    // videos.list is a separate, much larger quota. Only search.list
+    // consumes a credit from our rolling search allowance.
+    let details = row.key.provider == "youtube" && row.continuation.is_some();
+    if !local && !details && !crate::budget::reserve(&mut tx, &row.key.provider).await? {
+        // The last credit was consumed after admission. Finish this intent
+        // once, without an HTTP call or another scheduled River job.
+        sqlx::query("UPDATE source_record SET state='failed',error_code='quota_exhausted' WHERE generation=$1")
+            .bind(args.generation).execute(&mut *tx).await?;
+        crate::catalog::flows::settled(&mut tx, args.generation).await?;
+        tx.commit().await?;
+        return Ok(Start::Stop);
+    }
+    if !local {
+        sqlx::query("UPDATE provider_gate SET next_start=clock_timestamp()+$2*interval '1 millisecond' WHERE provider=$1")
+        .bind(&row.key.provider).bind(interval as f64).execute(&mut *tx).await?;
+    }
+    sqlx::query(
+        "UPDATE source_record SET state='running', attempts=attempts+1,
+        lease_until=now()+interval '45 seconds' WHERE generation=$1",
+    )
+    .bind(args.generation)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Start::Claimed(row.key, row.attempts + 1, row.continuation))
+}
+
+pub async fn fetch(
+    provider: Provider,
+    pool: PgPool,
+    ctx: WorkContext,
+    job: Job<FetchSource>,
+) -> Result<WorkOutcome> {
+    // Wait once for a short delay without holding a database connection. Park long delays behind the provider gate.
+    let cached = mirror(&pool, &job.args).await?;
+    let key_hint = cached.as_ref().map(|(key, _)| key);
+    let mut start = claim(&pool, &job.args, key_hint).await?;
+    if let Start::Wait(delay) = start
+        && delay <= Duration::from_millis(1500)
+    {
+        tokio::time::sleep(delay).await;
+        start = claim(&pool, &job.args, key_hint).await?;
+    }
+    let (key, attempt, continuation) = match start {
+        Start::Stop => return Ok(WorkOutcome::Complete),
+        Start::Wait(_) => {
+            let mut tx = begin_postgres(&pool).await?;
+            sqlx::query("UPDATE source_record SET deferred=true WHERE generation=$1 AND attempts=$2 AND state='queued'")
+                .bind(job.args.generation).bind(job.args.previous_attempts).execute(&mut *tx).await?;
+            ctx.job_complete_tx(&mut tx).await?;
+            tx.commit().await?;
+            return Ok(WorkOutcome::Complete);
+        }
+        Start::Claimed(key, attempt, next) => (key, attempt, next),
+    };
+    let outcome = match cached {
+        Some((_, reply)) => reply,
+        None => {
+            provider
+                .load(&pool, &key, continuation.as_deref(), attempt)
+                .await
+        }
+    };
+    let found = matches!(outcome.outcome, Outcome::Found(_));
+    finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await?;
+    if found
+        && let Some(client) = ctx.client()
+        && let Err(error) = provider
+            .enrich_suggestions(&pool, client, &key, job.args.generation)
+            .await
+    {
+        tracing::warn!(%error,"could not enrich suggestions");
+    }
+    Ok(WorkOutcome::Complete)
+}
+
+async fn finish(
+    pool: &PgPool,
+    ctx: &WorkContext,
+    key: &SourceKey,
+    generation: Uuid,
+    attempt: i32,
+    reply: super::provider::Reply,
+) -> Result<()> {
+    let mut tx = begin_postgres(pool).await?;
+    let super::provider::Reply { outcome, hold, raw } = reply;
+    let delay = match &outcome {
+        Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
+        _ => hold,
+    };
+    // Lock order is always gate, then source. A provider cooldown applies to all workers.
+    if let Some(seconds) = delay {
+        sqlx::query(
+            "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
+              blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
+        )
+        .bind(seconds as f64).bind(&key.provider)
+        .execute(&mut *tx)
+        .await?;
+    } else if matches!(outcome, Outcome::Unauthorized) {
+        sqlx::query("UPDATE provider_gate SET paused=true WHERE provider=$1")
+            .bind(&key.provider)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM deadline-now()))::bigint FROM source_record
+         WHERE generation=$1 AND attempts=$2 AND state='running' AND lease_until>clock_timestamp() AND deadline>clock_timestamp() FOR UPDATE",
+    )
+    .bind(generation)
+    .bind(attempt)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(remaining) = active else {
+        // A late reply cannot publish its body, but the cooldown still
+        // belongs to the provider and protects the other workers.
+        tx.commit().await?;
+        return Ok(());
+    };
+    match outcome {
+        Outcome::Continue(location) => {
+            if attempt < 3 && remaining > 0 {
+                sqlx::query("UPDATE source_record SET state='queued',lease_until=NULL,deferred=true,continuation=$2 WHERE generation=$1")
+                    .bind(generation).bind(location).execute(&mut *tx).await?;
+            } else {
+                sqlx::query("UPDATE source_record SET state='failed',lease_until=NULL,error_code='budget_exhausted' WHERE generation=$1")
+                    .bind(generation).execute(&mut *tx).await?;
+            }
+        }
+        Outcome::Video(video) => {
+            sqlx::query("UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
+                checked_at=now(),fresh_until=now()+interval '14 days',continuation=NULL,
+                document=$2,revision=revision+(document IS DISTINCT FROM $2)::integer WHERE generation=$1")
+                .bind(generation).bind(sqlx::types::Json(video)).execute(&mut *tx).await?;
+        }
+        Outcome::Previews(clips) => {
+            // These signed, short-lived playback URLs must never enter a
+            // projection, a durable source document or the change feed.
+            sqlx::query(
+                "INSERT INTO deezer_preview(generation,clips) VALUES($1,$2)
+                ON CONFLICT(generation) DO UPDATE SET clips=excluded.clips",
+            )
+            .bind(generation)
+            .bind(sqlx::types::Json(clips))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
+                checked_at=now(),fresh_until=now()+interval '5 minutes',document='{}',revision=revision+1
+                WHERE generation=$1").bind(generation).execute(&mut *tx).await?;
+        }
+        Outcome::Results(items) => {
+            sqlx::query(
+                "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
+                checked_at=now(),fresh_until=now()+interval '1 hour',document=$2,
+                revision=revision+(document IS DISTINCT FROM $2)::integer WHERE generation=$1",
+            )
+            .bind(generation)
+            .bind(sqlx::types::Json(items))
+            .execute(&mut *tx)
+            .await?;
+        }
+        Outcome::Found(payload) => {
+            if !crate::catalog::publish(
+                &mut tx,
+                key,
+                generation,
+                &payload.facts,
+                payload.movie.as_ref(),
+            )
+            .await?
+            {
+                sqlx::query("UPDATE source_record SET state='failed',error_code='identity_conflict',lease_until=NULL WHERE generation=$1")
+                    .bind(generation).execute(&mut *tx).await?;
+            } else if let Some(raw) = raw {
+                crate::archive::capture(&mut tx, generation, &raw).await?;
+            }
+        }
+        Outcome::Missing => {
+            sqlx::query(
+                "UPDATE source_record SET state='missing',lease_until=NULL,
+                error_code='not_found',fresh_until=now()+interval '24 hours' WHERE generation=$1",
+            )
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        }
+        failure => {
+            let (code, delay) = match failure {
+                Outcome::Transient => (
+                    "upstream_unavailable",
+                    Some(if attempt == 1 { 15 } else { 120 }),
+                ),
+                Outcome::Limited(secs) => ("rate_limited", Some(secs)),
+                Outcome::Parked(code, _) => (code, None),
+                Outcome::Unauthorized => ("credentials_rejected", None),
+                Outcome::Disabled => ("provider_disabled", None),
+                Outcome::Invalid => ("invalid_response", None),
+                Outcome::IdentityConflict => ("identity_conflict", None),
+                _ => unreachable!(),
+            };
+            let mut state = "failed";
+            if let Some(delay) = delay
+                && !matches!(key.kind.as_str(), "album_preview" | "track_video")
+                && attempt < 3
+                && (delay as i64) < remaining
+            {
+                let scheduled = Timestamp::now().checked_add(Duration::from_secs(delay))?;
+                ctx.client()
+                    .context("missing worker client")?
+                    .insert(FetchSource {
+                        generation,
+                        previous_attempts: attempt,
+                    })
+                    .opts(
+                        InsertOpts::default()
+                            .with_max_attempts(1)
+                            .with_scheduled_at(scheduled),
+                    )
+                    .tx(&mut tx)
+                    .await?;
+                state = "queued";
+            }
+            sqlx::query(
+                "UPDATE source_record SET state=$2,error_code=$3,lease_until=NULL WHERE generation=$1",
+            )
+            .bind(generation)
+            .bind(state)
+            .bind(code)
+            .execute(&mut *tx)
+            .await?;
+            tracing::warn!(%generation, attempt, code, state, "source fetch failed");
+        }
+    }
+    crate::catalog::flows::settled(&mut tx, generation).await?;
+    if key.provider == "acoustid" {
+        sqlx::query(
+            "DELETE FROM fingerprint_input WHERE generation=$1
+           AND EXISTS(SELECT 1 FROM source_record WHERE generation=$1 AND state<>'queued')",
+        )
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+    }
+    ctx.job_complete_tx(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// The partial index limits this to outstanding work. Never start a new generation
+// after a crash. A stale delivery can no longer publish over an operator retry.
+pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
+    for _ in 0..500 {
+        let mut tx = pool.begin().await?;
+        let Some(generation)=sqlx::query_scalar(
+            "UPDATE source_record SET state='failed',error_code='expired',lease_until=NULL
+              WHERE generation=(SELECT generation FROM source_record WHERE state IN ('queued','running')
+              AND (lease_until<=now() OR deadline<=now()) LIMIT 1 FOR UPDATE SKIP LOCKED)
+              RETURNING generation").fetch_optional(&mut *tx).await? else {break};
+        crate::catalog::flows::settled(&mut tx, generation).await?;
+        tx.commit().await?;
+    }
+    crate::catalog::flows::cleanup(pool).await?;
+    sqlx::query("DELETE FROM source_record WHERE generation IN (
+        SELECT generation FROM source_record WHERE kind='track_video' AND provider='youtube'
+        AND ((state IN ('ready','missing') AND fresh_until<=now()) OR (state='failed' AND deadline<=now()))
+        ORDER BY deadline LIMIT 500 FOR UPDATE SKIP LOCKED)")
+        .execute(pool).await?;
+    // Preview failures stay parked briefly. An expired request or a lost
+    // unlogged cache after a crash can be retried on the next explicit click.
+    sqlx::query("DELETE FROM source_record WHERE generation IN (
+        SELECT s.generation FROM source_record s WHERE s.kind='album_preview' AND s.provider='deezer'
+        AND ((s.state='ready' AND (s.fresh_until<=now() OR
+             NOT EXISTS(SELECT FROM deezer_preview p WHERE p.generation=s.generation)))
+          OR (s.state IN ('failed','missing') AND s.deadline<=now()))
+        ORDER BY s.deadline LIMIT 500 FOR UPDATE SKIP LOCKED)")
+        .execute(pool).await?;
+    sqlx::query("DELETE FROM fingerprint_input WHERE expires<=now()")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM candidate WHERE token IN (SELECT token FROM candidate WHERE expires<=now() ORDER BY expires LIMIT 500)").execute(pool).await?;
+    Ok(())
+}
+
+// Long cooldowns wait in the indexed admission set. A paused provider consumes
+// no new River jobs. Dispatch at most one waiting source per open provider.
+pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<()> {
+    let mut tx = begin_postgres(pool).await?;
+    let rows: Vec<(Uuid,i32)>=sqlx::query_as(
+        "SELECT s.generation,s.attempts FROM provider_gate g
+         CROSS JOIN LATERAL (
+           SELECT generation,attempts FROM source_record r
+           WHERE r.provider=g.provider AND state='queued' AND deferred AND deadline>now()
+           ORDER BY deadline LIMIT 1 FOR UPDATE SKIP LOCKED
+         ) s WHERE NOT g.paused AND g.next_start<=now()
+         AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
+         ORDER BY g.next_start LIMIT 4 FOR UPDATE OF g SKIP LOCKED")
+        .fetch_all(&mut *tx).await?;
+    for (generation, previous_attempts) in rows {
+        sqlx::query("UPDATE source_record SET deferred=false WHERE generation=$1")
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        jobs.insert(FetchSource {
+            generation,
+            previous_attempts,
+        })
+        .opts(InsertOpts::default().with_max_attempts(1))
+        .tx(&mut tx)
+        .await?;
+    }
+    // Reuse the deferred-source check instead of waking a second timer and
+    // locking admission once a second when there is no optional work.
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM lookup_extra WHERE due<=now() AND deadline>now())",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if due {
+        crate::catalog::flows::dispatch(pool, jobs).await?;
+    }
+    Ok(())
+}

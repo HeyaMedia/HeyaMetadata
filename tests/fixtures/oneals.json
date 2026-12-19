@@ -1,0 +1,154 @@
+{
+  "series": {
+    "tmdb": "62856"
+  },
+  "episodes": [
+    {
+      "ids": {
+        "tmdb": "1266953",
+        "tvdb": "5953132",
+        "tvmaze": "1050992"
+      },
+      "date": "2017-02-14",
+      "title": "The Real Brother’s Keeper",
+      "placements": [
+        {
+          "scheme": "tmdb.aired",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        },
+        {
+          "scheme": "tmdb",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb.aired",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze.aired",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze",
+          "season": 2,
+          "episode": "12",
+          "absolute": null
+        }
+      ]
+    },
+    {
+      "ids": {
+        "tmdb": "1177520",
+        "tvdb": "5450807",
+        "tvmaze": "694709"
+      },
+      "date": "2016-04-19",
+      "title": "The Real Book Club",
+      "placements": [
+        {
+          "scheme": "tmdb.aired",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        },
+        {
+          "scheme": "tmdb",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb.absolute",
+          "season": 0,
+          "episode": "8",
+          "absolute": "8"
+        },
+        {
+          "scheme": "tvdb.aired",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze.aired",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze",
+          "season": 1,
+          "episode": "8",
+          "absolute": null
+        }
+      ]
+    },
+    {
+      "ids": {
+        "tmdb": "1266954",
+        "tvdb": "5971297",
+        "tvmaze": "1064651"
+      },
+      "date": "2017-02-21",
+      "title": "The Real Confirmation",
+      "placements": [
+        {
+          "scheme": "tmdb.aired",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        },
+        {
+          "scheme": "tmdb",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb.aired",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        },
+        {
+          "scheme": "tvdb",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze.aired",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        },
+        {
+          "scheme": "tvmaze",
+          "season": 2,
+          "episode": "13",
+          "absolute": null
+        }
+      ]
+    }
+  ]
+}

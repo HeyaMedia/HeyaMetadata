@@ -1,0 +1,382 @@
+//! A bounded cache for local catalogue previews. The client supplies a
+//! digest, never an upstream URL, a filesystem path or resize parameters.
+mod disk;
+use super::local_host;
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use lru::LruCache;
+use reqwest::{Client, Url};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{
+    io::Cursor,
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+const LIMIT: u64 = 5_000_000_000;
+const MAX_INPUT: usize = 8 * 1024 * 1024;
+const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+const BROWSER_TTL: &str = "private, max-age=604800, immutable";
+const FAILURE_TTL: Duration = Duration::from_secs(300);
+type Shared = Arc<Cache>;
+
+struct Cache {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    failures: AtomicU64,
+    origin: Mutex<LruCache<String, String>>,
+    failed: Mutex<LruCache<String, Instant>>,
+    disk: Mutex<disk::Disk>,
+    network: Client,
+    // Identical requests take the same lock. Unrelated requests can make
+    // progress concurrently. The number of locks cannot grow with demand.
+    locks: [tokio::sync::Mutex<()>; 256],
+    slots: Arc<Semaphore>,
+    fixture: Option<Url>,
+}
+
+tokio::task_local! { static CURRENT: Shared; }
+
+pub(crate) async fn stats() -> Option<crate::stats::ImageCacheStats> {
+    let cache = CURRENT.try_with(Arc::clone).ok()?;
+    tokio::task::spawn_blocking(move || {
+        let (files, bytes, limit_bytes) = cache.disk.lock().unwrap().usage();
+        crate::stats::ImageCacheStats {
+            files,
+            bytes,
+            limit_bytes,
+            hits: cache.hits.load(Relaxed),
+            misses: cache.misses.load(Relaxed),
+            failures: cache.failures.load(Relaxed),
+        }
+    })
+    .await
+    .ok()
+}
+
+fn valid(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn width(src: &str) -> u32 {
+    if src.starts_with("https://image.tmdb.org/t/p/w1280/") {
+        1280
+    } else if src.starts_with("https://s4.anilist.co/") {
+        400
+    } else {
+        512
+    }
+}
+
+pub(super) fn display(url: String) -> String {
+    CURRENT
+        .try_with(|cache| {
+            let key = hex::encode(
+                Sha256::new()
+                    .chain_update(width(&url).to_le_bytes())
+                    .chain_update(url.as_bytes())
+                    .finalize(),
+            );
+            let path = format!("/images/v1/{key}.webp");
+            cache.origin.lock().unwrap().put(key, url.clone());
+            path
+        })
+        .unwrap_or(url)
+}
+
+fn location() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HEYA_METADATA_IMAGE_CACHE_DIR") {
+        return Some(PathBuf::from(dir).join("previews-v1"));
+    }
+    // A provider fixture must never contact image CDNs or share live data.
+    if std::env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_some() {
+        return None;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::home_dir().map(|p| {
+                p.join(if cfg!(target_os = "macos") {
+                    "Library/Caches"
+                } else {
+                    ".cache"
+                })
+            })
+        })?;
+    Some(base.join("heya-metadata/previews-v1"))
+}
+
+fn archive(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(|s| {
+            s == "archive.org" || s.ends_with(".archive.org") || s == "coverartarchive.org"
+        })
+}
+
+impl Cache {
+    fn new(dir: PathBuf) -> anyhow::Result<Shared> {
+        let fixture = std::env::var("HEYA_METADATA_FIXTURE_ORIGIN")
+            .ok()
+            .map(|s| Url::parse(&s))
+            .transpose()?;
+        if let Some(u) = &fixture {
+            anyhow::ensure!(
+                u.scheme() == "http"
+                    && u.host_str() == Some("127.0.0.1")
+                    && u.username().is_empty()
+                    && u.password().is_none(),
+                "image fixtures require loopback"
+            );
+        }
+        let network = Client::builder()
+            .no_proxy()
+            .user_agent(concat!("HeyaMetadata/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                if a.previous().len() < 4 && a.previous().iter().all(archive) && archive(a.url()) {
+                    a.follow()
+                } else {
+                    a.stop()
+                }
+            }))
+            .build()?;
+        Ok(Arc::new(Self {
+            hits: AtomicU64::default(),
+            misses: AtomicU64::default(),
+            failures: AtomicU64::default(),
+            origin: Mutex::new(LruCache::new(NonZeroUsize::new(65536).unwrap())),
+            failed: Mutex::new(LruCache::new(NonZeroUsize::new(2048).unwrap())),
+            disk: Mutex::new(disk::Disk::open(dir, LIMIT)?),
+            network,
+            locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            slots: Arc::new(Semaphore::new(5)),
+            fixture,
+        }))
+    }
+
+    async fn download(&self, src: &str) -> Option<Vec<u8>> {
+        let url = if let Some(fixture) = &self.fixture {
+            fixture.join("preview").ok()?
+        } else {
+            // The maps only contain provider URLs built by the renderer.
+            // Revalidate the scheme and exact host at the network boundary.
+            let url = Url::parse(src).ok()?;
+            if !src.starts_with("https://image.tmdb.org/t/p/w")
+                && super::images::external(src).is_none()
+            {
+                return None;
+            }
+            url
+        };
+        let mut res = self.network.get(url).send().await.ok()?;
+        if !res.status().is_success()
+            || res.content_length().is_some_and(|n| n > MAX_INPUT as u64)
+            || res
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(',')
+                        .any(|v| v.trim().eq_ignore_ascii_case("no-store"))
+                })
+        {
+            return None;
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if chunk.len() > MAX_INPUT - data.len() {
+                return None;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Some(data)
+    }
+
+    async fn resolve(self: &Shared, key: &str) -> Option<(Bytes, &'static str)> {
+        let stripe = u8::from_str_radix(&key[..2], 16).ok()?;
+        let _guard = self.locks[stripe as usize].lock().await;
+        let (reader, id) = (self.clone(), key.to_owned());
+        if let Some(bytes) =
+            tokio::task::spawn_blocking(move || reader.disk.lock().unwrap().read(&id))
+                .await
+                .ok()?
+        {
+            self.hits.fetch_add(1, Relaxed);
+            return Some((bytes.into(), "hit"));
+        }
+        if self
+            .failed
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|when| when.elapsed() < FAILURE_TTL)
+        {
+            return None;
+        }
+        let src = self.origin.lock().unwrap().get(key)?.clone();
+        let permit = self.slots.clone().acquire_owned().await.ok()?;
+        self.misses.fetch_add(1, Relaxed);
+        let data = self.download(&src).await;
+        let bytes = if let Some(data) = data {
+            let (writer, id) = (self.clone(), key.to_owned());
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let bytes = encode(&data, width(&src))?;
+                if let Err(e) = writer.disk.lock().unwrap().write(&id, &bytes) {
+                    tracing::warn!(error=%e,"could not save preview");
+                }
+                Some(Bytes::from(bytes))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        if bytes.is_none() {
+            self.failures.fetch_add(1, Relaxed);
+            self.failed
+                .lock()
+                .unwrap()
+                .put(key.to_owned(), Instant::now());
+        }
+        bytes.map(|b| (b, "miss"))
+    }
+}
+
+fn encode(data: &[u8], width: u32) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let img = if img.width() > width || img.height() > 1024 {
+        img.thumbnail(width, 1024)
+    } else {
+        img
+    };
+    let rgba = img.into_rgba8();
+    let result = webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height())
+        .encode_simple(false, 82.)
+        .ok()?;
+    (result.len() as u64 <= MAX_OUTPUT).then(|| result.to_vec())
+}
+
+async fn serve(
+    State(cache): State<Shared>,
+    Path(file): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if local_host(&headers).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(key) = file.strip_suffix(".webp").filter(|s| valid(s)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(40), cache.resolve(key)).await;
+    let Ok(Some((data, source))) = result else {
+        // Preserve the provider's *preview* as a fallback. Never fetch the
+        // full-size modal image to repair a failed thumbnail.
+        if cache.fixture.is_none()
+            && let Some(src) = cache.origin.lock().unwrap().get(key).cloned()
+        {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [
+                    (header::LOCATION, src),
+                    (header::CACHE_CONTROL, "private, max-age=300".to_owned()),
+                ],
+            )
+                .into_response();
+        }
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&data)));
+    let matches = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|value| value.trim() == "*" || value.trim().trim_start_matches("W/") == etag);
+    let response_headers = [
+        ("content-type", "image/webp"),
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", BROWSER_TTL),
+        ("etag", &etag),
+        ("x-heya-image-cache", source),
+    ];
+    if matches {
+        (StatusCode::NOT_MODIFIED, response_headers).into_response()
+    } else {
+        (response_headers, data).into_response()
+    }
+}
+
+pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
+    let Some(dir) = location() else {
+        return Ok(app);
+    };
+    let cache = Cache::new(dir)?;
+    let previews = Router::new()
+        .route("/images/v1/{file}", get(serve))
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                // Avoid logging a line per gallery thumbnail.
+                response.headers_mut().insert(
+                    "x-request-id",
+                    uuid::Uuid::new_v4().to_string().parse().unwrap(),
+                );
+                response
+            },
+        ))
+        .with_state(cache.clone());
+    Ok(app
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: Next| {
+                let cache = cache.clone();
+                async move { CURRENT.scope(cache, next.run(request)).await }
+            },
+        ))
+        .merge(previews))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_preserves_transparency_and_aspect_ratio() {
+        let input = image::RgbaImage::from_pixel(460, 650, image::Rgba([180, 80, 40, 120]));
+        let mut png = Cursor::new(Vec::new());
+        input.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = encode(
+            png.get_ref(),
+            width("https://s4.anilist.co/file/large/a.jpg"),
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (400, 565));
+        assert_eq!(decoded.get_pixel(0, 0)[3], 120);
+        assert!(encode(b"not an image", 400).is_none());
+    }
+}

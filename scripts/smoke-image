@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Test the actual release image without live providers or persistent volumes.
+set -euo pipefail
+
+image=${1:?usage: smoke-image IMAGE}
+test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 10001:10001
+docker run --rm --network none --read-only "$image" --version
+docker run --rm --network none --read-only --entrypoint gpgv "$image" --version
+docker run --rm --network none --read-only "$image" openapi |
+    python3 -c 'import json,sys; assert "/v1/lookups" in json.load(sys.stdin)["paths"]'
+
+network=$(docker network create "heya-smoke-$$")
+pg=
+server=
+# Called by the EXIT trap on success and failure.
+# shellcheck disable=SC2329
+cleanup() {
+    if [[ -n "$server" ]]; then docker rm -fv "$server" >/dev/null; fi
+    if [[ -n "$pg" ]]; then docker rm -fv "$pg" >/dev/null; fi
+    docker network rm "$network" >/dev/null
+}
+trap 'cleanup' EXIT
+
+POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+export POSTGRES_PASSWORD
+pg=$(docker run -d --network "$network" --network-alias db -e POSTGRES_PASSWORD postgres:18-alpine)
+for _ in {1..60}; do
+    if docker exec "$pg" pg_isready -qh 127.0.0.1 -U postgres; then break; fi
+    sleep 1
+done
+export HEYA_METADATA_DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@db/postgres"
+run=(--read-only --tmpfs /tmp --network "$network" -e HEYA_METADATA_DATABASE_URL)
+docker run --rm "${run[@]}" "$image" migrate
+server=$(docker run -d "${run[@]}" -p 127.0.0.1::3071 "$image" serve --cron --worker)
+port=$(docker port "$server" 3071/tcp)
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$port/health/ready"
+docker run --rm "${run[@]}" "$image" queue-ping
+for _ in {1..30}; do
+    if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM river_job WHERE kind='probe'" | grep -qx completed; then
+        echo "Container passed migrations, HTTP readiness and queue processing."
+        exit 0
+    fi
+    sleep 1
+done
+echo "Timed out waiting for the queue probe." >&2
+exit 1

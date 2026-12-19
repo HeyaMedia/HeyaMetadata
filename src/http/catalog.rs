@@ -1,0 +1,448 @@
+use super::{
+    ApiError, Problem,
+    shared::{self, Actor},
+};
+use crate::catalog::{
+    self,
+    lookup::{self, Decision, Discovery, Hit},
+    model::{Edition, Explanation},
+    sync,
+};
+use aide::{
+    axum::{
+        ApiRouter,
+        routing::{get_with, post_with},
+    },
+    transform::TransformOperation,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use heya_metadata_api::{AnimeTitle, LinkQuery, RecordingMatch, Search, Selection};
+use riverqueue::Client;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route("/v1/catalog/{id}/recordings",get_with(recordings,|op|{
+            shared::authenticated("Music",op).id("recordingMatches").summary("Compare recording versions")
+                .description("Compare saved recordings across providers by primary artist, duration and ISRC or title. Confidence measures evidence strength. No identities are merged.")
+                .response::<200,Json<Vec<RecordingMatch>>>()
+        }))
+        .api_route(
+            "/v1/anime/titles",
+            get_with(anime_titles, |op| {
+                shared::authenticated("Anime",op).id("animeTitles").summary("Look up an AniDB title")
+                    .description("Search up to 25 exact normalized names and aliases in the local title index. Only verified cour mappings supply series UUIDs.")
+                    .response::<200, Json<Vec<AnimeTitle>>>()
+            }),
+        )
+        .api_route(
+            "/v1/discoveries",
+            post_with(discover, |op| {
+                decision(op).id("discover")
+                    .summary("Discover a record")
+                    .description("Send known provider IDs or search by title. Title-only requests can return candidates or no_match. A 202 receipt tracks a new fetch. Repeat the same discovery after it becomes ready to check all supplied IDs against the saved record.")
+            }),
+        )
+        .api_route(
+            "/v1/resolutions",
+            post_with(select, |op| {
+                decision(op).id("resolveCandidate").summary("Select a candidate")
+                    .description("Submit the candidate token from a provider hit within 15 minutes. A local hit has an id you can read directly. If selection returns 202, poll the private receipt, then repeat selection or open the entity_id returned by the receipt.")
+            }),
+        )
+        .api_route(
+            "/v1/fingerprints",
+            post_with(fingerprint, |op| {
+                decision(op).id("matchFingerprint")
+                    .summary("Identify a recording")
+                    .description("Submit compressed Chromaprint evidence for private recording candidates. Repeat after the receipt completes. Never send audio. Selection is always explicit.")
+            }),
+        )
+        .api_route(
+            "/v1/search",
+            get_with(search, |op| {
+                auth(op).id("search").summary("Search saved records")
+                    .description("Search titles, aliases and identifiers without contacting providers.")
+                    .response::<200, Json<Vec<Hit>>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}",
+            get_with(detail, |op| {
+                auth(op).id("catalogDetail").summary("Read a record")
+                    .description("English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
+                    .response::<200, Json<Edition>>()
+                    .response::<304, ()>()
+                    .response::<308, ()>()
+                    .response::<410, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/sources",
+            get_with(sources, |op| {
+                auth(op).id("catalogSources").summary("Inspect sources")
+                    .description("Explain selected fields and check source availability.")
+                    .response::<200, Json<Explanation>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/discography",
+            get_with(discography, |op| {
+                auth(op).id("artistDiscography").summary("Browse a discography")
+                    .description("Items are ordered by release date, newest first. Undated releases appear last. Versions retain preference order. Open the first version's entity_id for the default edition.")
+                    .response::<200, Json<catalog::discography::Discography>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/links",
+            get_with(links, |op| {
+                auth(op).id("catalogLinks").summary("Browse related records")
+                    .description("Filter by relation such as `cast`, `season`, `episode`, `cour`, `track` or `store_track`. Use a link's entity_id for a saved record. If it has no snapshot, send target.kind and the target's scheme and value in discovery ids. order, season and number match a single placement. Follow next as the offset with the same filters and language.")
+                    .response::<200, Json<catalog::relations::LinkPage>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/ensure",
+            post_with(ensure, |op| {
+                decision(op).id("catalogEnsure").summary("Fetch a section")
+                    .description("Request one section, such as `detail`, movie `ratings`, series `tvdb` or `numbering`, or artist `discography`. Sections depend on the kind and its verified provider IDs. For a mapped anime cour, use a section such as `anilist:116589` on the series UUID.")
+            }),
+        )
+        .api_route(
+            "/v1/batch",
+            post_with(batch, |op| {
+                auth(op).id("catalogBatch").summary("Compare revisions")
+                    .description("Compare up to 100 saved revisions in request order. Set each item's language to record.language from the earlier read so a change from fallback to a translation is detected even if their revisions match.")
+                    .response::<200, Json<Vec<sync::BatchStatus>>>()
+            }),
+        )
+        .api_route(
+            "/v1/changes",
+            get_with(changes, |op| {
+                auth(op).id("catalogChanges").summary("Replay changes")
+                    .description("Send stream_id and after=next for subsequent pages. On 409 discard the cursor and reconcile local IDs with batch before replay.")
+                    .response::<200, Json<sync::ChangePage>>()
+                    .response::<409, Json<Problem>>()
+            }),
+        )
+}
+
+fn auth(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    shared::authenticated("Catalog", op)
+}
+fn decision(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    auth(op)
+        .response::<200, Json<Decision>>()
+        .response::<202, Json<shared::PendingDecision>>()
+        .response::<409, Json<Problem>>()
+        .response::<429, Json<Problem>>()
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Identity {
+    id: Uuid,
+}
+#[derive(Deserialize, JsonSchema, Default)]
+struct CatalogLanguage {
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Use und for a saved untagged original.
+    language: Option<String>,
+}
+#[derive(Deserialize, JsonSchema)]
+struct EnsureOptions {
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
+    language: Option<String>,
+    /// Defaults to detail. Other sections depend on the kind and verified IDs.
+    section: Option<String>,
+}
+impl CatalogLanguage {
+    fn lang(&self) -> Result<&'static str, ApiError> {
+        lookup::read_locale(self.language.as_deref()).ok_or_else(invalid)
+    }
+}
+
+fn invalid() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")
+}
+fn absent() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_cached")
+}
+
+fn reply(d: Decision) -> Result<Response, ApiError> {
+    match d.state.as_str() {
+        "invalid" => Err(invalid()),
+        "not_found" => Err(absent()),
+        "failed" => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "operator_retry_required",
+        )),
+        "full" => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "queue_full")),
+        "paused" => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_paused",
+        )),
+        "pending" => Ok(shared::pending_decision(
+            "requests",
+            d.request_id.ok_or_else(invalid)?,
+        )),
+        _ => Ok(Json(d).into_response()),
+    }
+}
+
+async fn discover(
+    Actor(actor): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Json(d): Json<Discovery>,
+) -> Result<Response, ApiError> {
+    shared::validate_evidence(&d)?;
+    reply(
+        lookup::discover(&pool, &jobs, actor, &d)
+            .await
+            .map_err(ApiError::unavailable)?,
+    )
+}
+#[derive(Deserialize, JsonSchema)]
+struct AnimeTitleQuery {
+    /// Exact title or alias, up to 256 UTF-8 bytes.
+    q: String,
+}
+
+async fn anime_titles(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Query(query): Query<AnimeTitleQuery>,
+) -> Result<Json<Vec<AnimeTitle>>, ApiError> {
+    if query.q.trim().is_empty() || query.q.len() > 256 || query.q.contains('\0') {
+        return Err(invalid());
+    }
+    catalog::anime::titles::find(&pool, &query.q)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
+}
+
+async fn recordings(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+) -> Result<Json<Vec<RecordingMatch>>, ApiError> {
+    catalog::recordings::matches(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(absent)
+}
+
+async fn search(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Query(q): Query<Search>,
+) -> Result<Json<Vec<Hit>>, ApiError> {
+    let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
+    let limit = q.limit.unwrap_or(20);
+    let offset = q.offset.unwrap_or_default();
+    if !(1..=100).contains(&limit)
+        || !(0..=10000).contains(&offset)
+        || q.q.trim().is_empty()
+        || q.q.len() > 256
+        || q.q.contains('\0')
+        || q.kind.as_deref().is_some_and(|kind| kind.contains('\0'))
+    {
+        return Err(invalid());
+    }
+    lookup::search(&pool, &q.q, q.kind.as_deref(), lang, q.year, limit, offset)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
+}
+async fn detail(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+    Query(opts): Query<CatalogLanguage>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let lang = opts.lang()?;
+    let Some(item) = catalog::read(&pool, p.id, lang)
+        .await
+        .map_err(ApiError::unavailable)?
+    else {
+        let retired: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND retired")
+                .bind(p.id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(ApiError::unavailable)?;
+        return match retired {
+            Some(Some(id)) => Ok((
+                StatusCode::PERMANENT_REDIRECT,
+                [(
+                    header::LOCATION,
+                    format!("/v1/catalog/{id}?language={lang}"),
+                )],
+            )
+                .into_response()),
+            Some(None) => Err(ApiError::new(StatusCode::GONE, "retired")),
+            None => Err(absent()),
+        };
+    };
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT coalesce(bool_and(state='ready' AND fresh_until>now()),false)
+        FROM source_record WHERE (entity_id=$1 OR ($3::text IS NOT NULL AND (
+          (provider='thexem' AND entity_id=(SELECT entity_id FROM claim WHERE kind='anime' AND scheme='tmdb' AND value=split_part($3,'/',1)))
+          OR (provider='tmdb' AND kind='anime_season' AND external=split_part($3,'/',1)||'/1'))))
+          AND language IN ($2,'und')",
+    )
+    .bind(p.id)
+    .bind(&item.record.language)
+    .bind(item.record.ids.get("thexem_order"))
+    .fetch_one(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    // Two requests can share the same source revision while selecting
+    // different embedded translations.
+    let tag = format!(
+        "\"{}-{}-{}-{}\"",
+        p.id, item.record.language, lang, item.revision
+    );
+    shared::conditional(headers, tag, item, fresh)
+}
+async fn sources(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+    Query(opts): Query<CatalogLanguage>,
+) -> Result<Json<Explanation>, ApiError> {
+    catalog::explain(&pool, p.id, opts.lang()?)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(absent)
+}
+async fn ensure(
+    Actor(actor): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Path(p): Path<Identity>,
+    Query(opts): Query<EnsureOptions>,
+) -> Result<Response, ApiError> {
+    reply(
+        lookup::ensure_section(
+            &pool,
+            &jobs,
+            actor,
+            p.id,
+            lookup::locale(opts.language.as_deref()).ok_or_else(invalid)?,
+            opts.section.as_deref().unwrap_or("detail"),
+            false,
+        )
+        .await
+        .map_err(ApiError::unavailable)?,
+    )
+}
+
+async fn select(
+    Actor(actor): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Json(input): Json<Selection>,
+) -> Result<Response, ApiError> {
+    reply(
+        catalog::candidates::select(&pool, &jobs, actor, input.candidate)
+            .await
+            .map_err(ApiError::unavailable)?,
+    )
+}
+
+async fn links(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+    Query(q): Query<LinkQuery>,
+) -> Result<Json<catalog::relations::LinkPage>, ApiError> {
+    let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
+    let limit = q.limit.unwrap_or(25);
+    let offset = q.offset.unwrap_or_default();
+    if !(1..=100).contains(&limit)
+        || !(0..=100_000).contains(&offset)
+        || [&q.relation, &q.order, &q.number]
+            .into_iter()
+            .flatten()
+            .any(|value| value.contains('\0'))
+    {
+        return Err(invalid());
+    }
+    let filter = catalog::relations::Filter {
+        relation: q.relation,
+        order: q.order,
+        season: q.season,
+        number: q.number,
+    };
+    catalog::relations::page(&pool, p.id, lang, &filter, offset, limit)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(absent)
+}
+
+async fn discography(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+) -> Result<Json<catalog::discography::Discography>, ApiError> {
+    catalog::discography::read(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(absent)
+}
+
+async fn changes(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Query(cursor): Query<sync::Cursor>,
+) -> Result<Json<sync::ChangePage>, ApiError> {
+    if !cursor.valid() {
+        return Err(invalid());
+    }
+    sync::changes(&pool, &cursor)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reset_cursor"))
+}
+async fn batch(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Json(b): Json<sync::Batch>,
+) -> Result<Json<Vec<sync::BatchStatus>>, ApiError> {
+    if !b.valid() {
+        return Err(invalid());
+    }
+    let lang = lookup::read_locale(b.language.as_deref()).ok_or_else(invalid)?;
+    sync::batch(&pool, lang, &b.items)
+        .await
+        .map_err(ApiError::unavailable)
+        .map(Json)
+}
+
+async fn fingerprint(
+    Actor(actor): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Json(input): Json<catalog::fingerprint::Input>,
+) -> Result<Response, ApiError> {
+    reply(
+        catalog::fingerprint::discover(&pool, &jobs, actor, &input, false)
+            .await
+            .map_err(ApiError::unavailable)?,
+    )
+}

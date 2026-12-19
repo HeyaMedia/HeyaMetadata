@@ -1,0 +1,77 @@
+# Heya Metadata
+
+Heya Metadata combines movie, TV, anime and music data for multiple Heya servers. Each library keeps its files and user edits locally. It sends IDs or search hints and gets a stable catalogue UUID. The first verified result is usable immediately. Later contributions appear in the change feed.
+
+[Catalogue](http://127.0.0.1:3071/catalog) · [API reference](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Status](http://127.0.0.1:3071/status)
+
+## Build
+
+Run from the root of this repository with stable Rust, a C toolchain, CMake and pkg-config. This Cargo workspace contains the server, [shared API types](crates/api/src/lib.rs) and [Rust client](crates/client/README.md). Building and exporting the API schema work without a running database.
+
+```sh
+cargo build --locked --workspace
+cargo run --locked --bin heya-metadata -- openapi > openapi.json
+```
+
+## Container
+
+Pushes to `main` publish the tested Linux AMD64 image to `ghcr.io/heyamedia/heyametadata:latest` and `sha-<full-commit>`. Use the commit tag or a digest to pin a deployment. Version tags such as `v1.2.3` publish a matching image tag. Pull requests and manual checks never publish.
+
+The [operations guide](docs/operations.md#container) covers migrations and process roles.
+
+## Run locally
+
+The development commands use Python 3.10+, Make and Docker Compose. Start the server and worker in separate terminals, or use `make all-in-one` after setup for a single process.
+
+```sh
+make setup
+make dev
+```
+
+`make setup` starts PostgreSQL on loopback port 5471 and ClickHouse on 58124, applies the metadata migrations and enables the archive. Start with an empty metadata database for the [consolidated baseline](migrations/0001_initial.sql). Keep the generated `.env.clickhouse-password` private.
+
+Open [the catalogue](http://127.0.0.1:3071/catalog). This development server runs the scheduler and reloads on code changes. Its unauthenticated catalogue permits local edits. Keep it on loopback and off reverse proxies.
+
+To fetch data, start a worker in another terminal. Give the worker `HEYA_METADATA_TMDB_TOKEN` for the movie example. See [provider configuration](docs/providers.md) for other sources.
+
+```sh
+make worker
+```
+
+In a third terminal, submit a movie and check progress. This contacts TMDB on a cache miss.
+
+```sh
+make meta ARGS='movie ensure 603'
+make meta ARGS='movie explain 603'
+```
+
+For a larger sample, `make seed` requests [these titles and sections](seeds/showcase.json) from live providers. Stop the processes with Ctrl-C and use `make down` to stop both stores while retaining their data.
+
+For development alongside another server on 3071, use `HEYA_METADATA_LISTEN=127.0.0.1:3072 make dev` and open the catalogue on port 3072.
+
+## Connect a Heya server
+
+Issue a separate bearer token per installation. Store the token securely when it is printed. The database retains only its hash.
+
+```sh
+make -s meta ARGS='client add living-room'
+```
+
+Set `HEYA_METADATA_TOKEN` on the Heya media server. Its default service address is `http://127.0.0.1:3071`. Override it with `HEYA_METADATA_URL`. Use `make meta ARGS='client revoke living-room'` to revoke the token and its private receipts.
+
+## Before contributing
+
+Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit). Run `make hooks` once per clone. This sets the repository's local `core.hooksPath` to `.githooks`.
+
+- Commits check staged content for whitespace errors, secret files, leaked credentials and Rust formatting.
+- Pushes scan outgoing history and check the exact committed files with rustfmt, strict Clippy, Rust tests and RustSec. The advisory update requires network access.
+- Run `make secrets`, `make check` and `make audit` manually as needed. CI also runs [integration tests](docs/operations.md#verification) and checks the container.
+
+## Guides
+
+| Guide | What it covers |
+| --- | --- |
+| [API and catalogue](docs/api.md) | Library lookups, both event feeds, languages, episodes, music and recommendations |
+| [Operations](docs/operations.md) | Service roles, cron, storage, imports, recovery and [tests](docs/operations.md#verification) |
+| [Providers](docs/providers.md) | Worker credentials, request spacing, quotas and throttling |
+| [MusicBrainz mirror](docs/musicbrainz.md) | Signed snapshots, hourly updates, reconciliation and storage requirements |

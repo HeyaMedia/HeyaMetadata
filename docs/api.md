@@ -1,0 +1,242 @@
+# API and catalogue
+
+[Setup](../README.md) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/flows.py)
+
+[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Local catalogue](#local-catalogue)
+
+Use `Authorization: Bearer <installation-token>` for every `/v1` request. Each deployment shares a catalogue and change feed across its installations. Request outcomes and candidate tokens are private. Use separate deployments for different data access rights.
+
+The API uses aide to generate OpenAPI from the routes and shared Rust types. Run `heya-metadata openapi` for an offline copy. The [Rust client](../crates/client/README.md) shares the API types with the server.
+
+## Library lookups
+
+A library scan sends structured IDs or search hints. Keep paths, private tags, local edits and playback state on the media server. Save the private request ID while work is pending. When a result is ready, bind its entity UUID to the local item and follow the entity's revisions.
+
+The diagrams shorten UUIDs for readability. In this example a Deezer ID identifies Ado before MusicBrainz finishes.
+
+```mermaid
+sequenceDiagram
+    participant H as Heya server
+    participant M as Heya Metadata
+    participant Q as Provider workers
+    participant DB as PostgreSQL
+    H->>H: Parse local tags, title, year and IDs
+    H->>H: Save a durable intent and random key
+    H->>M: POST /v1/lookups with artist evidence for Ado
+    M->>DB: Look up IDs and saved candidates
+    alt Verified and readable
+        M-->>H: 200 ready · entity fdsa1234 and Location
+        H->>M: GET /v1/catalog/fdsa1234
+        M-->>H: Current snapshot and ETag
+    else Unknown or incomplete
+        M->>DB: Save private request and join or enqueue shared work
+        M-->>H: 202 Accepted · Location and Retry-After
+        H->>H: Save asdf1234 with the local item
+        Q->>Q: Search or fetch by a supplied provider ID
+        Q-->>M: Provider result
+        alt Usable verified identity
+            M->>DB: Commit rev 1, change, completion and optional sections
+            Note over Q,DB: Deezer is ready. MusicBrainz can wait.
+            H->>M: GET /v1/completions or /v1/lookups/asdf1234
+            M-->>H: asdf1234 ready · entity fdsa1234
+            H->>H: Bind fdsa1234 and schedule a durable read
+            H->>M: GET /v1/catalog/fdsa1234
+            M-->>H: Latest artist snapshot, revision and ETag
+        else Only candidates
+            M-->>H: Private outcome · needs_selection
+            H->>M: POST /v1/lookups with choice and a fresh key
+            M-->>H: Resolved entity or a new private request
+        else No usable result within budget
+            M-->>H: Private outcome · no_match or failed
+            H->>H: Keep local evidence and any previous good record
+        end
+    end
+```
+
+## Submit and confirm
+
+`POST /v1/lookups` takes one structured intent. Generate a new UUID per decision and persist the entire payload before sending. This example starts with a Deezer ID.
+
+```json
+{
+  "key": "00000000-0000-4000-8000-000000000001",
+  "evidence": {"kind":"artist","ids":{"deezer":"155448802"},"language":"en-US"},
+  "sections": ["musicbrainz","apple","discography","lastfm","artwork"]
+}
+```
+
+- `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. Changing the body under that key returns `409 idempotency_conflict`. Keys, outcomes and private events are retained for 30 days after completion.
+- `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
+- A name such as `{"kind":"person","query":"Alex","upstream":true}` checks local candidates first. On a miss, the flag permits one supported TMDB or MusicBrainz search. The default keeps text searches local. A name alone never establishes identity.
+- To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a saved hit's `id` or `candidate` for an installation-private provider token. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
+- One verified source can satisfy the lookup. Up to ten requested sections may follow. Shared plans wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
+- Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
+
+## Follow later updates
+
+```mermaid
+sequenceDiagram
+    participant H as Heya server
+    participant M as Heya Metadata
+    participant Q as Provider workers
+    participant DB as Catalogue and feed
+    Note over H,DB: asdf1234 is closed. Heya follows fdsa1234.
+    Q-->>M: MusicBrainz returns release groups and a verified store link
+    M->>M: Verify identity and combine saved sources
+    alt Published data changed
+        M->>DB: Commit revision 2 and upsert event in one transaction
+    else Unchanged, conflicting or unavailable
+        M->>DB: Record source status and retain the good snapshot
+    end
+    loop Every 10–15 minutes, at startup or on explicit sync
+        H->>M: GET /v1/changes with stream_id and after
+        M-->>H: Ordered events, next and head
+        H->>H: Filter to tracked IDs and affected languages
+        H->>H: Commit refresh tasks, redirects, deletes and cursor together
+        opt fdsa1234 needs a refresh
+            H->>M: GET /v1/catalog/fdsa1234 with If-None-Match
+            M-->>H: 200 latest revision or 304 unchanged
+        end
+        H->>H: Save returned language, revision and ETag
+    end
+```
+
+The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` and an optional redirect target. It never includes a client's request ID, query or file path. Another server that already uses Ado can pick up revision 2 even if it never requested this enrichment.
+
+## Two feeds, two cursors
+
+| Feed | Scope | When Heya reads it | Recovery after `409 reset_cursor` |
+| --- | --- | --- | --- |
+| `GET /v1/completions` | One installation. One event per asynchronous terminal result, including misses, choices and failures. Synchronous results return directly. | While requests are pending, normally every two seconds in bulk | Capture a new head, check outstanding request IDs via `GET /v1/lookups/{request_id}`, resume after that head. A missing receipt is parked as `request_expired`. |
+| `GET /v1/changes` | All authenticated installations. Published entity revisions, redirects and deletions. | At startup, then every 10–15 minutes with jitter | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
+
+Both feeds accept `?stream_id=…&after=…&limit=…` and return `stream_id`, `head` and `next`. Start without a cursor. Save the stream ID and `next` only after committing that page's effects or refresh tasks. Use `next` as `after` until it reaches `head`. Each feed has its own cursor. Page sizes range from 1 to 500.
+
+Completed private lookups expire after 30 days. The shared feed retains at least 90 days. A stale cursor returns `409 reset_cursor`. Reconcile all tracked locales on a reset. Follow `308` for merged IDs and `410` for retirements. Preserve local overrides.
+
+Use `POST /v1/batch` to reconcile known items on first sync or after a reset. It preserves request order and returns `changed`, `unchanged`, `unknown`, `redirect` or `deleted`. Fetch changed records separately. In this example the client prefers Danish and previously saved English.
+
+```json
+{"language":"da-DK","items":[{"id":"00000000-0000-4000-8000-000000000001","language":"en-US","revision":4}]}
+```
+
+## Run the Heya consumer
+
+This example uses the separate `heya` media server CLI. Migrate its own database with `heya migrate` first. Use a separate installation token per Heya server. Set `HEYA_METADATA_TOKEN` on the Heya worker or sync command. Set `HEYA_METADATA_URL` to override the default root `http://127.0.0.1:3071`. The first successful connection binds the Heya database to that root.
+
+```sh
+printf '%s\n' '{"kind":"artist","ids":{"deezer":"155448802"}}' |
+  heya metadata enqueue artist-42 - --section musicbrainz,apple
+heya metadata sync
+heya metadata cached artist-42
+heya worker
+```
+
+The CLI accepts parsed evidence at the scan boundary. `enqueue`, `cached` and `select` work offline. Run `metadata select ITEM CHOICE_UUID` to queue a confirmation from the saved candidate list. A rescan with identical evidence preserves that decision. `enqueue --retry` starts a fresh intent. Parked provider failures still require an operator retry. The worker enables continuous sync only with a token. The separate metadata worker owns provider credentials.
+
+## Discovery and enrichment
+
+Use `POST /v1/discoveries` to resolve one item outside the durable scan flow. A cold discovery returns `202` with a private `Location` and `Retry-After`. Poll that location, then repeat the discovery when ready to verify every supplied ID. Use the resulting `entity_id` to read the combined record.
+
+Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_order` names the series, season and episode. Season zero is valid. Anime has its own identity space.
+
+| Kind | Example primary evidence | Explicit additional sections |
+| --- | --- | --- |
+| `movie` | `{"tmdb":"603"}` | `watch`, `ratings`, `artwork`, `tvdb` where linked |
+| `person`, `collection` | `{"tmdb":"6384"}` for a person | `tvdb` for linked people |
+| `tv`, `anime` | `{"tmdb":"1396"}` or `{"tvdb":"81189"}` | `watch`, `tvdb`, `artwork`, `numbering`, `tvmaze` and mapped entry details for anime |
+| `season`, `anime_season` | `{"tmdb_order":"1396/1"}` | `watch` on the native season |
+| `episode`, `anime_episode` | `{"tmdb_order":"1396/1/1"}` | Fetch separately from the season |
+| `artist` | `{"musicbrainz":"b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"}` | `artwork`, `lastfm`, `apple`, `deezer`, `discogs`, `discography`, `release_groups`, `similar`, `top_tracks`, `tidal`, `spotify` |
+| `release_group`, `release` | MusicBrainz group or edition UUID | `artwork`, `apple`, `deezer`, `discogs`, `tidal`, `spotify` with appropriate linked IDs |
+| `recording`, `work` | MusicBrainz recording or composition UUID, or `{"openopus":"16406"}` for a work | `lyrics`, `spotify` and `deezer` for recordings |
+
+The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
+
+- `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000.
+- A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
+- Set `upstream:true` for one remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
+- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`.
+
+## Read a record
+
+- `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304.
+- `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
+- `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work. These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
+- `GET /v1/catalog/{id}/links` accepts `relation`, `offset`, `limit` up to 100, `order`, `season`, `number` and `language`. Follow `next` while the page revision stays constant. A referenced ID can be a stub. Pass its provider reference to discovery to load detail explicitly. A filtered order can return multiple placements.
+
+The source-specific movie routes `/v1/movies/tmdb/{id}` and `/v1/movies/tmdb/{id}/ensure` have their own revisions. Use the catalogue revision for synchronization.
+
+## Languages
+
+The catalogue defaults to English. Choose **Language** in Details or pass `?language=ja-JP`. Each record lists `available_languages`. Changing languages reads saved text. Request provider enrichment with `ensure` when needed.
+
+Titles and descriptions fall back independently through exact, compatible and saved languages. Check `record.evidence.title` and `record.evidence.overview` to see which text won. `und` can expose an untagged original title. Use a separate ETag per requested locale. Store the returned `record.language` with `revision` for batch comparisons. Translation changes can affect several locales at once.
+
+## Recommendations and artist connections
+
+Use [the artist explorer](http://127.0.0.1:3071/music/connections) or read the saved relationships directly. These requests never enqueue lookups.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/catalog/{id}/similar` | Recommendations and similar titles for one seed |
+| `POST /v1/recommendations` | Ranked suggestions for 1–50 published UUIDs in `seeds`, with optional `kinds` and up to 1,000 IDs in `exclude` |
+| `GET /v1/artists/{id}/connections` | Memberships, shared credits and related artists, up to 15 per class |
+
+The first two endpoints accept `limit` from 1 to 100 and default to 25. Suggestions exclude seeds and explicit exclusions. They group by Heya UUID or by exact typed provider ID and rank by distinct seeds, providers and reciprocal rank. `saved` signals a published record. `because` preserves each provider's target, rank and score.
+
+Several anime seasons can recommend the same title. The catalogue combines repeated IDs and verified [Anime Lists matches](operations.md#anime-mappings) before counting or paging. `recommendation_sources` retains the best rank per provider and breaks ties by higher score. Ambiguous IDs stay separate even if names match.
+
+Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. A primary lookup can request up to two related sections for the same record under the [worker budgets](providers.md). Suggested targets are never fetched recursively. See [artist reconciliation](musicbrainz.md#artist-identity-reconciliation) for resolving storefront references.
+
+Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and networks. Use `/v1/genres` and `/v1/genres/titles?genre=Drama` for screen titles. Pass `group=music` to both genre routes for artists and album groups. Page with `limit` and use the returned `next` as `offset`.
+
+## TV and anime
+
+### Regional viewing options
+
+TMDB supplies watch providers on movie, series and native season lookups. Use `section=watch` to fill gaps. Read `record.watch.regions.DK.offers`, resolve provider IDs in `record.watch.providers` and display `record.watch.attribution` with the offers. Categories are `stream`, `free`, `ads`, `rent` and `buy`. Use `title_url` when supplied, otherwise the regional TMDB `url`.
+
+Episodes inherit their native season's offers even when TheXEM changes the visible season. Fall back to the parent series only when the season lacks `watch`. An empty `regions` means the provider reported no offers. The catalogue chooses a market from browser preferences, accepts `?region=DK` and falls back to US offers.
+
+For premiere dates and broadcast schedules, request `section=tvmaze`. A TVmaze ID costs one call. A TVDB or IMDb lookup costs one more. Show `record.detail.data.broadcast` with its `source_url` and credit [TVmaze](https://www.tvmaze.com/api#licensing) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+### Anime season order
+
+Request `section=numbering` for a series with a TVDB ID. Heya splits a single TMDB season only when TheXEM covers all regular episodes exactly once under a consistent order. It prefers AniDB, then scene, then TVDB. Specials retain their original structure.
+
+Follow `relation=season` on the series, then `relation=episode` on the season. `detail.data.season_order` gives the inclusive source ranges. Episode UUIDs and TMDB addresses remain stable. `relation=source_season` preserves the original season. To find a particular placement, use `GET /v1/catalog/{id}/links?order=thexem&season=2&number=1`. See [anime mappings](operations.md#anime-mappings) for imports and entry details.
+
+## Artists and releases
+
+A Deezer or Apple Music artist can gain a MusicBrainz ID later. Request `section=musicbrainz` or discover the MBID directly. A verified storefront URL can confirm the existing UUID. A conflicting Last.fm MBID parks that source. Two independently published profiles require a [reviewed correction](operations.md#operator-commands).
+
+### MusicBrainz release groups
+
+An artist profile can include only the first 25 groups. Use `section=release_groups` to request the first 100. Compare `record.metrics["musicbrainz.release_groups.through"]` with `record.metrics["musicbrainz.release_groups.total"]`. While behind, request the next offset, such as `release_groups:100`, up to 1,900. Each page has its own budget. A changed total can reset the contiguous range.
+
+### Discographies and tracks
+
+`GET /v1/catalog/{artist_id}/discography` lists groups newest first, with undated releases last. Each includes aliases, category, version links and the IDs of editions with saved track lists. Original records remain accessible through `/links`.
+
+Grouping uses verified links, multilingual titles, type, dates and track order. Distinct MusicBrainz groups, different concerts and ambiguous candidates stay separate. Inspect `grouped_by` or [review editions](operations.md#review-editions) when a heuristic is wrong. Scores indicate the weakest grouping rule, ranging from 65 for a cross-script date match to 100 for explicit identity or operator review. The design draws on [SoulSync's grouping approach](https://github.com/Nezreka/SoulSync/blob/6bc624870204b8fcba9a599e4aadfbe8e81eff3f/core/edition_grouping.py).
+
+The [album track list](../src/catalog/tracklist.rs) preserves disc order and repeated positions. **Details → Track titles** defaults to MusicBrainz, Deezer, then Apple Music per row. Provider logos identify matched tracks. Conflicting ISRCs block matches. Cross-script matches require equal lengths of at least three tracks, aligned positions and agreement within 2.5 seconds for the pair and at least 80% of the list.
+
+`GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
+
+## Local catalogue
+
+`serve --local-catalog` adds the loopback browser. Following a reference can trigger a same-origin POST to load that item. Direct visits offer a manual button. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
+
+### Artwork
+
+The browser uses a [WebP cache](operations.md#image-cache) for previews and opens originals directly. The API retains `artwork[].path` and `links[].image`. Optional `thumbnail` and `image_thumbnail` hold explicit previews. Prefix relative TMDB originals with `https://image.tmdb.org/t/p/original`.
+
+Fanart votes appear as `likes` when available. `image_source` identifies a different artwork provider on a link. Artist covers require an exact MusicBrainz release-group ID. Read cast and guest portraits via `relation=cast` or `relation=guest_stars`.
+
+### Playback
+
+**Play album** preserves track order. **Play artist** builds a queue from saved albums and top tracks, collapsing repeated recording IDs. The browser resolves the current track and up to three upcoming matches. It embeds only the current video, tries a Deezer preview when needed and skips unavailable tracks. Artist pages reuse fresh matches. Trailers use saved video IDs.
+
+Local requests use same-origin POST with `X-Heya-Local` set to `queue`, `youtube` or `preview` respectively at `/catalog/{id}/queue`, `/catalog/{parent}/youtube/{id}` and `/catalog/{parent}/preview/{id}`. Poll pending matches with GET on the same path. Media streams directly from the provider. Playback leaves catalogue revisions unchanged. See [worker configuration](providers.md#playback).

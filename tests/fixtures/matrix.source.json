@@ -1,0 +1,209 @@
+{
+  "id": 603,
+  "title": "The Matrix",
+  "original_title": "The Matrix",
+  "original_language": "en",
+  "release_date": "1999-03-31",
+  "runtime": 136,
+  "budget": 63000000,
+  "revenue": 463517383,
+  "adult": false,
+  "video": false,
+  "status": "Released",
+  "origin_country": [
+    "US"
+  ],
+  "genres": [
+    {
+      "id": 28,
+      "name": "Action"
+    },
+    {
+      "id": 878,
+      "name": "Science Fiction"
+    }
+  ],
+  "spoken_languages": [
+    {
+      "name": "English",
+      "iso_639_1": "en",
+      "english_name": "English"
+    }
+  ],
+  "production_countries": [
+    {
+      "name": "United States of America",
+      "iso_3166_1": "US"
+    }
+  ],
+  "external_ids": {
+    "imdb_id": "tt0133093",
+    "wikidata_id": "Q83495"
+  },
+  "production_companies": [
+    {
+      "id": 79,
+      "name": "Village Roadshow Pictures",
+      "logo_path": "/at4uYdwAAgNRKhZuuFX8ShKSybw.png",
+      "origin_country": "US"
+    },
+    {
+      "id": 372,
+      "name": "Groucho II Film Partnership",
+      "logo_path": null,
+      "origin_country": ""
+    }
+  ],
+  "belongs_to_collection": {
+    "id": 2344,
+    "name": "The Matrix Collection",
+    "poster_path": "/bV9qTVHTVf0gkW0j7p7M0ILD4pG.jpg",
+    "backdrop_path": "/bRm2DEgUiYciDw3myHuYFInD7la.jpg"
+  },
+  "credits": {
+    "cast": [
+      {
+        "id": 6384,
+        "name": "Keanu Reeves",
+        "adult": false,
+        "order": 0,
+        "gender": 2,
+        "cast_id": 34,
+        "character": "Neo",
+        "credit_id": "52fe425bc3a36847f80181c1",
+        "profile_path": "/8RZLOyYGsoRe9p44q3xin9QkMHv.jpg",
+        "original_name": "Keanu Reeves",
+        "known_for_department": "Acting"
+      },
+      {
+        "id": 2975,
+        "name": "Laurence Fishburne",
+        "adult": false,
+        "order": 1,
+        "gender": 2,
+        "cast_id": 21,
+        "character": "Morpheus",
+        "credit_id": "52fe425bc3a36847f801818d",
+        "profile_path": "/2GbXERENPpl5MmlqOLlPVaVtifD.jpg",
+        "original_name": "Laurence Fishburne",
+        "known_for_department": "Acting"
+      }
+    ],
+    "crew": [
+      {
+        "id": 9343,
+        "job": "Production Design",
+        "name": "Owen Paterson",
+        "adult": false,
+        "gender": 2,
+        "credit_id": "52fe425bc3a36847f8018153",
+        "department": "Art",
+        "profile_path": null,
+        "original_name": "Owen Paterson",
+        "known_for_department": "Art"
+      }
+    ]
+  },
+  "images": {
+    "posters": [
+      {
+        "width": 1500,
+        "height": 2250,
+        "file_path": "/dXNAPwY7VrqMAo51EKhhCJfaGb5.jpg",
+        "iso_639_1": "en",
+        "iso_3166_1": "US",
+        "vote_count": 34
+      }
+    ],
+    "backdrops": [
+      {
+        "width": 3840,
+        "height": 2160,
+        "file_path": "/tlm8UkiQsitc8rSuIAscQDCnP8d.jpg",
+        "iso_639_1": null,
+        "iso_3166_1": null,
+        "vote_count": 12
+      }
+    ],
+    "logos": [
+      {
+        "width": 143,
+        "height": 24,
+        "file_path": "/xslT5YyQOaqcVKAZxcoq2YbcbEf.svg",
+        "iso_639_1": "en",
+        "iso_3166_1": "US",
+        "vote_count": 1
+      }
+    ]
+  },
+  "release_dates": {
+    "results": [
+      {
+        "iso_3166_1": "AE",
+        "release_dates": [
+          {
+            "note": "",
+            "type": 4,
+            "iso_639_1": "",
+            "descriptors": [],
+            "release_date": "2016-01-07T00:00:00.000Z",
+            "certification": ""
+          }
+        ]
+      },
+      {
+        "iso_3166_1": "CA",
+        "release_dates": [
+          {
+            "note": "25th Anniversary",
+            "type": 3,
+            "iso_639_1": "",
+            "descriptors": ["Violence"],
+            "release_date": "2024-09-12T00:00:00.000Z",
+            "certification": "14A"
+          }
+        ]
+      }
+    ]
+  },
+  "alternative_titles": {
+    "titles": [
+      {
+        "type": "",
+        "title": "เพาะพันธุ์มนุษย์เหนือโลก",
+        "iso_3166_1": "TH"
+      },
+      {
+        "type": "",
+        "title": "Μάτριξ",
+        "iso_3166_1": "GR"
+      }
+    ]
+  },
+  "translations": {
+    "translations": [
+      {
+        "name": "English",
+        "iso_639_1": "en",
+        "iso_3166_1": "US",
+        "english_name": "English",
+        "data": {
+          "title": "",
+          "runtime": 136,
+          "homepage": "http://www.warnerbros.com/matrix"
+        }
+      },
+      {
+        "name": "Deutsch",
+        "iso_639_1": "de",
+        "iso_3166_1": "DE",
+        "english_name": "German",
+        "data": {
+          "title": "Matrix",
+          "runtime": 136,
+          "homepage": ""
+        }
+      }
+    ]
+  }
+}

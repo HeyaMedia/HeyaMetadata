@@ -1,0 +1,199 @@
+use std::{io, net::SocketAddr};
+
+use anyhow::Result;
+use clap::{
+    Parser, Subcommand,
+    builder::{Styles, styling::AnsiColor},
+};
+use tracing_subscriber::EnvFilter;
+
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().bold())
+    .usage(AnsiColor::Green.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default().bold())
+    .placeholder(AnsiColor::Blue.on_default());
+
+#[derive(Parser)]
+#[command(
+    version, about, styles = STYLES,
+    after_help = "Set HEYA_METADATA_DATABASE_URL for database commands. Run migrate once before starting the service."
+)]
+pub struct Cli {
+    /// Write structured JSON logs to stderr.
+    #[arg(long, global = true, env = "HEYA_METADATA_LOG_JSON")]
+    log_json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Import and query a private MusicBrainz mirror.
+    #[command(subcommand)]
+    Musicbrainz(crate::musicbrainz::Command),
+    /// Discover, inspect and rebuild shared metadata.
+    Catalog(crate::catalog::commands::Catalog),
+    /// Serve the API and local documentation.
+    Serve {
+        /// HTTP socket address.
+        #[arg(long, env = "HEYA_METADATA_LISTEN", default_value = "127.0.0.1:3071")]
+        listen: SocketAddr,
+        /// Allow the local catalog and on-demand reference lookups on loopback.
+        #[arg(long)]
+        local_catalog: bool,
+        /// Run the scheduler alongside HTTP.
+        #[arg(long, env = "HEYA_METADATA_CRON")]
+        cron: bool,
+        /// Process River jobs alongside HTTP.
+        #[arg(long, env = "HEYA_METADATA_WORKER")]
+        worker: bool,
+    },
+    /// Process queued jobs until interrupted.
+    Worker {
+        /// Also enqueue scheduled work.
+        #[arg(long, env = "HEYA_METADATA_CRON")]
+        cron: bool,
+    },
+    /// Schedule recurring work, or manage the persisted schedules.
+    #[command(alias = "scheduler")]
+    Cron {
+        #[command(subcommand)]
+        action: Option<crate::scheduler::Command>,
+    },
+    /// Manage the ClickHouse evidence store and delivery queue.
+    #[command(subcommand)]
+    Archive(crate::archive::Command),
+    /// Apply embedded database and River migrations.
+    Migrate,
+    /// Inspect service and queue counts.
+    Stats {
+        /// Print machine-readable results.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enqueue one diagnostic job to verify a worker.
+    QueuePing,
+    /// Provision or revoke a Heya installation.
+    #[command(subcommand)]
+    Client(ClientCommand),
+    /// Read, request or inspect a movie by TMDB ID.
+    Movie {
+        #[arg(value_enum)]
+        action: MovieAction,
+        /// Positive TMDB movie ID.
+        id: i64,
+        /// Requested locale, such as en-US, da-DK or ja-JP.
+        #[arg(long, default_value = "en-US")]
+        language: String,
+    },
+    /// Control new provider requests.
+    Provider {
+        #[arg(value_enum)]
+        action: ProviderAction,
+        #[arg(long, default_value = "tmdb")]
+        source: String,
+    },
+    /// Set the rolling-day OMDb or YouTube search allowance, or UTC-month Last.fm allowance.
+    Budget {
+        #[arg(value_parser=["omdb","lastfm","youtube"])]
+        source: String,
+        #[arg(value_parser=clap::value_parser!(i32).range(1..))]
+        limit: i32,
+    },
+    /// Print the OpenAPI contract without opening the database.
+    Openapi,
+}
+
+impl Cli {
+    pub fn logging(&self) -> Result<()> {
+        let filter = EnvFilter::builder()
+            .with_default_directive(tracing::Level::INFO.into())
+            .from_env()?;
+        let logger = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(io::stderr);
+        if self.log_json {
+            logger.json().init();
+        } else {
+            logger.compact().init();
+        }
+        Ok(())
+    }
+}
+
+pub fn json(value: &impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(io::stdout().lock(), value)?;
+    println!();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    #[test]
+    fn valid_cli() {
+        super::Cli::command().debug_assert();
+    }
+}
+
+#[derive(Subcommand)]
+pub enum ClientCommand {
+    /// Generate a bearer token. Capture stdout securely.
+    Add { name: String },
+    /// Revoke the named token and its private receipts.
+    Revoke { name: String },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum MovieAction {
+    /// Read the last successful snapshot.
+    Get,
+    /// Queue a lookup only when needed.
+    Ensure,
+    /// Show state, failure code and attempts.
+    Explain,
+    /// Grant one new budget to a failed movie.
+    Retry,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ProviderAction {
+    Pause,
+    Resume,
+}
+
+pub async fn movie(
+    pool: &sqlx::PgPool,
+    action: MovieAction,
+    id: i64,
+    language: &str,
+) -> Result<()> {
+    use crate::movies::{self, Admission};
+    use anyhow::{Context, bail};
+    let key = movies::Key::new(id, language)
+        .context("expected a positive TMDB ID and a supported language")?;
+    match action {
+        MovieAction::Get => json(&movies::get(pool, &key).await?.context("not cached")?.0),
+        MovieAction::Explain => json(
+            &movies::explain(pool, &key)
+                .await?
+                .context("no lookup recorded")?,
+        ),
+        MovieAction::Ensure | MovieAction::Retry => {
+            let jobs = riverqueue::Client::builder(pool.clone()).build()?;
+            let retry = matches!(action, MovieAction::Retry);
+            match movies::ensure(pool, &jobs, uuid::Uuid::nil(), &key, retry).await? {
+                Admission::Fresh => json(&movies::get(pool, &key).await?.context("not cached")?.0),
+                Admission::Pending(_) => {
+                    println!("Lookup pending for {id} ({})", key.language);
+                    Ok(())
+                }
+                Admission::Missing => bail!("cached provider miss"),
+                Admission::Full => bail!("queue at capacity"),
+                Admission::Failed => bail!("inspect with movie explain before retrying"),
+                Admission::Paused => bail!("TMDB is paused"),
+                Admission::NotFailed => bail!("only failed lookups can be retried"),
+            }
+        }
+    }
+}

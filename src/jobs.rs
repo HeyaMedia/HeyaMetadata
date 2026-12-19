@@ -1,0 +1,66 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use riverqueue::{
+    Client, InsertOpts, Job, JobArgs, QueueConfig, WorkContext, WorkOutcome, Workers,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+#[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
+#[river(kind = "probe")]
+struct Probe {}
+
+pub async fn ping(pool: PgPool) -> Result<i64> {
+    let client = Client::builder(pool).build()?;
+    let result = client
+        .insert(Probe {})
+        .opts(InsertOpts::default().with_max_attempts(1))
+        .await?;
+    Ok(result.id())
+}
+
+async fn probe(_: WorkContext, job: Job<Probe>) -> Result<WorkOutcome> {
+    tracing::info!(job_id = job.id(), "queue probe completed");
+    Ok(WorkOutcome::Complete)
+}
+
+pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Result<()> {
+    let mut workers = Workers::new();
+    workers.add_fn(probe)?;
+    workers.add(crate::scheduler::Maintenance(pool.clone()))?;
+    let provider = crate::movies::Provider::from_env()?;
+    let db = pool.clone();
+    workers.add_fn(move |ctx, job| crate::movies::fetch(provider.clone(), db.clone(), ctx, job))?;
+    let client = Client::builder(pool.clone())
+        .workers(workers)
+        .queue("default", QueueConfig::new(2))
+        .queue("maintenance", QueueConfig::new(1))
+        .job_timeout(Duration::from_secs(30))
+        .soft_stop_timeout(Duration::from_secs(15))
+        .build()?;
+    let mut run = client.start()?;
+    let stopper = run.stopper();
+    tracing::info!("worker started");
+    tokio::spawn(async move {
+        stop.cancelled().await;
+        stopper.stop();
+    });
+    let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+    let mut dispatch = tokio::time::interval(Duration::from_secs(3));
+    dispatch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let stopped = run.wait();
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            result=&mut stopped => {result?; break;}
+            _=dispatch.tick() => if let Err(error)=crate::movies::dispatch(&pool,&client).await {
+                tracing::error!(%error, "could not dispatch deferred sources");
+            },
+            _=cleanup.tick() => if let Err(error)=crate::movies::park_abandoned(&pool).await {
+                tracing::error!(%error, "could not check expired leases");
+            }
+        }
+    }
+    Ok(())
+}

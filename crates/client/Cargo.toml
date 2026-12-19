@@ -1,0 +1,18 @@
+[package]
+name = "heya-metadata-client"
+description = "Async Rust client for the Heya metadata service"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heya-metadata-api = { path = "../api" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query", "json", "gzip"] }
+serde.workspace = true
+thiserror = "2"
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,137 @@
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, Url, header::HeaderValue};
+use std::time::Duration;
+
+pub(crate) struct ClickHouse {
+    client: Client,
+    endpoint: Url,
+    user: HeaderValue,
+    key: HeaderValue,
+    database: String,
+}
+
+impl ClickHouse {
+    pub fn connect() -> Result<Self> {
+        // A Compose password is only ever sent to the fixed local Compose origin.
+        let local = std::env::var_os("HEYA_METADATA_CLICKHOUSE_URL").is_none()
+            && std::env::var("HEYA_METADATA_DATABASE_URL").as_deref()
+                == Ok("postgres://heya:local-dev-only@127.0.0.1:5470/heya_metadata");
+        let origin = if local {
+            "http://127.0.0.1:58123".to_owned()
+        } else {
+            std::env::var("HEYA_METADATA_CLICKHOUSE_URL")
+                .context("set HEYA_METADATA_CLICKHOUSE_URL")?
+        };
+        let endpoint = Url::parse(&origin)
+            .ok()
+            .context("invalid ClickHouse endpoint")?;
+        ensure!(
+            (endpoint.scheme() == "https"
+                || (endpoint.scheme() == "http"
+                    && matches!(
+                        endpoint.host_str(),
+                        Some("localhost" | "127.0.0.1" | "[::1]")
+                    )))
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none()
+                && endpoint.path() == "/",
+            "use an HTTPS ClickHouse origin or loopback HTTP without embedded credentials"
+        );
+        let database = if local {
+            "heya_metadata".to_string()
+        } else {
+            std::env::var("HEYA_METADATA_CLICKHOUSE_DATABASE").unwrap_or_else(|_| "default".into())
+        };
+        ensure!(
+            !database.is_empty()
+                && database
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid ClickHouse database name"
+        );
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let (username, password) = if local {
+            (
+                "heya".to_string(),
+                std::fs::read_to_string(".env.clickhouse-password")
+                    .context("run make setup in the directory that owns the local Compose stack")?,
+            )
+        } else {
+            (
+                std::env::var("HEYA_METADATA_CLICKHOUSE_USER").unwrap_or_else(|_| "default".into()),
+                std::env::var("HEYA_METADATA_CLICKHOUSE_PASSWORD").unwrap_or_default(),
+            )
+        };
+        let user = HeaderValue::from_str(&username)?;
+        let mut key = HeaderValue::from_str(password.trim_end())?;
+        key.set_sensitive(true);
+        Ok(Self {
+            client,
+            endpoint,
+            user,
+            key,
+            database,
+        })
+    }
+
+    pub async fn query(&self, sql: &str, params: &[(&str, &str)], data: Vec<u8>) -> Result<String> {
+        let mut request = self
+            .client
+            .post(self.endpoint.clone())
+            .header("X-ClickHouse-User", self.user.clone())
+            .header("X-ClickHouse-Key", self.key.clone())
+            .query(&[
+                ("database", self.database.as_str()),
+                ("wait_end_of_query", "1"),
+            ]);
+        for (name, value) in params {
+            request = request.query(&[(format!("param_{name}"), value)]);
+        }
+        let request = if data.is_empty() {
+            request.body(sql.to_owned())
+        } else {
+            request.query(&[("query", sql)]).body(data)
+        };
+        let mut response = request
+            .send()
+            .await
+            .ok()
+            .context("ClickHouse request failed")?;
+        ensure!(
+            response.status().is_success()
+                && !response
+                    .headers()
+                    .contains_key("X-ClickHouse-Exception-Code"),
+            "ClickHouse rejected request (HTTP {})",
+            response.status().as_u16()
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .ok()
+            .context("incomplete ClickHouse response")?
+        {
+            ensure!(
+                body.len() + chunk.len() <= 128 << 20,
+                "ClickHouse response too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).context("invalid ClickHouse response")
+    }
+    pub async fn execute(&self, sql: &str, body: Vec<u8>) -> Result<()> {
+        ensure!(
+            self.query(sql, &[], body).await?.trim().is_empty(),
+            "unexpected ClickHouse write response"
+        );
+        Ok(())
+    }
+}

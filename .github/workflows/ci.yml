@@ -1,0 +1,128 @@
+name: Metadata
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metadata-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  quality:
+    name: Secrets, RustSec and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: scripts/ci-tools
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: make secrets
+      - run: git show --check --oneline HEAD
+      - run: actionlint && shellcheck .githooks/* scripts/*
+      - run: make audit
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: make check
+
+  integration:
+    name: PostgreSQL and ClickHouse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: make acceptance
+      - run: make columnar
+
+  image:
+    name: Build and test Linux AMD64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: heya-metadata:test
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=metadata-amd64
+          cache-to: type=gha,mode=max,scope=metadata-amd64
+      - run: scripts/smoke-image heya-metadata:test
+      - if: github.event_name == 'push'
+        run: docker save heya-metadata:test -o "$RUNNER_TEMP/metadata.tar"
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metadata-amd64
+          path: ${{ runner.temp }}/metadata.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish to GHCR
+    needs: [quality, integration, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metadata-amd64
+          path: ${{ runner.temp }}
+      - name: Verify the tested image
+        run: |
+          docker load -i "$RUNNER_TEMP/metadata.tar"
+          test "$(docker inspect -f '{{.Os}}/{{.Architecture}}' heya-metadata:test)" = linux/amd64
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' heya-metadata:test)" = "$GITHUB_SHA"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the tested image and record its digest
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=("sha-$GITHUB_SHA")
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags+=(latest)
+          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
+            tags+=("$GITHUB_REF_NAME")
+          else
+            echo "Expected a version tag such as v1.2.3" >&2
+            exit 1
+          fi
+          for tag in "${tags[@]}"; do
+            docker tag heya-metadata:test "$image:$tag"
+            docker push "$image:$tag"
+            docker buildx imagetools inspect "$image:$tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

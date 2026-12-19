@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Scan an exported index or commit, including compressed fixtures.
+set -euo pipefail
+
+root=${1:?usage: check-tree DIRECTORY}
+if ! command -v gitleaks >/dev/null; then
+    echo "Install Gitleaks v8 before running repository checks." >&2
+    exit 1
+fi
+
+while IFS= read -r -d '' file; do
+    case "${file##*/}" in
+        .env.example) ;;
+        .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.gpg|*.asc|*.dump|*.sql.gz|.netrc|.pgpass|id_rsa|id_ed25519)
+            printf 'Refusing a private configuration, key or dump file: %q\n' "$file" >&2
+            exit 1
+            ;;
+    esac
+done < <(find "$root" -type f -print0)
+
+gitleaks dir --config "$root/.gitleaks.toml" --redact --no-banner --max-archive-depth 2 "$root"
+(cd "$root" && cargo fmt --all --check)

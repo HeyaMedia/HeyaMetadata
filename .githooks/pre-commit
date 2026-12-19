@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+git diff --cached --check
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT
+# Check exactly what will be committed, including partially staged files.
+git checkout-index --all --prefix="$snapshot/"
+scripts/check-tree "$snapshot"
