@@ -1,14 +1,43 @@
 """Exercise hybrid storage and recovery with disposable ClickHouse and PostgreSQL."""
 import contextlib
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess as sp
+import tarfile
 import tempfile
 from urllib import request, error
 from catalog import Api, Service, Stub, eventually, postgres
 from musicbrainz import archive, manifest, paging, run as mirror, uid
+
+
+def large_release(folder):
+    # A complete box set can exceed both the original 64 MiB decoder
+    # limit and the generic 128 MiB HTTP response limit. Keep the fixture
+    # ephemeral, with ordinary records on either side of the outlier.
+    padding = b"x" * (1 << 20)
+    prefix = ('{"id":"' + uid(901) + '","title":"Box set","notes":"').encode()
+    suffix = b'","media":[]}'
+    digest = hashlib.sha256()
+    with tempfile.TemporaryFile() as rows:
+        rows.write(json.dumps(dict(id=uid(8), title="Released")).encode() + b"\n")
+        for part in [prefix, *([padding] * 129), suffix]:
+            rows.write(part)
+            digest.update(part)
+        rows.write(b"\n" + json.dumps(dict(id=uid(902), title="After")).encode())
+        with tarfile.open(folder / "release.tar.xz", "w:xz", preset=0) as tar:
+            for name, stream in [("SCHEMA_SEQUENCE", io.BytesIO(b"31")),
+                                 ("REPLICATION_SEQUENCE", io.BytesIO(b"42")),
+                                 ("mbdump/release", rows),
+                                 ("JSON_DUMPS_SCHEMA_NUMBER", io.BytesIO(b"1"))]:
+                header = tarfile.TarInfo(name)
+                header.size = stream.seek(0, os.SEEK_END)
+                stream.seek(0)
+                tar.addfile(header, stream)
+    return digest.hexdigest()
 
 
 def progressive(base, sql, settings, query, work, verification):
@@ -32,14 +61,20 @@ def progressive(base, sql, settings, query, work, verification):
     assert set(status["checkpoint"]["kinds"]) == set(kinds.split(",")) - {"release"}, status
     assert json.loads(cli("musicbrainz", "get", "artist", uid(2)))["name"] == "artist"
     cli("musicbrainz", "get", "release", uid(8), success=False)
-    archive(folder, "release", 42, [dict(id=uid(8), title="Released")])
+    digest = large_release(folder)
     manifest(folder)
-    cli(*args)
+    sp.run([service.binary, *args], env=service.env, check=True, timeout=120)
     status = json.loads(cli("musicbrainz", "status"))
     assert len(status["types"]) == 11 and status["gaps"] == 0
     assert sql("SELECT to_regnamespace('mb_index') IS NULL", "direct") == "t"
     assert sql("SELECT count(*) FROM projection", "direct") == "0"
     assert json.loads(cli("musicbrainz", "get", "release", uid(8)))["title"] == "Released"
+    assert json.loads(cli("musicbrainz", "get", "release", uid(902)))["title"] == "After"
+    sp.run([service.binary, "musicbrainz", "get", "release", uid(901)], env=service.env,
+           check=True, stdout=sp.DEVNULL, timeout=120)
+    assert query(f"SELECT lower(hex(SHA256(body))) FROM direct.heya_musicbrainz "
+                 f"WHERE mbid='{uid(901)}'") == digest
+    print("ClickHouse · large release stored intact and readable between ordinary rows")
     print("Direct import · 11 types, late rejection, partial visibility, retry and no PostgreSQL mirror")
 
 

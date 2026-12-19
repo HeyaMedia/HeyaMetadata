@@ -65,7 +65,7 @@ impl Mirror {
     pub async fn get(&self, kind: &str, id: Uuid) -> Result<Option<Value>> {
         let text = self
             .db
-            .query(
+            .query_with_limit(
                 &format!(
                     "SELECT body FROM heya_musicbrainz
             WHERE kind={{kind:String}} AND mbid={{id:UUID}} AND batch IN ({})
@@ -74,6 +74,7 @@ impl Mirror {
                 ),
                 &[("kind", kind), ("id", &id.to_string())],
                 vec![],
+                super::archive::clickhouse_row_limit(kind),
             )
             .await?;
         if text.is_empty() {

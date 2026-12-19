@@ -10,11 +10,45 @@ use crate::archive::ClickHouse;
 use anyhow::{Context, Result, bail, ensure};
 use liblzma::{read::XzDecoder, stream::Stream};
 use sqlx::PgConnection;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-const ROW_LIMIT: u64 = 64 << 20;
 const BUFFER: usize = 1 << 20;
+const ROW_LIMIT: usize = 64 * BUFFER;
+const BATCH_SIZE: usize = 16 * BUFFER;
+// Large box sets include all discs, tracks and recording credits on one line.
+// Only direct ClickHouse releases need this allowance.
+pub(super) fn clickhouse_row_limit(kind: &str) -> usize {
+    if kind == "release" {
+        256 * BUFFER
+    } else {
+        ROW_LIMIT
+    }
+}
+
+struct Chunk {
+    data: Vec<u8>,
+    // Let ordinary batches overlap I/O. For an outlier, wait until the
+    // database accepts it before allocating buffers for the next row.
+    written: Option<oneshot::Sender<()>>,
+}
+
+fn send(tx: &mpsc::Sender<Chunk>, data: Vec<u8>, wait: bool) -> Result<()> {
+    let (written, receipt) = if wait {
+        let (sender, receiver) = oneshot::channel();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
+    tx.blocking_send(Chunk { data, written })
+        .map_err(|_| anyhow::anyhow!("import stopped"))?;
+    if let Some(receipt) = receipt {
+        receipt
+            .blocking_recv()
+            .context("large row write interrupted")?;
+    }
+    Ok(())
+}
 
 pub(super) async fn stream(
     db: &ClickHouse,
@@ -22,16 +56,19 @@ pub(super) async fn stream(
     path: &Path,
     kind: &str,
 ) -> Result<(i64, u64)> {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+    let (tx, mut rx) = mpsc::channel::<Chunk>(2);
     let file = File::open(path)?;
     let name = kind.to_owned();
     let reader = tokio::task::spawn_blocking(move || decode(file, &name, tx, Some(batch)));
     let mut bytes = 0;
     let mut next = 256 * BUFFER;
-    while let Some(data) = rx.recv().await {
+    while let Some(Chunk { data, written }) = rx.recv().await {
         bytes += data.len();
         db.execute("INSERT INTO heya_musicbrainz FORMAT JSONEachRow", data)
             .await?;
+        if let Some(done) = written {
+            let _ = done.send(());
+        }
         if bytes >= next {
             eprintln!("{kind} · {} MiB streamed", bytes / BUFFER);
             next = bytes + 256 * BUFFER;
@@ -44,15 +81,15 @@ pub(super) async fn stream(
 }
 
 pub(super) async fn stage(conn: &mut PgConnection, path: &Path, kind: &str) -> Result<i64> {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+    let (tx, mut rx) = mpsc::channel::<Chunk>(2);
     let mut copy = conn
         .copy_in_raw("COPY pg_temp.mb_stage(kind,raw_bytes,body) FROM STDIN (FORMAT BINARY)")
         .await?;
     let file = File::open(path)?;
     let name = kind.to_owned();
     let reader = tokio::task::spawn_blocking(move || decode(file, &name, tx, None));
-    while let Some(bytes) = rx.recv().await {
-        copy.send(bytes).await?;
+    while let Some(chunk) = rx.recv().await {
+        copy.send(chunk.data).await?;
     }
     let sequence = match reader.await? {
         Ok((seq, _)) => seq,
@@ -79,7 +116,7 @@ fn number(mut entry: impl Read, current: &mut Option<i64>) -> Result<()> {
 fn decode(
     file: File,
     kind: &str,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Chunk>,
     batch: Option<Uuid>,
 ) -> Result<(i64, u64)> {
     let length = file.metadata()?.len();
@@ -142,14 +179,19 @@ fn decode(
 fn records(
     input: impl Read,
     kind: &str,
-    tx: &mpsc::Sender<Vec<u8>>,
+    tx: &mpsc::Sender<Chunk>,
     columnar: Option<(Uuid, i64)>,
 ) -> Result<u64> {
     let mut input = BufReader::with_capacity(128 << 10, input);
     let capacity = if columnar.is_some() {
-        16 * BUFFER
+        BATCH_SIZE
     } else {
         BUFFER
+    };
+    let limit = if columnar.is_some() {
+        clickhouse_row_limit(kind)
+    } else {
+        ROW_LIMIT
     };
     let mut count = 0;
     let mut bytes = Vec::with_capacity(capacity);
@@ -160,19 +202,37 @@ fn records(
     loop {
         line.clear();
         let size = (&mut input)
-            .take(ROW_LIMIT + 1)
+            .take(limit as u64 + 1)
             .read_until(b'\n', &mut line)?;
         if size == 0 {
             break;
         }
-        ensure!(size as u64 <= ROW_LIMIT, "JSON line exceeds 64 MiB");
         if line.last() == Some(&b'\n') {
             line.pop();
         }
-        ensure!(!line.is_empty(), "blank JSON line");
         count += 1;
+        ensure!(
+            line.len() <= limit,
+            "{kind} row {count} exceeds {} MiB",
+            limit / BUFFER
+        );
+        ensure!(!line.is_empty(), "blank {kind} row {count}");
         if let Some((batch, seq)) = columnar {
-            super::stream::encode(&mut bytes, batch, kind, seq, &line)?;
+            let large = line.len() > capacity;
+            if large && !bytes.is_empty() {
+                send(tx, std::mem::take(&mut bytes), false)?;
+            }
+            super::stream::encode(&mut bytes, batch, kind, seq, &line)
+                .with_context(|| format!("decode {kind} row {count}"))?;
+            if large {
+                let raw = line.len();
+                line = Vec::new();
+                send(tx, std::mem::take(&mut bytes), true)?;
+                if raw > ROW_LIMIT {
+                    eprintln!("{kind} · wrote large row {count} ({raw} bytes)");
+                }
+                continue;
+            }
         } else {
             bytes.extend_from_slice(&3_i16.to_be_bytes());
             bytes.extend_from_slice(&(kind.len() as i32).to_be_bytes());
@@ -184,8 +244,7 @@ fn records(
             bytes.extend_from_slice(&line);
         }
         if bytes.len() >= capacity {
-            tx.blocking_send(bytes)
-                .map_err(|_| anyhow::anyhow!("import stopped"))?;
+            send(tx, bytes, false)?;
             bytes = Vec::with_capacity(capacity);
         }
     }
@@ -193,8 +252,31 @@ fn records(
         bytes.extend_from_slice(&(-1_i16).to_be_bytes());
     }
     if !bytes.is_empty() {
-        tx.blocking_send(bytes)
-            .map_err(|_| anyhow::anyhow!("import stopped"))?;
+        send(tx, bytes, false)?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_releases_have_the_larger_limit() {
+        for kind in crate::musicbrainz::TYPES {
+            let expected = if *kind == "release" { 256 } else { 64 };
+            assert_eq!(clickhouse_row_limit(kind), expected * BUFFER);
+        }
+    }
+
+    #[test]
+    fn losing_the_writer_does_not_leave_the_decoder_waiting() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let writer = std::thread::spawn(move || {
+            let chunk: Chunk = rx.blocking_recv().unwrap();
+            assert!(chunk.written.is_some());
+        });
+        assert!(send(&tx, vec![1], true).is_err());
+        writer.join().unwrap();
+    }
 }

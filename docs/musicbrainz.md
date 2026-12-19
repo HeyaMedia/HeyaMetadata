@@ -122,7 +122,10 @@ Allow space for ClickHouse merges and overlapping inventories.
 Only the standalone PostgreSQL mirror needs temporary PostgreSQL storage for a full inventory.
 
 The importer accepts schema 31 and JSON schema 1.
-It limits each JSON line to 64 MiB and the XZ decoder to 128 MiB.
+ClickHouse accepts release records up to 256 MiB because box sets include all discs, tracks, and credits on one line.
+The importer sends a record larger than 16 MiB separately and waits for ClickHouse before reading the next record.
+Other record types and the standalone PostgreSQL importer retain the 64 MiB limit.
+These limits exclude the newline. The XZ decoder has a separate 128 MiB memory limit.
 A compressed snapshot file can reach 64 GiB. An hourly file can reach 2 GiB.
 
 Run `make acceptance` for the PostgreSQL checks and `make columnar` for ClickHouse.

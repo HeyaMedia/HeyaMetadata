@@ -82,6 +82,16 @@ impl ClickHouse {
     }
 
     pub async fn query(&self, sql: &str, params: &[(&str, &str)], data: Vec<u8>) -> Result<String> {
+        self.query_with_limit(sql, params, data, 128 << 20).await
+    }
+
+    pub(crate) async fn query_with_limit(
+        &self,
+        sql: &str,
+        params: &[(&str, &str)],
+        data: Vec<u8>,
+        limit: usize,
+    ) -> Result<String> {
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -120,7 +130,7 @@ impl ClickHouse {
             .context("incomplete ClickHouse response")?
         {
             ensure!(
-                body.len() + chunk.len() <= 128 << 20,
+                body.len() + chunk.len() <= limit,
                 "ClickHouse response too large"
             );
             body.extend_from_slice(&chunk);
