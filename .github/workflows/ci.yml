@@ -6,6 +6,11 @@ on:
     branches: [main]
     tags: ['[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Rebuild an existing numeric release tag from main (blank runs checks only)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   RUSTUP_TOOLCHAIN: 1.100.1
+  IMAGE: ghcr.io/heyamedia/heya-metadata
 
 defaults:
   run:
@@ -29,6 +35,9 @@ jobs:
     name: Formatting, secrets and RustSec
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,22 +63,36 @@ jobs:
           restore-keys: rustsec-${{ runner.os }}-
       # Always update the advisory database, even after a cache hit.
       - run: make audit
-      - name: Match release tag to the Cargo version
-        if: github.ref_type == 'tag'
+      - name: Resolve the immutable release source
+        id: release
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
+        env:
+          REQUESTED: ${{ inputs.release_tag }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name=="heya-metadata") | .version')
-          test "$version" = "$GITHUB_REF_NAME"
+          version="$REQUESTED"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          revision=$(git rev-parse --verify "refs/tags/$version^{commit}")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$revision" = "$GITHUB_SHA"
+          else
+            git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+          fi
+          declared=$(git show "$revision:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          test "$version" = "$declared"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
   integration:
     name: Rust, PostgreSQL and ClickHouse
     needs: checks
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: needs.checks.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.checks.outputs.revision }}
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -80,7 +103,7 @@ jobs:
   image:
     name: Build and test Linux AMD64
     needs: checks
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: needs.checks.outputs.version != ''
     permissions:
       contents: read
       packages: write
@@ -89,10 +112,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.checks.outputs.revision }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - id: registry
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -105,11 +127,11 @@ jobs:
           load: true
           tags: heya-metadata:test
           labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ needs.checks.outputs.revision }}
+            org.opencontainers.image.version=${{ needs.checks.outputs.version }}
           # Actions caches cannot be restored from a different version tag.
-          cache-from: type=registry,ref=${{ steps.registry.outputs.image }}:buildcache
-          cache-to: type=registry,ref=${{ steps.registry.outputs.image }}:buildcache,mode=max,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max,ignore-error=true
       - run: scripts/smoke-image heya-metadata:test
       - run: docker save heya-metadata:test -o "$RUNNER_TEMP/metadata.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -121,8 +143,11 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    needs: [integration, image]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      REVISION: ${{ needs.checks.outputs.revision }}
+    needs: [checks, integration, image]
+    if: needs.checks.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -137,7 +162,7 @@ jobs:
         run: |
           docker load -i "$RUNNER_TEMP/metadata.tar"
           test "$(docker inspect -f '{{.Os}}/{{.Architecture}}' heya-metadata:test)" = linux/amd64
-          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' heya-metadata:test)" = "$GITHUB_SHA"
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' heya-metadata:test)" = "$REVISION"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -145,9 +170,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push the tested image and record its digest
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA" latest; do
-            docker tag heya-metadata:test "$image:$tag"
-            docker push "$image:$tag"
-            docker buildx imagetools inspect "$image:$tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          for tag in "$VERSION" "sha-$REVISION" latest; do
+            docker tag heya-metadata:test "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+            docker buildx imagetools inspect "$IMAGE:$tag" | tee -a "$GITHUB_STEP_SUMMARY"
           done

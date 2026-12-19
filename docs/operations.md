@@ -33,7 +33,7 @@ The image runs as UID and GID 10001, listens on port 3071 and defaults to `serve
 Supply `HEYA_METADATA_DATABASE_URL` through the process environment. Make sure PostgreSQL is reachable from the container. Run the migration once before starting the API. This example publishes HTTP on the host's loopback interface.
 
 ```sh
-image=ghcr.io/heyamedia/heyametadata:latest
+image=ghcr.io/heyamedia/heya-metadata:latest
 docker pull "$image"
 docker run --rm -e HEYA_METADATA_DATABASE_URL "$image" migrate
 docker run --rm -e HEYA_METADATA_DATABASE_URL -p 127.0.0.1:3071:3071 "$image" serve
