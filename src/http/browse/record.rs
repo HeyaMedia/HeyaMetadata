@@ -729,6 +729,26 @@ fn metadata(
                 rows.push(("ISWC", w.iswcs.join(", ")))
             }
         }
+        Detail::Book(b) | Detail::Audiobook(b) => {
+            use heya_metadata_api::BookFormat;
+            let format = match b.format {
+                BookFormat::Print => "Print",
+                BookFormat::Ebook => "Ebook",
+                BookFormat::Audiobook => "Audiobook",
+            };
+            rows.push(("Format", format.into()));
+            if !b.authors.is_empty() {
+                rows.push(("Authors", b.authors.join(", ")));
+            }
+            if !b.narrators.is_empty() {
+                rows.push(("Narrators", b.narrators.join(", ")));
+            }
+            add(&mut rows, "Language", &b.language);
+            add(&mut rows, "Publisher", &b.publisher);
+            add(&mut rows, "Published", &b.published);
+            add(&mut rows, "Edition", &b.edition);
+            add(&mut rows, "Open Library work", &b.openlibrary_work);
+        }
         Detail::Collection => {}
     }
     let mut out = format!(

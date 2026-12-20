@@ -39,8 +39,8 @@
     FROM browsable n LEFT JOIN projection p ON (p.entity_id,p.language)=(n.id,n.language)
     LEFT JOIN credit_dates cd ON cd.artist_id=n.id
     -- $9 is a genre in lower case.
-    WHERE (($1='' AND ($3<>'' OR n.kind IN ('movie','tv','anime','artist','person','collection')))
-        OR ($1<>'' AND (n.kind IN ('movie','tv','anime','artist','person') OR ($2='collections' AND n.kind='collection'))))
+    WHERE (($1='' AND ($3<>'' OR n.kind IN ('movie','tv','anime','artist','person','collection','book','audiobook')))
+        OR ($1<>'' AND (n.kind IN ('movie','tv','anime','artist','person','book','audiobook') OR ($2='collections' AND n.kind='collection'))))
       AND ($9='' OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(p.body->'genres') g WHERE lower(g)=$9))
       AND ($1='' OR n.id=ANY($7) OR strpos(lower(n.credit),$1)>0
           OR ($8<>'' AND strpos(regexp_replace(lower(n.credit),'[^[:alnum:]]','','g'),$8)>0) OR EXISTS (
@@ -51,6 +51,7 @@
           WHEN n.kind='movie' THEN 'movies' WHEN n.kind='collection' THEN 'collections'
           WHEN n.kind IN ('tv','season','episode') THEN 'tv'
           WHEN n.kind IN ('anime','anime_season','anime_episode') THEN 'anime'
+          WHEN n.kind IN ('book','audiobook') THEN 'books'
           WHEN n.kind='person' THEN 'people' ELSE 'music' END)=$2)
       AND ($3='' OR EXISTS(SELECT 1 FROM source_record r WHERE r.entity_id=n.id AND r.provider=$3 AND r.document IS NOT NULL)
           OR EXISTS(SELECT 1 FROM imported_source i WHERE i.entity_id=n.id AND i.provider=$3))

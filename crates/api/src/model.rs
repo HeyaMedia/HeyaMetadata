@@ -144,6 +144,8 @@ pub enum Detail {
     Release(Release),
     Recording(Recording),
     Work(Work),
+    Book(crate::BookDetails),
+    Audiobook(crate::BookDetails),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]

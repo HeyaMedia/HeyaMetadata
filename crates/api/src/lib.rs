@@ -1,7 +1,10 @@
 //! Serializable contracts for the HTTP service and its clients.
 //! The optional server feature only adds database row decoding.
+mod books;
 mod locales;
 mod lookup;
+pub mod subtitles;
+pub use books::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
 pub use lookup::*;
@@ -11,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Catalog kinds accepted by discovery and durable lookups.
-pub const KINDS: [&str; 14] = [
+pub const KINDS: [&str; 16] = [
     "movie",
     "person",
     "tv",
@@ -26,6 +29,8 @@ pub const KINDS: [&str; 14] = [
     "release",
     "recording",
     "work",
+    "book",
+    "audiobook",
 ];
 
 fn kind_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -87,6 +92,12 @@ pub struct Discovery {
 #[derive(Default, Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Hints {
+    /// Edition evidence, separate from the requested display locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<BookDetails>,
+    /// Local sources disagree. Matching identifiers may suggest an edition but cannot bind it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub book_conflict: bool,
     pub artist: Option<String>,
     pub cast: Option<String>,
     pub duration_ms: Option<i64>,
@@ -95,10 +106,11 @@ pub struct Hints {
 
 impl Hints {
     pub fn valid(&self) -> bool {
-        [&self.artist, &self.cast]
-            .into_iter()
-            .flatten()
-            .all(|v| !v.trim().is_empty() && v.len() <= 256 && !v.contains('\0'))
+        self.book.as_ref().is_none_or(BookDetails::valid)
+            && [&self.artist, &self.cast]
+                .into_iter()
+                .flatten()
+                .all(|v| !v.trim().is_empty() && v.len() <= 256 && !v.contains('\0'))
             && self.duration_ms.is_none_or(|n| n > 0)
             && self.track_count.is_none_or(|n| n > 0)
     }

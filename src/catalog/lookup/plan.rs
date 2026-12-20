@@ -1,7 +1,7 @@
 //! Resolve evidence before choosing a queue or response format. Durable
 //! requests and immediate discovery differ only in how they report progress.
 use super::{Claims, Discovery, Hit, SourceKey, Uuid, primary};
-use crate::catalog::{self, candidates};
+use crate::catalog::{self, books, candidates};
 use anyhow::Result;
 use sqlx::{PgConnection, PgPool, types::Json};
 
@@ -20,6 +20,9 @@ pub(in crate::catalog) async fn local_hits(
     d: &Discovery,
     lang: &str,
 ) -> Result<Vec<Hit>> {
+    if books::is_book(&d.kind) {
+        return books::shortlist(pool, d, lang).await;
+    }
     let Some(q) = d.query.as_deref().filter(|_| d.ids.is_empty()) else {
         return Ok(Vec::new());
     };
@@ -34,10 +37,11 @@ pub(in crate::catalog) async fn local_hits(
 // can satisfy a request. Unfilled credits and editions remain fetchable.
 async fn known(
     conn: &mut PgConnection,
-    kind: &str,
+    d: &Discovery,
     ids: &Claims,
     lang: &str,
 ) -> Result<Option<Plan>> {
+    let kind = d.kind.as_str();
     let owners: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT DISTINCT e.id,e.retired FROM jsonb_each_text($2) x
          JOIN claim c ON c.scheme=x.key AND c.value=x.value
@@ -60,7 +64,7 @@ async fn known(
         };
         let saved = &item.record.ids;
         let agrees = |(k, v): (&String, &String)| saved.get(k) == Some(v);
-        if ids.iter().all(agrees) {
+        if ids.iter().all(agrees) && (!books::is_book(kind) || books::compatible(d, &item.record)) {
             exact = Some(id)
         }
         // A new artist MBID can be checked against the provider's storefront
@@ -94,8 +98,25 @@ pub(in crate::catalog) async fn plan(
     lang: &str,
     local: Vec<Hit>,
 ) -> Result<Plan> {
+    if books::is_book(&d.kind) {
+        let Some(ids) = heya_metadata_api::BookIdentifiers::normalize(&d.ids) else {
+            return Ok(Plan::Invalid);
+        };
+        if !ids.is_empty()
+            && let Some(matched) = known(conn, d, &ids, lang).await?
+        {
+            return Ok(matched);
+        }
+        return Ok(if !local.is_empty() {
+            Plan::Select(local)
+        } else if d.query.is_some() || !ids.is_empty() {
+            Plan::NoMatch
+        } else {
+            Plan::Invalid
+        });
+    }
     if !d.ids.is_empty() {
-        if let Some(matched) = known(conn, &d.kind, &d.ids, lang).await? {
+        if let Some(matched) = known(conn, d, &d.ids, lang).await? {
             return Ok(matched);
         }
         if let Some(key) = primary(&d.kind, &d.ids, lang) {

@@ -82,8 +82,18 @@ class Service:
         self.env.update(RUST_LOG="info", **settings)
         self.env[binary.upper().replace("-", "_") + "_DATABASE_URL"] = url
 
+    def environment(self, tmp):
+        # Parallel test runs must never share or lock the live data directories.
+        # A provider fixture keeps previews only in a directory its test names.
+        env = {"HEYA_DATA_DIR": tmp, **self.env}
+        if "HEYA_METADATA_FIXTURE_ORIGIN" not in env:
+            env.setdefault("HEYA_METADATA_DATA_DIR", tmp)
+        return env
+
     def cli(self, *args, success=True, timeout=15):
-        result = sp.run([self.binary, *args], env=self.env, text=True, capture_output=True, timeout=timeout)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = sp.run([self.binary, *args], env=self.environment(tmp), text=True, capture_output=True,
+                            timeout=timeout)
         assert (result.returncode == 0) == success, (args, result.stderr)
         return result.stdout
 
@@ -93,9 +103,7 @@ class Service:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "service.log"
             with log.open("w") as stream:
-                # Local catalogues in parallel test runs must never lock the live image cache.
-                env = {**self.env, "XDG_CACHE_HOME": tmp}
-                proc = sp.Popen([self.binary, "--log-json", *args], env=env, stderr=stream)
+                proc = sp.Popen([self.binary, "--log-json", *args], env=self.environment(tmp), stderr=stream)
             try:
                 def started():
                     assert proc.poll() is None, log.read_text()

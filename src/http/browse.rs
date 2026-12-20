@@ -439,6 +439,8 @@ fn label(kind: &str) -> &'static str {
         "release_group" => "Album",
         "recording" => "Recording",
         "work" => "Composition",
+        "book" => "Book",
+        "audiobook" => "Audiobook",
         "person" => "Person",
         _ => musicbrainz::kind_name(kind).unwrap_or("Record"),
     }
@@ -451,6 +453,7 @@ fn group(kind: &str) -> &'static str {
         "anime" | "anime_episode" | "anime_season" => "anime",
         "tv" | "season" | "episode" => "tv",
         "person" => "people",
+        "book" | "audiobook" => "books",
         _ => "music",
     }
 }
@@ -458,6 +461,7 @@ fn glyph(kind: &str) -> &'static str {
     match group(kind) {
         "movies" => "movie",
         "collections" => "layers",
+        "books" => "docs",
         "music" if matches!(kind, "release" | "release_group" | "recording") => "album",
         "music" => "music",
         "people" => "person",
@@ -465,12 +469,13 @@ fn glyph(kind: &str) -> &'static str {
         _ => "tv",
     }
 }
-pub(super) const GROUPS: [(&str, &str, &str); 7] = [
+pub(super) const GROUPS: [(&str, &str, &str); 8] = [
     ("", "All", "grid"),
     ("movies", "Movies", "movie"),
     ("tv", "TV Shows", "tv"),
     ("anime", "Anime", "anime"),
     ("music", "Music", "music"),
+    ("books", "Books", "docs"),
     ("people", "People", "person"),
     ("collections", "Collections", "layers"),
 ];
@@ -660,6 +665,7 @@ fn summary(detail: &Detail) -> Option<String> {
             .map(|code| if code == "XW" { "Worldwide" } else { code }.to_owned()),
         Detail::Recording(r) => r.duration_ms.map(duration),
         Detail::Work(w) => w.category.clone(),
+        Detail::Book(b) | Detail::Audiobook(b) => b.authors.first().cloned(),
         _ => None,
     }
 }

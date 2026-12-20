@@ -321,6 +321,7 @@ pub fn role(provider: &str) -> &'static str {
         "fanart" => "Artwork",
         "lrclib" => "Lyrics",
         "openopus" => "Classical works",
+        "book_catalog" => "Reviewed book editions",
         _ => "Source",
     }
 }
@@ -344,6 +345,10 @@ pub fn provider(name: &str) -> &str {
         "musicbrainz" => "MusicBrainz",
         "omdb" => "OMDb",
         "openopus" => "Open Opus",
+        "book_catalog" => "Local book catalog",
+        "openlibrary" => "Open Library edition",
+        "asin" => "ASIN",
+        "isbn" => "ISBN",
         "spotify" => "Spotify",
         "thexem" => "TheXEM",
         "tidal" => "TIDAL",

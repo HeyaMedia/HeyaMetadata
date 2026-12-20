@@ -17,6 +17,8 @@ pub struct Catalog {
 enum Action {
     /// Refresh normalized search keys without changing any record revisions.
     ReindexNames,
+    /// Publish one reviewed book edition or audiobook recording from a local JSON extract.
+    ImportBook { file: std::path::PathBuf },
     /// Fetch AniDB's daily title list once, or import a local XML or XML.gz file.
     SyncAnimeTitles {
         #[arg(long)]
@@ -181,6 +183,7 @@ impl Catalog {
         let retry = matches!(self.command, Action::Retry { .. });
         match self.command {
             Action::ReindexNames => json(&super::reindex_names(pool).await?),
+            Action::ImportBook { file } => json(&super::books::import(pool, &file).await?),
             Action::SyncAnimeTitles { file } => {
                 json(&super::anime::titles::sync(pool, file.as_deref()).await?)
             }

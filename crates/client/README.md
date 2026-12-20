@@ -37,6 +37,13 @@ async fn submit(client: &Client, stored: &Lookup) -> heya_metadata_client::Resul
 }
 ```
 
+## Books and audiobooks
+
+Use `api::BookLookup` for one book edition or recording. Set `details.format` to `Print`, `Ebook` or `Audiobook` through `api::BookFormat`.
+Use `Client::lookup_book` with a persisted key. For an existing queue, use `BookLookup::discovery` to prepare `Lookup.evidence`.
+Both paths use the same [selection and catalog feeds](../../docs/api.md#book-and-audiobook-lookups).
+Read the saved edition through `Client::record`. Match `api::Detail::Book` or `api::Detail::Audiobook` for authors and recording credits.
+
 ## One-off discovery
 
 When identifiers are available, send them together. Use a Heya UUID for subsequent reads. For a title-only search, call `Client::search` first. Caller code chooses candidates explicitly.

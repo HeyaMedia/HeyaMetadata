@@ -111,6 +111,16 @@ pub fn combine(
     let mut detail = primary.facts.detail.clone()?;
     let (title, selected) = pick(&inputs, language, false)?;
     let mut evidence = BTreeMap::from([("title".to_owned(), selected)]);
+    if let Detail::Book(book) | Detail::Audiobook(book) = &detail {
+        evidence.insert(
+            "detail".into(),
+            Evidence {
+                source: primary.provider.clone(),
+                language: book.language.clone(),
+                rule: "reviewed_edition".into(),
+            },
+        );
+    }
     // A verified schedule enriches a primary TMDb series in every language.
     if let Detail::Tv(series) | Detail::Anime(series) = &mut detail
         && let Some(broadcast) = inputs.iter().find_map(|s| match &s.facts.detail {

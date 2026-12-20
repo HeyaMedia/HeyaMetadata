@@ -260,7 +260,7 @@ if __name__ == "__main__":
     with postgres() as (base, execute), stub.serve() as origin, tempfile.TemporaryDirectory() as folder:
         execute("CREATE DATABASE metadata")
         service = Service("heya-metadata", base + "/metadata", HEYA_METADATA_FIXTURE_ORIGIN=origin,
-                          HEYA_METADATA_IMAGE_CACHE_DIR=folder)
+                          HEYA_METADATA_DATA_DIR=folder)
         service.cli("migrate")
         token = service.cli("client", "add", "availability").strip()
 

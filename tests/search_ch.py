@@ -89,7 +89,7 @@ def artist_previews(base, env):
     stub = Stub()
     with stub.serve() as origin, tempfile.TemporaryDirectory() as cache:
         server = Service("heya-metadata", base + "/search_test", **env,
-                         HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_IMAGE_CACHE_DIR=cache)
+                         HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_DATA_DIR=cache)
         with server.run("serve") as host:
             page = http(host + "/catalog?group=music")[0].decode()
             portrait = card(page, 22)

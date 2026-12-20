@@ -15,7 +15,7 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 
 def run(base, origin, folder, stub):
     service = Service("heya-metadata", base + "/metadata", HEYA_METADATA_FIXTURE_ORIGIN=origin,
-                      HEYA_METADATA_IMAGE_CACHE_DIR=folder)
+                      HEYA_METADATA_DATA_DIR=folder)
     service.cli("migrate")
     token = service.cli("client", "add", "cache-test").strip()
 

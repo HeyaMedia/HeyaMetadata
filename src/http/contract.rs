@@ -124,6 +124,18 @@ fn document(op: &mut Operation) {
                         }),
                     ),
                     (
+                        "audiobook",
+                        "Compare an audiobook edition with the saved catalog",
+                        json!({
+                            "key":"70000000-0000-4000-8000-000000000011",
+                            "evidence":{"kind":"audiobook","query":"The Winter Ferry",
+                                "language":"en-US","hints":{"book":{
+                                    "format":"audiobook","authors":["Ada Berg"],
+                                    "narrators":["Jo Holm"],"language":"da","published":"2024"
+                                }}}
+                        }),
+                    ),
+                    (
                         "local_selection",
                         "Confirm a local hit with a fresh key",
                         json!({
@@ -438,7 +450,7 @@ impl KindExample {
     }
 }
 
-fn kind_examples() -> [KindExample; 14] {
+fn kind_examples() -> [KindExample; 16] {
     [
         (
             "movie",
@@ -537,6 +549,20 @@ fn kind_examples() -> [KindExample; 14] {
             "openopus",
             "16406",
             Some(json!({"category":"Symphony","iswcs":[],"languages":[]})),
+        ),
+        (
+            "book",
+            "The Winter Ferry",
+            "openlibrary",
+            "OL123456M",
+            Some(json!({"format":"ebook","authors":["Ada Berg"],"language":"da"})),
+        ),
+        (
+            "audiobook",
+            "The Winter Ferry",
+            "asin",
+            "B000000001",
+            Some(json!({"format":"audiobook","authors":["Ada Berg"],"narrators":["Jo Holm"]})),
         ),
         (
             "person",
@@ -825,7 +851,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         let kinds = BTreeSet::from_iter(KINDS.map(str::to_owned));
-        assert_eq!(kinds.len(), 14);
+        assert_eq!(kinds.len(), 16);
         assert_eq!(
             kind_values(&models["Discovery"]["properties"]["kind"]["enum"]),
             kinds
@@ -864,6 +890,9 @@ mod tests {
                 body["record"]["detail"].get("data").is_none(),
                 kind == "collection"
             );
+            if matches!(kind.as_str(), "book" | "audiobook") {
+                continue; // Reviewed imports have no provider dispatch key.
+            }
             let key = crate::catalog::lookup::primary(&kind, &d.ids, "en-US").unwrap();
             assert_eq!(key.kind, kind);
             assert_eq!(edition.record.language, key.language);

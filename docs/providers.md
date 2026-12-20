@@ -46,6 +46,23 @@ Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`
 
 [Recovery tests](../tests/readiness.py) cover two workers competing for the final credit, a restart, rollover, an exhausted Discogs response, a long MusicBrainz cooldown, Last.fm JSON throttling, AniDB bans and misses, and expired stream cursors. [Workload tests](../tests/workload.py) cover deferred dispatch, timeouts, fairness and crash recovery.
 
+## Reviewed book catalog
+
+The [book adapter](../src/catalog/books.rs) reads one operator-reviewed JSON extract through the `catalog import-book` command.
+Supply a local file of at most 64 KiB. Use the [BookLookup](../crates/api/src/books.rs) fields `title`, `ids` and `details`.
+Use the [edition fields](api.md#book-and-audiobook-lookups) from `hints.book` inside `details`.
+Include a title, format and at least one valid edition identifier. Supply the complete record again for updates.
+
+Only import bibliographic data that you can share with every installation on the deployment.
+Exclude documents, recordings, cover images, chapter lists, personal notes, account data and file paths.
+The adapter records the source as `book_catalog` and retains its first edition key across updates.
+Scanner requests never publish claims. Conflicting identities or an incomplete refresh leave the saved edition intact.
+The service uses the existing imported source cache, catalog revisions and change feed.
+
+The adapter has no network access to book providers. Open Library and Amazon identifiers refer only to supplied evidence.
+Without an authorized catalog extract, a lookup cannot supply missing records, descriptions, artwork or provider updates.
+Operators must supply new and revised editions. No provider token or recurring fetch is configured.
+
 ## Request spacing
 
 The table gives the [default minimum interval](../migrations/0001_initial.sql) between worker starts. TMDB has two concurrent slots. Other providers have one. The provider notes reflect the December 2026 review. Check your account and response headers before changing a limit. **Reported** figures come from secondary sources. **Unknown** means no reliable numeric allowance was found for that endpoint.

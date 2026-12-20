@@ -91,7 +91,16 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters, artist_images: bool) -> Re
             // The browser searches top-level records. The API and the
             // MusicBrainz directory can still target albums and tracks.
             kinds: match f.group.as_str() {
-                "" if !f.q.is_empty() => &["artist", "movie", "tv", "anime", "person"],
+                "" if !f.q.is_empty() => &[
+                    "artist",
+                    "movie",
+                    "tv",
+                    "anime",
+                    "person",
+                    "book",
+                    "audiobook",
+                ],
+                "books" => &["book", "audiobook"],
                 "music" if !f.q.is_empty() => &["artist"],
                 "tv" if !f.q.is_empty() => &["tv"],
                 "anime" if !f.q.is_empty() => &["anime"],

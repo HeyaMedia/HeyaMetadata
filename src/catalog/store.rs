@@ -62,7 +62,7 @@ pub async fn resolve<'a>(
 
 // Only a provider response or an audited operator action may establish a claim.
 // Never let a user-supplied hint stitch two existing records together.
-async fn identify(tx: &mut Tx<'_>, kind: &str, claims: &Claims) -> Result<Option<Uuid>> {
+pub(super) async fn identify(tx: &mut Tx<'_>, kind: &str, claims: &Claims) -> Result<Option<Uuid>> {
     let known = resolve(&mut **tx, kind, claims).await?;
     if known.len() > 1 {
         return Ok(None);

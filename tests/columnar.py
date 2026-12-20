@@ -311,7 +311,7 @@ def run(base, sql, settings, query):
     stub = Stub()
     with stub.serve() as origin, tempfile.TemporaryDirectory() as cache:
         service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_ENABLED="fanart,deezer,coverart",
-                           HEYA_METADATA_IMAGE_CACHE_DIR=cache)
+                           HEYA_METADATA_DATA_DIR=cache)
         # Register capabilities first, then exercise reads while workers are offline.
         with service.run("worker"):
             eventually(lambda: sql("SELECT count(*) FROM provider_gate WHERE automatic", "catalogue") == "3")

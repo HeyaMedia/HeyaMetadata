@@ -58,6 +58,35 @@ sequenceDiagram
     end
 ```
 
+## Book and audiobook lookups
+
+Use the existing private lookup endpoint for one edition. The Rust client accepts a [BookLookup](../crates/api/src/books.rs) through `Client::lookup_book`.
+Use `book` for print and ebook editions. Use `audiobook` for a recording.
+These kinds use the [reviewed book catalog](providers.md#reviewed-book-catalog). Omit sections and leave `upstream` false.
+
+| Evidence field | Meaning |
+| --- | --- |
+| `ids.isbn` | International Standard Book Number (ISBN). Heya validates the check digit and converts ISBN-10 to ISBN-13. |
+| `ids.openlibrary` | Open Library edition key with the suffix `M`. |
+| `ids.asin` | Ten-character Amazon Standard Identification Number (ASIN) for this edition or recording. |
+| `query` | Book title. Omit file paths, chapter titles and personal tags. |
+| `hints.book_conflict` | Set this flag when local files disagree. An exact identifier then requires review. |
+| `hints.book.format` | `print`, `ebook` or `audiobook`. The format must agree with the kind. |
+| `hints.book.openlibrary_work` | Open Library work key with the suffix `W`. Several editions can share it. |
+| `hints.book.authors`, `hints.book.narrators` | Separate lists of up to 16 names each. Only recordings accept narrators. |
+| `hints.book.language` | Edition language. The outer `language` selects the display locale. |
+| `hints.book.published` | Edition date in `YYYY`, `YYYY-MM` or `YYYY-MM-DD` form. |
+| `hints.book.publisher`, `hints.book.edition` | Publisher and edition statement. |
+
+An automatic match requires a published edition that owns every supplied identifier and has no conflicting evidence.
+Title searches rank up to 20 saved editions of the same kind. A title alone always requires selection, even for one candidate.
+For `needs_selection`, read the candidates by catalog ID and compare `record.detail.data` before confirming a choice.
+The recording and document use separate identities. A work key never becomes a catalog claim.
+
+For `ready`, save the edition and follow the catalog change feed. Immediate decisions have no completion event.
+For a miss, keep local document properties and any previous good snapshot.
+Keep local artwork, chapter IDs and progress independent of catalog revisions.
+
 ## Submit and confirm
 
 `POST /v1/lookups` takes one structured intent. Generate a new UUID per decision and persist the entire payload before sending. This example starts with a Deezer ID.

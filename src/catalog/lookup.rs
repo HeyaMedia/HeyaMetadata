@@ -176,6 +176,7 @@ pub(super) fn valid_evidence(d: &Discovery) -> bool {
     // PostgreSQL text and JSONB reject NUL. Validate before any transport
     // reaches a database query, including the CLI and selected candidates.
     heya_metadata_api::KINDS.contains(&d.kind.as_str())
+        && super::books::valid(d)
         && d.ids.len() <= 10
         && d.ids.iter().all(|(k, v)| {
             !k.trim().is_empty()

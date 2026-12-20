@@ -141,8 +141,8 @@ Review [MusicBrainz data licensing](https://musicbrainz.org/doc/About/Data_Licen
 
 ## Capacity and verification
 
-Reserve space in `TMPDIR` for the largest compressed archive.
-Set `HEYA_METADATA_MUSICBRAINZ_CACHE_DIR` to reuse a previous download on the same filesystem.
+Reserve space in `HEYA_METADATA_DATA_DIR` for the largest compressed archive. Downloads go to its `musicbrainz` folder.
+Set `HEYA_METADATA_MUSICBRAINZ_CACHE_DIR` to reuse a previous download on the same filesystem as the data directory.
 The importer checks each cached file against the current signed inventory and keeps the original file.
 Allow space for ClickHouse merges and overlapping inventories.
 Only the standalone PostgreSQL mirror needs temporary PostgreSQL storage for a full inventory.

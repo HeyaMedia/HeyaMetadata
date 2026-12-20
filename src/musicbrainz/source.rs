@@ -55,7 +55,12 @@ impl Source {
             token,
             spool: sync && directory.is_some(),
             directory,
-            temporary: tempfile::tempdir()?,
+            temporary: {
+                // Multi-GB downloads stay in the data directory, not a small /tmp.
+                let downloads = crate::storage::dir("musicbrainz");
+                std::fs::create_dir_all(&downloads)?;
+                tempfile::tempdir_in(downloads)?
+            },
         })
     }
 

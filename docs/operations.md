@@ -44,7 +44,7 @@ Pass `worker` or `cron` in place of `serve` for separate processes, or use `serv
 
 `serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. All `/v1` routes still require an installation token.
 
-Give the process a writable `HEYA_METADATA_IMAGE_CACHE_DIR` for preview images. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
+Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 
 For a native development build, run `docker build -t heya-metadata:local .` and `scripts/smoke-image heya-metadata:local`. The smoke test creates a disposable database, verifies the embedded OpenAPI document, applies migrations and checks readiness and queue processing.
 
@@ -164,7 +164,7 @@ The catalogue serves same-origin WebP previews under `/images/v1/{digest}.webp`.
 
 - Browsers cache each ETag for seven days with `private, max-age=604800, immutable`. A conditional request can return 304.
 - The [disk cache](../src/http/browse/cache/disk.rs) caps WebP payloads at 5 GB, evicts the least recently used files and expires previews after 30 days. Each server locks its own directory.
-- Set `HEYA_METADATA_IMAGE_CACHE_DIR` to choose the parent of `previews-v1`. The standalone Make targets use `heya-metadata-dev` under `XDG_CACHE_HOME` or `~/.cache`. Direct binary runs use `heya-metadata` under `XDG_CACHE_HOME` or the platform cache directory.
+- Previews live in `previews-v1` under `HEYA_METADATA_DATA_DIR`, `.data` in the working directory by default. The standalone Make targets use this checkout's `.data` and the V3 targets use `.data/metadata` in the combined checkout. With a provider fixture, previews are off unless `HEYA_METADATA_DATA_DIR` is set.
 - Up to five conversions run at once. Downloads time out after eight seconds and are limited to 8 MiB. Failures suppress retries for five minutes. Check `image_cache` in `/stats` for size, hits, misses and failures.
 
 ## Operator commands

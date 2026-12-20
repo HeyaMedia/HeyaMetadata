@@ -10,6 +10,7 @@ mod movies;
 mod musicbrainz;
 mod scheduler;
 mod stats;
+mod storage;
 
 use std::time::Duration;
 

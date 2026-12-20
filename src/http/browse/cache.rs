@@ -125,25 +125,12 @@ fn portrait_redirect(from: &Url, to: &Url) -> bool {
 }
 
 fn location() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("HEYA_METADATA_IMAGE_CACHE_DIR") {
-        return Some(PathBuf::from(dir).join("previews-v1"));
-    }
     // A provider fixture must never contact image CDNs or share live data.
-    if std::env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_some() {
+    // It keeps previews only in a data directory the test names itself.
+    if std::env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_some() && !crate::storage::configured() {
         return None;
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::home_dir().map(|p| {
-                p.join(if cfg!(target_os = "macos") {
-                    "Library/Caches"
-                } else {
-                    ".cache"
-                })
-            })
-        })?;
-    Some(base.join("heya-metadata/previews-v1"))
+    Some(crate::storage::dir("previews-v1"))
 }
 
 fn archive(url: &Url) -> bool {

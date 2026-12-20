@@ -2,6 +2,7 @@
 pub mod access;
 pub mod anime;
 pub mod anime_sources;
+mod books;
 pub mod candidates;
 pub mod commands;
 mod coverage;

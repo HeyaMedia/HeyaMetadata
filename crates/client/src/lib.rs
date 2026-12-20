@@ -116,6 +116,29 @@ impl Client {
             .expect("validated service root")
     }
 
+    /// Never queue or retry a subtitle request. Acquiring a choice can consume quota.
+    pub async fn subtitles(
+        &self,
+        input: &subtitles::SubtitleRequest,
+    ) -> Result<subtitles::SubtitleReply> {
+        let response = self
+            .http
+            .post(self.url("subtitles"))
+            .header(header::ACCEPT_ENCODING, "identity")
+            .json(input)
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(subtitles::SubtitleReply::Disabled);
+        }
+        if !response.status().is_success()
+            || !matches!(response.content_length(), Some(1..=4_194_304))
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(response.json().await?)
+    }
+
     pub async fn search(&self, query: &Search) -> Result<Vec<Hit>> {
         get(self.http.get(self.url("search")).query(query)).await
     }
@@ -135,6 +158,22 @@ impl Client {
     /// A pending lookup is tracked with lookup_status or completions.
     pub async fn lookup(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
         submit(self.http.post(self.url("lookups")).json(input)).await
+    }
+    /// Submit an edition or recording through the same private lookup and change feeds.
+    pub async fn lookup_book(
+        &self,
+        key: Uuid,
+        book: &BookLookup,
+    ) -> Result<Submission<LookupResult>> {
+        let evidence = book.discovery().ok_or(Error::Protocol)?;
+        self.lookup(&Lookup {
+            key,
+            evidence,
+            candidate: None,
+            entity_id: None,
+            sections: Vec::new(),
+        })
+        .await
     }
     pub async fn lookup_status(&self, id: Uuid) -> Result<LookupResult> {
         get(self.http.get(self.url(&format!("lookups/{id}")))).await

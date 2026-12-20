@@ -373,10 +373,10 @@ impl Query<'_> {
                   AND ({{year:String}}='' OR left(date,4)={{year:String}})
                   AND ({{provider:String}}='' OR has(providers,{{provider:String}}))
                   AND ({{genre:String}}='' OR arrayExists(g->lowerUTF8(g)={{genre:String}},genres))
-                  AND ({{q:String}}<>'' OR {{provider:String}}<>'' OR {{kinds:String}}<>'' OR kind IN ('movie','tv','anime','artist','person','collection'))
+                  AND ({{q:String}}<>'' OR {{provider:String}}<>'' OR {{kinds:String}}<>'' OR kind IN ('movie','tv','anime','artist','person','collection','book','audiobook'))
                   AND ({{group:String}}='' OR {{group:String}}=multiIf(kind='movie','movies',kind='collection','collections',
                     kind IN ('tv','season','episode'),'tv',kind IN ('anime','anime_season','anime_episode'),'anime',
-                    kind='person','people','music'))
+                    kind IN ('book','audiobook'),'books',kind='person','people','music'))
                 ORDER BY entity_id,language!={{lang:String}},language!='und',language!='en-US',language
                 LIMIT 1 BY entity_id
              ), catalog_rows AS {materialize} (

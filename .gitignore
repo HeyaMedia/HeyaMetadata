@@ -18,3 +18,4 @@
 /coverage/
 *.profraw
 __pycache__/
+/.data/

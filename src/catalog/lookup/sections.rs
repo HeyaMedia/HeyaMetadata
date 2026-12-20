@@ -59,11 +59,16 @@ fn sections(kind: &str) -> impl Iterator<Item = &'static str> {
 }
 
 pub(in crate::catalog) fn valid_section(kind: &str, name: &str) -> bool {
-    heya_metadata_api::KINDS.contains(&kind) && sections(kind).any(|s| s == name)
+    !catalog::books::is_book(kind)
+        && heya_metadata_api::KINDS.contains(&kind)
+        && sections(kind).any(|s| s == name)
 }
 
 pub(in crate::catalog) fn automatic(kind: &str, ids: &Claims) -> Vec<(&'static str, SourceKey)> {
     let mut jobs = Vec::new();
+    if catalog::books::is_book(kind) {
+        return jobs;
+    }
     for section in sections(kind) {
         // Artist details are either verified MBIDs or the two-step store URL lookup.
         // The local mirror already includes release groups in the artist snapshot.
@@ -209,7 +214,10 @@ mod tests {
 
     #[test]
     fn supported_sections_resolve_identically_for_manual_and_automatic_requests() {
-        for kind in heya_metadata_api::KINDS {
+        for kind in heya_metadata_api::KINDS
+            .into_iter()
+            .filter(|k| !catalog::books::is_book(k))
+        {
             let order = if kind.ends_with("episode") {
                 "123/0/1"
             } else {

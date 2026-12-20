@@ -1,9 +1,10 @@
 # These shortcuts use the local Compose services. For deployments run the
 # binary directly with HEYA_METADATA_DATABASE_URL set by the secret manager.
-# Give the standalone preview its own lock even when V3 runs on the same host.
-HEYA_METADATA_IMAGE_CACHE_DIR ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/heya-metadata-dev
+# Give the standalone checkout its own data, and so its own preview lock, even
+# when V3 runs on the same host.
+HEYA_METADATA_DATA_DIR ?= $(CURDIR)/.data
 HEYA_METADATA_CATALOG_STORAGE ?= clickhouse
-override LOCAL = HEYA_METADATA_CATALOG_STORAGE="$(HEYA_METADATA_CATALOG_STORAGE)" HEYA_METADATA_MUSICBRAINZ_READ=true HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse HEYA_METADATA_IMAGE_CACHE_DIR="$(HEYA_METADATA_IMAGE_CACHE_DIR)" \
+override LOCAL = HEYA_METADATA_CATALOG_STORAGE="$(HEYA_METADATA_CATALOG_STORAGE)" HEYA_METADATA_MUSICBRAINZ_READ=true HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse HEYA_METADATA_DATA_DIR="$(HEYA_METADATA_DATA_DIR)" \
 	HEYA_METADATA_DATABASE_URL=postgres://heya:local-dev-only@127.0.0.1:5471/heya_metadata \
 	HEYA_METADATA_CLICKHOUSE_URL=http://127.0.0.1:58124 \
 	HEYA_METADATA_CLICKHOUSE_DATABASE=heya_metadata HEYA_METADATA_CLICKHOUSE_USER=heya \

@@ -235,6 +235,8 @@ fn kind_type(r: &Record, kind: &str) -> &'static str {
         "release" => "MusicRelease",
         "recording" => "MusicRecording",
         "work" => "MusicComposition",
+        "book" => "Book",
+        "audiobook" => "Audiobook",
         _ => "CreativeWork",
     }
 }
