@@ -27,9 +27,19 @@ fn follows(item: &CatalogBundle, relation: &str) -> bool {
 }
 
 pub(crate) fn tag(item: &Edition, language: &str) -> String {
+    // The stored revision does not change when only the title rule does.
+    let kept = item
+        .record
+        .evidence
+        .get("title")
+        .is_some_and(|proof| proof.rule == super::store::KEPT_NAME);
     format!(
-        "\"{}-{}-{}-{}\"",
-        item.record.id, item.record.language, language, item.revision
+        "\"{}-{}-{}-{}{}\"",
+        item.record.id,
+        item.record.language,
+        language,
+        item.revision,
+        if kept { "-n" } else { "" }
     )
 }
 

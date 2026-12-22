@@ -848,6 +848,43 @@ struct LocalText {
     source: String,
 }
 
+/// The title rule of a record whose own name a label would have replaced.
+pub(super) const KEPT_NAME: &str = "provider_name";
+
+/// A Wikidata label for music is a translation. It replaces the record's own
+/// name only when that name is in another script than the language asked for.
+pub(super) fn keeps_name(kind: &str, language: &str, name: &str, source: &str) -> bool {
+    source == "wikidata"
+        && matches!(kind, "artist" | "release_group" | "release" | "recording")
+        && written_in(name, language)
+}
+
+fn written_in(name: &str, language: &str) -> bool {
+    let script: &[(char, char)] = match language.split('-').next().unwrap_or_default() {
+        "ja" => &[
+            ('\u{3040}', '\u{30ff}'),
+            ('\u{3400}', '\u{9fff}'),
+            ('\u{ff66}', '\u{ff9f}'),
+        ],
+        "zh" => &[('\u{3400}', '\u{9fff}')],
+        "ko" => &[('\u{1100}', '\u{11ff}'), ('\u{ac00}', '\u{d7af}')],
+        "ru" | "uk" | "bg" | "sr" => &[('\u{400}', '\u{52f}')],
+        "el" => &[('\u{370}', '\u{3ff}'), ('\u{1f00}', '\u{1fff}')],
+        "he" => &[('\u{590}', '\u{5ff}')],
+        "ar" | "fa" => &[('\u{600}', '\u{6ff}'), ('\u{750}', '\u{77f}')],
+        "th" => &[('\u{e00}', '\u{e7f}')],
+        "hi" => &[('\u{900}', '\u{97f}')],
+        _ => &[
+            ('A', '\u{2ff}'),
+            ('\u{1e00}', '\u{1eff}'),
+            ('\u{ff21}', '\u{ff5a}'),
+        ],
+    };
+    name.chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| script.iter().any(|(from, to)| (*from..=*to).contains(&c)))
+}
+
 #[derive(sqlx::FromRow)]
 struct LocalEdition {
     revision: i64,
@@ -865,6 +902,26 @@ impl LocalEdition {
         for (field, selected) in [("title", self.title), ("overview", self.overview)] {
             let Some(Json(text)) = selected else { continue };
             if field == "title" {
+                let kind = match record.detail {
+                    Detail::Artist(_) => "artist",
+                    Detail::ReleaseGroup(_) => "release_group",
+                    Detail::Release(_) => "release",
+                    Detail::Recording(_) => "recording",
+                    _ => "",
+                };
+                if keeps_name(kind, language, &record.title, &text.source) {
+                    if record.title != text.value {
+                        record.aliases.push(text.value);
+                        record.aliases.sort();
+                        record.aliases.dedup();
+                        // Changes the entity tag, so that readers holding the
+                        // label fetch the record again.
+                        if let Some(evidence) = record.evidence.get_mut("title") {
+                            evidence.rule = KEPT_NAME.into();
+                        }
+                    }
+                    continue;
+                }
                 if record.title != text.value {
                     record
                         .aliases

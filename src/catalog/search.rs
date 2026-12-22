@@ -459,6 +459,12 @@ impl Query<'_> {
                     && let Some(hit) = results
                         .iter_mut()
                         .find(|h| h.id == Some(id) && h.language == lang)
+                    && !super::store::keeps_name(
+                        &hit.kind,
+                        self.language,
+                        &hit.title,
+                        title["source"].as_str().unwrap_or_default(),
+                    )
                 {
                     hit.title = text.into();
                 }
