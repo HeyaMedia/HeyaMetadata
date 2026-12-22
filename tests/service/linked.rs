@@ -260,13 +260,24 @@ impl Check<'_> {
 async fn linked_records_share_one_request() {
     let pg = Postgres::start("256m").await;
     let db = pg.database("metadata").await;
+    check_linked(&pg, &db, Service::metadata(db.url()), false).await;
+}
+
+pub(super) async fn check_linked(
+    pg: &Postgres,
+    db: &Database<'_>,
+    mut service: Service,
+    columnar: bool,
+) {
     let stub = Movies::start().await;
     fixture(&stub);
-    let mut service = Service::metadata(db.url());
     service
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
+    if columnar {
+        service.cli(&["archive", "enable"]).await;
+    }
     db.sql("UPDATE provider_gate SET interval_ms=10").await;
     let token = service.cli(&["client", "add", "linked"]).await;
     let running = service.start("serve").await;
@@ -294,7 +305,7 @@ async fn linked_records_share_one_request() {
     }
     let check = Check {
         service: &service,
-        db: &db,
+        db,
         stub: &stub,
         backend,
         api,

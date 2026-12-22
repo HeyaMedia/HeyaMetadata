@@ -100,6 +100,16 @@ impl ClickHouse {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable ClickHouse and PostgreSQL"]
+async fn linked_records_share_one_request() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("linked_test").await;
+    let ch = ClickHouse::start().await;
+    ch.sql("CREATE DATABASE linked_test").await;
+    super::linked::check_linked(&pg, &db, ch.service(db.url(), "linked_test"), true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable ClickHouse and PostgreSQL"]
 async fn provider_storage() {
     let pg = Postgres::start("512m").await;
     let db = pg.database("source_test").await;
