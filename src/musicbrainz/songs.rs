@@ -94,6 +94,7 @@ async fn build(pool: &sqlx::PgPool) -> Result<bool> {
         return Ok(false);
     };
     let db = &mirror.db;
+    super::direct::report(db).await?;
     db.execute(TABLE, vec![]).await.context("song table")?;
     db.execute(BUILD, vec![]).await?;
     // The view comes first. Whatever arrives during the pass is then covered.

@@ -46,6 +46,28 @@ pub(super) struct Manifest {
     pub inventory: String,
 }
 
+/// Log what the copy holds and which hourly updates it misses.
+pub(super) async fn report(db: &ClickHouse) -> Result<()> {
+    let state = Manifest::load(db).await?;
+    if let Some(checkpoint) = &state.checkpoint {
+        // MusicBrainz publishes no file for a type without changes that hour.
+        let mut missing = BTreeMap::<&str, usize>::new();
+        for kind in state.gaps.values().flatten() {
+            *missing.entry(kind).or_default() += 1;
+        }
+        tracing::info!(
+            kinds = checkpoint.kinds.join(","),
+            snapshot = checkpoint.snapshot,
+            sequence = checkpoint.sequence,
+            batches = state.batches.len(),
+            retired = state.retired.len(),
+            missing = ?missing,
+            "MusicBrainz copy"
+        );
+    }
+    Ok(())
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
