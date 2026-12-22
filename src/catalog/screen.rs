@@ -212,7 +212,9 @@ pub fn push_link(f: &mut Facts, v: &Value, relation: &str, kind: &str) {
         position: number(&v["order"]),
         score: None,
         recommendation_sources: Vec::new(),
-        date: text(&v["release_date"]).or_else(|| text(&v["air_date"])),
+        date: text(&v["release_date"])
+            .or_else(|| text(&v["first_air_date"]))
+            .or_else(|| text(&v["air_date"])),
         image: text(&v["profile_path"]).or_else(|| text(&v["poster_path"])),
         image_source: None,
         image_likes: None,
@@ -320,6 +322,114 @@ pub fn omdb(kind: &str, id: &str, v: &Value) -> Option<Facts> {
     (!f.ratings.is_empty()).then_some(f)
 }
 
+/// Titles in a "Known for" list.
+const KNOWN_FOR: usize = 20;
+
+/// How much a credit says about the person, from 0 to 1.
+fn credit_weight(entry: &Value, cast: bool, department: &str) -> f64 {
+    let acting = department.is_empty() || department == "Acting";
+    if cast {
+        let tv = entry["media_type"] == "tv";
+        let billing = match entry["order"].as_i64() {
+            _ if tv => match entry["episode_count"].as_i64().unwrap_or(1) {
+                10.. => 1.0,
+                3..=9 => 0.6,
+                _ => 0.2,
+            },
+            Some(..=2) | None => 1.0,
+            Some(3..=5) => 0.8,
+            Some(6..=10) => 0.6,
+            Some(_) => 0.4,
+        };
+        let uncredited = text(&entry["character"])
+            .is_some_and(|name| name.to_lowercase().contains("uncredited"));
+        billing * if uncredited { 0.3 } else { 1.0 } * if acting { 1.0 } else { 0.35 }
+    } else {
+        let own = entry["department"].as_str() == Some(department);
+        let job = match entry["job"].as_str().unwrap_or_default() {
+            "Director" | "Creator" | "Original Music Composer" | "Director of Photography" => 1.0,
+            "Writer" | "Screenplay" | "Novel" | "Comic Book" => 0.9,
+            "Thanks" => 0.05,
+            _ => 0.6,
+        };
+        job * if own { 1.0 } else { 0.35 }
+    }
+}
+
+/// A talk show, news or reality appearance, or a part as oneself.
+fn appearance(entry: &Value, cast: bool) -> bool {
+    let genre = list(&entry["genre_ids"])
+        .iter()
+        .any(|id| matches!(id.as_i64(), Some(10763 | 10764 | 10767)));
+    let character = text(&entry["character"]).unwrap_or_default().to_lowercase();
+    genre
+        || cast
+            && (["self", "himself", "herself", "themselves"]
+                .iter()
+                .any(|own| {
+                    character
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == *own)
+                })
+                || character.contains("archive footage"))
+}
+
+/// Rank the combined credits once per title: well known titles where the person
+/// has a main part or does the work of their own department come first.
+fn known_for(f: &mut Facts, v: &Value) {
+    let department = text(&v["known_for_department"]).unwrap_or_default();
+    let mut best =
+        std::collections::BTreeMap::<(&'static str, i64), (bool, f64, bool, &Value)>::new();
+    for (key, cast) in [("cast", true), ("crew", false)] {
+        for entry in list(&v["combined_credits"][key]) {
+            let Some(id) = entry["id"].as_i64().filter(|id| *id > 0) else {
+                continue;
+            };
+            if entry["adult"] == true {
+                continue;
+            }
+            let kind = if entry["media_type"] == "tv" {
+                "tv"
+            } else {
+                "movie"
+            };
+            let votes = entry["vote_count"].as_f64().unwrap_or_default().max(0.0);
+            let popularity = entry["popularity"].as_f64().unwrap_or_default().max(0.0);
+            let score = (votes.ln_1p() + 0.2 * popularity.ln_1p())
+                * credit_weight(entry, cast, &department);
+            let own = appearance(entry, cast);
+            let row = best.entry((kind, id)).or_insert((own, score, cast, entry));
+            // A real part outranks an appearance in the same title.
+            if (row.0 && !own) || (row.0 == own && score > row.1) {
+                *row = (own, score, cast, entry);
+            }
+        }
+    }
+    // Appearances only fill the list of someone who has little else.
+    let parts = best.values().filter(|row| !row.0).count();
+    let mut rows: Vec<_> = best
+        .into_iter()
+        .filter(|(_, row)| !row.0 || parts < 3)
+        .collect();
+    rows.sort_by(|(a_key, a), (b_key, b)| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a_key.cmp(b_key))
+    });
+    let mut rank = 0;
+    for ((kind, _), (_, score, cast, entry)) in rows.into_iter().take(KNOWN_FOR) {
+        let length = f.links.len();
+        push_link(f, entry, "known_for", kind);
+        if let Some(link) = f.links.get_mut(length) {
+            rank += 1;
+            link.position = Some(rank);
+            link.score = Some((score * 1000.0).round() / 1000.0);
+            link.overview = None;
+            link.role = if cast { None } else { text(&entry["job"]) };
+        }
+    }
+}
+
 pub fn profile(kind: &str, v: &Value, lang: &str) -> Option<Facts> {
     let mut f = common(v, lang, kind == "person");
     f.title.as_ref()?;
@@ -344,6 +454,7 @@ pub fn profile(kind: &str, v: &Value, lang: &str) -> Option<Facts> {
                     push_link(&mut f, entry, "filmography", kind);
                 }
             }
+            known_for(&mut f, v);
         }
         "collection" => {
             f.detail = Some(Detail::Collection);

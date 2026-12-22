@@ -722,6 +722,8 @@ pub(super) async fn connections(
     } else {
         String::new()
     };
+    // The filmography already shows these titles; this is their ranking for clients.
+    links.retain(|l| l.relation != "known_for");
     let ids: Vec<_> = links.iter().filter_map(|l| l.entity_id).collect();
     let known: Vec<Uuid> =
         sqlx::query_scalar("SELECT DISTINCT entity_id FROM projection WHERE entity_id=ANY($1)")
