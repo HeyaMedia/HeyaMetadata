@@ -71,19 +71,38 @@ impl Wanted {
     }
 }
 
-/// "X EP WEB" also reads "X EP" and "X". Rips write the tag in capitals, and
-/// a name can truly end in such a word, so the untouched title comes first.
+/// The text before the source tag that ends a rip's title: "X WEB", "X [CDM]"
+/// or "X-Promo CDS". Brackets mark a tag in any spelling. Without them only
+/// capitals do.
+fn cut_tag(title: &str) -> Option<&str> {
+    let title = title.trim();
+    if let Some(inner) = title.strip_suffix([')', ']'])
+        && let Some((head, tag)) = inner.rsplit_once(['(', '['])
+    {
+        return source_tag(&tag.trim().to_ascii_uppercase()).then(|| head.trim_end());
+    }
+    let (head, tag) = title.rsplit_once([' ', '-'])?;
+    source_tag(tag).then(|| head.trim_end_matches([' ', '-']))
+}
+
+fn source_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "WEB" | "CDS" | "CDM" | "CDR" | "VLS" | "VINYL" | "PROMO CDS" | "PROMO CDM"
+    )
+}
+
+/// "X EP WEB" also reads "X EP" and "X". A name can truly end in such a word,
+/// so the untouched title comes first.
 pub(crate) fn untagged(title: &str) -> Vec<String> {
-    let Some((head, tag)) = title.trim().rsplit_once(' ') else {
+    let Some(head) = cut_tag(title).filter(|head| !head.is_empty()) else {
         return Vec::new();
     };
-    if !matches!(tag, "WEB" | "CDS" | "CDM" | "CDR" | "VINYL") {
-        return Vec::new();
-    }
-    let head = head.trim_end().to_lowercase();
-    let short = head
-        .strip_suffix(" ep")
-        .map(|short| short.trim_end().to_owned());
+    let head = head.to_lowercase();
+    let short = [" ep", " promo", "-promo"]
+        .iter()
+        .find_map(|word| head.strip_suffix(word))
+        .map(|short| short.trim_end_matches([' ', '-']).to_owned());
     std::iter::once(head).chain(short).collect()
 }
 
