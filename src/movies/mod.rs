@@ -15,6 +15,9 @@ use uuid::Uuid;
 pub use provider::Provider;
 pub use worker::{dispatch, fetch, park_abandoned};
 
+/// The identity our AniDB allowance is tied to. Send it on every AniDB request.
+pub(crate) const ANIDB_USER_AGENT: &str = "heya-media/1.0 anidb-titles-sync";
+
 #[derive(Clone, Debug)]
 pub struct Key {
     pub id: i64,

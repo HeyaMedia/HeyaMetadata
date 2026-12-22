@@ -64,7 +64,7 @@ fn rows(mut bytes: Vec<u8>) -> Result<Vec<Row>> {
 
 async fn download() -> Result<Vec<u8>> {
     let response = reqwest::Client::builder()
-        .user_agent("heya-media/1.0 anidb-titles-sync")
+        .user_agent(crate::movies::ANIDB_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy()

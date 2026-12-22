@@ -21,6 +21,7 @@ impl Provider {
                     };
                     self.client
                         .get(format!("{origin}/httpapi"))
+                        .header(reqwest::header::USER_AGENT, crate::movies::ANIDB_USER_AGENT)
                         .header("Accept", "application/xml, text/xml")
                         .query(&[
                             ("request", "anime"),
