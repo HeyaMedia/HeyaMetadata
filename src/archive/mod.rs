@@ -7,6 +7,7 @@ pub(crate) fn catalog_enabled() -> bool {
 
 mod client;
 pub(crate) mod evidence;
+pub(crate) mod migrate;
 pub(crate) use client::{ClickHouse, transient};
 
 use anyhow::{Context, Result, ensure};
@@ -156,7 +157,7 @@ impl Command {
                     .await?;
                 let info=ClickHouse::connect()?.query(
                     "SELECT table,sum(rows) AS physical_rows,sum(bytes_on_disk) AS bytes FROM system.parts WHERE active AND database=currentDatabase()
-                     AND table IN ('heya_provider','heya_musicbrainz','heya_evidence','heya_movie','heya_anidb_title','heya_catalog_docs','heya_visible','heya_mb_head') GROUP BY table FORMAT JSON", &[],vec![]).await?;
+                     AND table IN ('heya_provider','heya_mb_item','heya_mb_track','heya_mb_link','heya_evidence','heya_movie','heya_anidb_title','heya_catalog_docs','heya_visible','heya_mb_head') GROUP BY table FORMAT JSON", &[],vec![]).await?;
                 let (archived,hot):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE archive_id IS NOT NULL),count(*) FILTER(WHERE archive_id IS NULL AND state='ready') FROM source_record WHERE entity_id IS NOT NULL AND digest IS NOT NULL")
                     .fetch_one(pool).await?;
                 crate::cli::json(

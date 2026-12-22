@@ -142,6 +142,9 @@ pub async fn build(launch: &Launch) -> Result<bool> {
     println!("[dev] Building {}", launch.name);
     let mut cargo = launch.cargo("build");
     cargo.args(["-p", launch.name, "--bin", launch.name]);
+    if launch.optimized() {
+        cargo.arg("--release");
+    }
     let built = ManagedChild::spawn(&mut cargo)
         .context("start cargo build")?
         .wait()

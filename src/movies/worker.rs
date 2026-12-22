@@ -425,16 +425,14 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
 pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Duration> {
     let mut tx = begin_postgres(pool).await?;
     let local = crate::musicbrainz::read_enabled();
-    let songs = crate::musicbrainz::songs_ready();
     // The site's cooldown and spacing do not apply to our own copy.
     let mut rows: Vec<(Uuid, i32)> = if local {
         sqlx::query_as(
             "SELECT generation,attempts FROM source_record
              WHERE provider='musicbrainz' AND state='queued' AND deferred AND deadline>now()
-               AND starts_with(kind,'search_') AND ($1 OR kind<>'search_recording')
+               AND starts_with(kind,'search_')
              ORDER BY deadline LIMIT 8 FOR UPDATE SKIP LOCKED",
         )
-        .bind(songs)
         .fetch_all(&mut *tx)
         .await?
     } else {

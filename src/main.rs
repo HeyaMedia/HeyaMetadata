@@ -162,7 +162,6 @@ async fn roles(
             && archive::catalog_enabled()
         {
             tasks.spawn(musicbrainz::maintain_ranking(pool.clone(), stop.clone()));
-            tasks.spawn(musicbrainz::maintain_songs(pool.clone(), stop.clone()));
         }
     }
     if cron {

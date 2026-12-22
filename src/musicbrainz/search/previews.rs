@@ -64,13 +64,15 @@ impl Mirror {
         // Select the latest published version before inspecting relationships.
         // Omitted or conflicting links in that version retire earlier ones.
         let sql = format!(
-            "SELECT a.mbid,{cover},arrayMap(t -> (t.1,t.3.1),
-                arrayFilter(t -> t.2='url' AND position(t.3.1,'deezer.com/')>0,
-                    JSONExtract(a.body,'relations',
-                    'Array(Tuple(type String,`target-type` String,url Tuple(resource String)))'))) AS links
-             FROM (SELECT mbid,body FROM heya_musicbrainz
-                   PREWHERE kind='artist' AND mbid IN ({selected}) AND batch IN ({})
-                   ORDER BY sequence DESC LIMIT 1 BY mbid) a {join}
+            "SELECT a.mbid,{cover},l.links
+             FROM (SELECT mbid,sequence FROM heya_mb_item
+                   PREWHERE kind='artist' AND mbid IN ({selected}) AND batch IN ({0})
+                   ORDER BY sequence DESC LIMIT 1 BY mbid) a
+             LEFT ANY JOIN (SELECT source AS mbid,sequence,groupArray((toString(type),target_name)) AS links
+                   FROM heya_mb_link
+                   WHERE source_kind='artist' AND source IN ({selected}) AND batch IN ({0})
+                     AND target_kind='url' AND position(target_name,'deezer.com/')>0
+                   GROUP BY source,sequence) l USING (mbid,sequence) {join}
              SETTINGS max_threads=3 FORMAT JSONCompactEachRow",
             self.batches
         );

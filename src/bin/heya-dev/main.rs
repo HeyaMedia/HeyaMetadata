@@ -19,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
         result = async {
             let launch = Launch::configure(args).await?;
             let binary = launch.binary().await?;
-            if launch.service == Service::MetadataOnce {
+            if matches!(launch.service, Service::MetadataOnce | Service::MetadataRun) {
                 anyhow::ensure!(supervisor::build(&launch).await?, "Metadata build failed");
                 return Err(launch.application(&binary).into_std().exec().into());
             }

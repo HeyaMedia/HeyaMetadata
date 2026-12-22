@@ -172,6 +172,48 @@ impl ClickHouse {
             })?;
         String::from_utf8(body).context("invalid ClickHouse response")
     }
+    /// Insert one gzip chunk of JSON rows. The table remembers the token, so
+    /// sending the same chunk again after a lost answer changes nothing.
+    pub(crate) async fn insert(&self, table: &str, token: &str, gzip: Bytes) -> Result<()> {
+        let sql = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .header("X-ClickHouse-User", self.user.clone())
+            .header("X-ClickHouse-Key", self.key.clone())
+            .header("Content-Encoding", "gzip")
+            .query(&[
+                ("database", self.database.as_str()),
+                ("wait_end_of_query", "1"),
+                ("insert_deduplication_token", token),
+                ("async_insert", "0"),
+                ("max_insert_block_size", "10000000"),
+                ("query", &sql),
+            ])
+            .body(gzip)
+            .send()
+            .await
+            .map_err(transport)?;
+        if response.status().is_success()
+            && !response
+                .headers()
+                .contains_key("X-ClickHouse-Exception-Code")
+        {
+            return Ok(());
+        }
+        let status = response.status().as_u16();
+        let code = response
+            .headers()
+            .get("X-ClickHouse-Exception-Code")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none")
+            .to_owned();
+        // Too many parts, too many queries, or short of memory. All pass.
+        if matches!(code.as_str(), "252" | "202" | "241") {
+            return Err(Transport("busy").into());
+        }
+        anyhow::bail!("ClickHouse refused rows for {table} (HTTP {status}, code {code})")
+    }
     pub async fn execute(&self, sql: &str, body: Vec<u8>) -> Result<()> {
         self.execute_bytes(sql, body.into()).await
     }

@@ -38,7 +38,7 @@ impl Mirror {
         } else {
             format!(
                 "LEFT ANY JOIN (
-                    SELECT kind,mbid,max(sequence) AS published_sequence FROM heya_musicbrainz
+                    SELECT kind,mbid,max(sequence) AS published_sequence FROM heya_mb_item
                     PREWHERE batch IN ({}) AND ({kind}='' OR kind={kind})
                     GROUP BY kind,mbid
                  ) AS updates USING (kind,mbid)",
@@ -51,7 +51,7 @@ impl Mirror {
             "AND sequence>=ifNull(published_sequence,0)"
         };
         format!(
-            "FROM heya_musicbrainz {join}
+            "FROM heya_mb_item {join}
              WHERE batch IN ({}) AND ({kind}='' OR kind={kind})
              AND ({predicate}) {latest}",
             self.batches

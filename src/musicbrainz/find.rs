@@ -40,17 +40,14 @@ pub(crate) async fn results(key: &SourceKey) -> Result<Option<Vec<Choice>>> {
     if kind == "recording" {
         let wanted = store_search::requested(key);
         let judged = store_search::judged(key);
-        let Some(rows) = mirror
+        let rows = mirror
             .songs(
                 wanted.as_ref().map_or(&query.query, |w| &w.title),
                 wanted.as_ref().and_then(|w| w.artist.as_deref()),
                 wanted.as_ref().and_then(|w| w.isrc.as_deref()),
                 if judged { 500 } else { 20 },
             )
-            .await?
-        else {
-            return Ok(None);
-        };
+            .await?;
         let count = rows.len();
         let found = json!({"recordings": rows, "count": count});
         return Ok(if judged {
@@ -78,17 +75,14 @@ impl Mirror {
         };
         let artist = query.artist.as_deref().map(name_key).unwrap_or_default();
         let credited = if album && !artist.is_empty() {
-            format!(
-                "AND position({},{{artist:String}})>0",
-                search::fold("JSONExtractRaw(summary,'artist-credit')")
-            )
+            "AND position(credit_key,{artist:String})>0".to_owned()
         } else {
             String::new()
         };
         let sql = format!(
-            "SELECT toString(mbid),title,date,summary {} {credited}
+            "SELECT mbid {} {credited}
              ORDER BY {},{{year:String}}!='' AND left(date,4)!={{year:String}},lowerUTF8(title),mbid
-             LIMIT 20 FORMAT JSONCompactEachRow",
+             LIMIT 20 FORMAT TSV",
             self.matching_names(&q),
             search::relevance(&q),
         );
@@ -110,16 +104,70 @@ impl Mirror {
                 vec![],
             )
             .await?;
-        text.lines()
-            .map(|line| {
-                let (id, title, date, summary): (Uuid, String, String, String) =
-                    serde_json::from_str(line)?;
-                Ok(if summary.is_empty() {
-                    json!({"id": id, "title": title, "date": date})
-                } else {
-                    serde_json::from_str(&summary)?
-                })
+        let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();
+        let items = self.items(path, &wanted).await?;
+        Ok(wanted
+            .iter()
+            .filter_map(|id| items.get(id))
+            .map(|row| {
+                let mut hit = super::record::summary(path, row);
+                if !album {
+                    hit["name"] = row["title"].clone();
+                }
+                hit
             })
-            .collect()
+            .collect())
+    }
+
+    /// Recordings by exact title and any of the artists, or by ISRC.
+    async fn songs(
+        &self,
+        title: &str,
+        artist: Option<&str>,
+        isrc: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let artists = artist.map(store_search::artist_keys).unwrap_or_default();
+        let (clean, _) = store_search::split_featured(&title.to_lowercase());
+        let key = name_key(&clean);
+        let filter = if isrc.is_some() {
+            "has(isrcs,{isrc:String})"
+        } else if key.is_empty() {
+            return Ok(Vec::new());
+        } else if artists.is_empty() {
+            "name_key={key:String}"
+        } else {
+            "name_key={key:String}
+             AND arrayExists(a->position(credit_key,a)>0,{artists:Array(String)})"
+        };
+        let list: Vec<_> = artists.iter().map(|name| format!("'{name}'")).collect();
+        let text = self
+            .db
+            .query(
+                &format!(
+                    "SELECT mbid {} ORDER BY empty(isrcs),mbid LIMIT {limit} FORMAT TSV",
+                    self.current_kind(filter, "'recording'")
+                ),
+                &[
+                    ("key", &key),
+                    ("isrc", isrc.unwrap_or_default()),
+                    ("artists", &format!("[{}]", list.join(","))),
+                ],
+                vec![],
+            )
+            .await?;
+        let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();
+        let (items, mut releases) = tokio::try_join!(
+            self.records("recording", &wanted),
+            self.song_releases(&wanted, 20)
+        )?;
+        Ok(wanted
+            .iter()
+            .filter_map(|id| {
+                let mut song = items.get(id)?.clone();
+                song["releases"] = releases.remove(id).unwrap_or_default().into();
+                Some(song)
+            })
+            .collect())
     }
 }

@@ -1,11 +1,11 @@
 //! Optional MusicBrainz source mirror. No worker jobs or catalogue writes.
 mod archive;
+mod check;
 mod columnar;
 mod direct;
 mod stream;
 pub(crate) use columnar::Mirror;
 pub(crate) use direct::{enabled as clickhouse_enabled, init};
-pub(crate) use songs::{maintain as maintain_songs, ready as songs_ready};
 pub(crate) use store::Relation;
 mod find;
 mod lookup;
@@ -13,7 +13,7 @@ pub(crate) use find::{results, searches};
 pub(crate) use lookup::{facts, link_artists};
 mod search;
 pub(crate) use search::{ArtistPreview, SearchHit, maintain_ranking};
-mod songs;
+mod record;
 mod source;
 mod store;
 
@@ -99,6 +99,13 @@ pub enum Command {
     Prune,
     /// Show the checkpoint, storage size and unconfirmed missing files.
     Status,
+    /// Write a sample from an archive, rebuild it and compare every field.
+    Check {
+        kind: String,
+        archive: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        records: usize,
+    },
     /// Read one source document by type and MusicBrainz UUID.
     Get { kind: String, id: Uuid },
     /// List release groups credited to an artist MBID.
@@ -146,6 +153,9 @@ impl Command {
             } => {
                 let src = Source::new(verification.keyring, directory, false)?;
                 store::lock(&mut conn).await?;
+                if direct::enabled() {
+                    direct::init(&crate::archive::ClickHouse::connect()?).await?;
+                }
                 let old = store::checkpoint(&mut conn).await?;
                 let kinds = selection(types.as_deref(), old.as_ref())?;
                 let inventory = src.inventory().await?;
@@ -295,6 +305,11 @@ impl Command {
                 direct::prune().await
             }
             Self::Status => store::status(&mut conn).await,
+            Self::Check {
+                kind,
+                archive,
+                records,
+            } => check::run(&archive, &kind, records).await,
             Self::Get { kind, id } => store::get(&mut conn, &kind, id).await,
             Self::Groups { artist } => {
                 store::list(&mut conn, artist, store::Relation::Groups).await

@@ -41,6 +41,29 @@ impl Mirror {
         })
     }
 
+    /// Only this batch, published or not.
+    pub(super) fn single(db: ClickHouse, batch: Uuid) -> Self {
+        Self {
+            version: 0,
+            db,
+            batches: format!("'{batch}'"),
+            deltas: String::new(),
+            kinds: super::TYPES.iter().map(|kind| kind.to_string()).collect(),
+        }
+    }
+
+    pub(super) async fn remove(&self) -> Result<()> {
+        for table in ["heya_mb_item", "heya_mb_track", "heya_mb_link"] {
+            self.db
+                .execute(
+                    &format!("DELETE FROM {table} WHERE batch IN ({})", self.batches),
+                    vec![],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has(&self, kind: &str) -> bool {
         self.kinds.iter().any(|k| k == kind)
     }
@@ -83,7 +106,7 @@ impl Mirror {
             .db
             .query(
                 &format!(
-                    "SELECT DISTINCT kind FROM heya_musicbrainz WHERE kind IN ({names})
+                    "SELECT DISTINCT kind FROM heya_mb_item WHERE kind IN ({names})
                 AND mbid={{id:UUID}} AND batch IN ({}) LIMIT 2 FORMAT TSV",
                     self.batches
                 ),
@@ -94,29 +117,6 @@ impl Mirror {
         let mut rows = result.lines();
         let first = rows.next().map(str::to_owned);
         Ok(first.filter(|_| rows.next().is_none()))
-    }
-
-    pub async fn get(&self, kind: &str, id: Uuid) -> Result<Option<Value>> {
-        let text = self
-            .db
-            .query_with_limit(
-                &format!(
-                    "SELECT body FROM heya_musicbrainz
-            WHERE kind={{kind:String}} AND mbid={{id:UUID}} AND batch IN ({})
-            ORDER BY sequence DESC LIMIT 1 FORMAT RawBLOB",
-                    self.batches
-                ),
-                &[("kind", kind), ("id", &id.to_string())],
-                vec![],
-                super::archive::clickhouse_row_limit(kind),
-            )
-            .await?;
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let value: Value = serde_json::from_str(&text)?;
-        ensure!(value["id"] == id.to_string(), "mirror identity mismatch");
-        Ok(Some(value))
     }
 
     // Filter the relationship *after* selecting its newest version. An old
@@ -152,40 +152,13 @@ impl Mirror {
         let Some(&(total, _)) = keys.first() else {
             return Ok(Vec::new());
         };
-        // The directory and compilation credit only display title, type and
-        // date. Translated aliases are used when matching real artist albums.
-        let aliases = match relation {
-            Relation::Groups if id != crate::catalog::music::VARIOUS_ARTISTS && limit.is_some() => {
-                ",argMax(JSONExtractRaw(body,'aliases'),sequence)"
-            }
-            _ => "",
-        };
-        let mut rows = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(2048) {
-            let selected = ids(chunk.iter().map(|(_, key)| *key));
-            let text = self
-                .db
-                .query(
-                    &format!(
-                        "SELECT argMax(summary,sequence){aliases} FROM heya_musicbrainz
-                     WHERE kind='{kind}' AND mbid IN ({selected}) AND batch IN ({})
-                     GROUP BY mbid ORDER BY nullIf(argMax(date,sequence),'') DESC NULLS LAST,mbid
-                     FORMAT TabSeparatedRaw",
-                        self.batches
-                    ),
-                    &[],
-                    vec![],
-                )
-                .await?;
-            for line in text.lines() {
-                let (summary, aliases) = line.split_once('\t').unwrap_or((line, ""));
-                let mut row: Value = serde_json::from_str(summary)?;
-                if !aliases.is_empty() && aliases != "[]" && aliases != "null" {
-                    row["aliases"] = serde_json::from_str(aliases)?;
-                }
-                rows.push((total, row));
-            }
-        }
+        let wanted: Vec<Uuid> = keys.iter().map(|(_, id)| *id).collect();
+        let items = self.items(kind, &wanted).await?;
+        let rows = wanted
+            .iter()
+            .filter_map(|id| items.get(id))
+            .map(|row| (total, super::record::summary(kind, row)))
+            .collect();
         Ok(rows)
     }
 
@@ -195,7 +168,7 @@ impl Mirror {
             .query(
                 &format!(
                     "SELECT kind,count() AS records,sum(bytes) AS raw_bytes FROM (
-            SELECT kind,mbid,argMax(raw_bytes,sequence) AS bytes FROM heya_musicbrainz
+            SELECT kind,mbid,argMax(raw_bytes,sequence) AS bytes FROM heya_mb_item
             WHERE batch IN ({}) GROUP BY kind,mbid) GROUP BY kind ORDER BY kind
             SETTINGS optimize_aggregation_in_order=1,max_threads=2,output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow",
                     self.batches
@@ -208,7 +181,7 @@ impl Mirror {
             .lines()
             .map(serde_json::from_str)
             .collect::<Result<Vec<Value>, _>>()?;
-        let bytes=self.db.query("SELECT sum(bytes_on_disk) FROM system.parts WHERE active AND database=currentDatabase() AND table='heya_musicbrainz'",&[],vec![]).await?;
+        let bytes=self.db.query("SELECT sum(bytes_on_disk) FROM system.parts WHERE active AND database=currentDatabase() AND table LIKE 'heya_mb_%'",&[],vec![]).await?;
         ensure!(
             !rows.is_empty(),
             "published MusicBrainz batches unavailable"
@@ -221,26 +194,6 @@ impl Mirror {
 
 impl Mirror {
     pub(super) async fn artists(&self, ids: &[Uuid]) -> Result<Vec<Value>> {
-        let keys = ids
-            .iter()
-            .map(|id| format!("'{id}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let response = self
-            .db
-            .query(
-                &format!(
-                    "SELECT argMax(body,sequence) FROM heya_musicbrainz WHERE kind='artist'
-            AND mbid IN ({keys}) AND batch IN ({}) GROUP BY mbid FORMAT TabSeparatedRaw",
-                    self.batches
-                ),
-                &[],
-                vec![],
-            )
-            .await?;
-        response
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+        Ok(self.records("artist", ids).await?.into_values().collect())
     }
 }

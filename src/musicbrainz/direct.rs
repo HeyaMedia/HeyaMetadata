@@ -1,12 +1,12 @@
 //! ClickHouse holds the documents and the publication manifest. A PostgreSQL
 //! advisory lock serializes writers, but readers never need it. Failed writes
 //! stay outside the active manifest and are eligible for pruning after a day.
-use super::{columnar::Mirror, store::Checkpoint};
+use super::{columnar::Mirror, store::Checkpoint, stream::Seen};
 use crate::archive::ClickHouse;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 pub(crate) fn enabled() -> bool {
@@ -16,9 +16,11 @@ pub(crate) fn enabled() -> bool {
     )
 }
 
+/// The first copy kept JSON documents and used row 1.
+const HEAD: u8 = 2;
+
 pub(crate) async fn init(db: &ClickHouse) -> Result<()> {
-    db.execute(include_str!("../archive/musicbrainz.sql"), vec![])
-        .await?;
+    crate::archive::migrate::run(db).await?;
     db.execute(
         "CREATE TABLE IF NOT EXISTS heya_mb_head
         (id UInt8, version UInt64, manifest String CODEC(ZSTD(5)))
@@ -33,6 +35,10 @@ pub(super) struct Batch {
     pub id: Uuid,
     pub sequence: i64,
     pub records: u64,
+    #[serde(default)]
+    pub tracks: u64,
+    #[serde(default)]
+    pub links: u64,
     pub delta: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -46,28 +52,6 @@ pub(super) struct Manifest {
     pub inventory: String,
 }
 
-/// Log what the copy holds and which hourly updates it misses.
-pub(super) async fn report(db: &ClickHouse) -> Result<()> {
-    let state = Manifest::load(db).await?;
-    if let Some(checkpoint) = &state.checkpoint {
-        // MusicBrainz publishes no file for a type without changes that hour.
-        let mut missing = BTreeMap::<&str, usize>::new();
-        for kind in state.gaps.values().flatten() {
-            *missing.entry(kind).or_default() += 1;
-        }
-        tracing::info!(
-            kinds = checkpoint.kinds.join(","),
-            snapshot = checkpoint.snapshot,
-            sequence = checkpoint.sequence,
-            batches = state.batches.len(),
-            retired = state.retired.len(),
-            missing = ?missing,
-            "MusicBrainz copy"
-        );
-    }
-    Ok(())
-}
-
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -77,7 +61,7 @@ fn now() -> u64 {
 
 impl Manifest {
     pub async fn load(db: &ClickHouse) -> Result<Self> {
-        let doc = db.query("SELECT manifest FROM heya_mb_head WHERE id=1 ORDER BY version DESC LIMIT 1 FORMAT RawBLOB",&[],vec![]).await?;
+        let doc = db.query(&format!("SELECT manifest FROM heya_mb_head WHERE id={HEAD} ORDER BY version DESC LIMIT 1 FORMAT RawBLOB"),&[],vec![]).await?;
         if doc.is_empty() {
             return Ok(Self::default());
         }
@@ -89,7 +73,7 @@ impl Manifest {
         db.execute(
             "INSERT INTO heya_mb_head FORMAT JSONEachRow",
             serde_json::to_vec(
-                &json!({"id":1,"version":self.version,"manifest":serde_json::to_string(self)?}),
+                &json!({"id":HEAD,"version":self.version,"manifest":serde_json::to_string(self)?}),
             )?,
         )
         .await
@@ -100,7 +84,7 @@ impl Manifest {
             return Ok(());
         }
         let ids = super::columnar::ids(self.batches.iter().map(|b| b.id));
-        let text=db.query(&format!("SELECT batch,count() FROM heya_musicbrainz WHERE batch IN ({ids}) GROUP BY batch FORMAT TabSeparated"),&[],vec![]).await?;
+        let text=db.query(&format!("SELECT batch,count() FROM heya_mb_item WHERE batch IN ({ids}) GROUP BY batch FORMAT TabSeparated"),&[],vec![]).await?;
         let mut found = BTreeMap::new();
         for row in text.lines() {
             let (id, count) = row.split_once('\t').context("invalid batch count")?;
@@ -124,21 +108,30 @@ impl Manifest {
         extend: bool,
     ) -> Result<()> {
         let n = batch.sequence;
-        let observed = db
-            .query(
-                "SELECT sum(n),count(),min(lo),max(hi) FROM (
-            SELECT kind,mbid,count() AS n,min(sequence) AS lo,max(sequence) AS hi
-            FROM heya_musicbrainz WHERE batch={id:UUID} GROUP BY kind,mbid)
-            SETTINGS optimize_aggregation_in_order=1,max_threads=2 FORMAT TabSeparated",
-                &[("id", &batch.id.to_string())],
-                vec![],
-            )
-            .await?;
+        let id = batch.id.to_string();
+        for (table, count) in [
+            ("heya_mb_item", batch.records),
+            ("heya_mb_track", batch.tracks),
+            ("heya_mb_link", batch.links),
+        ] {
+            let found = db
+                .query(
+                    &format!(
+                        "SELECT count(),min(sequence),max(sequence) FROM {table}
+                         WHERE batch={{id:UUID}} FORMAT TabSeparated"
+                    ),
+                    &[("id", &id)],
+                    vec![],
+                )
+                .await?;
+            ensure!(
+                found.trim() == format!("{count}\t{n}\t{n}") || count == 0,
+                "{table} should have {count} rows at {n}, found {}",
+                found.trim().replace('\t', " ")
+            );
+        }
         let count = batch.records;
-        ensure!(
-            count > 0 && observed.trim() == format!("{count}\t{count}\t{n}\t{n}"),
-            "incomplete batch, duplicate identity or inconsistent sequence"
-        );
+        ensure!(count > 0, "empty batch");
         if let Some(kinds) = kinds {
             if !extend {
                 self.batches.retain(|b| {
@@ -207,7 +200,13 @@ pub(super) async fn prune() -> Result<()> {
         .collect::<Vec<_>>();
     if !retired.is_empty() {
         let ids = super::columnar::ids(retired.iter().copied());
-        db.execute(&format!("ALTER TABLE heya_musicbrainz DELETE WHERE batch IN ({ids}) SETTINGS mutations_sync=1"),vec![]).await?;
+        for table in ["heya_mb_item", "heya_mb_track", "heya_mb_link"] {
+            db.execute(
+                &format!("ALTER TABLE {table} DELETE WHERE batch IN ({ids})"),
+                vec![],
+            )
+            .await?;
+        }
         for id in &retired {
             state.retired.remove(id);
         }
@@ -223,7 +222,8 @@ pub(super) struct Upload {
     db: ClickHouse,
     pub manifest: Manifest,
     id: Uuid,
-    count: u64,
+    counts: [u64; 3],
+    seen: Arc<Seen>,
 }
 
 impl Upload {
@@ -235,16 +235,19 @@ impl Upload {
             db,
             manifest,
             id: Uuid::new_v4(),
-            count: 0,
+            counts: [0; 3],
+            seen: Arc::default(),
         })
     }
     pub async fn add(&mut self, path: &std::path::Path, kind: &str) -> Result<i64> {
-        if self.count == 0 {
+        if self.counts[0] == 0 {
             self.manifest.retired.insert(self.id, now());
             self.manifest.save(&self.db).await?;
         }
-        let (n, count) = super::archive::stream(&self.db, self.id, path, kind).await?;
-        self.count += count;
+        let (n, counts) = super::archive::stream(self.id, path, kind, &self.seen).await?;
+        for (total, count) in self.counts.iter_mut().zip(counts) {
+            *total += count;
+        }
         Ok(n)
     }
     pub async fn finish(
@@ -258,14 +261,16 @@ impl Upload {
         let batch = Batch {
             id: self.id,
             sequence: n,
-            records: self.count,
+            records: self.counts[0],
+            tracks: self.counts[1],
+            links: self.counts[2],
             delta: kinds.is_none(),
         };
         self.manifest
             .publish(&self.db, batch, kinds, missing, extend)
             .await?;
         self.id = Uuid::new_v4();
-        self.count = 0;
+        self.counts = [0; 3];
         Ok(())
     }
 }

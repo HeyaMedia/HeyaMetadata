@@ -19,6 +19,8 @@ pub enum Service {
     Backend,
     Metadata,
     MetadataOnce,
+    /// Run one metadata command with the shared storage settings.
+    MetadataRun,
 }
 
 #[derive(Parser)]
@@ -36,6 +38,9 @@ pub struct Args {
     /// Run workspace build cache maintenance after each successful build.
     #[arg(long, requires = "workspace")]
     auto_cleanup: bool,
+    /// The metadata command to run, after `--`.
+    #[arg(last = true)]
+    command: Vec<String>,
 }
 
 type Environment = BTreeMap<OsString, OsString>;
@@ -50,6 +55,7 @@ pub struct Launch {
     app_env: Environment,
     build_env: Environment,
     worker: bool,
+    arguments: Vec<String>,
 }
 
 impl Launch {
@@ -80,6 +86,10 @@ impl Launch {
         } else {
             root.clone()
         };
+        ensure!(
+            (args.service == Service::MetadataRun) != args.command.is_empty(),
+            "metadata-run needs a command after --, and no other service takes one"
+        );
         let data = root.join(".data");
         app_env
             .entry("HEYA_DATA_DIR".into())
@@ -90,7 +100,7 @@ impl Launch {
                 if combined {
                     data.join("metadata").into_os_string()
                 } else {
-                    data.into_os_string()
+                    data.clone().into_os_string()
                 }
             });
 
@@ -105,7 +115,15 @@ impl Launch {
             )
         } else {
             if combined && !args.worker {
-                live_metadata(&mut app_env, args.service == Service::Metadata).await?;
+                live_metadata(&mut app_env, args.service != Service::MetadataOnce).await?;
+                // A dump that is already here does not need another download.
+                let dump = data.join("metadata/musicbrainz/dump");
+                if dump.is_dir() {
+                    app_env.insert(
+                        "HEYA_METADATA_MUSICBRAINZ_CACHE_DIR".into(),
+                        dump.into_os_string(),
+                    );
+                }
             }
             if args.service == Service::Metadata && !args.worker {
                 app_env.insert("HEYA_METADATA_DEV_ASSETS".into(), "1".into());
@@ -127,6 +145,7 @@ impl Launch {
             app_env,
             build_env,
             worker: args.worker,
+            arguments: args.command,
         })
     }
 
@@ -149,6 +168,11 @@ impl Launch {
         }
         command.args(["-s", "--no-print-directory", "cleanup-auto"]);
         command
+    }
+
+    /// A one-off command can read hundreds of gigabytes.
+    pub fn optimized(&self) -> bool {
+        self.service == Service::MetadataRun
     }
 
     pub fn cargo(&self, task: &str) -> Command {
@@ -177,7 +201,10 @@ impl Launch {
             String::from_utf8_lossy(&output.stderr)
         );
         let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)?;
-        Ok(metadata.target_directory.join("debug").join(self.name))
+        Ok(metadata
+            .target_directory
+            .join(if self.optimized() { "release" } else { "debug" })
+            .join(self.name))
     }
 
     pub fn command(&self, binary: &Path) -> Command {
@@ -192,7 +219,11 @@ impl Launch {
 
     pub fn application(&self, binary: &Path) -> Command {
         let mut command = self.command(binary);
-        command.arg(if self.worker { "worker" } else { "serve" });
+        if self.service == Service::MetadataRun {
+            command.args(&self.arguments);
+        } else {
+            command.arg(if self.worker { "worker" } else { "serve" });
+        }
         command
     }
 }

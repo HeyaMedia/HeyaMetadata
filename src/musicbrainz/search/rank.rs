@@ -153,7 +153,7 @@ impl Mirror {
 
     pub(crate) fn artist_identity_count(&self) -> String {
         format!(
-            "SELECT uniqExact(mbid) FROM heya_musicbrainz WHERE kind='artist'
+            "SELECT uniqExact(mbid) FROM heya_mb_item WHERE kind='artist'
              AND batch IN ({}) AND mbid IN (
                  SELECT musicbrainz FROM catalog_rows WHERE kind='artist' AND musicbrainz IS NOT NULL)",
             self.batches

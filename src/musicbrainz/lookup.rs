@@ -132,13 +132,7 @@ async fn embedded_recording(
     .bind(&external)
     .fetch_all(pool)
     .await?;
-    let mut releases: Vec<Uuid> = releases.iter().filter_map(|s| s.parse().ok()).collect();
-    if releases.is_empty()
-        && let Some(mirror) = mirror
-    {
-        releases = mirror.song_releases(id).await?;
-    }
-    for release in releases {
+    for release in releases.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
         let Some(mut doc) = store::document(pool, mirror, "release", release).await? else {
             continue;
         };
