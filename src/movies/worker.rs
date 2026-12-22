@@ -18,9 +18,14 @@ struct Claim {
     continuation: Option<String>,
 }
 
-/// Fetches that may run at once, over all providers. Each provider has its own
-/// slots and spacing below this.
-pub(crate) const FETCHES: i64 = 8;
+/// Requests that may wait for providers at once, over all of them. Each
+/// provider has its own slots and spacing below this.
+const FETCHES: i64 = 8;
+/// Answers that may wait to be published, in all and from one provider. An
+/// answered source gives up its provider's slot, and these bound what is held.
+const PUBLISHING: i64 = 8;
+const PUBLISHING_EACH: i64 = 4;
+pub(crate) const WORKERS: i64 = FETCHES + PUBLISHING;
 
 enum Start {
     Stop,
@@ -245,10 +250,17 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
             Duration::from_millis(wait_ms as u64)
         }));
     }
-    let (busy,total):(i64,i64)=sqlx::query_as(
-        "SELECT count(*) FILTER(WHERE provider=$1),count(*) FROM source_record WHERE state='running'")
+    // A running source that is `deferred` has its answer and is publishing it.
+    let (busy,fetching,answers,publishing):(i64,i64,i64,i64)=sqlx::query_as(
+        "SELECT count(*) FILTER(WHERE provider=$1 AND NOT deferred),count(*) FILTER(WHERE NOT deferred),
+                count(*) FILTER(WHERE provider=$1 AND deferred),count(*) FILTER(WHERE deferred)
+         FROM source_record WHERE state='running'")
         .bind(&row.key.provider).fetch_one(&mut *tx).await?;
-    if (!local && busy >= i64::from(slots)) || total >= FETCHES {
+    if (!local && busy >= i64::from(slots))
+        || fetching >= FETCHES
+        || answers >= PUBLISHING_EACH
+        || publishing >= PUBLISHING
+    {
         return Ok(Start::Wait(Duration::from_secs(1)));
     }
     let aid = crate::catalog::anime_sources::address(&row.key)
@@ -349,6 +361,12 @@ pub async fn fetch(
         }
     };
     let found = matches!(outcome.outcome, Outcome::Found(_));
+    // A ban closes the gate with everything that waits for it, so it keeps
+    // the slot until then.
+    if !matches!(outcome.outcome, Outcome::Banned(_)) {
+        throttle(&pool, &key, &outcome).await?;
+        answered(&pool, job.args.generation, attempt).await?;
+    }
     if let Err(error) = finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await {
         // The lease then runs out, and the source reads only as expired.
         tracing::warn!(provider = %key.provider, kind = %key.kind, external = %key.external, "could not save a source reply: {error:#}");
@@ -364,6 +382,47 @@ pub async fn fetch(
     Ok(WorkOutcome::Complete)
 }
 
+/// Apply what an answer says about the provider. It comes before the slot is
+/// free, so no other request starts inside a cooldown. It commits on its own,
+/// because a gate row held across a publication would stall every claim.
+async fn throttle(pool: &PgPool, key: &SourceKey, reply: &super::provider::Reply) -> Result<()> {
+    let delay = match &reply.outcome {
+        Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
+        _ => reply.hold,
+    };
+    if let Some(seconds) = delay {
+        sqlx::query(
+            "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
+              blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
+        )
+        .bind(seconds as f64)
+        .bind(&key.provider)
+        .execute(pool)
+        .await?;
+    } else if matches!(reply.outcome, Outcome::Unauthorized) {
+        sqlx::query("UPDATE provider_gate SET paused=true WHERE provider=$1")
+            .bind(&key.provider)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Free the provider's slot. The source stays running until its answer is
+/// published, so it is not asked again meanwhile and answers for it keep
+/// their order. A lease that runs out now asks again.
+async fn answered(pool: &PgPool, generation: Uuid, attempt: i32) -> Result<()> {
+    sqlx::query(
+        "UPDATE source_record SET deferred=true,lease_until=now()+interval '2 minutes'
+         WHERE generation=$1 AND attempts=$2 AND state='running' AND lease_until>clock_timestamp()",
+    )
+    .bind(generation)
+    .bind(attempt)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn finish(
     pool: &PgPool,
     ctx: &WorkContext,
@@ -372,31 +431,7 @@ async fn finish(
     attempt: i32,
     reply: super::provider::Reply,
 ) -> Result<()> {
-    let super::provider::Reply { outcome, hold, raw } = reply;
-    let delay = match &outcome {
-        Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
-        _ => hold,
-    };
-    // Lock order is always gate, then source. A provider cooldown applies to all
-    // workers. It commits on its own, because a gate row held across a
-    // publication would stall every claim behind it.
-    if !matches!(outcome, Outcome::Banned(_)) {
-        if let Some(seconds) = delay {
-            sqlx::query(
-                "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
-                  blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
-            )
-            .bind(seconds as f64)
-            .bind(&key.provider)
-            .execute(pool)
-            .await?;
-        } else if matches!(outcome, Outcome::Unauthorized) {
-            sqlx::query("UPDATE provider_gate SET paused=true WHERE provider=$1")
-                .bind(&key.provider)
-                .execute(pool)
-                .await?;
-        }
-    }
+    let super::provider::Reply { outcome, raw, .. } = reply;
     let mut tx = begin_postgres(pool).await?;
     if matches!(outcome, Outcome::Banned(_)) {
         ban(&mut tx, &key.provider).await?;
@@ -415,6 +450,10 @@ async fn finish(
         tx.commit().await?;
         return Ok(());
     };
+    sqlx::query("UPDATE source_record SET deferred=false WHERE generation=$1")
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
     match outcome {
         Outcome::Banned(code) => {
             later(&mut tx, generation).await?;
@@ -566,6 +605,14 @@ async fn finish(
 // The partial index limits this to outstanding work. Never start a new generation
 // after a crash. A stale delivery can no longer publish over an operator retry.
 pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
+    // An answer that was never published is asked for again.
+    sqlx::query(
+        "UPDATE source_record SET state='queued',lease_until=NULL
+         WHERE state='running' AND deferred AND lease_until<=now() AND deadline>now()
+           AND attempts<3",
+    )
+    .execute(pool)
+    .await?;
     for _ in 0..500 {
         let mut tx = pool.begin().await?;
         let Some(generation)=sqlx::query_scalar(
@@ -661,7 +708,7 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Durati
     } else {
         Vec::new()
     };
-    let provided: Vec<(Uuid,i32)>=sqlx::query_as(
+    let provided: Vec<(Uuid, i32)> = sqlx::query_as(
         "SELECT s.generation,s.attempts FROM provider_gate g
          CROSS JOIN LATERAL (
            SELECT generation,attempts,deadline,
@@ -676,10 +723,16 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Durati
             AND CASE WHEN a.provider='musicbrainz' AND starts_with(a.kind,'search_')
               THEN s.search AND a.deadline<=s.deadline
               ELSE s.search OR a.deadline<=s.deadline END)
-         AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
-         ORDER BY g.next_start LIMIT 4 FOR NO KEY UPDATE OF g SKIP LOCKED")
-        .bind(local)
-        .fetch_all(&mut *tx).await?;
+         AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND NOT a.deferred
+              AND a.provider=g.provider)<g.slots
+         AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.deferred
+              AND a.provider=g.provider)<$2
+         ORDER BY g.next_start LIMIT 4 FOR NO KEY UPDATE OF g SKIP LOCKED",
+    )
+    .bind(local)
+    .bind(PUBLISHING_EACH)
+    .fetch_all(&mut *tx)
+    .await?;
     rows.extend(provided);
     for (generation, previous_attempts) in rows {
         sqlx::query("UPDATE source_record SET deferred=false WHERE generation=$1")

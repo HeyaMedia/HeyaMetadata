@@ -14,8 +14,10 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Requests that may wait on providers, for one client and for all of them.
+/// Requests that may wait on providers: those one client's lookups wait for,
+/// the follow-up work it caused, and everything together.
 pub(crate) const CLIENT_QUEUE: i64 = 100;
+pub(crate) const CLIENT_FOLLOW_UPS: i64 = 40;
 pub(crate) const ALL_QUEUE: i64 = 500;
 /// Requests one client may have in progress at once. A lookup is mostly
 /// database round trips, and they slow each other down well before this.
@@ -90,15 +92,23 @@ pub(crate) async fn gate(request: Request, next: Next) -> Response {
     response
 }
 
-/// The queue places a client has used and may use.
+/// What `reserve` counts before a new request: all outstanding work, the
+/// sources this client's open lookups wait for, and the rest it asked for.
+pub(crate) const OUTSTANDING: &str = "
+    SELECT (SELECT count(*) FROM source_record WHERE state IN ('queued','running')),
+      (SELECT count(DISTINCT r.generation) FROM lookup_request r
+         JOIN source_record s ON s.generation=r.generation AND s.state IN ('queued','running')
+       WHERE r.client_id=$1 AND r.outcome IS NULL),
+      (SELECT count(*) FROM source_record s WHERE s.requested_by=$1 AND s.state IN ('queued','running')
+         AND NOT EXISTS (SELECT FROM lookup_request r
+           WHERE r.generation=s.generation AND r.outcome IS NULL AND r.client_id=$1))";
+
+/// The queue places a client's lookups use and may use.
 pub(crate) async fn queue(pool: &PgPool, client: Uuid) -> anyhow::Result<(u32, u32)> {
-    let (open, all): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE requested_by=$1),count(*)
-         FROM source_record WHERE state IN ('queued','running')",
-    )
-    .bind(client)
-    .fetch_one(pool)
-    .await?;
+    let (all, open, _): (i64, i64, i64) = sqlx::query_as(OUTSTANDING)
+        .bind(client)
+        .fetch_one(pool)
+        .await?;
     let room = (CLIENT_QUEUE - open).min(ALL_QUEUE - all).max(0);
     Ok((u32::try_from(open)?, u32::try_from(open + room)?))
 }

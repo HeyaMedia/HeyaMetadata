@@ -239,8 +239,7 @@ async fn admit(
                 .fetch_optional(&mut *tx)
                 .await?
             };
-            let admission =
-                movies::reserve(&mut tx, jobs, actor, &key, None, false, fingerprint).await?;
+            let admission = movies::reserve_lookup(&mut tx, jobs, actor, &key, fingerprint).await?;
             match admission {
                 Admission::Pending(r) if !queue && asked != Some(r.request_id) => {
                     return Ok(Submission::NeedsPlace);
@@ -386,8 +385,7 @@ pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
         };
         let mut outcome = None;
         if let Some(key) = following(&mut tx, generation, &choices).await? {
-            match movies::reserve(&mut tx, jobs, request.client_id, &key, None, false, None).await?
-            {
+            match movies::reserve_lookup(&mut tx, jobs, request.client_id, &key, None).await? {
                 Admission::Pending(r) => generation = r.request_id,
                 // Try again on a later tick.
                 Admission::Full => continue,

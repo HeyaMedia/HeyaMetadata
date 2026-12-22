@@ -13,7 +13,7 @@ use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 pub use provider::Provider;
-pub(crate) use worker::FETCHES;
+pub(crate) use worker::WORKERS;
 pub use worker::{dispatch, fetch, park_abandoned};
 
 /// The identity our AniDB allowance is tied to. Send it on every AniDB request.
@@ -243,8 +243,7 @@ pub async fn admit(
     Ok(Admission::Pending(Receipt { request_id }))
 }
 
-// Caller holds the transaction until it has attached either a legacy receipt
-// or a durable lookup. A worker cannot publish in the gap between the two.
+/// A source for follow-up or operator work, within its own share of the queue.
 pub(crate) async fn reserve(
     tx: &mut crate::catalog::Tx<'_>,
     jobs: &Client,
@@ -253,6 +252,33 @@ pub(crate) async fn reserve(
     owner: Option<Uuid>,
     retry: bool,
     input: Option<&crate::catalog::fingerprint::Input>,
+) -> Result<Admission> {
+    admission(tx, jobs, caller, key, owner, retry, input, false).await
+}
+
+/// A source that a lookup waits for.
+pub(crate) async fn reserve_lookup(
+    tx: &mut crate::catalog::Tx<'_>,
+    jobs: &Client,
+    caller: Uuid,
+    key: &SourceKey,
+    input: Option<&crate::catalog::fingerprint::Input>,
+) -> Result<Admission> {
+    admission(tx, jobs, caller, key, None, false, input, true).await
+}
+
+// Caller holds the transaction until it has attached either a legacy receipt
+// or a durable lookup. A worker cannot publish in the gap between the two.
+#[allow(clippy::too_many_arguments)]
+async fn admission(
+    tx: &mut crate::catalog::Tx<'_>,
+    jobs: &Client,
+    caller: Uuid,
+    key: &SourceKey,
+    owner: Option<Uuid>,
+    retry: bool,
+    input: Option<&crate::catalog::fingerprint::Input>,
+    lookup: bool,
 ) -> Result<Admission> {
     // Enforce a single outstanding budget across the provider queues.
     sqlx::query("SELECT pg_advisory_xact_lock(27090341)")
@@ -341,24 +367,31 @@ pub(crate) async fn reserve(
             // Recheck headroom after locking the gate. Count unstarted work
             // against remaining credits, but only charge actual HTTP starts.
             // Leave a minute of the 15-minute lease for the final request.
-            let (full, saturated): (bool, bool) = sqlx::query_as(
+            let (all, waiting, follow_ups): (i64, i64, i64) =
+                sqlx::query_as(crate::limits::OUTSTANDING)
+                    .bind(caller)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let full = all >= crate::limits::ALL_QUEUE
+                || if lookup {
+                    waiting >= crate::limits::CLIENT_QUEUE
+                } else {
+                    follow_ups >= crate::limits::CLIENT_FOLLOW_UPS
+                };
+            let saturated: bool = sqlx::query_scalar(
                 "WITH pending AS (
-                    SELECT count(*)>=$4 OR count(*) FILTER (WHERE requested_by=$1)>=$5 AS full,
-                           count(*) FILTER (WHERE state='queued' AND provider=$2) AS ahead,
-                           count(*) FILTER (WHERE state='queued' AND provider=$2
+                    SELECT count(*) FILTER (WHERE state='queued') AS ahead,
+                           count(*) FILTER (WHERE state='queued'
                                AND (provider<>'youtube' OR continuation IS NULL)) AS credits
-                    FROM source_record WHERE state IN ('queued','running')
-                 ) SELECT p.full, coalesce(p.credits>=b.remaining,false) OR
-                     (NOT $3 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
+                    FROM source_record WHERE state IN ('queued','running') AND provider=$1
+                 ) SELECT coalesce(p.credits>=b.remaining,false) OR
+                     (NOT $2 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
                          >= now()+interval '14 minutes')
-                 FROM pending p JOIN provider_gate g ON g.provider=$2
+                 FROM pending p JOIN provider_gate g ON g.provider=$1
                  LEFT JOIN provider_usage b ON b.provider=g.provider",
             )
-            .bind(caller)
             .bind(&key.provider)
             .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
-            .bind(crate::limits::ALL_QUEUE)
-            .bind(crate::limits::CLIENT_QUEUE)
             .fetch_one(&mut **tx)
             .await?;
             if saturated {

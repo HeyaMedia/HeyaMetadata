@@ -200,3 +200,7 @@ removes an ID claimed earlier, unless a TVDB source describes the record.
 ### Optional recommendation sources
 
 Worker startup or the first explicit request registers a shared gate for ListenBrainz (1,500 ms), Apple Music catalogue views (3,200 ms) or Trakt (1,100 ms). These are local pacing choices with one concurrent request per source. Last.fm similarity uses the existing Last.fm allowance. TMDB similar titles and AniList recommendations are included in the detail request. Pauses and cooldowns apply to new requests. Reading recommendations and opening graphs never fetch upstream data.
+
+## Provider slots and publication
+
+A provider's slot is held from the claim until its answer has been read, at the provider's own spacing. The answer is then published while the next request runs. The source stays running until it is published, so it is not asked for again meanwhile. At most 8 answers wait for publication, 4 from one provider. If publication does not finish within 2 minutes, the request is queued again, within its attempt budget.
