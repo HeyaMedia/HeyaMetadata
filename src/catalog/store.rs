@@ -110,9 +110,18 @@ pub(crate) async fn lock_claims(tx: &mut Tx<'_>, keys: &[String]) -> Result<bool
     Ok(true)
 }
 
-/// Lock what one music publication can create: its own claims and the stubs
+/// Whether a publication writes only its own record and stubs for its links, so
+/// that it may run beside others. A series, anime or season publication also
+/// writes its seasons and episodes. Every other provider writes elsewhere too.
+fn narrow(key: &SourceKey) -> bool {
+    super::music::mergeable(&key.kind)
+        || matches!(key.kind.as_str(), "movie" | "episode" | "anime_episode")
+            && matches!(key.provider.as_str(), "tmdb" | "omdb")
+}
+
+/// Lock what one such publication can create: its own claims and the stubs
 /// that `relations::attach` adds for links nobody has named before.
-async fn lock_music(tx: &mut Tx<'_>, kind: &str, facts: &Facts) -> Result<bool> {
+async fn lock_narrow(tx: &mut Tx<'_>, kind: &str, facts: &Facts) -> Result<bool> {
     // Two records under these claims may be joined, which moves claims and
     // rebuilds other records. That needs the whole gate.
     if resolve(&mut **tx, kind, &facts.ids).await?.len() > 1 {
@@ -179,6 +188,11 @@ pub(super) async fn identify(tx: &mut Tx<'_>, kind: &str, claims: &Claims) -> Re
     let id = if let Some(&id) = known.first() {
         // Held until commit, so that the next writer of this record sees ours.
         lock_entity(tx, id).await?;
+        // The writer we may have waited for can have moved or withdrawn a claim.
+        ensure!(
+            resolve(&mut **tx, kind, claims).await? == known,
+            "identity changed during publication"
+        );
         let conflict: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM claim WHERE entity_id=$1
             AND ($2::jsonb->>scheme)<>value) OR (SELECT retired FROM entity WHERE id=$1)",
@@ -329,7 +343,16 @@ pub async fn publish(
     facts: &Facts,
     legacy: Option<&crate::movies::Movie>,
 ) -> Result<bool> {
-    let shared = super::music::mergeable(&key.kind) && lock_music(tx, &key.kind, facts).await?;
+    // Read the last reply before the gate, since it can come from the archive.
+    // The caller holds this source row, so it cannot change meanwhile.
+    let (owner, saved, archived, sha): SavedSource = sqlx::query_as(
+        "SELECT entity_id,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha FROM source_record WHERE generation=$1",
+    )
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await?;
+    let previous = source_facts(saved, archived, sha).await?;
+    let shared = narrow(key) && lock_narrow(tx, &key.kind, facts).await?;
     if !shared {
         lock(tx).await?;
     }
@@ -355,13 +378,6 @@ pub async fn publish(
             .execute(&mut **tx)
             .await?;
     }
-    let (owner, saved, archived, sha): SavedSource = sqlx::query_as(
-        "SELECT entity_id,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha FROM source_record WHERE generation=$1",
-    )
-    .bind(generation)
-    .fetch_one(&mut **tx)
-    .await?;
-    let previous = source_facts(saved, archived, sha).await?;
     if previous.is_some_and(|previous| facts.loses_sections(&previous)) {
         sqlx::query("UPDATE source_record SET state='failed',error_code='incomplete_response',lease_until=NULL WHERE generation=$1")
             .bind(generation).execute(&mut **tx).await?;
