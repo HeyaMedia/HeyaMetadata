@@ -115,10 +115,15 @@ async fn quota(check: &Check<'_>) {
         let id = url.query_pairs().find(|(name, _)| name == "i").unwrap().1;
         json!({"Response":"True","imdbID":id,"Type":"movie","Ratings":[{"Source":"Internet Movie Database","Value":"8/10"}]})
     });
-    let tickets = [
-        check.post(&paths[0], 202).await,
-        check.post(&paths[1], 202).await,
-    ];
+    // A queued request reserves the last credit before a worker starts.
+    let ticket = check.post(&paths[0], 202).await;
+    assert_eq!(check.post(&paths[1], 503).await["code"], "provider_paused");
+    assert_eq!(fixture.count("/omdb"), 0);
+    // An operator may lower the budget after admission. Both workers must
+    // still enforce the new limit at the moment of the upstream call.
+    service.cli(&["budget", "omdb", "2"]).await;
+    let tickets = [ticket, check.post(&paths[1], 202).await];
+    service.cli(&["budget", "omdb", "1"]).await;
     let first = service.start("worker").await;
     let second = service.start("worker").await;
     eventually("both OMDb requests finish", async || {
