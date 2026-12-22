@@ -7,6 +7,7 @@ pub(crate) mod bulk;
 pub mod candidates;
 pub mod commands;
 mod coverage;
+mod crosswalk;
 pub mod discography;
 pub(crate) mod enrichment;
 pub mod episodic;

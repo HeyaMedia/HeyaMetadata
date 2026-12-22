@@ -158,6 +158,11 @@ become a language variant of the same episode record. An episode without a
 translation keeps the original text. A saved page is requested again after it
 expires. TMDB-backed records are not changed.
 
+TMDB episode records can name a TVDB episode ID that users entered by hand. The
+service does not claim the ID when the series' saved TVDB episode with that ID
+differs in both title and air date by more than a day. Projecting such a record
+removes an ID claimed earlier, unless a TVDB source describes the record.
+
 ### Music, storefronts and lyrics
 
 | Service | Heya spacing | Provider rules and scope |

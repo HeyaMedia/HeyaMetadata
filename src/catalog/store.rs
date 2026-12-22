@@ -266,6 +266,12 @@ pub async fn publish(
         }
     }
     let mut claims = facts.ids.clone();
+    if super::crosswalk::contradicted(tx, key, facts)
+        .await?
+        .is_some()
+    {
+        claims.remove("tvdb");
+    }
     // A merged music entity has a permanent redirect. Resolve ownership using
     // the verified target, but keep the receipt on its original source key.
     let target = claims
@@ -407,6 +413,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
             .await?,
         "retired entity"
     );
+    super::crosswalk::withdraw(tx, id).await?;
     let ids: Claims =
         sqlx::query_as::<_, (String, String)>("SELECT scheme,value FROM claim WHERE entity_id=$1")
             .bind(id)
@@ -457,6 +464,13 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
             if external.ends_with("/watch/providers") {
                 continue;
             }
+        }
+        // An episode ID that was withdrawn must not return through its source.
+        if provider == "tmdb"
+            && external.matches('/').count() == 2
+            && facts.ids.get("tvdb") != ids.get("tvdb")
+        {
+            facts.ids.remove("tvdb");
         }
         // Episode names in other languages do not describe this record.
         if provider == "tvdb" && super::translations::is_page(&external) {
