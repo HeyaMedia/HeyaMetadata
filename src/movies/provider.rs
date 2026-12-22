@@ -253,6 +253,11 @@ impl Provider {
                 }
                 return Outcome::Unauthorized;
             }
+            // The anonymous iTunes search refuses excess traffic with 403.
+            // There is no credential to reject, so do not pause the provider.
+            StatusCode::FORBIDDEN if key.provider == "apple" && key.kind == "search_recording" => {
+                return Outcome::Limited(retry_after(after));
+            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 match key.provider.as_str() {
                     "tvdb" => self.tvdb_session.clear(),

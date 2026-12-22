@@ -473,6 +473,7 @@ impl Query<'_> {
         Ok(results
             .into_iter()
             .map(|h| Hit {
+                store: None,
                 recording: None,
                 id: h
                     .id

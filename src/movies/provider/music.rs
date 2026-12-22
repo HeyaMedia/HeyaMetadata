@@ -169,6 +169,15 @@ impl Provider {
                     login::client_credentials(&self.client, &endpoint, id, secret)
                 }
             }
+            "deezer" | "apple" if key.kind == "search_recording" => {
+                let host = if key.provider == "deezer" {
+                    "api.deezer.com"
+                } else {
+                    "itunes.apple.com"
+                };
+                crate::catalog::store_search::request(&self.client, &self.base(host), key)
+                    .ok_or(Outcome::Invalid)?
+            }
             "apple" => {
                 let mut req = self
                     .client

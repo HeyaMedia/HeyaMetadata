@@ -45,6 +45,37 @@ After a play request, the [worker](../src/movies/video.rs) checks up to eight Yo
 
 The unlogged `deezer_preview` table holds signed album preview links for five minutes. Exclude its data from [backups](operations.md#backup-and-restore). Playback does not publish a catalogue revision.
 
+## Store fallback for recordings
+
+The [store search](../src/catalog/store_search.rs) finds songs that MusicBrainz does not return. It applies to a `recording` text search without IDs. It runs only after MusicBrainz answers with no candidates. A failed, paused or rate-limited request ends the lookup without a match.
+
+The steps are:
+
+1. Search Deezer once.
+2. Search Apple once if Deezer has no agreeing song.
+3. Check a Deezer ISRC (International Standard Recording Code) once in MusicBrainz.
+4. Read the chosen track by its ID.
+
+An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops the lookup.
+
+| Evidence | Agreement |
+| --- | --- |
+| Title | Equal after case, accent and punctuation folding. A featured-artist clause is not part of the title. |
+| Artist | The same names in any order. A featured name can be missing when the main artists match. A joint artist cannot be missing. |
+| Duration | Within 3 seconds. |
+| Version | The same remix, mix, live, instrumental, acoustic, edit, extended, sped up, slowed, nightcore, karaoke and cover words. |
+| Album | A live, instrumental or acoustic album needs the same word in the requested title. |
+
+Store entries with the same ISRC are one song. Entries with the same artist, title, version and duration are also one song. Exactly one song can bind. A request without a duration or artist only returns candidates.
+
+A MusicBrainz recording found by ISRC must meet the same rules. If several recordings or none of them agree, they become candidates. An unknown ISRC leaves the Deezer song.
+
+Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Heya caches results and misses for one hour. Apple searches use the US store.
+
+[Deezer](https://developers.deezer.com/api/search) documents its search only for signed-in developers. Heya uses `/search/track` with `artist:""` and `track:""`. Its [terms](https://developers.deezer.com/termsofuse) limit use to non-commercial purposes and restrict local copies. Deezer search lists only the main artist, so joint credits do not agree there.
+
+[Apple](https://performance-partners.apple.com/search-api) documents `/search` and about 20 calls a minute. Heya treats a 403 from search as a rate limit.
+
 ## Quotas and recovery
 
 All workers sharing PostgreSQL share [start times](../src/movies/worker.rs) and [budgets](../src/budget.rs). Account for other applications, databases, IP addresses and credentials drawing on the same upstream allowance. A cache hit costs no HTTP call.
@@ -118,7 +149,7 @@ The table gives the [default minimum interval](../migrations/0001_initial.sql) b
 | MusicBrainz (`musicbrainz`) | 1.1 s | [Public API](https://musicbrainz.org/doc/MusicBrainz_API#Application_rate_limiting_and_identification) **1/s per application** across searches, URL lookups and detail. [Enforcement](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) also measures the source IP average, User-Agent and service load. Sustained excess can reject every call from that IP with **503**. Identify the app and provide contact details. |
 | Cover Art Archive (`coverart`) | 1.1 s | The [CAA API](https://musicbrainz.org/doc/Cover_Art_Archive/API#Rate_limiting_rules) states no active rate rules at the CAA origin but lists 503 as a possible refusal. Downstream [Internet Archive](https://archive.org/developers/) limits are unknown. Heya charges each continuation separately. |
 | AcoustID (`acoustid`) | 1.1 s | [Public service](https://acoustid.org/webservice#rate-limiting) **3/s per user** for noncommercial access, with extra service-wide load protection. HTTP 429 or error 14 calls for increasing backoff. Heya supports a single authorized user scope. A user key is also required from 1 January 2027 UTC. [Commercial plans](https://acoustid.biz/) have separate allowances. |
-| Apple iTunes Lookup (`apple`) | 3.2 s | [iTunes Search API](https://performance-partners.apple.com/search-api) publishes **about 20/min**, subject to change. Apply this conservatively to [Lookup](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/LookupExamples.html). No separate Lookup allowance or scope was verified. Heya allows 18.75/min on average. |
+| Apple iTunes Search and Lookup (`apple`) | 3.2 s | [iTunes Search API](https://performance-partners.apple.com/search-api) publishes **about 20/min**, subject to change. Apply this conservatively to [Lookup](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/LookupExamples.html). No separate Lookup allowance or scope was verified. Heya allows 18.75/min on average. |
 | Deezer (`deezer`) | 1.1 s | **Reported** historical [50 requests/5 s per IP](https://stackoverflow.com/questions/28264392/does-the-deezer-api-request-quota-applies-by-url-or-oauth-token/28278457). The [official reference](https://developers.deezer.com/api) requires login. Check [quota error 4](https://github.com/miraclx/freyr-js/issues/32) in the JSON body. Current numeric allowance unconfirmed. |
 | Discogs (`discogs`) | 1.4 s | **Reported** [60/min authenticated and 25/min anonymous](https://apis.io/apis/discogs/discogs-database-api/), historically [per source IP](https://stackoverflow.com/questions/56686348/my-browser-based-js-api-client-works-but-seems-very-slow-to-process-requests-w). Check the [official guide](https://www.discogs.com/developers/#page:home,header:home-rate-limiting) for changes. Heya requires a token, averaging up to 42.86/min. Prefer actual [budget headers](https://pypi.org/project/discogs-sdk/0.6.0/) `X-Discogs-Ratelimit`, `-Used` and `-Remaining`. |
 | Last.fm (`lastfm`) | 1.1 s | [Terms §4.4](https://www.last.fm/api/tos#4.4) limit the operator to **600 requests in any rolling 5 min** (2/s average) **and 50,000 per calendar month**, aggregated across controlled accounts, keys and apps unless separately agreed in writing. [Error 29](https://www.last.fm/api/errorcodes) also signals short-term IP throttling. |

@@ -257,15 +257,128 @@ struct Source {
     choices: Option<Json<Vec<Choice>>>,
 }
 
+// A finished search that leads to another request is not an outcome yet.
+// Its lookups stay pending until the dispatcher moves them.
 async fn terminal(tx: &mut Tx<'_>, generation: Uuid) -> Result<Option<Source>> {
-    Ok(sqlx::query_as(
+    let source: Option<Source> = sqlx::query_as(
         "SELECT state,error_code,entity_id,
         CASE WHEN state='ready' AND starts_with(kind,'search_') THEN document END AS choices
         FROM source_record WHERE generation=$1 AND state NOT IN ('queued','running')",
     )
     .bind(generation)
     .fetch_optional(&mut **tx)
-    .await?)
+    .await?;
+    if let Some(choices) = source.as_ref().and_then(|s| s.choices.as_deref())
+        && following(tx, generation, choices).await?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(source)
+}
+
+async fn following(
+    tx: &mut Tx<'_>,
+    generation: Uuid,
+    choices: &[Choice],
+) -> Result<Option<SourceKey>> {
+    let key: SourceKey = sqlx::query_as(
+        "SELECT provider,kind,external,language FROM source_record WHERE generation=$1",
+    )
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await?;
+    super::store_search::follow(tx, &key, choices).await
+}
+
+/// Move lookups from a finished search to the request that follows it. This
+/// runs outside publication, which must not take the admission lock.
+pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
+    let waiting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM lookup_request r JOIN source_record s ON s.generation=r.generation
+         WHERE r.outcome IS NULL AND s.kind='search_recording' AND s.state='ready'
+         ORDER BY r.created_at,r.id LIMIT 16",
+    )
+    .fetch_all(pool)
+    .await?;
+    for id in waiting {
+        let mut tx = pool.begin().await?;
+        let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(27090341)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !available {
+            break;
+        }
+        let Some(request) = sqlx::query_as::<_, Request>(
+            "SELECT id,client_id,language,ids,sections FROM lookup_request
+             WHERE id=$1 AND outcome IS NULL FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            continue;
+        };
+        let Some((mut generation, Json(choices))) = sqlx::query_as::<_, (Uuid, Json<Vec<Choice>>)>(
+            "SELECT s.generation,s.document FROM lookup_request r
+             JOIN source_record s ON s.generation=r.generation WHERE r.id=$1 AND s.state='ready'",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            continue;
+        };
+        let mut outcome = None;
+        if let Some(key) = following(&mut tx, generation, &choices).await? {
+            match movies::reserve(&mut tx, jobs, request.client_id, &key, None, false, None).await?
+            {
+                Admission::Pending(r) => generation = r.request_id,
+                // Try again on a later tick.
+                Admission::Full => continue,
+                // A pause is not a miss. Let the caller ask again.
+                Admission::Paused => {
+                    outcome = Some(LookupResult {
+                        state: State::Failed,
+                        error_code: Some("service_unavailable".into()),
+                        ..pending(id)
+                    });
+                }
+                Admission::Missing => {
+                    outcome = Some(LookupResult {
+                        state: State::NoMatch,
+                        ..pending(id)
+                    });
+                }
+                Admission::Fresh | Admission::Failed | Admission::NotFailed => {
+                    generation = sqlx::query_scalar(
+                        "SELECT generation FROM source_record
+                         WHERE (provider,kind,external,language)=($1,$2,$3,$4)",
+                    )
+                    .bind(&key.provider)
+                    .bind(&key.kind)
+                    .bind(&key.external)
+                    .bind(&key.language)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        if outcome.is_none() {
+            sqlx::query("UPDATE lookup_request SET generation=$2 WHERE id=$1")
+                .bind(id)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(source) = terminal(&mut tx, generation).await? {
+                outcome = Some(resolve(&mut tx, &request, generation, &source).await?);
+            }
+        }
+        if let Some(outcome) = outcome {
+            finish(&mut tx, request, &outcome, true).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 async fn resolve(

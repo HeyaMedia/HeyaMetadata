@@ -42,6 +42,8 @@ mod recommendations;
 mod scale;
 #[path = "service/scheduler.rs"]
 mod scheduler;
+#[path = "service/store_search.rs"]
+mod store_search;
 #[path = "service/support.rs"]
 mod support;
 #[path = "service/workload.rs"]

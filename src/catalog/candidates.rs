@@ -5,7 +5,7 @@ use super::{
 };
 use crate::movies::SourceKey;
 use anyhow::Result;
-use heya_metadata_api::FingerprintRecording;
+use heya_metadata_api::{FingerprintRecording, StoreRecording};
 use riverqueue::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +21,12 @@ pub struct Choice {
     /// Fingerprint evidence, saved with the choice so receipts can replay it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<FingerprintRecording>,
+    /// Set on candidates that a store search found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreRecording>,
+    /// The only song that agrees with the request. It needs no selection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +34,9 @@ pub struct Query {
     pub query: String,
     pub year: Option<i32>,
     pub imdb: bool,
+    /// Recording evidence for the store fallback. MusicBrainz never receives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<super::store_search::Wanted>,
 }
 
 pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
@@ -53,6 +62,8 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     title: text(&m["title"]).or_else(|| text(&m["name"]))?,
                     date: text(&m["release_date"]).or_else(|| text(&m["first_air_date"])),
                     recording: None,
+                    store: None,
+                    bind: false,
                 })
             })
             .take(20)
@@ -113,6 +124,7 @@ pub(super) async fn tokens(
             date: c.date,
             candidate: token,
             recording: c.recording,
+            store: c.store,
         });
     }
     Ok(candidates)
@@ -176,6 +188,8 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     title: text(&m["name"]).or_else(|| text(&m["title"]))?,
                     date: text(&m["date"]).or_else(|| text(&m["first-release-date"])),
                     recording: None,
+                    store: None,
+                    bind: false,
                 })
             })
             .take(20)

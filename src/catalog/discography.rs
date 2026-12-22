@@ -12,6 +12,7 @@ mod titles;
 use matching::group;
 pub(crate) use matching::track_name;
 pub use titles::eastern;
+pub(crate) use titles::{key as title_key, variant};
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]

@@ -163,6 +163,28 @@ pub struct Hit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "server", sqlx(skip))]
     pub recording: Option<FingerprintRecording>,
+    /// What a store reported. Present only on candidates that exist in a store
+    /// search. Such a candidate has no MusicBrainz ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(skip))]
+    pub store: Option<StoreRecording>,
+}
+
+/// Evidence for one store candidate. Selecting it uses the store's identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreRecording {
+    /// deezer or apple.
+    pub provider: String,
+    /// The store's own track ID.
+    pub id: String,
+    pub title: String,
+    /// Artist credits as the store lists them. A search may omit featured artists.
+    #[serde(default)]
+    pub artists: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
 }
 
 /// Evidence for one fingerprint candidate. It never confirms an identity.

@@ -215,10 +215,27 @@ pub async fn discover(
         crate::archive::catalog::drain(pool).await?;
     }
     let mut next = plan(&mut *pool.acquire().await?, d, lang, local).await?;
-    if let Plan::Fetch(key) = next {
-        let decision = request(pool, jobs, actor, &key, None, false).await?;
-        if key.kind.starts_with("search_") {
+    if let Plan::Fetch(mut key) = next {
+        let mut followed = false;
+        while key.kind.starts_with("search_") {
+            let decision = request(pool, jobs, actor, &key, None, false).await?;
+            if decision.state == "no_match"
+                && let Some(following) = super::store_search::after(pool, &key).await?
+            {
+                key = following;
+                followed = true;
+                continue;
+            }
             return super::candidates::saved(pool, actor, &key, decision).await;
+        }
+        let decision = request(pool, jobs, actor, &key, None, false).await?;
+        // The fallback chose this record. Replanning the text would search again.
+        if followed {
+            crate::archive::catalog::drain(pool).await?;
+            if let Some(id) = decision.entity_id {
+                super::enrichment::on_read(pool, id).await;
+            }
+            return Ok(decision);
         }
         if decision.entity_id.is_none() {
             return Ok(decision);

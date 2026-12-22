@@ -81,6 +81,9 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
                 if let Err(error) = crate::archive::catalog::drain(&pool).await {
                     tracing::error!(%error, "could not publish pending catalog records");
                 }
+                if let Err(error) = crate::catalog::flows::advance(&pool, &client).await {
+                    tracing::error!(%error, "could not continue searches");
+                }
                 if let Err(error) = dispatch_extras(&pool, &client).await {
                     tracing::error!(%error, "could not dispatch optional sources");
                 }

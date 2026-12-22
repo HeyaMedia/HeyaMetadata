@@ -9,7 +9,7 @@ pub fn eastern(s: &str) -> bool {
 
 // Kana and Hangul are spelled phonetically, so a storefront romanization
 // can share the key. Kanji have no single reading and stay as written.
-pub(super) fn key(s: &str) -> String {
+pub(crate) fn key(s: &str) -> String {
     let normalized: String = s.nfkc().collect();
     let normalized = if eastern(&normalized) {
         hangul(&normalized).as_str().to_romaji()
@@ -261,7 +261,7 @@ fn retail(note: &str) -> bool {
 
 // A different recording of the same song, named in Latin, kana, Hangul or
 // Chinese. A concert must be marked, so "Live Forever" is not a variant.
-pub(super) fn variant(title: &str) -> Option<&'static str> {
+pub(crate) fn variant(title: &str) -> Option<&'static str> {
     let lower = title.to_lowercase();
     let any = |names: &[&str]| names.iter().any(|n| lower.contains(n));
     let words: Vec<_> = lower

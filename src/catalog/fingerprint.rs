@@ -143,6 +143,8 @@ pub fn parse(v: &Value) -> Option<Vec<Choice>> {
                 },
                 date: None,
                 recording: Some(recording),
+                store: None,
+                bind: false,
             })
             .collect(),
     )

@@ -25,6 +25,7 @@ pub mod screen;
 pub(crate) mod search;
 mod seed;
 mod store;
+pub(crate) mod store_search;
 pub mod suggestions;
 pub mod sync;
 pub mod tracklist;

@@ -617,6 +617,16 @@ fn fingerprint_hit() -> Value {
     }))
 }
 
+fn store_hit() -> Value {
+    wire::<Hit>(json!({
+        "candidate":CANDIDATE, "kind":"recording", "title":"Example Artist — Example recording",
+        "store":{
+            "provider":"deezer", "id":"123456789", "title":"Example recording",
+            "artists":["Example Artist"], "duration_ms":217000, "isrc":"XXAAA2400001"
+        }
+    }))
+}
+
 fn response_examples(media: &mut MediaType, id: &str, status: u16) {
     match (status, id) {
         (200, "catalogDetail") => {
@@ -658,6 +668,14 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                     }),
                 );
             }
+            if id == "discover" {
+                named(
+                    media,
+                    "store_selection",
+                    "Songs that only a store knows, without a MusicBrainz ID",
+                    json!({"state":"needs_selection","candidates":[store_hit()]}),
+                );
+            }
             named(media, "no_match", "No result", json!({"state":"no_match"}));
         }
         (200, "submitLookup" | "lookupStatus") => {
@@ -674,6 +692,12 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                 json!({
                     "state":"needs_selection","request_id":RECEIPT,"candidates":[provider_hit("movie", "The Matrix")]
                 }),
+            );
+            named(
+                media,
+                "store_selection",
+                "Songs that only a store knows, without a MusicBrainz ID",
+                json!({"state":"needs_selection","request_id":RECEIPT,"candidates":[store_hit()]}),
             );
             named(
                 media,

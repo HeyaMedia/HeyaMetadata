@@ -107,6 +107,7 @@ async fn known(
             title: item.record.title,
             date: item.record.date,
             candidate: None,
+            store: None,
         });
     }
     Ok(match (hits.len(), exact) {
@@ -159,6 +160,7 @@ pub(in crate::catalog) async fn plan(
             query: imdb.clone(),
             year: None,
             imdb: true,
+            store: None,
         }
     } else if let Some(q) = d.query.as_deref() {
         if !d.upstream {
@@ -168,6 +170,15 @@ pub(in crate::catalog) async fn plan(
             query: q.trim().to_lowercase(),
             year: d.year,
             imdb: false,
+            // Only a text lookup can continue at the stores.
+            store: (d.kind == "recording" && d.ids.is_empty()).then(|| {
+                let hints = d.hints.as_ref();
+                catalog::store_search::Wanted::new(
+                    q,
+                    hints.and_then(|h| h.artist.as_deref()),
+                    hints.and_then(|h| h.duration_ms),
+                )
+            }),
         }
     } else {
         return Ok(Plan::Invalid);
