@@ -65,7 +65,7 @@ pub async fn cleanup(pool: &PgPool) -> sqlx::Result<()> {
     // Keep batches short even after prolonged downtime. The stream row
     // serializes the removal of a committed prefix with publication.
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT floor FROM stream FOR UPDATE")
+    sqlx::query("SELECT floor FROM stream FOR NO KEY UPDATE")
         .execute(&mut *tx)
         .await?;
     sqlx::query("WITH prefix AS (

@@ -49,7 +49,7 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
         .workers(workers)
         // Match the database-wide fetch ceiling. A slow optional source and
         // a worker waiting for its gate must not occupy the entire pool.
-        .queue("default", QueueConfig::new(4))
+        .queue("default", QueueConfig::new(crate::movies::FETCHES as usize))
         .queue("maintenance", QueueConfig::new(1))
         .job_timeout(Duration::from_secs(30))
         .soft_stop_timeout(Duration::from_secs(15))

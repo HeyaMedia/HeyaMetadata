@@ -36,13 +36,122 @@ pub(super) async fn source_facts(
     }
 }
 
-// A single short commit order also protects cross-provider identity decisions.
-// Fetching and normalization happen before this transaction.
+// Identity decisions read claims and then write them. Music publications run
+// side by side: each shares this gate and locks the claims and the record it
+// changes. Everything else takes the gate and the stream row for itself. The
+// advisory gate queues fairly, which row locks alone would not.
+const IDENTITY_GATE: i64 = 27090343;
+const CLAIM_SEED: i64 = 27090344;
+const ENTITY_SEED: i64 = 27090345;
+/// Above this many new identities one publication excludes the others instead,
+/// so that it cannot fill the server's lock table.
+const MOST_CLAIM_LOCKS: usize = 256;
+
+/// Exclude every other publication until this transaction ends.
 pub async fn lock(tx: &mut Tx<'_>) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(IDENTITY_GATE)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("SELECT head FROM stream FOR UPDATE")
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+// KEY SHARE still excludes a FOR UPDATE, but lets a commit advance the head.
+async fn share(tx: &mut Tx<'_>) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(IDENTITY_GATE)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT head FROM stream FOR KEY SHARE")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn lock_entity(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text,$2))")
+        .bind(id)
+        .bind(ENTITY_SEED)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Hold off changes to the claims of one record, without stopping others.
+pub(crate) async fn lock_record(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    share(tx).await?;
+    lock_entity(tx, id).await
+}
+
+pub(crate) fn claim_key(kind: &str, scheme: &str, value: &str) -> String {
+    format!("{kind}\u{1f}{scheme}\u{1f}{value}")
+}
+
+/// Share the gate and lock these claims, all at once and in one order, so that
+/// two transactions cannot wait for each other. Returns false, with nothing
+/// locked, when the caller has to use `lock` instead.
+pub(crate) async fn lock_claims(tx: &mut Tx<'_>, keys: &[String]) -> Result<bool> {
+    if keys.len() > MOST_CLAIM_LOCKS {
+        return Ok(false);
+    }
+    share(tx).await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(key) FROM (
+           SELECT DISTINCT hashtextextended(x,$2) AS key FROM unnest($1::text[]) x ORDER BY 1
+         ) keys",
+    )
+    .bind(keys)
+    .bind(CLAIM_SEED)
+    .execute(&mut **tx)
+    .await?;
+    Ok(true)
+}
+
+/// Lock what one music publication can create: its own claims and the stubs
+/// that `relations::attach` adds for links nobody has named before.
+async fn lock_music(tx: &mut Tx<'_>, kind: &str, facts: &Facts) -> Result<bool> {
+    // Two records under these claims may be joined, which moves claims and
+    // rebuilds other records. That needs the whole gate.
+    if resolve(&mut **tx, kind, &facts.ids).await?.len() > 1 {
+        return Ok(false);
+    }
+    let links: BTreeSet<_> = facts
+        .links
+        .iter()
+        .filter_map(|link| link.target.as_ref())
+        .filter(|target| super::relations::names_identity(target))
+        .collect();
+    let new: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT r.kind,r.scheme,r.value
+         FROM jsonb_to_recordset($1) AS r(kind text,scheme text,value text)
+         WHERE NOT EXISTS (SELECT FROM claim c
+             WHERE (c.kind,c.scheme,c.value)=(r.kind,r.scheme,r.value))",
+    )
+    .bind(Json(&links))
+    .fetch_all(&mut **tx)
+    .await?;
+    let keys: Vec<String> = facts
+        .ids
+        .iter()
+        .map(|(scheme, value)| claim_key(kind, scheme, value))
+        .chain(new.iter().map(|(k, s, v)| claim_key(k, s, v)))
+        .collect();
+    // A savepoint, so that the locks can be given back.
+    let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
+    if !lock_claims(&mut attempt, &keys).await? {
+        return Ok(false);
+    }
+    // Nobody else can add these claims now. A second record may have appeared
+    // while we waited, and joining it needs the whole gate.
+    if resolve(&mut *attempt, kind, &facts.ids).await?.len() > 1 {
+        attempt.rollback().await?;
+        return Ok(false);
+    }
+    attempt.commit().await?;
+    Ok(true)
 }
 
 pub async fn resolve<'a>(
@@ -68,6 +177,8 @@ pub(super) async fn identify(tx: &mut Tx<'_>, kind: &str, claims: &Claims) -> Re
         return Ok(None);
     }
     let id = if let Some(&id) = known.first() {
+        // Held until commit, so that the next writer of this record sees ours.
+        lock_entity(tx, id).await?;
         let conflict: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM claim WHERE entity_id=$1
             AND ($2::jsonb->>scheme)<>value) OR (SELECT retired FROM entity WHERE id=$1)",
@@ -218,7 +329,10 @@ pub async fn publish(
     facts: &Facts,
     legacy: Option<&crate::movies::Movie>,
 ) -> Result<bool> {
-    lock(tx).await?;
+    let shared = super::music::mergeable(&key.kind) && lock_music(tx, &key.kind, facts).await?;
+    if !shared {
+        lock(tx).await?;
+    }
     let valid: bool = sqlx::query_scalar(
         "SELECT lease_until>clock_timestamp() AND deadline>clock_timestamp()
         FROM source_record WHERE generation=$1",
@@ -373,8 +487,10 @@ pub async fn change(
     if action != "upsert" {
         crate::archive::catalog::withdraw(tx, id, language).await?;
     }
-    sqlx::query("WITH next AS (UPDATE stream SET head=head+1 RETURNING head)
-        INSERT INTO catalog_change(seq,entity_id,language,revision,action,target) SELECT head,$1,$2,$3,$4,$5 FROM next")
+    // The feed position is assigned during commit, by the trigger that
+    // `db::connect` puts on this session's table. The stream row is then locked
+    // for that moment only, and positions still become visible in order.
+    sqlx::query("INSERT INTO pending_change(entity_id,language,revision,action,target) VALUES($1,$2,$3,$4,$5)")
         .bind(id).bind(language).bind(revision).bind(action).bind(target).execute(&mut **tx).await?;
     Ok(())
 }

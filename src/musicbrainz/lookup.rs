@@ -226,6 +226,15 @@ pub(crate) async fn link_artists(
         if facts.ids.len() < 2 {
             continue;
         }
+        // Only claims that already name two records can be joined. Skip the
+        // lock that stops every publication for all the others.
+        if crate::catalog::resolve(pool, &key.kind, &facts.ids)
+            .await?
+            .len()
+            < 2
+        {
+            continue;
+        }
         let mut tx = pool.begin().await?;
         crate::catalog::lock(&mut tx).await?;
         connected += crate::catalog::join_references(&mut tx, &key, &facts.ids).await?;

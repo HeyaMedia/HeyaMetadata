@@ -18,6 +18,10 @@ struct Claim {
     continuation: Option<String>,
 }
 
+/// Fetches that may run at once, over all providers. Each provider has its own
+/// slots and spacing below this.
+pub(crate) const FETCHES: i64 = 8;
+
 enum Start {
     Stop,
     Wait(Duration),
@@ -198,7 +202,7 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
     let Some((paused,banned,wait_ms,slots,interval)):Option<(bool,bool,i64,i32,i32)>=sqlx::query_as(
         "SELECT paused, coalesce(banned_until>clock_timestamp(),false),
          ceil(extract(epoch FROM next_start-clock_timestamp())*1000)::bigint,slots,interval_ms
-         FROM provider_gate WHERE provider=(SELECT provider FROM source_record WHERE generation=$1) FOR UPDATE",
+         FROM provider_gate WHERE provider=(SELECT provider FROM source_record WHERE generation=$1) FOR NO KEY UPDATE",
     )
     .bind(args.generation).fetch_optional(&mut *tx).await? else {return Ok(Start::Stop);};
     let row: Option<Claim> = sqlx::query_as(
@@ -244,7 +248,7 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
     let (busy,total):(i64,i64)=sqlx::query_as(
         "SELECT count(*) FILTER(WHERE provider=$1),count(*) FROM source_record WHERE state='running'")
         .bind(&row.key.provider).fetch_one(&mut *tx).await?;
-    if (!local && busy >= i64::from(slots)) || total >= 4 {
+    if (!local && busy >= i64::from(slots)) || total >= FETCHES {
         return Ok(Start::Wait(Duration::from_secs(1)));
     }
     let aid = crate::catalog::anime_sources::address(&row.key)
@@ -368,28 +372,34 @@ async fn finish(
     attempt: i32,
     reply: super::provider::Reply,
 ) -> Result<()> {
-    let mut tx = begin_postgres(pool).await?;
     let super::provider::Reply { outcome, hold, raw } = reply;
     let delay = match &outcome {
         Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
         _ => hold,
     };
-    // Lock order is always gate, then source. A provider cooldown applies to all workers.
+    // Lock order is always gate, then source. A provider cooldown applies to all
+    // workers. It commits on its own, because a gate row held across a
+    // publication would stall every claim behind it.
+    if !matches!(outcome, Outcome::Banned(_)) {
+        if let Some(seconds) = delay {
+            sqlx::query(
+                "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
+                  blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
+            )
+            .bind(seconds as f64)
+            .bind(&key.provider)
+            .execute(pool)
+            .await?;
+        } else if matches!(outcome, Outcome::Unauthorized) {
+            sqlx::query("UPDATE provider_gate SET paused=true WHERE provider=$1")
+                .bind(&key.provider)
+                .execute(pool)
+                .await?;
+        }
+    }
+    let mut tx = begin_postgres(pool).await?;
     if matches!(outcome, Outcome::Banned(_)) {
         ban(&mut tx, &key.provider).await?;
-    } else if let Some(seconds) = delay {
-        sqlx::query(
-            "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
-              blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
-        )
-        .bind(seconds as f64).bind(&key.provider)
-        .execute(&mut *tx)
-        .await?;
-    } else if matches!(outcome, Outcome::Unauthorized) {
-        sqlx::query("UPDATE provider_gate SET paused=true WHERE provider=$1")
-            .bind(&key.provider)
-            .execute(&mut *tx)
-            .await?;
     }
     let active: Option<i64> = sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM deadline-now()))::bigint FROM source_record
@@ -600,7 +610,7 @@ async fn requeue(tx: &mut crate::catalog::Tx<'_>) -> Result<()> {
              WHERE g.provider=$1 AND g.automatic AND NOT g.paused AND g.next_start<=now()
                AND g.requeue_after<=now() AND coalesce(g.banned_until<=now(),true)
                AND coalesce((SELECT remaining>0 FROM provider_usage u WHERE u.provider=g.provider),true)
-             FOR UPDATE SKIP LOCKED",
+             FOR NO KEY UPDATE SKIP LOCKED",
         )
         .bind(provider)
         .fetch_optional(&mut **tx)
@@ -667,7 +677,7 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Durati
               THEN s.search AND a.deadline<=s.deadline
               ELSE s.search OR a.deadline<=s.deadline END)
          AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
-         ORDER BY g.next_start LIMIT 4 FOR UPDATE OF g SKIP LOCKED")
+         ORDER BY g.next_start LIMIT 4 FOR NO KEY UPDATE OF g SKIP LOCKED")
         .bind(local)
         .fetch_all(&mut *tx).await?;
     rows.extend(provided);

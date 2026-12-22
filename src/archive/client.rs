@@ -2,7 +2,10 @@ use crate::response_body;
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, Url, header::HeaderValue};
-use std::time::Duration;
+use std::{
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 // Keep the error classification without logging a query URL or body.
 #[derive(Debug)]
@@ -30,6 +33,34 @@ fn transport(err: reqwest::Error) -> anyhow::Error {
 
 pub(crate) fn transient(error: &anyhow::Error) -> bool {
     error.is::<Transport>()
+}
+
+// Every caller shares one connection pool. A client of its own made each query
+// pay for a new TCP and TLS handshake.
+fn transport_client(ca: Option<String>) -> Result<Client> {
+    static SHARED: Mutex<Option<(Option<String>, Client)>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((trusted, client)) = shared.as_ref()
+        && *trusted == ca
+    {
+        return Ok(client.clone());
+    }
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        // Shorter than the server keeps an idle connection, since a request
+        // that meets a closed one is not sent again.
+        .pool_idle_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(120));
+    if let Some(pem) = &ca {
+        let ca = reqwest::Certificate::from_pem(pem.as_bytes())
+            .context("invalid ClickHouse CA certificate")?;
+        builder = builder.tls_certs_only([ca]);
+    }
+    let client = builder.build()?;
+    *shared = Some((ca, client.clone()));
+    Ok(client)
 }
 
 pub(crate) struct ClickHouse {
@@ -81,18 +112,12 @@ impl ClickHouse {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "invalid ClickHouse database name"
         );
-        let mut builder = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(120));
-        if let Ok(pem) = std::env::var("HEYA_METADATA_CLICKHOUSE_CA_PEM") {
-            ensure!(endpoint.scheme() == "https", "ClickHouse CA requires HTTPS");
-            let ca = reqwest::Certificate::from_pem(pem.as_bytes())
-                .context("invalid ClickHouse CA certificate")?;
-            builder = builder.tls_certs_only([ca]);
-        }
-        let client = builder.build()?;
+        let ca = std::env::var("HEYA_METADATA_CLICKHOUSE_CA_PEM").ok();
+        ensure!(
+            ca.is_none() || endpoint.scheme() == "https",
+            "ClickHouse CA requires HTTPS"
+        );
+        let client = transport_client(ca)?;
         let (username, password) = if local {
             (
                 "heya".to_string(),

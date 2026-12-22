@@ -6,12 +6,39 @@ use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
 
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
+// Change-feed entries wait in a table of the session until commit. A deferred
+// trigger then numbers them under the stream row lock, which lasts until the
+// commit is done. A reader that saw a position can never later miss a smaller
+// one. The objects are temporary, so other releases never see them.
+const PENDING_CHANGES: &str = "
+CREATE TEMPORARY TABLE pending_change(
+    entity_id uuid NOT NULL, language text NOT NULL, revision bigint NOT NULL,
+    action text NOT NULL, target uuid
+) ON COMMIT DELETE ROWS;
+CREATE FUNCTION pg_temp.number_change() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE position bigint;
+BEGIN
+    UPDATE stream SET head=head+1 RETURNING head INTO position;
+    INSERT INTO catalog_change(seq,entity_id,language,revision,action,target)
+        VALUES (position,NEW.entity_id,NEW.language,NEW.revision,NEW.action,NEW.target);
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER number_change AFTER INSERT ON pending_change
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.number_change();
+";
+
 pub async fn connect() -> Result<PgPool> {
     let url = env::var("HEYA_METADATA_DATABASE_URL")
         .context("set HEYA_METADATA_DATABASE_URL to a dedicated PostgreSQL database")?;
     PgPoolOptions::new()
-        .max_connections(12)
+        .max_connections(24)
         .acquire_timeout(Duration::from_secs(5))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql(PENDING_CHANGES).execute(conn).await?;
+                Ok(())
+            })
+        })
         .connect(&url)
         .await
         .context("connect to PostgreSQL")

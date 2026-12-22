@@ -13,6 +13,7 @@ use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 pub use provider::Provider;
+pub(crate) use worker::FETCHES;
 pub use worker::{dispatch, fetch, park_abandoned};
 
 /// The identity our AniDB allowance is tied to. Send it on every AniDB request.
@@ -258,10 +259,12 @@ pub(crate) async fn reserve(
         .execute(&mut **tx)
         .await?;
     crate::catalog::suggestions::gate(tx, &key.provider).await?;
+    // A ban locks the gate for update, so it still waits for this admission.
+    // Claims and dispatch only move the next start and can go on.
     let (paused,banned,defer):(bool,bool,bool)=sqlx::query_as(
         "SELECT paused OR coalesce(blocked_until>clock_timestamp()+interval '15 minutes',false),
         coalesce(banned_until>clock_timestamp(),false),
-        next_start>clock_timestamp()+interval '1500 milliseconds' FROM provider_gate WHERE provider=$1 FOR UPDATE")
+        next_start>clock_timestamp()+interval '1500 milliseconds' FROM provider_gate WHERE provider=$1 FOR KEY SHARE")
             .bind(&key.provider)
             .fetch_one(&mut **tx)
             .await?;

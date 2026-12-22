@@ -9,18 +9,21 @@ use sqlx::{PgPool, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// Whether a link to this target gets an identity of its own.
+pub(super) fn names_identity(r: &Reference) -> bool {
+    r.kind != "video"
+        && r.kind != "url"
+        && r.scheme != "lastfm_url"
+        && !matches!(r.scheme.as_str(), "anilist" | "mal")
+}
+
 // Bulk allocate minimal identities for typed references. No provider work or
 // content publication is implied by a stub. A local detail lookup can fill it.
 pub async fn attach(tx: &mut Tx<'_>, id: Uuid, links: &mut [Link]) -> Result<()> {
     let refs: BTreeSet<_> = links
         .iter()
         .filter_map(|l| l.target.as_ref())
-        .filter(|r| {
-            r.kind != "video"
-                && r.kind != "url"
-                && r.scheme != "lastfm_url"
-                && !matches!(r.scheme.as_str(), "anilist" | "mal")
-        })
+        .filter(|r| names_identity(r))
         .collect();
     if refs.is_empty() {
         return Ok(());

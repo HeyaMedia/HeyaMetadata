@@ -62,7 +62,21 @@ pub(super) async fn save(tx: &mut Tx<'_>, choices: &[Choice]) -> Result<Vec<Opti
         return Ok(ids);
     }
     // Two searches can return the same new record at once.
-    super::store::lock(tx).await?;
+    let shared = choices
+        .iter()
+        .filter(|c| c.recording.is_none())
+        .all(|c| super::music::mergeable(&c.kind));
+    let keys: Vec<String> = choices
+        .iter()
+        .filter(|c| c.recording.is_none())
+        .filter_map(|c| {
+            let (scheme, value) = identity(&c.ids)?;
+            Some(super::store::claim_key(&c.kind, scheme, value))
+        })
+        .collect();
+    if !(shared && super::store::lock_claims(tx, &keys).await?) {
+        super::store::lock(tx).await?;
+    }
     let saved: Vec<(i32, Uuid)> = sqlx::query_as(
         "WITH requested AS MATERIALIZED (
            SELECT DISTINCT ON (kind,scheme,value) r.*,gen_random_uuid() AS proposed

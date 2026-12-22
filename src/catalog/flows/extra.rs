@@ -116,9 +116,9 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
             // again on publication, never kept dormant for a missing ID.
             complete = true;
         } else {
-            // Check once more under the publication lock so an arriving
-            // identity cannot wake this row just before it goes to sleep.
-            crate::catalog::lock(&mut tx).await?;
+            // Check once more while no publication can add a claim to this
+            // record, so one cannot wake this row just before it goes to sleep.
+            crate::catalog::lock_record(&mut tx, t.entity_id).await?;
             if t.key(&claims(&mut tx, t.entity_id).await?).is_some() {
                 delay = Some(0.0);
             }
