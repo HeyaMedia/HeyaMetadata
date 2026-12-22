@@ -42,6 +42,26 @@ async fn mirror(
     .bind(args.previous_attempts)
     .fetch_optional(pool)
     .await?;
+    if let Some(key) = &key
+        && key.kind.starts_with("search_")
+    {
+        // Our copy is complete, so its answer is the answer. A failure here
+        // retries the job. It never turns into a request to MusicBrainz.
+        let Some(items) =
+            tokio::time::timeout(Duration::from_secs(30), crate::musicbrainz::results(key))
+                .await??
+        else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            key.clone(),
+            super::provider::Reply {
+                outcome: Outcome::Results(items),
+                hold: None,
+                raw: None,
+            },
+        )));
+    }
     if let Some(key) = key
         && let Ok(Ok(Some(facts))) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -95,6 +115,11 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
         cached.is_none_or(|k| k == &row.key),
         "source changed during mirror read"
     );
+    // Our copy of MusicBrainz answers its searches. Wait for the copy instead
+    // of asking the site.
+    if !local && crate::musicbrainz::searches(&row.key) {
+        return Ok(Start::Wait(Duration::from_secs(30)));
+    }
     if paused || (!local && wait_ms > 0) {
         return Ok(Start::Wait(if paused {
             Duration::from_secs(30)
@@ -399,13 +424,30 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
 // no new River jobs. Dispatch at most one waiting source per open provider.
 pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Duration> {
     let mut tx = begin_postgres(pool).await?;
-    let rows: Vec<(Uuid,i32)>=sqlx::query_as(
+    let local = crate::musicbrainz::read_enabled();
+    let songs = crate::musicbrainz::songs_ready();
+    // The site's cooldown and spacing do not apply to our own copy.
+    let mut rows: Vec<(Uuid, i32)> = if local {
+        sqlx::query_as(
+            "SELECT generation,attempts FROM source_record
+             WHERE provider='musicbrainz' AND state='queued' AND deferred AND deadline>now()
+               AND starts_with(kind,'search_') AND ($1 OR kind<>'search_recording')
+             ORDER BY deadline LIMIT 8 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(songs)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let provided: Vec<(Uuid,i32)>=sqlx::query_as(
         "SELECT s.generation,s.attempts FROM provider_gate g
          CROSS JOIN LATERAL (
            SELECT generation,attempts,deadline,
              provider='musicbrainz' AND starts_with(kind,'search_') AS search
            FROM source_record r
            WHERE r.provider=g.provider AND state='queued' AND deferred AND deadline>now()
+             AND NOT ($1 AND provider='musicbrainz' AND starts_with(kind,'search_'))
            ORDER BY search,deadline LIMIT 1 FOR UPDATE SKIP LOCKED
          ) s WHERE NOT g.paused AND g.next_start<=now()
          AND NOT EXISTS (SELECT FROM source_record a WHERE a.provider=g.provider
@@ -415,7 +457,9 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Durati
               ELSE s.search OR a.deadline<=s.deadline END)
          AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
          ORDER BY g.next_start LIMIT 4 FOR UPDATE OF g SKIP LOCKED")
+        .bind(local)
         .fetch_all(&mut *tx).await?;
+    rows.extend(provided);
     for (generation, previous_attempts) in rows {
         sqlx::query("UPDATE source_record SET deferred=false WHERE generation=$1")
             .bind(generation)

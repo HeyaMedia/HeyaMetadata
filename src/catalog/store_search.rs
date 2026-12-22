@@ -65,6 +65,10 @@ fn wanted(key: &SourceKey) -> Option<(Query, Wanted)> {
     Some((query, wanted))
 }
 
+pub(crate) fn requested(key: &SourceKey) -> Option<Wanted> {
+    wanted(key).map(|(_, wanted)| wanted)
+}
+
 /// True if MusicBrainz results for this search must agree with the request:
 /// a lookup with an artist and a duration, or the check of a recording code.
 /// Other searches keep every result for a person to browse.
@@ -133,7 +137,7 @@ pub(crate) fn musicbrainz_query(key: &SourceKey, query: &Query) -> (String, &'st
 }
 
 // "(feat. X)" and "feat. X" name a credit and are not part of the title.
-fn split_featured(value: &str) -> (String, String) {
+pub(crate) fn split_featured(value: &str) -> (String, String) {
     let lower = value.to_ascii_lowercase();
     let found = [
         "(feat.",
@@ -178,6 +182,17 @@ fn split_featured(value: &str) -> (String, String) {
             .to_owned(),
         names.trim().to_owned(),
     )
+}
+
+/// Every name in a credit, as search keys.
+pub(crate) fn artist_keys(credit: &str) -> Vec<String> {
+    let (head, featured) = split_featured(credit);
+    names(&head)
+        .into_iter()
+        .chain(names(&featured))
+        .map(|name| super::lookup::name_key(&name))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn names(credit: &str) -> Vec<String> {

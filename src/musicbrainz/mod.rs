@@ -5,11 +5,15 @@ mod direct;
 mod stream;
 pub(crate) use columnar::Mirror;
 pub(crate) use direct::{enabled as clickhouse_enabled, init};
+pub(crate) use songs::{maintain as maintain_songs, ready as songs_ready};
 pub(crate) use store::Relation;
+mod find;
 mod lookup;
+pub(crate) use find::{results, searches};
 pub(crate) use lookup::{facts, link_artists};
 mod search;
 pub(crate) use search::{ArtistPreview, SearchHit, maintain_ranking};
+mod songs;
 mod source;
 mod store;
 
