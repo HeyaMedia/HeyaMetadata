@@ -32,10 +32,10 @@ pub(super) fn parse(album: &str, data: &Value) -> Outcome {
         .as_u64()
         .is_some_and(|id| id.to_string() == album)
     {
-        return Outcome::Invalid;
+        return Outcome::invalid("album preview names another album");
     }
     let Some(rows) = data["tracks"]["data"].as_array() else {
-        return Outcome::Invalid;
+        return Outcome::invalid("album preview has no track list");
     };
     let mut clips = std::collections::BTreeMap::new();
     for row in rows.iter().take(100) {

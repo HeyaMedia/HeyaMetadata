@@ -19,7 +19,7 @@ fn anidb_error(body: &[u8]) -> Option<Outcome> {
         text: String,
     }
     let Ok(error) = quick_xml::de::from_reader::<_, Error>(body) else {
-        return Some(Outcome::Invalid);
+        return Some(Outcome::invalid("unreadable AniDB error"));
     };
     let message = error.text.to_ascii_lowercase();
     Some(if message.contains("banned") {
@@ -31,7 +31,7 @@ fn anidb_error(body: &[u8]) -> Option<Outcome> {
     {
         Outcome::Unauthorized
     } else {
-        Outcome::Invalid
+        Outcome::invalid("unrecognised AniDB error")
     })
 }
 
@@ -44,12 +44,12 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         }
         return crate::catalog::anime_sources::parse(key, body)
             .filter(|f| f.links.len() <= 10000)
-            .map_or(Outcome::Invalid, |facts| {
+            .map_or(Outcome::invalid("anime record did not parse"), |facts| {
                 Outcome::Found(Box::new(Payload { movie: None, facts }))
             });
     }
     let Ok(data) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Outcome::Invalid;
+        return Outcome::invalid("answer is not JSON");
     };
     if key.external.ends_with("/similar") && (key.provider != "lastfm" || data["error"].is_null()) {
         let items = match key.provider.as_str() {
@@ -57,14 +57,13 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             "apple_music" => &data["data"],
             "lastfm" if key.kind == "artist" => &data["similarartists"]["artist"],
             "lastfm" => &data["similartracks"]["track"],
-            _ => return Outcome::Invalid,
+            _ => return Outcome::invalid("similar list from an unsupported provider"),
         };
         if items.as_array().is_some_and(Vec::is_empty) {
             return Outcome::Missing;
         }
         let Some(facts) = crate::catalog::suggestions::parse(key, &data) else {
-            tracing::warn!(provider = %key.provider, "unusable similar list");
-            return Outcome::Invalid;
+            return Outcome::invalid("similar list did not parse");
         };
         return Outcome::Found(Box::new(Payload { movie: None, facts }));
     }
@@ -76,14 +75,14 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
                 .any(|items| items.len() > 10000)
         })
     {
-        return Outcome::Invalid;
+        return Outcome::invalid("answer is not an object, or has an oversized list");
     }
     if key.provider == "musicbrainz" && key.kind == "artist_url" {
         if data["resource"] != key.external {
-            return Outcome::Invalid;
+            return Outcome::invalid("artist URL answer names another resource");
         }
         let Some(relations) = data["relations"].as_array() else {
-            return Outcome::Invalid;
+            return Outcome::invalid("artist URL answer has no relations");
         };
         let mut artists = std::collections::BTreeMap::new();
         for relation in relations {
@@ -111,6 +110,11 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
     if key.provider == "deezer" && data["error"]["code"] == 4 {
         return Outcome::Limited(60);
     }
+    // Deezer has no record under this ID, and says so with a successful status.
+    if key.provider == "deezer" && data["error"]["code"] == 800 && !key.kind.starts_with("search_")
+    {
+        return Outcome::Missing;
+    }
     if let Some(kind) = key.kind.strip_prefix("search_") {
         let items = if matches!(key.provider.as_str(), "deezer" | "apple") {
             crate::catalog::store_search::parse(key, &data)
@@ -126,30 +130,33 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         } else {
             crate::catalog::candidates::parse_tmdb(kind, &data)
         };
-        return items.map_or(Outcome::Invalid, Outcome::Results);
+        return items.map_or(
+            Outcome::invalid("search results did not parse"),
+            Outcome::Results,
+        );
     }
     if key.provider == "tmdb" && key.external.ends_with("/watch/providers") {
         return crate::catalog::watch::Address::parse(key)
             .and_then(|a| a.facts(&data))
-            .map_or(Outcome::Invalid, |facts| {
+            .map_or(Outcome::invalid("watch providers did not parse"), |facts| {
                 Outcome::Found(Box::new(Payload { movie: None, facts }))
             });
     }
     if key.legacy() {
         let Ok(mut movie) = serde_json::from_value::<Movie>(data.clone()) else {
-            return Outcome::Invalid;
+            return Outcome::invalid("movie record did not parse");
         };
         if movie.id.to_string() != key.external
             || movie.title.trim().is_empty()
             || movie.title.len() > 2048
         {
-            return Outcome::Invalid;
+            return Outcome::invalid("movie record has another ID or no usable title");
         }
         movie.release_date = movie.release_date.filter(|d| !d.is_empty());
         movie.genres.sort_by_key(|g| g.id);
         let facts = screen::movie(&movie, &key.language, &data);
         if facts.links.len() > 10000 || facts.artwork.len() > 2500 {
-            return Outcome::Invalid;
+            return Outcome::invalid("movie record has too many links or images");
         }
         return Outcome::Found(Box::new(Payload {
             movie: Some(movie),
@@ -163,10 +170,14 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             Some("Request limit reached!") => Outcome::Banned("provider_quota"),
             // OMDb's answer for an episode that it lists but holds no data for.
             Some("Error getting data.") => Outcome::Missing,
-            error => {
-                tracing::warn!(error, "unusable OMDb answer");
-                Outcome::Invalid
-            }
+            error => Outcome::invalid(format!(
+                "OMDb error: {}",
+                error
+                    .unwrap_or("none given")
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            )),
         };
     }
     // The IMDb ID names another kind of title, such as the series of an
@@ -196,7 +207,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             10 | 26 => Outcome::Unauthorized,
             11 | 16 => Outcome::Transient,
             29 => Outcome::Limited(300),
-            _ => Outcome::Invalid,
+            _ => Outcome::invalid("unrecognised Last.fm error"),
         };
     }
     if key.provider == "apple"
@@ -295,6 +306,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         {
             Outcome::Missing
         }
-        _ => Outcome::Invalid,
+        _ if !data["error"].is_null() => Outcome::invalid("provider answered with an error"),
+        _ => Outcome::invalid("record did not parse, or names another ID"),
     }
 }

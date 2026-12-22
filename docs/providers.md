@@ -47,7 +47,7 @@ The unlogged `deezer_preview` table holds signed album preview links for five mi
 
 ## Recording text lookups and store fallback
 
-The [recording search](../src/catalog/store_search.rs) applies to a `recording` text search without IDs. A failed, paused or rate-limited request ends the lookup without a match.
+The [recording search](../src/catalog/store_search.rs) applies to a `recording` text search without IDs. A failed, paused or rate-limited request ends the lookup without a match. A Deezer search with an unusable answer is skipped, and Apple decides.
 
 With an artist and a duration, Heya sends MusicBrainz one quoted `recording` and `artist` query. It escapes Lucene characters and reads up to 100 results. Only agreeing recordings count, and video recordings never do. One agreeing recording binds if the result list is complete. Several become candidates, because a request carries no album to choose between them.
 
@@ -89,6 +89,8 @@ Searches send the artist and title under the client name `MetadataClient/1.0`. T
 All workers sharing PostgreSQL share [start times](../src/movies/worker.rs) and [budgets](../src/budget.rs). Account for other applications, databases, IP addresses and credentials drawing on the same upstream allowance. A cache hit costs no HTTP call.
 
 Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. Four HTTP calls can run across replicas, with two per worker. Each resource has 15 minutes and at most three charged starts, including logins, redirect continuations and retries. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
+
+A source that never made a record can be asked again after its budget ran out, or after a transient failure or rate limit, once its 15 minutes have passed. An unusable answer can be asked for again after a day. Each new request has a new budget. The `source fetch failed` warning names the provider, the kind, the error code and why an answer was unusable.
 
 TMDB series can include several roles for each guest actor. Heya keeps up to 50,000 links per series, including season links. If aggregate credits exceed the remaining space, Heya logs a warning and keeps the series and its seasons.
 

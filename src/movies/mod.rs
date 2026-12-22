@@ -278,6 +278,13 @@ pub(crate) async fn reserve(
                     (error_code='expired' AND attempts=0) OR
                     (starts_with(kind,'search_') AND deadline<now()) OR
                     (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')) OR
+                    -- A failure that need not last, for a source that never
+                    -- made a record.
+                    (entity_id IS NULL AND deadline<now() AND error_code IN
+                        ('budget_exhausted','upstream_unavailable','rate_limited')) OR
+                    -- The parser may have changed since, or the provider.
+                    (entity_id IS NULL AND error_code='invalid_response'
+                        AND deadline<now()-interval '1 day') OR
                     -- A lookup by ID that never made a record, such as one for
                     -- a merged ID, can be asked again once its budget ran out.
                     (provider='musicbrainz' AND entity_id IS NULL

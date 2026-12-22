@@ -222,10 +222,10 @@ impl Song {
 
     pub(super) fn parse(&self, body: &[u8], candidates: Option<&str>) -> Outcome {
         let Ok(data) = serde_json::from_slice::<Value>(body) else {
-            return Outcome::Invalid;
+            return Outcome::invalid("video search answer is not JSON");
         };
         let Some(items) = data["items"].as_array() else {
-            return Outcome::Invalid;
+            return Outcome::invalid("video search answer has no items");
         };
         let Some(ids) = candidates else {
             let ids = items

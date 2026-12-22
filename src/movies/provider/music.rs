@@ -84,7 +84,7 @@ impl Provider {
                     .bind(&key.external).bind(uuid::Uuid::nil()).fetch_optional(pool).await;
                 let (duration, fp) = match row {
                     Ok(Some(r)) => r,
-                    Ok(None) => return Err(Outcome::Invalid),
+                    Ok(None) => return Err(Outcome::invalid("no fingerprint for this request")),
                     Err(_) => return Err(Outcome::Transient),
                 };
                 // Fingerprints have been restricted to the URL-safe alphabet during admission.
@@ -103,8 +103,8 @@ impl Provider {
             "spotify"
                 if !self.fixture && self.spotify_id.is_none() && self.spotify_secret.is_none() =>
             {
-                let kind =
-                    crate::catalog::optional::spotify_resource(key).ok_or(Outcome::Invalid)?;
+                let kind = crate::catalog::optional::spotify_resource(key)
+                    .ok_or(Outcome::invalid("stored Spotify key is malformed"))?;
                 let url = format!("https://open.spotify.com/{kind}/{}", key.external);
                 self.client
                     .get("https://open.spotify.com/oembed")
@@ -133,7 +133,7 @@ impl Provider {
                         "artist" => "artists",
                         "recording" if spotify => "tracks",
                         "release" | "release_group" => "albums",
-                        _ => return Err(Outcome::Invalid),
+                        _ => return Err(Outcome::invalid("kind the provider does not serve")),
                     };
                     let mut request = if spotify {
                         self.client.get(format!(
@@ -179,7 +179,7 @@ impl Provider {
                     "itunes.apple.com"
                 };
                 crate::catalog::store_search::request(&self.client, &self.base(host), key)
-                    .ok_or(Outcome::Invalid)?
+                    .ok_or(Outcome::invalid("search key is malformed"))?
             }
             "apple" => {
                 let mut req = self
@@ -198,7 +198,7 @@ impl Provider {
                     "artist" => "artist",
                     "recording" => "track",
                     "release" | "release_group" | "album_preview" => "album",
-                    _ => return Err(Outcome::Invalid),
+                    _ => return Err(Outcome::invalid("kind the provider does not serve")),
                 };
                 self.client
                     .get(format!(
@@ -230,7 +230,7 @@ impl Provider {
                 let id = key
                     .external
                     .strip_suffix("/similar")
-                    .ok_or(Outcome::Invalid)?;
+                    .ok_or(Outcome::invalid("stored key lacks its suffix"))?;
                 let (kind, param, algorithm) = if key.kind == "artist" {
                     (
                         "artists",
@@ -255,7 +255,7 @@ impl Provider {
                 let id = key
                     .external
                     .strip_suffix("/similar")
-                    .ok_or(Outcome::Invalid)?;
+                    .ok_or(Outcome::invalid("stored key lacks its suffix"))?;
                 let mut req = self
                     .client
                     .get(format!(
@@ -274,7 +274,7 @@ impl Provider {
                 let id = key
                     .external
                     .strip_suffix("/similar")
-                    .ok_or(Outcome::Invalid)?;
+                    .ok_or(Outcome::invalid("stored key lacks its suffix"))?;
                 let section = if key.kind == "movie" {
                     "movies"
                 } else {
@@ -344,8 +344,8 @@ impl Provider {
                     ("fmt", "json"),
                 ]),
             "musicbrainz" if key.kind == "artist" && key.external.contains('/') => {
-                let (id, offset) =
-                    crate::catalog::music::group_address(key).ok_or(Outcome::Invalid)?;
+                let (id, offset) = crate::catalog::music::group_address(key)
+                    .ok_or(Outcome::invalid("stored page key is malformed"))?;
                 self.client
                     .get(format!(
                         "{}/ws/2/release-group",
@@ -367,13 +367,13 @@ impl Provider {
                 };
                 let kind = key.kind.strip_prefix("search_").unwrap_or(&key.kind);
                 let Some((path, includes)) = crate::catalog::music::endpoint(kind) else {
-                    return Err(Outcome::Invalid);
+                    return Err(Outcome::invalid("kind the provider does not serve"));
                 };
                 if key.kind.starts_with("search_") {
                     let Ok(params) =
                         serde_json::from_str::<crate::catalog::candidates::Query>(&key.external)
                     else {
-                        return Err(Outcome::Invalid);
+                        return Err(Outcome::invalid("search key is malformed"));
                     };
                     let (query, limit) =
                         crate::catalog::store_search::musicbrainz_query(key, &params);
@@ -387,9 +387,13 @@ impl Provider {
                         Some(target) if crate::catalog::music::mergeable(kind) => {
                             crate::catalog::music::mbid(target)
                                 .filter(|id| id != &key.external)
-                                .ok_or(Outcome::Invalid)?
+                                .ok_or(Outcome::invalid("merge target is malformed"))?
                         }
-                        Some(_) => return Err(Outcome::Invalid),
+                        Some(_) => {
+                            return Err(Outcome::invalid(
+                                "merge target for a kind that cannot merge",
+                            ));
+                        }
                         None => key.external.clone(),
                     };
                     self.client
@@ -399,7 +403,7 @@ impl Provider {
             }
             "coverart" if let Some(location) = continuation => {
                 if self.fixture || crate::catalog::music::archive_id(location).is_none() {
-                    return Err(Outcome::Invalid);
+                    return Err(Outcome::invalid("stored cover location is malformed"));
                 }
                 self.client.get(location)
             }

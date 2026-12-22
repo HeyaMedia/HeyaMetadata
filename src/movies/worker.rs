@@ -408,7 +408,10 @@ async fn finish(
     match outcome {
         Outcome::Banned(code) => {
             later(&mut tx, generation).await?;
-            tracing::warn!(%generation, attempt, code, state = "later", "source fetch failed");
+            tracing::warn!(
+                provider = %key.provider, kind = %key.kind, %generation, attempt, code,
+                state = "later", "source fetch failed"
+            );
         }
         Outcome::Continue(location) => {
             if attempt < 3 && remaining > 0 {
@@ -481,6 +484,10 @@ async fn finish(
             .await?;
         }
         failure => {
+            let reason = match &failure {
+                Outcome::Invalid(reason) => Some(reason.clone()),
+                _ => None,
+            };
             let (code, delay) = match failure {
                 Outcome::Transient => (
                     "upstream_unavailable",
@@ -490,7 +497,7 @@ async fn finish(
                 Outcome::Parked(code, _) => (code, None),
                 Outcome::Unauthorized => ("credentials_rejected", None),
                 Outcome::Disabled => ("provider_disabled", None),
-                Outcome::Invalid => ("invalid_response", None),
+                Outcome::Invalid(_) => ("invalid_response", None),
                 Outcome::IdentityConflict => ("identity_conflict", None),
                 _ => unreachable!(),
             };
@@ -524,7 +531,10 @@ async fn finish(
             .bind(code)
             .execute(&mut *tx)
             .await?;
-            tracing::warn!(%generation, attempt, code, state, "source fetch failed");
+            tracing::warn!(
+                provider = %key.provider, kind = %key.kind, %generation, attempt, code,
+                reason = reason.as_deref(), state, "source fetch failed"
+            );
         }
     }
     crate::catalog::flows::settled(&mut tx, generation).await?;

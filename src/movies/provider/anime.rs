@@ -3,7 +3,7 @@ impl Provider {
     pub(super) fn anime(&self, key: &SourceKey) -> Result<Prepared<'_>, Outcome> {
         let request = {
             let Some((_, _, external)) = crate::catalog::anime_sources::address(key) else {
-                return Err(Outcome::Invalid);
+                return Err(Outcome::invalid("stored anime key is malformed"));
             };
             match key.provider.as_str() {
                 "anidb" => {

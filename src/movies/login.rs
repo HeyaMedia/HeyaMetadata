@@ -26,7 +26,7 @@ impl Session {
     }
     pub fn save(&self, provider: &str, body: &[u8]) -> Outcome {
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
-            return Outcome::Invalid;
+            return Outcome::invalid("login answer is not JSON");
         };
         let (token, seconds) = match provider {
             "tvdb" => (&value["data"]["token"], 8 * 3600),
@@ -34,7 +34,7 @@ impl Session {
                 &value["access_token"],
                 value["expires_in"].as_u64().unwrap_or(300).min(86400),
             ),
-            _ => return Outcome::Invalid,
+            _ => return Outcome::invalid("login for an unknown provider"),
         };
         let Some(token) = token
             .as_str()
@@ -44,7 +44,7 @@ impl Session {
         };
         let mut entry = match self.0.lock() {
             Ok(entry) => entry,
-            Err(_) => return Outcome::Invalid,
+            Err(_) => return Outcome::invalid("login session lock is poisoned"),
         };
         *entry = Some((
             Instant::now() + Duration::from_secs(seconds.saturating_sub(30).max(1)),

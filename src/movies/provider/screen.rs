@@ -10,7 +10,8 @@ impl Provider {
         let request = match key.provider.as_str() {
             "tmdb" if !self.fixture && self.token.is_none() => return Err(Outcome::Disabled),
             "tmdb" if key.external.ends_with("/watch/providers") => {
-                let address = crate::catalog::watch::Address::parse(key).ok_or(Outcome::Invalid)?;
+                let address = crate::catalog::watch::Address::parse(key)
+                    .ok_or(Outcome::invalid("stored watch key is malformed"))?;
                 let mut req = self
                     .client
                     .get(format!("{}/3/{}", self.origin, address.path()));
@@ -23,7 +24,7 @@ impl Provider {
                 let Ok(params) =
                     serde_json::from_str::<crate::catalog::candidates::Query>(&key.external)
                 else {
-                    return Err(Outcome::Invalid);
+                    return Err(Outcome::invalid("search key is malformed"));
                 };
                 let kind = match &key.kind[7..] {
                     "anime" => "tv",
@@ -70,7 +71,7 @@ impl Provider {
                 } else {
                     let id = continuation.unwrap_or(&key.external);
                     if !crate::catalog::lookup::positive(id) {
-                        return Err(Outcome::Invalid);
+                        return Err(Outcome::invalid("stored TVmaze ID is malformed"));
                     }
                     self.client.get(format!("{origin}/shows/{id}")).query(&[
                         ("embed[]", "cast"),
@@ -92,7 +93,7 @@ impl Provider {
                     "season" | "anime_season" => "seasons",
                     "movie" => "movies",
                     "person" => "people",
-                    _ => return Err(Outcome::Invalid),
+                    _ => return Err(Outcome::invalid("kind the provider does not serve")),
                 };
                 let mut req = match page {
                     Some((series, language, page)) if group == "series" => self
@@ -134,7 +135,7 @@ impl Provider {
                     "movie" => "movies",
                     "tv" | "anime" => "tv",
                     "artist" => "music",
-                    _ => return Err(Outcome::Invalid),
+                    _ => return Err(Outcome::invalid("kind the provider does not serve")),
                 };
                 let mut req = self
                     .client
@@ -148,7 +149,7 @@ impl Provider {
             }
             "tmdb" => {
                 let Some((path, append)) = crate::catalog::episodic::tmdb_path(key) else {
-                    return Err(Outcome::Invalid);
+                    return Err(Outcome::invalid("kind the provider does not serve"));
                 };
                 let mut req = self
                     .client

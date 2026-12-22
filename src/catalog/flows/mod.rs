@@ -269,7 +269,12 @@ struct Source {
 async fn terminal(tx: &mut Tx<'_>, generation: Uuid) -> Result<Option<Source>> {
     let source: Option<Source> = sqlx::query_as(
         "SELECT state,error_code,entity_id,
-        CASE WHEN state='ready' AND starts_with(kind,'search_') THEN document END AS choices
+        -- A store is a fallback. One whose answer is unusable found nothing,
+        -- and the next one decides.
+        CASE WHEN NOT starts_with(kind,'search_') THEN NULL
+             WHEN state='ready' THEN document
+             WHEN provider='deezer' AND error_code='invalid_response' THEN '[]'::jsonb
+        END AS choices
         FROM source_record WHERE generation=$1 AND state NOT IN ('queued','running')",
     )
     .bind(generation)
@@ -302,7 +307,8 @@ async fn following(
 pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
     let waiting: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.id FROM lookup_request r JOIN source_record s ON s.generation=r.generation
-         WHERE r.outcome IS NULL AND s.kind=ANY($1) AND s.state='ready'
+         WHERE r.outcome IS NULL AND s.kind=ANY($1) AND (s.state='ready'
+           OR s.state='failed' AND s.provider='deezer' AND s.error_code='invalid_response')
          ORDER BY r.created_at,r.id LIMIT 16",
     )
     .bind(super::store_search::KINDS.as_slice())
@@ -327,8 +333,11 @@ pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
             continue;
         };
         let Some((mut generation, Json(choices))) = sqlx::query_as::<_, (Uuid, Json<Vec<Choice>>)>(
-            "SELECT s.generation,s.document FROM lookup_request r
-             JOIN source_record s ON s.generation=r.generation WHERE r.id=$1 AND s.state='ready'",
+            "SELECT s.generation,
+               CASE WHEN s.state='ready' THEN s.document ELSE '[]'::jsonb END
+             FROM lookup_request r JOIN source_record s ON s.generation=r.generation
+             WHERE r.id=$1 AND (s.state='ready'
+               OR s.state='failed' AND s.provider='deezer' AND s.error_code='invalid_response')",
         )
         .bind(id)
         .fetch_optional(&mut *tx)

@@ -65,9 +65,16 @@ pub enum Outcome {
     Parked(&'static str, u64),
     /// A ban, or a spent daily limit. Nothing is sent until it has passed.
     Banned(&'static str),
-    Invalid,
+    /// An answer that cannot be used, and why. The reason is logged.
+    Invalid(std::borrow::Cow<'static, str>),
     IdentityConflict,
     Unauthorized,
+}
+
+impl Outcome {
+    pub(super) fn invalid(reason: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self::Invalid(reason.into())
+    }
 }
 
 pub(super) struct Reply {
@@ -215,7 +222,9 @@ impl Provider {
                     .get(reqwest::header::LOCATION)
                     .and_then(|h| h.to_str().ok())
                     .and_then(|url| music::merged_redirect(&key.kind, &key.external, url))
-                    .map_or(Outcome::Invalid, |id| Outcome::Continue(Some(id)));
+                    .map_or(Outcome::invalid("unusable MusicBrainz redirect"), |id| {
+                        Outcome::Continue(Some(id))
+                    });
             }
             StatusCode::MOVED_PERMANENTLY
                 if key.provider == "tvmaze"
@@ -226,7 +235,9 @@ impl Provider {
                     .get(reqwest::header::LOCATION)
                     .and_then(|h| h.to_str().ok())
                     .and_then(crate::catalog::tvmaze::redirect)
-                    .map_or(Outcome::Invalid, |id| Outcome::Continue(Some(id.into())));
+                    .map_or(Outcome::invalid("unusable TVmaze redirect"), |id| {
+                        Outcome::Continue(Some(id.into()))
+                    });
             }
             StatusCode::TEMPORARY_REDIRECT | StatusCode::FOUND
                 if key.provider == "coverart" && !self.fixture =>
@@ -236,12 +247,12 @@ impl Provider {
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                 else {
-                    return Outcome::Invalid;
+                    return Outcome::invalid("redirect without a location");
                 };
                 if crate::catalog::music::transfer(key, continuation, location) {
                     return Outcome::Continue(Some(location.into()));
                 }
-                return Outcome::Invalid;
+                return Outcome::invalid("redirect to an unexpected address");
             }
             StatusCode::NOT_FOUND => return Outcome::Missing,
             // OMDb refuses a spent daily limit with the status of a bad key.
@@ -257,7 +268,7 @@ impl Provider {
                 let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
                 return match serde_json::from_slice(&body) {
                     Ok(data) if music::acoustid_refused(&data) => Outcome::Unauthorized,
-                    _ => Outcome::Invalid,
+                    _ => Outcome::invalid("unrecognised AcoustID refusal"),
                 };
             }
             StatusCode::FORBIDDEN if key.provider == "youtube" => {
@@ -308,8 +319,7 @@ impl Provider {
                 return Outcome::Transient;
             }
             status => {
-                tracing::warn!(provider = %key.provider, kind = %key.kind, %status, "unexpected provider status");
-                return Outcome::Invalid;
+                return Outcome::invalid(format!("unexpected HTTP status {status}"));
             }
         }
         // TMDb includes the full guest cast for series and episode lists
@@ -322,7 +332,9 @@ impl Provider {
         };
         let body = match response_body::read(response, limit).await {
             Ok(body) => body,
-            Err(response_body::Error::TooLarge) => return Outcome::Invalid,
+            Err(response_body::Error::TooLarge) => {
+                return Outcome::invalid("answer is over the size limit");
+            }
             Err(response_body::Error::Read(_)) => return Outcome::Transient,
         };
         if let Some(target) = youtube_song {
@@ -371,7 +383,7 @@ impl Provider {
             && let Some(id) = continuation
         {
             let Some((scheme, value)) = key.external.split_once(':') else {
-                return Outcome::Invalid;
+                return Outcome::invalid("stored TVmaze key is malformed");
             };
             let detail = SourceKey::new("tvmaze", &key.kind, id, "und");
             let result = parse(&body, &detail);
@@ -386,7 +398,7 @@ impl Provider {
             && let Some(location) = continuation
         {
             let Some(release) = crate::catalog::music::archive_id(location) else {
-                return Outcome::Invalid;
+                return Outcome::invalid("stored cover location is malformed");
             };
             let source = SourceKey::new("coverart", "release", &release, "und");
             let mut outcome = parse(&body, &source);
@@ -405,9 +417,10 @@ impl Provider {
             return serde_json::from_slice(&body)
                 .ok()
                 .and_then(|v| song.parse(key, &v))
-                .map_or(Outcome::Invalid, |facts| {
-                    Outcome::Found(Box::new(Payload { movie: None, facts }))
-                });
+                .map_or(
+                    Outcome::invalid("lyrics answer did not match the song"),
+                    |facts| Outcome::Found(Box::new(Payload { movie: None, facts })),
+                );
         }
         parse(&body, key)
     }
@@ -478,7 +491,7 @@ mod tests {
         ] {
             let key = SourceKey::new(provider, "artist", external, "und");
             assert!(matches!(parse(body.as_bytes(), &key), Outcome::Missing));
-            assert!(matches!(parse(b"{}", &key), Outcome::Invalid));
+            assert!(matches!(parse(b"{}", &key), Outcome::Invalid(_)));
         }
     }
 
@@ -495,7 +508,7 @@ mod tests {
             r#"{"resultCount":0}"#,
             r#"{"resultCount":0,"results":[],"errorMessage":"invalid"}"#,
         ] {
-            assert!(matches!(result(body), Outcome::Invalid));
+            assert!(matches!(result(body), Outcome::Invalid(_)));
         }
     }
 
@@ -522,7 +535,7 @@ mod tests {
         let body = |id| format!(r#"{{"id":"{id}","title":"Track"}}"#);
         assert!(matches!(
             parse(body(old).as_bytes(), &key),
-            Outcome::Invalid
+            Outcome::Invalid(_)
         ));
         assert!(matches!(
             parse(body(current).as_bytes(), &key),
@@ -544,10 +557,10 @@ mod tests {
             let result = |v: &serde_json::Value| parse(&serde_json::to_vec(v).unwrap(), &key);
             assert!(matches!(result(&data), Outcome::Found(_)));
             data["Type"] = "game".into();
-            assert!(matches!(result(&data), Outcome::Invalid));
+            assert!(matches!(result(&data), Outcome::Invalid(_)));
             data["Type"] = expected.into();
             data["imdbID"] = "tt1111111".into();
-            assert!(matches!(result(&data), Outcome::Invalid));
+            assert!(matches!(result(&data), Outcome::Invalid(_)));
         }
     }
 
@@ -558,10 +571,10 @@ mod tests {
         let response = |v: &serde_json::Value| parse(&serde_json::to_vec(v).unwrap(), &key);
         assert!(matches!(response(&data), Outcome::Missing));
         data["imdbID"] = "tt1111111".into();
-        assert!(matches!(response(&data), Outcome::Invalid));
+        assert!(matches!(response(&data), Outcome::Invalid(_)));
         data["imdbID"] = "tt1234567".into();
         data["Ratings"] = serde_json::Value::Null;
-        assert!(matches!(response(&data), Outcome::Invalid));
+        assert!(matches!(response(&data), Outcome::Invalid(_)));
     }
     #[test]
     fn overload_escalates_and_never_shortens_retry_after() {
@@ -589,7 +602,7 @@ mod tests {
                     body.as_bytes(),
                     &SourceKey::new("tmdb", "movie", "1", "en-US")
                 ),
-                Outcome::Invalid
+                Outcome::Invalid(_)
             ));
         }
     }
