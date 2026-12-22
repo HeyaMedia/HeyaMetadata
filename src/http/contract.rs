@@ -167,6 +167,12 @@ fn document(op: &mut Operation) {
             "libraryRecommendations" => {
                 Some(json!({"seeds":[ID],"exclude":[],"kinds":["anime"],"limit":20}))
             }
+            "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
+            "requestStatusBatch" => Some(json!([RECEIPT])),
+            "subtitles" => Some(json!({"action":"status"})),
+            "lookupFingerprint" => Some(json!({
+                "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
+            })),
             "catalogBatch" => Some(
                 json!({"language":"en-US","items":[{"id":ID,"language":"en-US","revision":1}]}),
             ),
@@ -807,6 +813,15 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "versions":[{"entity_id":RELEASE,"source":"apple","title":"Zanmu","relation":"store_release"},
                         {"entity_id":"60000000-0000-4000-8000-000000000006","source":"musicbrainz","title":"残夢","relation":"release_group"}]}]}),
         ),
+        "catalogBulk" => json!({
+            "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
+            "pending":{},"busy":[],"unavailable":[],"deferred":[]
+        }),
+        "requestStatusBatch" => {
+            json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
+        }
+        "subtitles" => json!({"state":"disabled"}),
+        "lookupFingerprint" => json!({"state":"ready","request_id":RECEIPT,"entity_id":ID}),
         "catalogBatch" => wire::<Vec<BatchStatus>>(
             json!([{"id":ID,"language":"en-US","revision":1,"state":"unchanged"}]),
         ),
@@ -952,6 +967,15 @@ mod tests {
                         "Selection" => validate!(Selection),
                         "FingerprintInput" => validate!(FingerprintInput),
                         "Batch" => validate!(Batch),
+                        "CatalogBulk" => validate!(CatalogBulk),
+                        "CatalogBulkPage" => validate!(CatalogBulkPage),
+                        "FingerprintLookup" => validate!(FingerprintLookup),
+                        "SubtitleRequest" => validate!(subtitles::SubtitleRequest),
+                        "SubtitleReply" => validate!(subtitles::SubtitleReply),
+                        "array" if id == "requestStatusBatch" && schema["type"] == "object" => {
+                            validate!(std::collections::BTreeMap<uuid::Uuid, Progress>)
+                        }
+                        "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
                         "Problem" => validate!(Problem),
                         "Decision" => validate!(Decision),
                         "PendingDecision" => validate!(PendingDecision),
