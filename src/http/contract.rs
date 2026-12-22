@@ -120,7 +120,7 @@ fn document(op: &mut Operation) {
                         "title",
                         "Find candidates by title and year",
                         json!({
-                            "key": "70000000-0000-4000-8000-000000000008", "evidence":{"kind":"movie","query":"The Matrix","year":1999,"upstream":true}
+                            "key": "70000000-0000-4000-8000-000000000008", "evidence":{"kind":"movie","query":"The Matrix","year":1999}
                         }),
                     ),
                     (

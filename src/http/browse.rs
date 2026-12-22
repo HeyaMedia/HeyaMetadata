@@ -43,6 +43,7 @@ use axum::{
 use serde::Deserialize;
 use sqlx::PgPool;
 use std::fmt::Write;
+use std::time::Duration;
 use uuid::Uuid;
 
 // One catalogue for every deployment. Playback, previews and lookups work for
@@ -980,9 +981,96 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
     )
 }
 
+/// What the providers know beyond the saved catalogue. Opening a result saves
+/// its full record. Crawlers and visitors over their allowance see only what
+/// earlier searches found.
+async fn beyond(
+    pool: &PgPool,
+    jobs: &riverqueue::Client,
+    filter: &Filters,
+    rows: &[data::Tile],
+    may_ask: bool,
+) -> Result<String, ApiError> {
+    use catalog::found::{self, Ask, Progress};
+    let kinds: &[&str] = match filter.group.as_str() {
+        "" => &["movie", "tv", "person"],
+        "movies" => &["movie"],
+        "tv" => &["tv"],
+        "anime" => &["anime"],
+        "people" => &["person"],
+        "music" => &["artist"],
+        _ => return Ok(String::new()),
+    };
+    let name = catalog::lookup::name_key(&filter.q);
+    if name.chars().count() < 2 {
+        return Ok(String::new());
+    }
+    // A film can share its name with a saved artist. Judge each kind by itself.
+    let missing: Vec<&str> = kinds
+        .iter()
+        .copied()
+        .filter(|kind| {
+            !rows
+                .iter()
+                .any(|row| row.kind == *kind && catalog::lookup::name_key(&row.title) == name)
+        })
+        .collect();
+    let mut progress = Progress::Complete;
+    if may_ask && !missing.is_empty() {
+        let ask = Ask {
+            query: &filter.q,
+            kinds: &missing,
+            year: None,
+            language: "en-US",
+        };
+        progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::from_millis(2500))
+            .await
+            .map_err(ApiError::unavailable)?;
+        changing();
+    }
+    let mut hits = Vec::new();
+    for kind in kinds {
+        let mut some = Vec::new();
+        found::extend(pool, &mut some, &filter.q, Some(kind), None, 12)
+            .await
+            .map_err(ApiError::unavailable)?;
+        hits.append(&mut some);
+    }
+    hits.sort_by_key(|hit| !hit.exact);
+    let mut out = String::new();
+    if !hits.is_empty() {
+        out.push_str(r#"<section class="credits"><h2>More results</h2><ul>"#);
+        for hit in hits.iter().take(24) {
+            let Some(id) = hit.id else { continue };
+            let year = hit.date.as_deref().and_then(|date| date.get(..4));
+            write!(
+                out,
+                r#"<li><a href="/catalog/{id}" rel="nofollow">{}</a> <span class="muted">{}{}</span></li>"#,
+                esc(&hit.title),
+                label(&hit.kind),
+                year.map(|year| format!(" · {}", esc(year))).unwrap_or_default(),
+            )
+            .unwrap();
+        }
+        out.push_str("</ul></section>");
+    }
+    match progress {
+        Progress::Complete => {}
+        Progress::Running => out.push_str(
+            r#"<p class="muted" role="status">Still searching. Search again in a moment for more results.</p>"#,
+        ),
+        Progress::Unavailable => out.push_str(
+            r#"<p class="muted" role="status">Some sources did not answer. Try again later.</p>"#,
+        ),
+    }
+    Ok(out)
+}
+
 async fn index(
     State(pool): State<PgPool>,
+    axum::Extension(jobs): axum::Extension<riverqueue::Client>,
     Query(mut filter): Query<Filters>,
+    req: Request,
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
     filter.limit = PAGE;
@@ -1087,7 +1175,21 @@ async fn index(
     // Matching studios and networks come first. A search that finds only
     // those is not empty.
     out.push_str(&strip);
-    if rows.is_empty() && strip.is_empty() {
+    let more_found =
+        if searching && filter.offset == 0 && filter.genre.is_empty() && filter.provider.is_empty()
+        {
+            let agent = req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let may_ask =
+                operator() || !limits::crawler(agent) && limits::allow(&visitor(&req), "search");
+            beyond(&pool, &jobs, &filter, &rows, may_ask).await?
+        } else {
+            String::new()
+        };
+    if rows.is_empty() && strip.is_empty() && more_found.is_empty() {
         write!(out,r#"<div class="empty">{}<h2>No records found</h2><a href="/catalog">Browse the catalogue</a></div>"#,icon("search")).unwrap();
     }
     // From the first page the browser fills in the rest as it scrolls. The
@@ -1119,6 +1221,7 @@ async fn index(
         }
         out.push_str("</nav>");
     }
+    out.push_str(&more_found);
     out.push_str("</div>");
     let area = if filter.provider.is_empty() {
         "catalog"

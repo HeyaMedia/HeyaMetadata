@@ -893,7 +893,9 @@ pub(super) async fn detail(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(requested): Path<Uuid>,
     Query(mut view): Query<View>,
+    axum::Extension(jobs): axum::Extension<riverqueue::Client>,
     headers: axum::http::HeaderMap,
+    req: Request,
 ) -> Result<Response, ApiError> {
     if let Some(target) = language::moved(&uri) {
         return Ok(axum::response::Redirect::permanent(&target).into_response());
@@ -913,7 +915,35 @@ pub(super) async fn detail(
     let id = catalog::access::resolve_id(&pool, requested, operator() || !limits::crawler(agent))
         .await
         .map_err(ApiError::unavailable)?;
-    let (explained, nodes) = saved(&pool, id, lang).await?;
+    let (mut explained, mut nodes) = saved(&pool, id, lang).await?;
+    if !nodes.iter().any(|n| n.id == id)
+        && (operator() || !limits::crawler(agent) && limits::allow(&visitor(&req), "queue"))
+        && let Some(decision) = catalog::found::request(&pool, &jobs, Uuid::nil(), id, "en-US")
+            .await
+            .map_err(ApiError::unavailable)?
+    {
+        // A search result without a record. Give its first fetch a moment.
+        for _ in 0..16 {
+            (explained, nodes) = saved(&pool, id, lang).await?;
+            if nodes.iter().any(|n| n.id == id) || decision.state != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if !nodes.iter().any(|n| n.id == id) {
+            noindex();
+            let text = if decision.state == "pending" {
+                "Fetching the details. Reload this page in a moment."
+            } else {
+                "The details are not available right now. Try again later."
+            };
+            let out = format!(
+                r#"<div class="empty">{}<h2>{text}</h2></div>"#,
+                icon("search")
+            );
+            return Ok(ui::page("Fetching details", "catalog", "", out).into_response());
+        }
+    }
     if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(music_id)
         && mbid != requested
     {

@@ -15,6 +15,8 @@ fn allowance(action: &str) -> (u32, u32) {
     match action {
         "youtube" | "preview" => (60, 1200),
         "queue" => (12, 240),
+        // A miss asks up to three sources.
+        "search" => (10, 60),
         _ => (30, 600),
     }
 }

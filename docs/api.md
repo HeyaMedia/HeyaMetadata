@@ -62,7 +62,7 @@ sequenceDiagram
 
 Use the existing private lookup endpoint for one edition. The Rust client accepts a [BookLookup](../crates/api/src/books.rs) through `Client::lookup_book`.
 Use `book` for print and ebook editions. Use `audiobook` for a recording.
-These kinds use the [reviewed book catalog](providers.md#reviewed-book-catalog). Omit sections and leave `upstream` false.
+These kinds use the [reviewed book catalog](providers.md#reviewed-book-catalog). Omit sections.
 
 | Evidence field | Meaning |
 | --- | --- |
@@ -101,8 +101,8 @@ Keep local artwork, chapter IDs and progress independent of catalog revisions.
 
 - `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. Changing the body under that key returns `409 idempotency_conflict`. Keys, outcomes and private events are retained for 30 days after completion.
 - `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
-- A name such as `{"kind":"person","query":"Alex","upstream":true}` checks local candidates first. On a miss, the flag permits a TMDB or MusicBrainz search. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). The default keeps text searches local. A name alone never establishes identity.
-- To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a saved hit's `id` or `candidate` for an installation-private provider token. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
+- A name such as `{"kind":"person","query":"Alex"}` checks saved records first. Without one that agrees on name, year, artist and length, the search continues at TMDB or MusicBrainz. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). Results are kept, so a later search finds them without a provider. Older callers can still send `upstream`. It has no effect. A name alone never establishes identity.
+- To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a hit's `id` or `candidate` for an installation-private provider token. An `id` without a saved record fetches it first. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
 - One verified source can satisfy the lookup. Heya schedules all missing sections supported by the configured providers and verified IDs. You can also name any distinct sections for this kind. Explicit requests wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
 - Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
 
@@ -191,15 +191,15 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 
 The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
 
-- `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000.
+- `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Without an exact title, the first page also asks the providers and waits up to three seconds. `X-Heya-Search` is `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss. Use `limit` up to 100 and `offset` up to 10,000.
 - With ClickHouse catalog storage and MusicBrainz reads, search includes imported artists. Open an artist with the returned `id`. Other imported results can have a null `id`. Send their `kind` and `ids.musicbrainz` to `POST /v1/discoveries`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
-- Set `upstream:true` for a remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
+- An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
 - `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
 
 ### Recording text lookups and store songs
 
-Send `query`, `hints.artist`, `hints.duration_ms` and `upstream:true`, without `ids`. MusicBrainz results must then agree on artist, title, duration and version. If none agree, the search continues at the stores. If those find nothing, the result is `no_match`. A failed, paused or rate-limited search is never a miss.
+Send `query`, `hints.artist` and `hints.duration_ms`, without `ids`. MusicBrainz results must then agree on artist, title, duration and version. If none agree, the search continues at the stores. If those find nothing, the result is `no_match`. A failed, paused or rate-limited search is never a miss.
 
 See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
 

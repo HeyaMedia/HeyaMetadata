@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// A light record keeps one identity. The full record brings the others.
 const SCHEMES: [&str; 4] = ["tmdb", "musicbrainz", "deezer", "apple"];
 /// Kinds to ask for when a search names none.
-const GENERAL: [&str; 5] = ["movie", "tv", "person", "artist", "release_group"];
+pub const GENERAL: [&str; 5] = ["movie", "tv", "person", "artist", "release_group"];
 
 fn identity(ids: &Claims) -> Option<(&str, &str)> {
     SCHEMES
@@ -112,7 +112,7 @@ struct Row {
 }
 
 /// Add light records that have no full one yet. Exact titles come first.
-pub(super) async fn extend(
+pub async fn extend(
     pool: &PgPool,
     hits: &mut Vec<Hit>,
     query: &str,
@@ -191,7 +191,7 @@ pub(super) async fn detail<'a>(
 }
 
 /// Fetch the full record of a light one. None if the ID is not a light record.
-pub(super) async fn request(
+pub async fn request(
     pool: &PgPool,
     jobs: &Client,
     actor: Uuid,
@@ -208,7 +208,7 @@ pub(super) async fn request(
 
 pub struct Ask<'a> {
     pub query: &'a str,
-    pub kind: Option<&'a str>,
+    pub kinds: &'a [&'a str],
     pub year: Option<i32>,
     pub language: &'a str,
 }
@@ -231,10 +231,9 @@ pub async fn outside(
     ask: &Ask<'_>,
     wait: Duration,
 ) -> Result<Progress> {
-    let kinds = ask.kind.map_or_else(|| GENERAL.to_vec(), |kind| vec![kind]);
     let mut waiting = Vec::new();
     let mut progress = Progress::Complete;
-    for kind in kinds {
+    for kind in ask.kinds {
         let query = Query::text(ask.query, ask.year, None);
         let Some(key) = key(kind, &query, ask.language)? else {
             continue;

@@ -278,12 +278,15 @@ async fn search(
     };
     let mut hits = local().await?;
     let mut state = "complete";
-    // A page or a title that we know needs nothing from outside.
-    if offset == 0 && !hits.iter().any(|hit| hit.exact) {
-        use catalog::found::{self, Ask, Progress};
+    // A page or a title that we know needs nothing from outside. Judge each
+    // kind by itself, because a film can share its name with an artist.
+    use catalog::found::{self, Ask, Progress};
+    let mut kinds = kind.map_or_else(|| found::GENERAL.to_vec(), |kind| vec![kind]);
+    kinds.retain(|kind| !hits.iter().any(|hit| hit.exact && hit.kind == *kind));
+    if offset == 0 && !kinds.is_empty() {
         let ask = Ask {
             query: &q.q,
-            kind,
+            kinds: &kinds,
             year: q.year,
             language: lookup::locale(Some(lang)).unwrap_or("en-US"),
         };
