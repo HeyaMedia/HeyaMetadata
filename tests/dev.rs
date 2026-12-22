@@ -25,8 +25,15 @@ fn main() {
     assert_eq!(std::path::PathBuf::from(std::env::var_os("HEYA_METADATA_DATA_DIR").unwrap()), root.join(metadata_data));
     assert_eq!(settings, "fixture");
     if mode == "live" || mode == "once" {
-        assert_eq!(std::env::var("HEYA_METADATA_CRON").unwrap(), "false");
-        assert_eq!(std::env::var("HEYA_METADATA_WORKER").unwrap(), "false");
+        let jobs = mode == "live";
+        assert_eq!(std::env::var("HEYA_METADATA_CRON").unwrap(), jobs.to_string());
+        assert_eq!(std::env::var("HEYA_METADATA_WORKER").unwrap(), jobs.to_string());
+        assert_eq!(std::env::var_os("HEYA_METADATA_TMDB_TOKEN").is_some(), jobs);
+        assert!(option_env!("HEYA_METADATA_TMDB_TOKEN").is_none());
+        if jobs {
+            let keyring = std::env::var_os("HEYA_METADATA_MUSICBRAINZ_KEYRING").unwrap();
+            assert_eq!(std::fs::read(keyring).unwrap(), b"fixture");
+        }
         assert_eq!(std::env::var("HEYA_METADATA_CLICKHOUSE_PASSWORD").unwrap(), "fixture");
         assert_eq!(std::env::var("HEYA_METADATA_CLICKHOUSE_CA_PEM").unwrap(), "fixture");
         assert_eq!(std::env::var("HEYA_METADATA_CATALOG_STORAGE").unwrap(), "clickhouse");
@@ -112,7 +119,18 @@ fn write_stub(root: &Path) -> PathBuf {
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
     let kubectl = bin.join("kubectl");
-    fs::write(&kubectl, "#!/bin/sh\ncase \"$*\" in\n  *APP_PASSWORD*) printf Zml4dHVyZUBwZw== ;;\n  *) printf Zml4dHVyZQ== ;;\nesac\n").unwrap();
+    fs::write(
+        &kubectl,
+        r#"#!/bin/sh
+printf '%s' "$*" | while IFS= read -r field; do
+  case "$field" in
+    *APP_PASSWORD*) echo Zml4dHVyZUBwZw== ;;
+    *index*) echo Zml4dHVyZQ== ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
     fs::set_permissions(kubectl, fs::Permissions::from_mode(0o700)).unwrap();
     bin
 }

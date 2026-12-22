@@ -105,7 +105,7 @@ impl Launch {
             )
         } else {
             if combined && !args.worker {
-                live_metadata(&mut app_env).await?;
+                live_metadata(&mut app_env, args.service == Service::Metadata).await?;
             }
             if args.service == Service::Metadata && !args.worker {
                 app_env.insert("HEYA_METADATA_DEV_ASSETS".into(), "1".into());
@@ -242,12 +242,24 @@ fn local_backend(config: &mut Environment) -> Result<()> {
     Ok(())
 }
 
-async fn secret(name: &str, field: &str) -> Result<String> {
+async fn kube_fields(
+    resource: &str,
+    name: &str,
+    fields: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>> {
     const CONTEXT: &str = "k0s-kmininas";
     let kubeconfig = home()?
         .join(".kube/configs")
         .join(format!("{CONTEXT}.yaml"));
-    let template = format!("go-template={{{{index .data \"{field}\"}}}}");
+    let section = if resource == "configmap" {
+        "binaryData"
+    } else {
+        "data"
+    };
+    let mut template = String::from("go-template=");
+    for key in fields {
+        template.push_str(&format!("{{{{index .{section} \"{key}\"}}}}\n"));
+    }
     let mut kubectl = Command::new("kubectl");
     kubectl
         .kill_on_drop(true)
@@ -259,7 +271,7 @@ async fn secret(name: &str, field: &str) -> Result<String> {
             "--namespace",
             "heya",
             "get",
-            "secret",
+            resource,
             name,
             "-o",
             &template,
@@ -267,17 +279,74 @@ async fn secret(name: &str, field: &str) -> Result<String> {
     let output = timeout(Duration::from_secs(15), kubectl.output()).await??;
     ensure!(
         output.status.success(),
-        "Could not read {name}/{field} from Kubernetes ({})",
+        "Could not read {name} from Kubernetes ({})",
         output.status
     );
-    let value = STANDARD
-        .decode(output.stdout)
-        .with_context(|| format!("Invalid Kubernetes data for {name}/{field}"))?;
-    ensure!(!value.is_empty(), "Missing {name}/{field}");
-    String::from_utf8(value).with_context(|| format!("Invalid UTF-8 for {name}/{field}"))
+    let mut result = BTreeMap::new();
+    let mut lines = output.stdout.split(|byte| *byte == b'\n');
+    for &field in fields {
+        let value = STANDARD
+            .decode(lines.next().unwrap_or_default())
+            .with_context(|| format!("Invalid Kubernetes data for {name}/{field}"))?;
+        ensure!(!value.is_empty(), "Missing {name}/{field}");
+        result.insert(field.to_owned(), value);
+    }
+    Ok(result)
 }
 
-async fn live_metadata(config: &mut Environment) -> Result<()> {
+async fn secret(name: &str, field: &str) -> Result<String> {
+    let mut fields = kube_fields("secret", name, &[field]).await?;
+    String::from_utf8(fields.remove(field).context("Missing secret")?)
+        .with_context(|| format!("Invalid UTF-8 for {name}/{field}"))
+}
+
+async fn worker_settings(config: &mut Environment) -> Result<()> {
+    // Only the application inherits these values. Cargo and cleanup use build_env.
+    let fields = [
+        "HEYA_METADATA_ENABLED",
+        "HEYA_METADATA_ACOUSTID_APP_KEY",
+        "HEYA_METADATA_ANIDB_CLIENT",
+        "HEYA_METADATA_DISCOGS_TOKEN",
+        "HEYA_METADATA_FANART_KEY",
+        "HEYA_METADATA_LASTFM_KEY",
+        "HEYA_METADATA_METABRAINZ_TOKEN",
+        "HEYA_METADATA_OMDB_KEY",
+        "HEYA_METADATA_TIDAL_CLIENT_ID",
+        "HEYA_METADATA_TIDAL_CLIENT_SECRET",
+        "HEYA_METADATA_TMDB_TOKEN",
+        "HEYA_METADATA_TVDB_API_KEY",
+        "HEYA_METADATA_YOUTUBE_API_KEY",
+    ];
+    for (field, bytes) in kube_fields("secret", "heya-secrets", &fields).await? {
+        let value =
+            String::from_utf8(bytes).with_context(|| format!("Invalid UTF-8 for {field}"))?;
+        config.insert(field.into(), value.into());
+    }
+    let mut keys = kube_fields("configmap", "musicbrainz-keyring", &["musicbrainz.gpg"]).await?;
+    let directory = PathBuf::from(
+        config
+            .get(std::ffi::OsStr::new("HEYA_METADATA_DATA_DIR"))
+            .context("Missing metadata data directory")?,
+    );
+    fs::create_dir_all(&directory)?;
+    let keyring = directory.join("musicbrainz.gpg");
+    let bytes = keys
+        .remove("musicbrainz.gpg")
+        .context("Missing MusicBrainz public keyring")?;
+    fs::write(&keyring, bytes)?;
+    config.insert(
+        "HEYA_METADATA_MUSICBRAINZ_KEYRING".into(),
+        keyring.into_os_string(),
+    );
+    config.insert(
+        "HEYA_METADATA_REFRESH_PROVIDERS".into(),
+        "anidb,anilist,apple,deezer,discogs,kitsu,musicbrainz,tidal,tmdb,tvdb,tvmaze,wikidata"
+            .into(),
+    );
+    Ok(())
+}
+
+async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
     const DOMAIN: &str = "drum-ray.ts.net";
     const DATABASE: &str = "heya_catalog";
     let password = secret("heya-secrets", "APP_PASSWORD").await?;
@@ -305,12 +374,17 @@ async fn live_metadata(config: &mut Environment) -> Result<()> {
             ("HEYA_METADATA_CATALOG_STORAGE", "clickhouse".into()),
             ("HEYA_METADATA_MUSICBRAINZ_STORAGE", "clickhouse".into()),
             ("HEYA_METADATA_MUSICBRAINZ_READ", "true".into()),
-            ("HEYA_METADATA_CRON", "false".into()),
-            ("HEYA_METADATA_WORKER", "false".into()),
+            ("HEYA_METADATA_CRON", run_jobs.to_string()),
+            ("HEYA_METADATA_WORKER", run_jobs.to_string()),
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into())),
     );
-    println!("Serving locally with production metadata over Tailscale. Workers stay on kmininas.");
+    if run_jobs {
+        worker_settings(config).await?;
+        println!("Running metadata API, workers and scheduler locally with shared storage.");
+    } else {
+        println!("Serving metadata locally with shared storage.");
+    }
     Ok(())
 }
