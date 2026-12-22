@@ -38,6 +38,10 @@ pub struct Args {
     /// Run workspace build cache maintenance after each successful build.
     #[arg(long, requires = "workspace")]
     auto_cleanup: bool,
+    /// Run this built file instead of building. It starts again after it exits,
+    /// and saved code does not restart it.
+    #[arg(long, requires = "workspace")]
+    binary: Option<PathBuf>,
     /// The metadata command to run, after `--`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -56,6 +60,7 @@ pub struct Launch {
     build_env: Environment,
     worker: bool,
     arguments: Vec<String>,
+    pub fixed: Option<PathBuf>,
 }
 
 impl Launch {
@@ -68,6 +73,10 @@ impl Launch {
         ensure!(
             args.service != Service::MetadataOnce || !args.worker,
             "metadata-once only serves HTTP"
+        );
+        ensure!(
+            args.binary.is_none() || matches!(args.service, Service::Backend | Service::Metadata),
+            "--binary only runs backend or metadata"
         );
         let root = match args.workspace {
             Some(path) => path.canonicalize()?,
@@ -146,6 +155,7 @@ impl Launch {
             build_env,
             worker: args.worker,
             arguments: args.command,
+            fixed: args.binary,
         })
     }
 

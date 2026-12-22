@@ -18,6 +18,9 @@ async fn main() -> anyhow::Result<()> {
     let result = tokio::select! {
         result = async {
             let launch = Launch::configure(args).await?;
+            if let Some(fixed) = &launch.fixed {
+                return supervisor::keep(&launch, &fixed.canonicalize()?, &mut child).await;
+            }
             let binary = launch.binary().await?;
             if matches!(launch.service, Service::MetadataOnce | Service::MetadataRun) {
                 anyhow::ensure!(supervisor::build(&launch).await?, "Metadata build failed");

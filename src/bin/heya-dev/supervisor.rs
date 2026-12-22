@@ -7,6 +7,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use riverqueue::jiff::Timestamp;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -159,6 +160,33 @@ pub async fn build(launch: &Launch) -> Result<bool> {
         }
     }
     Ok(built)
+}
+
+/// Run one built file and start it again after it exits.
+pub async fn keep(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>) -> Result<()> {
+    loop {
+        let child =
+            ManagedChild::spawn(&mut launch.application(binary)).context("start service")?;
+        println!(
+            "[dev] {:.0} Started the fixed {} (PID {})",
+            Timestamp::now(),
+            launch.name,
+            child.group
+        );
+        let child = app.insert(child);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            sleep(Duration::from_millis(650)).await;
+        };
+        *app = None;
+        println!(
+            "[dev] {:.0} Server exited ({status}). Starting it again in 5 seconds.",
+            Timestamp::now()
+        );
+        sleep(Duration::from_secs(5)).await;
+    }
 }
 
 pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>) -> Result<()> {
