@@ -328,6 +328,8 @@ impl Provider {
                 };
                 self.client
                     .get(format!("{}/api/get", self.base("lrclib.net")))
+                    // LRCLIB learns nothing about this installation.
+                    .header(reqwest::header::USER_AGENT, "MetadataClient/1.0")
                     .query(&song)
             }
             "musicbrainz" if key.kind == "artist_url" => self

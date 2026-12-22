@@ -397,6 +397,13 @@ Send one song to `POST /v1/lyrics` when a listener opens it.
 The artist, title and album must match, without regard to case or to the kind of hyphen or apostrophe.
 The length must be within 2.5 seconds. Without an album, the service searches and applies the same rules.
 
+If no record matches the album, the service asks once more without it.
+The length must then be within 2 seconds. Synced text comes first.
+The service skips a record whose title or album names a version that the request does not: `live`, `remix`, `instrumental`, `cover` or `karaoke`.
+
+The service refuses plain text that opens with the heading of something else.
+Examples are a line with `soundtrack`, the line `Miscellaneous`, or a heading with another artist or title.
+
 The service asks LRCLIB with the client name `MetadataClient/1.0`. It shares the `lrclib` request spacing with the workers.
 It does not store the text. It remembers a song without a record for one day, until it restarts.
 
