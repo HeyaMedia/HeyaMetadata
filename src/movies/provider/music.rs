@@ -370,10 +370,12 @@ impl Provider {
                     else {
                         return Err(Outcome::Invalid);
                     };
+                    let (query, limit) =
+                        crate::catalog::store_search::musicbrainz_query(key, &params);
                     self.client.get(format!("{origin}/ws/2/{path}")).query(&[
                         ("fmt", "json"),
-                        ("limit", "20"),
-                        ("query", params.query.as_str()),
+                        ("limit", limit),
+                        ("query", query.as_str()),
                     ])
                 } else {
                     let id = match continuation {

@@ -261,6 +261,7 @@ async fn finish(
             sqlx::query(
                 "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
                 checked_at=now(),fresh_until=now()+CASE
+                    WHEN $3 AND jsonb_array_length($2::jsonb)=0 THEN interval '30 days'
                     WHEN provider<>'acoustid' THEN interval '1 hour'
                     WHEN jsonb_array_length($2::jsonb)=0 THEN interval '7 days'
                     ELSE interval '90 days' END,document=$2,
@@ -268,6 +269,7 @@ async fn finish(
             )
             .bind(generation)
             .bind(sqlx::types::Json(items))
+            .bind(crate::catalog::store_search::strict(key))
             .execute(&mut *tx)
             .await?;
         }
@@ -401,13 +403,17 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Durati
     let rows: Vec<(Uuid,i32)>=sqlx::query_as(
         "SELECT s.generation,s.attempts FROM provider_gate g
          CROSS JOIN LATERAL (
-           SELECT generation,attempts,deadline FROM source_record r
+           SELECT generation,attempts,deadline,
+             provider='musicbrainz' AND starts_with(kind,'search_') AS search
+           FROM source_record r
            WHERE r.provider=g.provider AND state='queued' AND deferred AND deadline>now()
-           ORDER BY deadline LIMIT 1 FOR UPDATE SKIP LOCKED
+           ORDER BY search,deadline LIMIT 1 FOR UPDATE SKIP LOCKED
          ) s WHERE NOT g.paused AND g.next_start<=now()
          AND NOT EXISTS (SELECT FROM source_record a WHERE a.provider=g.provider
-            AND a.state='queued' AND NOT a.deferred AND a.attempts=0 AND a.deadline<=s.deadline
-            AND a.deadline>now())
+            AND a.state='queued' AND NOT a.deferred AND a.attempts=0 AND a.deadline>now()
+            AND CASE WHEN a.provider='musicbrainz' AND starts_with(a.kind,'search_')
+              THEN s.search AND a.deadline<=s.deadline
+              ELSE s.search OR a.deadline<=s.deadline END)
          AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
          ORDER BY g.next_start LIMIT 4 FOR UPDATE OF g SKIP LOCKED")
         .fetch_all(&mut *tx).await?;

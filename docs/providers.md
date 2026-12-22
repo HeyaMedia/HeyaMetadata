@@ -45,13 +45,21 @@ After a play request, the [worker](../src/movies/video.rs) checks up to eight Yo
 
 The unlogged `deezer_preview` table holds signed album preview links for five minutes. Exclude its data from [backups](operations.md#backup-and-restore). Playback does not publish a catalogue revision.
 
-## Store fallback for recordings
+## Recording text lookups and store fallback
 
-The [store search](../src/catalog/store_search.rs) finds songs that MusicBrainz does not return. It applies to a `recording` text search without IDs. It runs only after MusicBrainz answers with no candidates. A failed, paused or rate-limited request ends the lookup without a match.
+The [recording search](../src/catalog/store_search.rs) applies to a `recording` text search without IDs. A failed, paused or rate-limited request ends the lookup without a match.
 
-The steps are:
+With an artist and a duration, Heya sends MusicBrainz one quoted `recording` and `artist` query. It escapes Lucene characters and reads up to 100 results. Only agreeing recordings count, and video recordings never do. One agreeing recording binds if the result list is complete. Several become candidates, because a request carries no album to choose between them.
 
-1. Search Deezer once.
+These searches start after waiting lookups by ID at MusicBrainz. An empty answer from MusicBrainz or a store stays for 30 days, so daily scans do not ask again. A local MusicBrainz mirror has no such queue.
+
+Without an artist or a duration, MusicBrainz receives the title alone. Every result stays a candidate for a person to browse.
+
+Deezer text search is on by default. Set `HEYA_METADATA_DEEZER_SEARCH=false` on the API and the worker to turn it off. The search then goes straight to Apple. Lookups by Deezer ID do not depend on this setting.
+
+The stores are searched only if MusicBrainz leaves no candidates:
+
+1. Search Deezer once, if enabled.
 2. Search Apple once if Deezer has no agreeing song.
 3. Check a Deezer ISRC (International Standard Recording Code) once in MusicBrainz.
 4. Read the chosen track by its ID.
@@ -68,11 +76,11 @@ An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops
 
 Store entries with the same ISRC are one song. Entries with the same artist, title, version and duration are also one song. Exactly one song can bind. A request without a duration or artist only returns candidates.
 
-A MusicBrainz recording found by ISRC must meet the same rules. If several recordings or none of them agree, they become candidates. An unknown ISRC leaves the Deezer song.
+A MusicBrainz recording found by ISRC must meet the same rules. Several agreeing recordings become candidates. If MusicBrainz returns recordings and none agree, a person must choose among them. An unknown ISRC leaves the Deezer song.
 
 Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Heya caches results and misses for one hour. Apple searches use the US store.
 
-[Deezer](https://developers.deezer.com/api/search) documents its search only for signed-in developers. Heya uses `/search/track` with `artist:""` and `track:""`. Its [terms](https://developers.deezer.com/termsofuse) limit use to non-commercial purposes and restrict local copies. Deezer search lists only the main artist, so joint credits do not agree there.
+[Deezer](https://developers.deezer.com/api/search) documents its search only for signed-in developers. Heya uses `/search/track` with `artist:""` and `track:""`. Deezer search lists only the main artist, so joint credits do not agree there.
 
 [Apple](https://performance-partners.apple.com/search-api) documents `/search` and about 20 calls a minute. Heya treats a 403 from search as a rate limit.
 

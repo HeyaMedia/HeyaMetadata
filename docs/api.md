@@ -101,7 +101,7 @@ Keep local artwork, chapter IDs and progress independent of catalog revisions.
 
 - `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. Changing the body under that key returns `409 idempotency_conflict`. Keys, outcomes and private events are retained for 30 days after completion.
 - `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
-- A name such as `{"kind":"person","query":"Alex","upstream":true}` checks local candidates first. On a miss, the flag permits a TMDB or MusicBrainz search. A recording can then continue at the [store fallback](#songs-that-only-stores-know). The default keeps text searches local. A name alone never establishes identity.
+- A name such as `{"kind":"person","query":"Alex","upstream":true}` checks local candidates first. On a miss, the flag permits a TMDB or MusicBrainz search. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). The default keeps text searches local. A name alone never establishes identity.
 - To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a saved hit's `id` or `candidate` for an installation-private provider token. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
 - One verified source can satisfy the lookup. Heya schedules all missing sections supported by the configured providers and verified IDs. You can also name any distinct sections for this kind. Explicit requests wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
 - Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
@@ -197,13 +197,15 @@ The `wikidata` section can supply search aliases and Wikipedia links for a verif
 - Set `upstream:true` for a remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
 - `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
 
-### Songs that only stores know
+### Recording text lookups and store songs
 
-A `recording` search can continue at Deezer and Apple. Send `query`, `hints.artist`, `hints.duration_ms` and `upstream:true`, without `ids`. The stores are searched only after MusicBrainz returns no candidates. A failed, paused or rate-limited search is never a miss. See the [agreement rules](providers.md#store-fallback-for-recordings).
+Send `query`, `hints.artist`, `hints.duration_ms` and `upstream:true`, without `ids`. MusicBrainz results must then agree on artist, title, duration and version. If none agree, the search continues at the stores. If those find nothing, the result is `no_match`. A failed, paused or rate-limited search is never a miss.
+
+See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
 
 One agreeing song resolves without selection. `POST /v1/discoveries` returns `resolved` and `POST /v1/lookups` returns `ready`. A store-only record has a `deezer` or `apple` ID in `record.ids` and no `musicbrainz` ID. Each step is a separate provider request, so repeat a discovery while it returns `pending`.
 
-Several agreeing songs return `needs_selection`. So does a request without a duration or artist. A store candidate has a `store` object and no `musicbrainz` field:
+Several agreeing songs or recordings return `needs_selection` with only those. A request without a duration or artist returns every MusicBrainz result for browsing. A store candidate has a `store` object and no `musicbrainz` field:
 
 ```json
 {

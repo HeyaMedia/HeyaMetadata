@@ -295,7 +295,7 @@ impl Provider {
         let limit = match (key.provider.as_str(), key.kind.as_str()) {
             ("tmdb", "tv" | "anime" | "season" | "anime_season") => 16 * MIB,
             // A popular song has many recordings, each with many release groups.
-            ("acoustid", _) => 8 * MIB,
+            ("acoustid", _) | ("musicbrainz", "search_recording") => 8 * MIB,
             _ => 2 * MIB,
         };
         let body = match response_body::read(response, limit).await {

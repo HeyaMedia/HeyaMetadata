@@ -38,20 +38,57 @@ fn known() -> Value {
             "artist":{"id":"00000000-0000-4000-8000-000000000072","name":"Store Artist"}}]})
 }
 
+fn mbid(n: u8) -> String {
+    format!("00000000-0000-4000-8000-0000000000{n:02}")
+}
+
+fn recording(n: u8, title: &str, artist: &str) -> Value {
+    json!({"id":mbid(n),"title":title,"length":200_000,
+        "artist-credit":[{"name":artist,"artist":{"id":mbid(99),"name":artist}}]})
+}
+
 fn fixtures(stub: &Movies) {
     stub.request_route("/ws/2/recording", |parts, _| {
         let query = param(&parts.uri, "query");
-        if query == "epsilon" {
+        if query.contains("epsilon") {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        let by =
+            |title: &str| query == format!("recording:\"{title}\" AND artist:\"store artist\"");
         let found = if query == "isrc:XXAAA2400002" {
             vec![known()]
+        } else if by(r"why\? \(not\)\!") {
+            vec![
+                recording(81, "Why? (Not)!", "Store Artist"),
+                recording(82, "Something Else", "Store Artist"),
+            ]
+        } else if by("omicron") {
+            vec![
+                recording(83, "Omicron", "Store Artist"),
+                recording(84, "Omicron", "Store Artist"),
+                recording(85, "Omicron", "Somebody"),
+            ]
+        } else if by(r"lambda \(remix\)") {
+            vec![recording(86, "Lambda", "Store Artist")]
+        } else if by("sigma") || query == "sigma" {
+            vec![
+                recording(87, "Sigma Nights", "Somebody"),
+                recording(88, "Six Sigma", "Another"),
+            ]
         } else {
             Vec::new()
         };
         Json(json!({"count":found.len(),"recordings":found})).into_response()
     });
     stub.document(&format!("/ws/2/recording/{KNOWN}"), known());
+    stub.document(
+        &format!("/ws/2/recording/{}", mbid(81)),
+        recording(81, "Why? (Not)!", "Store Artist"),
+    );
+    stub.document(
+        &format!("/ws/2/recording/{}", mbid(89)),
+        recording(89, "Waited", "Store Artist"),
+    );
     stub.request_route("/search/track", |parts, _| {
         assert_eq!(parts.headers["user-agent"], "MetadataClient/1.0");
         let query = param(&parts.uri, "q");
@@ -87,6 +124,7 @@ fn fixtures(stub: &Movies) {
         (1, "Alpha", "XXAAA2400001"),
         (6, "Zeta", "XXAAA2400006"),
         (8, "Theta", ""),
+        (9, "Omega", ""),
     ] {
         stub.document(&format!("/track/{id}"), track(id, title, 201, isrc));
     }
@@ -163,6 +201,10 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     service
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    // The first run has Deezer text search turned off.
+    service
+        .settings
+        .insert("HEYA_METADATA_DEEZER_SEARCH", "false".into());
     service.cli(&["migrate"]).await;
     let token = service.cli(&["client", "add", "test"]).await;
     let server = service.start("serve").await;
@@ -176,6 +218,27 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     .await;
     let check = Check {
         api: server.api(),
+        token: token.clone(),
+        stub: &stub,
+        db: &db,
+    };
+    let found = check.lookup("Gamma", "ready").await;
+    assert_eq!(check.ids(&found).await, json!({"apple":"4"}));
+    assert_eq!(check.calls(), [1, 0, 1]);
+    // Lookups by Deezer ID do not depend on the setting.
+    let by_id = json!({"key":Uuid::new_v4(),"evidence":{"kind":"recording",
+        "ids":{"deezer":"9"},"upstream":true},"sections":[]});
+    let found = check.settle(&by_id).await;
+    assert_eq!(check.ids(&found).await, json!({"deezer":"9"}));
+    worker.stop().await;
+    server.stop().await;
+
+    // Without the setting, Deezer is searched before Apple.
+    service.settings.remove("HEYA_METADATA_DEEZER_SEARCH");
+    let server = service.start("serve").await;
+    let worker = service.start("worker").await;
+    let check = Check {
+        api: server.api(),
         token,
         stub: &stub,
         db: &db,
@@ -184,21 +247,74 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     // Store only. MusicBrainz is asked by title, then by the store's code.
     let found = check.lookup("Alpha", "ready").await;
     assert_eq!(check.ids(&found).await, json!({"deezer":"1"}));
-    assert_eq!(check.calls(), [2, 1, 0]);
+    assert_eq!(check.calls(), [3, 1, 1]);
 
     // The store's code leads back to MusicBrainz.
     let found = check.lookup("Beta", "ready").await;
     assert_eq!(check.ids(&found).await["musicbrainz"], KNOWN);
     assert_eq!(check.stub.count("/track/2"), 0);
 
-    let found = check.lookup("Gamma", "ready").await;
-    assert_eq!(check.ids(&found).await, json!({"apple":"4"}));
-
-    // Misses are cached like other searches.
+    // A miss stays for 30 days at MusicBrainz and both stores.
     check.lookup("Delta", "no_match").await;
     let before = check.calls();
     check.lookup("Delta", "no_match").await;
     assert_eq!(check.calls(), before);
+    let kept = db
+        .sql("SELECT count(*) FROM source_record WHERE kind='search_recording' AND external LIKE '%delta%' AND fresh_until>now()+interval '29 days'")
+        .await;
+    assert_eq!(kept, "3");
+
+    // MusicBrainz binds the one agreeing recording of a quoted search.
+    let before = check.calls();
+    let found = check.lookup("Why? (Not)!", "ready").await;
+    assert_eq!(check.ids(&found).await["musicbrainz"], mbid(81));
+    assert_eq!(check.calls(), [before[0] + 1, before[1], before[2]]);
+
+    // Only agreeing recordings are offered.
+    let choices = check.lookup("Omicron", "needs_selection").await;
+    let mut offered: Vec<_> = choices["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["musicbrainz"].as_str().unwrap().to_owned())
+        .collect();
+    offered.sort();
+    assert_eq!(offered, [mbid(83), mbid(84)]);
+
+    // A remix does not bind to the original, and unrelated songs are no match.
+    for title in ["Lambda (Remix)", "Sigma"] {
+        let before = check.calls();
+        let missed = check.lookup(title, "no_match").await;
+        assert!(
+            missed["candidates"].as_array().is_none_or(Vec::is_empty),
+            "{missed}"
+        );
+        assert_eq!(check.calls(), before.map(|n| n + 1));
+    }
+
+    // A person searching without a duration still sees every result.
+    let mut browse = evidence("Sigma");
+    browse["hints"] = json!({"artist":"Store Artist"});
+    let row = check
+        .settle(&json!({"key":Uuid::new_v4(),"evidence":browse,"sections":[]}))
+        .await;
+    assert_eq!(row["state"], "needs_selection", "{row}");
+    assert_eq!(row["candidates"].as_array().unwrap().len(), 2);
+
+    // A text search waits behind a later lookup by ID at MusicBrainz.
+    db.sql("UPDATE provider_gate SET next_start=now()+interval '4 seconds',interval_ms=4000 WHERE provider='musicbrainz'")
+        .await;
+    let before = check.calls();
+    let text = json!({"key":Uuid::new_v4(),"evidence":evidence("Upsilon"),"sections":[]});
+    check.send("/v1/lookups", &text).await;
+    let by_id = json!({"key":Uuid::new_v4(),"evidence":{"kind":"recording",
+        "ids":{"musicbrainz":mbid(89)},"upstream":true},"sections":[]});
+    check.settle(&by_id).await;
+    assert_eq!(check.calls(), before);
+    let row = check.settle(&text).await;
+    assert_eq!(row["state"], "no_match", "{row}");
+    db.sql("UPDATE provider_gate SET interval_ms=10 WHERE provider='musicbrainz'")
+        .await;
 
     // A failed MusicBrainz search is not a miss.
     let before = check.calls();

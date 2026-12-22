@@ -110,8 +110,8 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
     if let Some(kind) = key.kind.strip_prefix("search_") {
         let items = if matches!(key.provider.as_str(), "deezer" | "apple") {
             crate::catalog::store_search::parse(key, &data)
-        } else if crate::catalog::store_search::isrc_check(key) {
-            crate::catalog::store_search::parse_isrc(key, &data)
+        } else if crate::catalog::store_search::judged(key) {
+            crate::catalog::store_search::parse_musicbrainz(key, &data)
         } else if key.provider == "acoustid" {
             if super::music::acoustid_refused(&data) {
                 return Outcome::Unauthorized;

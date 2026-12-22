@@ -261,7 +261,10 @@ pub(crate) async fn reserve(
             .await?;
     // Give a configured local mirror a chance during normal start spacing.
     // The worker still enforces the shared gate on every actual HTTP miss.
-    let defer = defer && !(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled());
+    // Strict text searches always wait in the deferred set, where dispatch
+    // starts lookups by ID first.
+    let defer = (defer || crate::catalog::store_search::strict(key))
+        && !(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled());
     let current: Option<Current> = sqlx::query_as(
         "SELECT generation, state, coalesce(fresh_until>now(),false) AS fresh,
                 EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,

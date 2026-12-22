@@ -215,28 +215,74 @@ fn apple_rows_follow_the_same_rules() {
 }
 
 #[test]
-fn a_recording_code_leads_back_only_to_an_agreeing_recording() {
+fn musicbrainz_keeps_only_agreeing_recordings() {
     let key = key("musicbrainz", Some("A feat. B"), Some(200_000), "Song");
     let recording = |n: u8, title: &str, length: u64, note: &str| {
         json!({"id":format!("00000000-0000-4000-8000-0000000000{n:02}"),"title":title,
             "length":length,"disambiguation":note,
             "artist-credit":[{"name":"A","joinphrase":" feat. "},{"name":"B"}]})
     };
-    let parse = |rows: Vec<Value>| parse_isrc(&key, &json!({"recordings":rows})).unwrap();
-    let found = parse(vec![
+    let judge = |rows: Vec<Value>| {
+        parse_musicbrainz(&key, &json!({"count":rows.len(),"recordings":rows})).unwrap()
+    };
+    let found = judge(vec![
         recording(1, "Song", 201_000, ""),
         recording(2, "Song", 250_000, ""),
+        recording(3, "Other", 200_000, ""),
     ]);
     assert_eq!(found.len(), 1);
     assert!(found[0].bind && found[0].store.is_none());
-    let found = parse(vec![recording(1, "Song", 201_000, "live, 2024")]);
-    assert!(!found[0].bind);
-    let found = parse(vec![
+    // Nothing unrelated is left for review.
+    assert!(judge(vec![recording(1, "Song", 201_000, "live, 2024")]).is_empty());
+    assert!(judge(vec![recording(1, "Other", 200_000, "")]).is_empty());
+    let mut video = recording(1, "Song", 200_000, "");
+    video["video"] = true.into();
+    assert!(judge(vec![video]).is_empty());
+    let found = judge(vec![
         recording(1, "Song", 200_000, ""),
         recording(2, "Song", 200_000, ""),
+        recording(3, "Other", 200_000, ""),
     ]);
     assert_eq!(found.len(), 2);
     assert!(found.iter().all(|c| !c.bind));
+    let cut = json!({"count":101,"recordings":[recording(1, "Song", 200_000, "")]});
+    assert!(!parse_musicbrainz(&key, &cut).unwrap()[0].bind);
+}
+
+#[test]
+fn a_remix_request_never_binds_the_original() {
+    let key = key("musicbrainz", Some("A"), Some(200_000), "Song (B Remix)");
+    let body = json!({"count":1,"recordings":[{"id":"00000000-0000-4000-8000-000000000001",
+        "title":"Song","length":200_000,"artist-credit":[{"name":"A"}]}]});
+    assert!(parse_musicbrainz(&key, &body).unwrap().is_empty());
+}
+
+#[test]
+fn a_complete_search_quotes_and_escapes_its_fields() {
+    let sent = |artist: Option<&str>, duration: Option<i64>| {
+        let key = key(
+            "musicbrainz",
+            artist,
+            duration,
+            "Why? (Not): \"Now\" feat. C",
+        );
+        let query: Query = serde_json::from_str(&key.external).unwrap();
+        musicbrainz_query(&key, &query)
+    };
+    assert_eq!(
+        sent(Some("AC/DC & B! feat. C"), Some(200_000)),
+        (
+            r#"recording:"why\? \(not\)\: \"now\"" AND artist:"ac\/dc \& b\!""#.to_owned(),
+            "100"
+        )
+    );
+    // An interactive search stays a title search with every result.
+    for (artist, duration) in [(None, Some(200_000)), (Some("A"), None)] {
+        assert_eq!(
+            sent(artist, duration),
+            ("why? (not): \"now\" feat. c".to_owned(), "20")
+        );
+    }
 }
 
 #[test]

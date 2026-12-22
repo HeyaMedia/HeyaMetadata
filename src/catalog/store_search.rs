@@ -1,7 +1,7 @@
-//! Text fallback for songs that only stores know. It runs after MusicBrainz
-//! answered a recording search with no candidates. Every step is a normal
-//! source record, so the next step follows from the key and saved choices.
-//! A wrong match is worse than none.
+//! Text lookup of a recording with an artist and a duration. MusicBrainz
+//! results must agree, then stores are asked for songs it lacks. Every step is
+//! a normal source record, so the next one follows from the key and saved
+//! choices. A wrong match is worse than none.
 use super::{
     candidates::{Choice, Query},
     discography::{title_key, variant},
@@ -21,6 +21,8 @@ const DURATION_MS: u64 = 3000;
 // Store clocks round to seconds. Entries this close have the same length.
 const SAME_MS: u64 = 1000;
 const LIMIT: &str = "25";
+// Many recordings share a popular title and artist. Read them all to judge.
+const MUSICBRAINZ_LIMIT: &str = "100";
 /// Stores receive the artist and title only, under a generic client name.
 const CLIENT: &str = "MetadataClient/1.0";
 
@@ -63,9 +65,56 @@ fn wanted(key: &SourceKey) -> Option<(Query, Wanted)> {
     Some((query, wanted))
 }
 
-/// True for the MusicBrainz check of a store's recording code.
-pub(crate) fn isrc_check(key: &SourceKey) -> bool {
-    wanted(key).is_some_and(|(_, w)| w.isrc.is_some())
+/// True if MusicBrainz results for this search must agree with the request:
+/// a lookup with an artist and a duration, or the check of a recording code.
+/// Other searches keep every result for a person to browse.
+pub(crate) fn judged(key: &SourceKey) -> bool {
+    key.provider == "musicbrainz"
+        && wanted(key).is_some_and(|(_, w)| w.isrc.is_some() || w.complete())
+}
+
+/// Deezer text search is on unless the operator turns it off. Lookups by Deezer
+/// ID do not depend on this.
+fn deezer_search() -> bool {
+    std::env::var("HEYA_METADATA_DEEZER_SEARCH").as_deref() != Ok("false")
+}
+
+/// True for a recording text search with an artist and a duration, which scans
+/// send. It waits behind lookups by ID, and its empty answer stays for 30 days.
+pub(crate) fn strict(key: &SourceKey) -> bool {
+    wanted(key).is_some_and(|(_, w)| w.isrc.is_none() && w.complete())
+}
+
+// Lucene reads these as operators, also in parts of a quoted phrase.
+fn escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if "+-&|!(){}[]^\"~*?:\\/".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// The MusicBrainz query and result limit. A complete request names both the
+/// recording and the artist. Other searches send their text unchanged.
+pub(crate) fn musicbrainz_query(key: &SourceKey, query: &Query) -> (String, &'static str) {
+    if let Some((_, wanted)) = wanted(key)
+        && wanted.isrc.is_none()
+        && wanted.complete()
+        && let Some(artist) = &wanted.artist
+    {
+        return (
+            format!(
+                "recording:\"{}\" AND artist:\"{}\"",
+                escape(&split_featured(&wanted.title).0),
+                escape(&split_featured(artist).0)
+            ),
+            MUSICBRAINZ_LIMIT,
+        );
+    }
+    (query.query.clone(), "20")
 }
 
 // "(feat. X)" and "feat. X" name a credit and are not part of the title.
@@ -376,23 +425,29 @@ pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     )
 }
 
-/// Apply the same agreement to MusicBrainz recordings found by code.
-pub(crate) fn parse_isrc(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
+/// Apply the same agreement to MusicBrainz recordings. Only agreeing ones stay.
+/// A single one binds. A request carries no album, so several recordings of one
+/// song cannot be told apart and need a selection, like different songs.
+pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     let (_, wanted) = wanted(key)?;
-    let mut choices = super::candidates::music("recording", data)?;
-    let mut agreeing = choices.iter().enumerate().filter(|(_, choice)| {
-        list(&data["recordings"]).iter().any(|row| {
-            row["id"].as_str() == choice.ids.get("musicbrainz").map(String::as_str)
-                && agrees(&wanted, &musicbrainz_entry(row))
-        })
-    });
-    if let Some((only, _)) = agreeing.next()
-        && agreeing.next().is_none()
-        && wanted.complete()
-    {
-        let mut only = choices.swap_remove(only);
-        only.bind = true;
-        return Some(vec![only]);
+    let rows = data["recordings"].as_array()?;
+    let agreeing: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row)))
+        .collect();
+    // A store's code already names the song, so a person can still judge it.
+    if agreeing.is_empty() && wanted.isrc.is_some() {
+        return super::candidates::music("recording", data);
+    }
+    // A cut list can hide another recording of the same request.
+    let complete = data["count"]
+        .as_u64()
+        .is_none_or(|count| count <= rows.len() as u64);
+    let bind = agreeing.len() == 1 && complete && wanted.complete();
+    let mut choices =
+        super::candidates::music("recording", &serde_json::json!({"recordings": agreeing}))?;
+    if let [only] = choices.as_mut_slice() {
+        only.bind = bind;
     }
     Some(choices)
 }
@@ -485,6 +540,9 @@ fn detail(provider: &str, id: &str) -> SourceKey {
 
 // A store without a configured worker adapter cannot answer.
 async fn enabled<'a>(db: impl sqlx::PgExecutor<'a>, provider: &str) -> Result<bool> {
+    if provider == "deezer" && !deezer_search() {
+        return Ok(false);
+    }
     Ok(
         sqlx::query_scalar("SELECT automatic FROM provider_gate WHERE provider=$1")
             .bind(provider)
@@ -509,17 +567,13 @@ pub(crate) async fn follow(
         _ => None,
     };
     let stores = match key.provider.as_str() {
-        "musicbrainz" if wanted.isrc.is_some() => {
-            return Ok(match bound {
-                Some(only) => only
-                    .ids
-                    .get("musicbrainz")
-                    .map(|id| detail("musicbrainz", id)),
-                None if choices.is_empty() => {
-                    wanted.picked.map(|(provider, id)| detail(&provider, &id))
-                }
-                None => None,
-            });
+        "musicbrainz" if bound.is_some() => {
+            return Ok(bound
+                .and_then(|only| only.ids.get("musicbrainz"))
+                .map(|id| detail("musicbrainz", id)));
+        }
+        "musicbrainz" if choices.is_empty() && wanted.isrc.is_some() => {
+            return Ok(wanted.picked.map(|(provider, id)| detail(&provider, &id)));
         }
         "musicbrainz" if choices.is_empty() => &STORES[..],
         provider @ ("deezer" | "apple") => {
