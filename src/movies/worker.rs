@@ -92,42 +92,102 @@ async fn mirror(
     Ok(None)
 }
 
-/// Read the target of a merged artist or release in the same job. Only a
-/// recording can save its target on the source.
-async fn merged(
-    provider: &Provider,
-    pool: &PgPool,
-    key: &SourceKey,
-    attempt: i32,
-    reply: super::provider::Reply,
-) -> super::provider::Reply {
-    let Outcome::Continue(Some(target)) = &reply.outcome else {
-        return reply;
+// Lookups for these providers are put off, not lost, while they cannot be
+// asked. The second value is the pause between two that are asked again.
+const PUT_OFF: [(&str, i32); 2] = [("anidb", 600), ("omdb", 5)];
+
+/// The seconds to stay away, for the first ban and for each repeated one.
+fn backoff(provider: &str, bans: i32) -> i64 {
+    // AniDB lifts a ban after about a day. A daily limit resets sooner.
+    let (first, longest) = match provider {
+        "anidb" => (24 * 3600, 7 * 24 * 3600),
+        _ => (6 * 3600, 24 * 3600),
     };
-    if key.provider != "musicbrainz"
-        || key.kind == "recording"
-        || !crate::catalog::music::mergeable(&key.kind)
-    {
-        return reply;
-    }
-    let lookup = SourceKey::new("musicbrainz", &key.kind, target, &key.language);
-    if crate::musicbrainz::read_enabled()
-        && let Ok(Ok(Some(facts))) = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::musicbrainz::facts(pool, &lookup),
+    (first << (bans - 1).clamp(0, 8)).min(longest)
+}
+
+/// Settle a lookup now and ask later. Saved data stays published.
+async fn later(tx: &mut crate::catalog::Tx<'_>, generation: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE source_record SET lease_until=NULL,
+            state=CASE WHEN document IS NULL THEN 'failed' ELSE 'ready' END,
+            error_code=CASE WHEN document IS NULL THEN 'later' END
+         WHERE generation=$1",
+    )
+    .bind(generation)
+    .execute(&mut **tx)
+    .await?;
+    crate::catalog::flows::settled(tx, generation).await
+}
+
+/// Close the gate and put off everything that waits for it.
+async fn ban(tx: &mut crate::catalog::Tx<'_>, provider: &str) -> Result<()> {
+    let (bans, active, recent): (i32, bool, bool) = sqlx::query_as(
+        "SELECT bans, coalesce(banned_until>now(),false),
+            coalesce(banned_until>now()-interval '7 days',false)
+         FROM provider_gate WHERE provider=$1 FOR UPDATE",
+    )
+    .bind(provider)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !active {
+        let bans = if recent { bans + 1 } else { 1 };
+        let seconds = backoff(provider, bans);
+        sqlx::query(
+            "UPDATE provider_gate SET bans=$2, banned_until=now()+make_interval(secs=>$3),
+              next_start=greatest(next_start,now()+make_interval(secs=>$3)),
+              blocked_until=greatest(blocked_until,now()+make_interval(secs=>$3))
+             WHERE provider=$1",
         )
-        .await
-        && facts.links.len() <= 10000
-    {
-        return super::provider::Reply {
-            outcome: Outcome::Found(Box::new(super::provider::Payload { movie: None, facts })),
-            hold: None,
-            raw: None,
-        };
+        .bind(provider)
+        .bind(bans)
+        .bind(seconds as f64)
+        .execute(&mut **tx)
+        .await?;
+        tracing::warn!(provider, bans, seconds, "provider refuses further requests");
     }
-    // A second request keeps the MusicBrainz rate limit.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    provider.load(pool, key, Some(target), attempt).await
+    let waiting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT generation FROM source_record WHERE provider=$1 AND state='queued'
+         ORDER BY deadline FOR UPDATE",
+    )
+    .bind(provider)
+    .fetch_all(&mut **tx)
+    .await?;
+    for generation in waiting {
+        later(tx, generation).await?;
+    }
+    Ok(())
+}
+
+/// AniDB's answer from the last 24 hours serves this lookup too.
+async fn kept(
+    pool: &PgPool,
+    args: &FetchSource,
+) -> Result<Option<(SourceKey, super::provider::Reply)>> {
+    let row: Option<Claim> = sqlx::query_as(
+        "SELECT provider,kind,external,language,attempts,continuation,false AS expired
+         FROM source_record WHERE generation=$1 AND state='queued' AND attempts=$2
+           AND provider='anidb' AND deadline>now() AND NOT deferred",
+    )
+    .bind(args.generation)
+    .bind(args.previous_attempts)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let Some((_, aid, _)) = crate::catalog::anime_sources::address(&row.key) else {
+        return Ok(None);
+    };
+    let body: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT body FROM anidb_answer WHERE aid=$1::bigint AND body IS NOT NULL
+         AND requested_at>now()-interval '24 hours'",
+    )
+    .bind(aid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(body.map(|body| {
+        let reply = super::provider::answered(&body, &row.key);
+        (row.key, reply)
+    }))
 }
 
 async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) -> Result<Start> {
@@ -135,8 +195,9 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
     sqlx::query("SELECT pg_advisory_xact_lock(27090342)")
         .execute(&mut *tx)
         .await?;
-    let Some((paused,wait_ms,slots,interval)):Option<(bool,i64,i32,i32)>=sqlx::query_as(
-        "SELECT paused, ceil(extract(epoch FROM next_start-clock_timestamp())*1000)::bigint,slots,interval_ms
+    let Some((paused,banned,wait_ms,slots,interval)):Option<(bool,bool,i64,i32,i32)>=sqlx::query_as(
+        "SELECT paused, coalesce(banned_until>clock_timestamp(),false),
+         ceil(extract(epoch FROM next_start-clock_timestamp())*1000)::bigint,slots,interval_ms
          FROM provider_gate WHERE provider=(SELECT provider FROM source_record WHERE generation=$1) FOR UPDATE",
     )
     .bind(args.generation).fetch_optional(&mut *tx).await? else {return Ok(Start::Stop);};
@@ -168,6 +229,11 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
     if !local && crate::musicbrainz::searches(&row.key) {
         return Ok(Start::Wait(Duration::from_secs(30)));
     }
+    if banned && !local {
+        later(&mut tx, args.generation).await?;
+        tx.commit().await?;
+        return Ok(Start::Stop);
+    }
     if paused || (!local && wait_ms > 0) {
         return Ok(Start::Wait(if paused {
             Duration::from_secs(30)
@@ -181,17 +247,48 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
     if (!local && busy >= i64::from(slots)) || total >= 4 {
         return Ok(Start::Wait(Duration::from_secs(1)));
     }
+    let aid = crate::catalog::anime_sources::address(&row.key)
+        .filter(|_| !local && row.key.provider == "anidb")
+        .map(|(_, aid, _)| aid.to_owned());
+    if let Some(aid) = &aid {
+        // Asked within the day, and no answer to reuse.
+        let asked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM anidb_answer
+             WHERE aid=$1::bigint AND requested_at>now()-interval '24 hours')",
+        )
+        .bind(aid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if asked {
+            later(&mut tx, args.generation).await?;
+            tx.commit().await?;
+            return Ok(Start::Stop);
+        }
+    }
     // videos.list is a separate, much larger quota. Only search.list
     // consumes a credit from our rolling search allowance.
     let details = row.key.provider == "youtube" && row.continuation.is_some();
     if !local && !details && !crate::budget::reserve(&mut tx, &row.key.provider).await? {
         // The last credit was consumed after admission. Finish this intent
         // once, without an HTTP call or another scheduled River job.
-        sqlx::query("UPDATE source_record SET state='failed',error_code='quota_exhausted' WHERE generation=$1")
-            .bind(args.generation).execute(&mut *tx).await?;
-        crate::catalog::flows::settled(&mut tx, args.generation).await?;
+        if PUT_OFF.iter().any(|(name, _)| *name == row.key.provider) {
+            later(&mut tx, args.generation).await?;
+        } else {
+            sqlx::query("UPDATE source_record SET state='failed',error_code='quota_exhausted' WHERE generation=$1")
+                .bind(args.generation).execute(&mut *tx).await?;
+            crate::catalog::flows::settled(&mut tx, args.generation).await?;
+        }
         tx.commit().await?;
         return Ok(Start::Stop);
+    }
+    if let Some(aid) = &aid {
+        sqlx::query(
+            "INSERT INTO anidb_answer(aid) VALUES($1::bigint)
+             ON CONFLICT(aid) DO UPDATE SET requested_at=now(), body=NULL",
+        )
+        .bind(aid)
+        .execute(&mut *tx)
+        .await?;
     }
     if !local {
         sqlx::query("UPDATE provider_gate SET next_start=clock_timestamp()+$2*interval '1 millisecond' WHERE provider=$1")
@@ -215,7 +312,10 @@ pub async fn fetch(
     job: Job<FetchSource>,
 ) -> Result<WorkOutcome> {
     // Wait once for a short delay without holding a database connection. Park long delays behind the provider gate.
-    let cached = mirror(&pool, &job.args).await?;
+    let mut cached = mirror(&pool, &job.args).await?;
+    if cached.is_none() {
+        cached = kept(&pool, &job.args).await?;
+    }
     let key_hint = cached.as_ref().map(|(key, _)| key);
     let mut start = claim(&pool, &job.args, key_hint).await?;
     if let Start::Wait(delay) = start
@@ -244,7 +344,6 @@ pub async fn fetch(
                 .await
         }
     };
-    let outcome = merged(&provider, &pool, &key, attempt, outcome).await;
     let found = matches!(outcome.outcome, Outcome::Found(_));
     if let Err(error) = finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await {
         // The lease then runs out, and the source reads only as expired.
@@ -276,7 +375,9 @@ async fn finish(
         _ => hold,
     };
     // Lock order is always gate, then source. A provider cooldown applies to all workers.
-    if let Some(seconds) = delay {
+    if matches!(outcome, Outcome::Banned(_)) {
+        ban(&mut tx, &key.provider).await?;
+    } else if let Some(seconds) = delay {
         sqlx::query(
             "UPDATE provider_gate SET next_start=greatest(next_start,now()+make_interval(secs=>$1)),
               blocked_until=greatest(blocked_until,now()+make_interval(secs=>$1)) WHERE provider=$2",
@@ -305,6 +406,10 @@ async fn finish(
         return Ok(());
     };
     match outcome {
+        Outcome::Banned(code) => {
+            later(&mut tx, generation).await?;
+            tracing::warn!(%generation, attempt, code, state = "later", "source fetch failed");
+        }
         Outcome::Continue(location) => {
             if attempt < 3 && remaining > 0 {
                 sqlx::query("UPDATE source_record SET state='queued',lease_until=NULL,deferred=true,continuation=$2 WHERE generation=$1")
@@ -444,10 +549,14 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
     for _ in 0..500 {
         let mut tx = pool.begin().await?;
         let Some(generation)=sqlx::query_scalar(
-            "UPDATE source_record SET state='failed',error_code='expired',lease_until=NULL
+            "UPDATE source_record SET state='failed',lease_until=NULL,
+              error_code=CASE WHEN provider=ANY($1) AND state='queued' AND entity_id IS NOT NULL
+                  AND document IS NULL THEN 'later' ELSE 'expired' END
               WHERE generation=(SELECT generation FROM source_record WHERE state IN ('queued','running')
               AND (lease_until<=now() OR deadline<=now()) LIMIT 1 FOR UPDATE SKIP LOCKED)
-              RETURNING generation").fetch_optional(&mut *tx).await? else {break};
+              RETURNING generation")
+            .bind(PUT_OFF.map(|(name, _)| name).to_vec())
+            .fetch_optional(&mut *tx).await? else {break};
         crate::catalog::flows::settled(&mut tx, generation).await?;
         tx.commit().await?;
     }
@@ -473,10 +582,51 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+// Ask again for what was put off, one at a time.
+async fn requeue(tx: &mut crate::catalog::Tx<'_>) -> Result<()> {
+    for (provider, pause) in PUT_OFF {
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT g.provider FROM provider_gate g
+             WHERE g.provider=$1 AND g.automatic AND NOT g.paused AND g.next_start<=now()
+               AND g.requeue_after<=now() AND coalesce(g.banned_until<=now(),true)
+               AND coalesce((SELECT remaining>0 FROM provider_usage u WHERE u.provider=g.provider),true)
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(provider)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if open.is_none() {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE source_record SET state='queued',deferred=true,attempts=0,error_code=NULL,
+                continuation=NULL,deadline=now()+interval '15 minutes'
+             WHERE generation=(SELECT s.generation FROM source_record s
+                WHERE s.provider=$1 AND s.state='failed' AND s.error_code='later'
+                  AND NOT (s.provider='anidb' AND EXISTS (SELECT FROM anidb_answer a
+                      WHERE a.aid::text=split_part(s.external,'/',2) AND a.body IS NULL
+                        AND a.requested_at>now()-interval '24 hours'))
+                ORDER BY s.deadline LIMIT 1 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(provider)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE provider_gate SET requeue_after=now()+make_interval(secs=>$2) WHERE provider=$1",
+        )
+        .bind(provider)
+        .bind(f64::from(pause))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 // Long cooldowns wait in the indexed admission set. A paused provider consumes
 // no new River jobs. Dispatch at most one waiting source per open provider.
 pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Duration> {
     let mut tx = begin_postgres(pool).await?;
+    requeue(&mut tx).await?;
     let local = crate::musicbrainz::read_enabled();
     // The site's cooldown and spacing do not apply to our own copy.
     let mut rows: Vec<(Uuid, i32)> = if local {

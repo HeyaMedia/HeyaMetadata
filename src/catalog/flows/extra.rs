@@ -80,7 +80,9 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
         } else if let Some(key) = t.key(&claims(&mut tx, t.entity_id).await?) {
             super::super::suggestions::gate(&mut tx, &key.provider).await?;
             let owner = (key.kind != "artist_url").then_some(t.entity_id);
-            let (active,budget):(bool,bool)=sqlx::query_as("SELECT automatic AND NOT paused,next_start<now()+interval '60 seconds'
+            // A banned provider is admitted at once, to be recorded for later.
+            let (active,budget):(bool,bool)=sqlx::query_as("SELECT automatic AND NOT paused,coalesce(banned_until>now(),false)
+                OR next_start<now()+interval '60 seconds'
                 AND (SELECT count(*) FROM source_record s WHERE s.provider=g.provider AND s.state IN ('queued','running')) < 32
                 FROM provider_gate g WHERE provider=$1")
                 .bind(&key.provider).fetch_one(&mut *tx).await?;

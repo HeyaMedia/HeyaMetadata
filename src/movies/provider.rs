@@ -63,6 +63,8 @@ pub enum Outcome {
     Transient,
     Limited(u64),
     Parked(&'static str, u64),
+    /// A ban, or a spent daily limit. Nothing is sent until it has passed.
+    Banned(&'static str),
     Invalid,
     IdentityConflict,
     Unauthorized,
@@ -72,6 +74,15 @@ pub(super) struct Reply {
     pub outcome: Outcome,
     pub hold: Option<u64>,
     pub raw: Option<Vec<u8>>,
+}
+
+/// Read an answer that was kept, without asking the provider again.
+pub(super) fn answered(body: &[u8], key: &SourceKey) -> Reply {
+    Reply {
+        outcome: parse(body, key),
+        hold: None,
+        raw: None,
+    }
 }
 
 impl Provider {
@@ -233,6 +244,14 @@ impl Provider {
                 return Outcome::Invalid;
             }
             StatusCode::NOT_FOUND => return Outcome::Missing,
+            // OMDb refuses a spent daily limit with the status of a bad key.
+            StatusCode::UNAUTHORIZED if key.provider == "omdb" => {
+                let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
+                return match parse(&body, key) {
+                    Outcome::Banned(code) => Outcome::Banned(code),
+                    _ => Outcome::Unauthorized,
+                };
+            }
             // AcoustID rejects a bad key with 400 and an error code.
             StatusCode::BAD_REQUEST if key.provider == "acoustid" => {
                 let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
@@ -308,6 +327,19 @@ impl Provider {
         };
         if let Some(target) = youtube_song {
             return target.parse(&body, continuation);
+        }
+        // Keep what AniDB said before anything else can fail, so that the
+        // same anime is not asked for again today.
+        if key.provider == "anidb"
+            && let Some((_, aid, _)) = crate::catalog::anime_sources::address(key)
+            && !matches!(parse(&body, key), Outcome::Banned(_))
+            && let Err(error) = sqlx::query("UPDATE anidb_answer SET body=$2 WHERE aid=$1::bigint")
+                .bind(aid)
+                .bind(&body)
+                .execute(pool)
+                .await
+        {
+            tracing::warn!(%error, "could not keep an AniDB answer");
         }
         if let Some(session) = login_step {
             return session.save(&key.provider, &body);

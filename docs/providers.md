@@ -96,15 +96,30 @@ A detail read or successful publication queues missing sections for every config
 
 Successful lookups and confirmed misses normally stay fresh for 24 hours. Candidate searches stay fresh for an hour. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 45 seconds.
 
-Shared provider budgets reserve one start before work begins, including retries. OMDb defaults to 1,000 per rolling 24 hours, YouTube to 90 searches per rolling 24 hours, and Last.fm to 50,000 per UTC calendar month. Inspect `/stats` or `make meta ARGS='stats --json'`. For example, `make meta ARGS='budget omdb 800'` sets a smaller local allowance without resetting usage. For a paid key with a 500,000 request allowance, run `make meta ARGS='budget omdb 500000'` once per database. Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. Exhaustion blocks new cold work with `503 provider_paused`. A previously admitted item can finish as `quota_exhausted` without making a call. A new explicit request can proceed when capacity returns.
+Shared provider budgets reserve one start before work begins, including retries. AniDB defaults to 150 per rolling 24 hours, OMDb to 1,000, YouTube to 90 searches per rolling 24 hours, and Last.fm to 50,000 per UTC calendar month. Inspect `/stats` or `make meta ARGS='stats --json'`. For example, `make meta ARGS='budget omdb 800'` sets a smaller local allowance without resetting usage. For a paid key with a 500,000 request allowance, run `make meta ARGS='budget omdb 500000'` once per database. Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. Exhaustion blocks new cold work with `503 provider_paused`. A previously admitted item can finish as `quota_exhausted` without making a call. A new explicit request can proceed when capacity returns.
 
 Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`, `quota_limit`, `quota_remaining` and `next_credit_seconds` in `/stats`. The next credit can expire before usage falls below a newly lowered limit. Reservations survive worker crashes.
 
 [The HTTP adapter](../src/movies/provider.rs) accepts Retry-After seconds or an HTTP date, with a fallback of 60 seconds and a maximum of 2,147,483,647 seconds. HTTP 429 extends the provider cooldown. So does a 503 with Retry-After, or any 503 from MusicBrainz, Cover Art Archive or LRCLIB. The 503 delay is at least 15, 120 and 300 seconds on consecutive attempts. Generic transient failures only delay that resource by 15 then 120 seconds. Rejected credentials pause the provider.
 
-[Response classification](../src/movies/provider/normalize.rs) also handles Last.fm code 29, Deezer code 4, OMDb quota exhaustion and AniDB XML errors. A confirmed AniDB ban closes the gate for an hour and parks the request. The [title downloader](../src/catalog/anime/titles.rs) checks the gate and reserves one daily attempt before transfer. Successful Discogs and AniList responses with zero remaining can both publish data and close their gate. Spotify's explicit QUOTA_EXCEEDED response parks the affected request.
+[Response classification](../src/movies/provider/normalize.rs) also handles Last.fm code 29, Deezer code 4, OMDb quota exhaustion and AniDB XML errors. A confirmed AniDB ban, and OMDb's `Request limit reached!`, close the gate as described under [bans and daily limits](#bans-and-daily-limits). The [title downloader](../src/catalog/anime/titles.rs) checks the gate and reserves one daily attempt before transfer. Successful Discogs and AniList responses with zero remaining can both publish data and close their gate. Spotify's explicit QUOTA_EXCEEDED response parks the affected request.
 
 [Recovery tests](../tests/service/readiness.rs) cover two workers competing for the final credit, a restart, rollover, an exhausted Discogs response, a long MusicBrainz cooldown, Last.fm JSON throttling, AniDB bans and misses, and expired stream cursors. [Workload tests](../tests/service/workload.rs) cover deferred dispatch, timeouts, fairness and crash recovery.
+
+### Bans and daily limits
+
+A banned provider takes no new requests. Lookups that wait for it, and new ones, finish with what the other providers know. Their source record is `failed` with `later`. Saved data stays published.
+
+| Provider | First ban | Repeated ban | Asked again, one at a time |
+| --- | ---: | --- | --- |
+| AniDB | 24 h | Doubles, up to 7 days | Every 10 minutes |
+| OMDb | 6 h | Doubles, up to 24 h | Every 5 seconds |
+
+A ban counts as repeated within 7 days of the end of the previous one. `provider_gate` keeps the count and the end of the ban, so a restart does not reopen it. `provider resume` does not end a ban. A lookup for either provider that expires before its first call is also marked `later`.
+
+Heya asks AniDB for one anime at most once in 24 hours. The `anidb_answer` table records each request and keeps the answer for other lookups of the same anime.
+
+A MusicBrainz record that was merged into another needs a second request. It waits its turn at the same gate as the first.
 
 ## Reviewed book catalog
 
@@ -131,7 +146,7 @@ The table gives the [default minimum interval](../migrations/0001_initial.sql) b
 
 | Service | Heya spacing | Provider rules and scope |
 | --- | ---: | --- |
-| AniDB HTTP detail (`anidb`) | 5 s | **Reported** ceiling of one HTTP page every 2 s. Exact sustainable, burst and daily detail allowances are unknown. Do not apply UDP packet rules to HTTP. Block further calls on a ban and cache repeated AIDs. [AniDB wiki](https://wiki.anidb.net/HTTP_API_Definition) returned 403. [Shoko’s HTTP guidance](https://docs.shokoanime.com/shoko-server/understanding-anidb-bans) and [client documentation](https://github.com/Vagab0nd/AniDB.Api) corroborate the guidance. |
+| AniDB HTTP detail (`anidb`) | 10 s | **Reported** ceiling of one HTTP page every 2 s. Exact sustainable, burst and daily detail allowances are unknown. Do not apply UDP packet rules to HTTP. Block further calls on a ban and cache repeated AIDs. [AniDB wiki](https://wiki.anidb.net/HTTP_API_Definition) returned 403. [Shoko’s HTTP guidance](https://docs.shokoanime.com/shoko-server/understanding-anidb-bans) and [client documentation](https://github.com/Vagab0nd/AniDB.Api) corroborate the guidance. |
 | AniDB title index (separate) | 24 h | **Reported** maximum of one dump download a day. This is a title-to-ID index, without full anime detail. Heya reserves the attempt before downloading, including failures. [Dump guidance](https://github.com/Vagab0nd/AniDB.Api/blob/main/README.md) and [Heya implementation](../src/catalog/anime/titles.rs). |
 | AniList (`anilist`) | 2.5 s | [GraphQL limits](https://docs.anilist.co/guide/rate-limiting) listed **30/min** during degradation, normally **90/min**. Complex queries may cost more. A separate burst limiter applies. Heya allows 24 starts/min. Check `X-RateLimit-Limit`, `-Remaining`, `-Reset` and `Retry-After`. A 429 can impose a one-minute timeout. |
 | TheXEM (`thexem`) | 2 s | **Unknown** for [TheXEM](https://thexem.info/) `/map/all?origin=tvdb&id=…`. Heya requests one series and caches the result for 24 h. No verified provider rule requiring one daily bulk download. [Request code](../src/movies/provider/screen.rs). |

@@ -9,9 +9,9 @@ pub(super) async fn init(db: &ClickHouse) -> Result<()> {
     db.execute(include_str!("catalog.sql"), vec![]).await?;
     db.execute("CREATE TABLE IF NOT EXISTS heya_visible (token UUID,entity_id UUID, language String,version UInt64)
         ENGINE=ReplacingMergeTree(version) ORDER BY (entity_id,language)",vec![]).await?;
+    // One definition for new and migrated databases.
     db.execute(
-        "CREATE VIEW IF NOT EXISTS heya_catalog AS SELECT *,votes,has_cover,companies,company_text
-        FROM heya_catalog_docs WHERE token IN (SELECT token FROM heya_visible FINAL)",
+        include_str!("schema/0005_catalog_point_lookups.sql"),
         vec![],
     )
     .await

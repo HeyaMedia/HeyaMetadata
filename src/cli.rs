@@ -96,9 +96,9 @@ pub enum Command {
         #[arg(long, default_value = "tmdb")]
         source: String,
     },
-    /// Set the rolling-day OMDb or YouTube search allowance, or UTC-month Last.fm allowance.
+    /// Set the rolling-day AniDB, OMDb or YouTube search allowance, or UTC-month Last.fm allowance.
     Budget {
-        #[arg(value_parser=["omdb","lastfm","youtube"])]
+        #[arg(value_parser=["anidb","omdb","lastfm","youtube"])]
         source: String,
         #[arg(value_parser=clap::value_parser!(i32).range(1..))]
         limit: i32,

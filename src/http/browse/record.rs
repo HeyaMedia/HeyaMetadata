@@ -844,6 +844,7 @@ fn evidence(explained: &Explanation) -> String {
                 " · Incomplete response. Previous data retained.".to_owned()
             }
             Some("not_found") => " · No result for this ID.".to_owned(),
+            Some("later") => " · Will be asked later.".to_owned(),
             Some(code) => format!(" · {}", esc(&code.replace('_', " "))),
             None => String::new(),
         };

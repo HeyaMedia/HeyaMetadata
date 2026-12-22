@@ -23,7 +23,7 @@ fn anidb_error(body: &[u8]) -> Option<Outcome> {
     };
     let message = error.text.to_ascii_lowercase();
     Some(if message.contains("banned") {
-        Outcome::Parked("anidb_banned", 3600)
+        Outcome::Banned("anidb_banned")
     } else if message.contains("not found") || message.contains("no such anime") {
         Outcome::Missing
     } else if message.contains("client")
@@ -160,7 +160,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         return match data["Error"].as_str() {
             Some("Movie not found!") => Outcome::Missing,
             Some("Invalid API key!") => Outcome::Unauthorized,
-            Some("Request limit reached!") => Outcome::Parked("provider_quota", 86400),
+            Some("Request limit reached!") => Outcome::Banned("provider_quota"),
             // OMDb's answer for an episode that it lists but holds no data for.
             Some("Error getting data.") => Outcome::Missing,
             error => {

@@ -9,9 +9,13 @@ const FILES: &[(u32, &str)] = &[
     (1, include_str!("schema/0001_musicbrainz.sql")),
     (2, include_str!("schema/0002_genre_notes.sql")),
     (3, include_str!("schema/0003_drop_musicbrainz_json.sql")),
+    (4, include_str!("schema/0004_catalog_credits.sql")),
+    (5, include_str!("schema/0005_catalog_point_lookups.sql")),
 ];
 
 pub(crate) async fn run(db: &ClickHouse) -> Result<()> {
+    // Migrations can read the catalogue, also in a database that is still empty.
+    super::catalog::init(db).await?;
     db.execute(
         "CREATE TABLE IF NOT EXISTS heya_schema (version UInt32, checksum String,
             applied DateTime DEFAULT now()) ENGINE=MergeTree ORDER BY version",

@@ -177,7 +177,7 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
             .query(
                 &format!(
                     "SELECT entity_id,language,body FROM heya_catalog
-            WHERE deleted=0 AND (entity_id,language) IN ({ids}) FORMAT JSONCompactEachRow"
+            WHERE deleted=0 AND {ids} FORMAT JSONCompactEachRow"
                 ),
                 &[],
                 vec![],
@@ -279,7 +279,7 @@ pub(super) async fn artwork(
         .query(
             &format!(
                 "SELECT entity_id,JSONExtractRaw(body,'artwork') FROM heya_catalog
-         WHERE deleted=0 AND (entity_id,language) IN ({keys}) FORMAT JSONCompactEachRow"
+         WHERE deleted=0 AND {keys} FORMAT JSONCompactEachRow"
             ),
             &[],
             vec![],

@@ -443,7 +443,7 @@ impl Query<'_> {
                 .query(
                     &format!(
                         "SELECT entity_id,language,localized FROM heya_catalog
-                    WHERE deleted=0 AND (entity_id,language) IN ({ids}) FORMAT JSONCompactEachRow"
+                    WHERE deleted=0 AND {ids} FORMAT JSONCompactEachRow"
                     ),
                     &[],
                     vec![],
@@ -498,10 +498,26 @@ impl Row {
     }
 }
 
+/// A condition that selects these editions, or nothing for no rows. The IDs
+/// are repeated on their own, so that ClickHouse can use them to find the
+/// published versions too.
 pub(crate) fn editions<'a>(rows: impl Iterator<Item = (Uuid, &'a str)>) -> String {
-    rows.map(|(id, lang)| format!("('{id}',unhex('{}'))", hex::encode(lang)))
-        .collect::<Vec<_>>()
-        .join(",")
+    let (ids, pairs): (Vec<_>, Vec<_>) = rows
+        .map(|(id, lang)| {
+            (
+                format!("'{id}'"),
+                format!("('{id}',unhex('{}'))", hex::encode(lang)),
+            )
+        })
+        .unzip();
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(
+        "entity_id IN ({}) AND (entity_id,language) IN ({})",
+        ids.join(","),
+        pairs.join(",")
+    )
 }
 
 /// The read-only search endpoints can report mirror identities. Discovery

@@ -213,6 +213,8 @@ pub async fn admit(
         request_id: generation,
     }) = status
     else {
+        // A lookup that was put off is recorded even though nothing is pending.
+        tx.commit().await?;
         return Ok(status);
     };
     // CLI requests are inspected locally by key. Only API callers need a private receipt.
@@ -253,8 +255,9 @@ pub(crate) async fn reserve(
         .execute(&mut **tx)
         .await?;
     crate::catalog::suggestions::gate(tx, &key.provider).await?;
-    let (paused,defer):(bool,bool)=sqlx::query_as(
+    let (paused,banned,defer):(bool,bool,bool)=sqlx::query_as(
         "SELECT paused OR coalesce(blocked_until>clock_timestamp()+interval '15 minutes',false),
+        coalesce(banned_until>clock_timestamp(),false),
         next_start>clock_timestamp()+interval '1500 milliseconds' FROM provider_gate WHERE provider=$1 FOR UPDATE")
             .bind(&key.provider)
             .fetch_one(&mut **tx)
@@ -268,7 +271,7 @@ pub(crate) async fn reserve(
     let current: Option<Current> = sqlx::query_as(
         "SELECT generation, state, coalesce(fresh_until>now(),false) AS fresh,
                 EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,
-                coalesce(error_code='quota_exhausted' OR
+                coalesce(error_code IN ('quota_exhausted','later') OR
                     (error_code='expired' AND attempts=0) OR
                     (starts_with(kind,'search_') AND deadline<now()) OR
                     (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')) OR
@@ -300,6 +303,24 @@ pub(crate) async fn reserve(
         // either. A refused key also pauses the gate until the operator resumes.
         Some(m) if m.state == "failed" && !retry && !m.retryable => return Ok(Admission::Failed),
         Some(m) if matches!(m.state.as_str(), "queued" | "running") => m.generation,
+        // A banned provider takes no new work. Record that it is to be asked
+        // later, so that a lookup finishes with what the others know.
+        _ if banned => {
+            let recorded = sqlx::query(
+                "INSERT INTO source_record AS s(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,error_code)
+                 VALUES($1,$2,$3,$4,$5,$6,'failed',now(),$7,'later')
+                 ON CONFLICT(provider,kind,external,language) DO UPDATE SET state='failed',
+                   error_code='later',lease_until=NULL,entity_id=coalesce(s.entity_id,excluded.entity_id)
+                 WHERE s.document IS NULL")
+                .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
+                .bind(Uuid::new_v4()).bind(caller).bind(owner)
+                .execute(&mut **tx).await?;
+            return Ok(if recorded.rows_affected() == 1 {
+                Admission::Failed
+            } else {
+                Admission::Paused
+            });
+        }
         _ => {
             if paused {
                 return Ok(Admission::Paused);

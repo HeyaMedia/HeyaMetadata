@@ -7,24 +7,18 @@ SELECT target_id AS id, target_kind AS kind, NULL AS musicbrainz,
        0 AS provider_count,uniqExact(parent) AS votes, min(score) AS relevance,
        argMax(credit_photo,quality) AS photo
 FROM (
-    SELECT p.entity_id AS parent,toUUIDOrNull(ref.entity_id) AS target_id,ref.target.kind AS target_kind,
-           ref.title AS credit_name, if(ref.target.scheme='tmdb',ref.image,'') AS credit_photo,
-           (credit_photo!='',p.language='en-US',p.language='und',credit_name,credit_photo) AS quality,
-           lowerUTF8(credit_name) AS label,
-           replaceRegexpAll(label,'[^\\p{L}\\p{N}]','') AS compact,
+    SELECT parent, target_id, target_kind, name AS credit_name, photo AS credit_photo,
+           (photo!='',language='en-US',language='und',name,photo) AS quality,
            multiIf({q:String}='' OR label={q:String} OR (notEmpty({key:String}) AND compact={key:String}),0,
                    startsWith(label,{q:String}),2,3) AS score
-    FROM heya_catalog_docs p
-    ARRAY JOIN JSONExtract(links,'Array(Tuple(entity_id String, title String, target Tuple(kind String,scheme String,value String), image String, relation String))') AS ref
-    PREWHERE p.deleted=0 AND p.token IN (SELECT token FROM heya_visible FINAL)
-      AND p.kind IN ('movie','tv','anime','episode','anime_episode','season','anime_season')
-    WHERE isNotNull(target_id) AND credit_name!=''
-      AND ((target_kind='person' AND (({group:String}='people' AND ref.relation IN ('cast','guest_stars','crew','creator'))
-               OR ({group:String}='' AND ref.relation IN ('cast','guest_stars'))))
-        OR (target_kind='collection' AND {group:String}='collections' AND ref.relation='collection'))
+    FROM heya_catalog_credit
+    PREWHERE {q:String}='' OR position(label,{q:String})>0
+        OR (notEmpty({key:String}) AND position(compact,{key:String})>0)
+        OR toString(target_id)={q:String} OR target_value={q:String}
+    WHERE token IN (SELECT token FROM heya_visible FINAL)
+      AND ((target_kind='person' AND (({group:String}='people' AND relation IN ('cast','guest_stars','crew','creator'))
+               OR ({group:String}='' AND relation IN ('cast','guest_stars'))))
+        OR (target_kind='collection' AND {group:String}='collections' AND relation='collection'))
       AND target_id NOT IN (SELECT entity_id FROM heya_catalog)
-      AND ({q:String}='' OR position(label,{q:String})>0
-           OR (notEmpty({key:String}) AND position(compact,{key:String})>0)
-           OR ref.entity_id={q:String} OR ref.target.value={q:String})
 )
 GROUP BY target_kind,target_id

@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use sqlx::PgPool;
 
 pub(crate) async fn exhausted(tx: &mut Tx<'_>, provider: &str) -> sqlx::Result<bool> {
-    if !matches!(provider, "omdb" | "lastfm" | "youtube") {
+    if !matches!(provider, "anidb" | "omdb" | "lastfm" | "youtube") {
         return Ok(false);
     }
     // Use a separate statement after acquiring the gate, so another worker's
@@ -17,7 +17,7 @@ pub(crate) async fn exhausted(tx: &mut Tx<'_>, provider: &str) -> sqlx::Result<b
 }
 
 pub(crate) async fn reserve(tx: &mut Tx<'_>, provider: &str) -> sqlx::Result<bool> {
-    if !matches!(provider, "omdb" | "lastfm" | "youtube") {
+    if !matches!(provider, "anidb" | "omdb" | "lastfm" | "youtube") {
         return Ok(true);
     }
     if exhausted(tx, provider).await? {
