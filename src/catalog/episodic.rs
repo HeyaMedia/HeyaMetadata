@@ -255,6 +255,9 @@ pub fn tmdb(key: &SourceKey, v: &Value) -> Option<Facts> {
 }
 
 pub fn tvdb(key: &SourceKey, data: &Value) -> Option<Facts> {
+    if super::translations::is_page(&key.external) {
+        return super::translations::parse(key, data);
+    }
     let v = &data["data"];
     if v["id"].as_i64()?.to_string() != key.external {
         return None;

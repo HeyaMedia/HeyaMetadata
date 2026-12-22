@@ -24,6 +24,7 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
          JOIN dependency d ON d.target=c.entity_id
          JOIN entity parent ON parent.id=d.source AND parent.redirect IS NULL AND NOT parent.retired
          JOIN source_record s ON s.entity_id=d.source AND s.provider='tvdb' AND s.document IS NOT NULL
+            AND s.external !~ '/'
             AND s.kind=CASE c.kind WHEN 'anime_episode' THEN 'anime' ELSE 'tv' END
          WHERE c.entity_id=ANY($1) AND c.kind IN ('episode','anime_episode') AND c.scheme='tvdb'
            AND child.redirect IS NULL AND NOT child.retired
@@ -60,6 +61,7 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
                     .or_insert(Some(ep));
             }
         }
+        let pages = super::translations::pages(pool, *root).await?;
         for (target, kind, value, _, _, _) in group {
             if rows.iter().filter(|x| x.0 == *target).count() != 1 {
                 continue;
@@ -92,7 +94,8 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
                    AND NOT EXISTS (SELECT FROM projection WHERE entity_id=$1))",
             ).bind(target).bind(value).bind(root).bind(generation).bind(external).fetch_one(&mut *tx).await?;
             if valid {
-                store::save(&mut tx, record, &links).await?;
+                store::save(&mut tx, record.clone(), &links).await?;
+                super::translations::publish(&mut tx, &record, value, &pages).await?;
                 count += 1;
             }
             tx.commit().await?;

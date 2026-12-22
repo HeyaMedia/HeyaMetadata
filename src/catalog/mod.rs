@@ -30,6 +30,7 @@ pub(crate) mod store_search;
 pub mod suggestions;
 pub mod sync;
 pub mod tracklist;
+pub(crate) mod translations;
 mod tvdb;
 pub mod tvmaze;
 pub mod watch;

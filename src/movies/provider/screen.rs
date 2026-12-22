@@ -85,6 +85,7 @@ impl Provider {
                 } else {
                     "https://api4.thetvdb.com"
                 };
+                let page = crate::catalog::translations::address(&key.external);
                 let group = match key.kind.as_str() {
                     "tv" | "anime" => "series",
                     "episode" | "anime_episode" => "episodes",
@@ -93,10 +94,18 @@ impl Provider {
                     "person" => "people",
                     _ => return Err(Outcome::Invalid),
                 };
-                let mut req = self
-                    .client
-                    .get(format!("{origin}/v4/{group}/{}/extended", key.external));
-                if group == "series" {
+                let mut req = match page {
+                    Some((series, language, page)) if group == "series" => self
+                        .client
+                        .get(format!(
+                            "{origin}/v4/series/{series}/episodes/default/{language}"
+                        ))
+                        .query(&[("page", page)]),
+                    _ => self
+                        .client
+                        .get(format!("{origin}/v4/{group}/{}/extended", key.external)),
+                };
+                if page.is_none() && group == "series" {
                     req = req.query(&[("meta", "episodes")]);
                 } else if group == "episodes" {
                     req = req.query(&[("meta", "translations")]);

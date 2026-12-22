@@ -61,6 +61,9 @@ async fn rows(pool: &PgPool, keys: &[Uuid], language: &str) -> Result<BTreeMap<U
 pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Result<CatalogBulkPage> {
     if input.queue_missing {
         super::tvdb::materialize(pool, &input.ids).await?;
+        if let Err(error) = super::translations::request(pool, &input.ids, lang).await {
+            tracing::warn!(%error, "could not request episode translations");
+        }
     }
     archive::catalog::drain(pool).await?;
     let mut page = CatalogBulkPage {

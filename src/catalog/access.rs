@@ -27,6 +27,9 @@ pub async fn detail(
     lang: &str,
 ) -> Result<Detail> {
     let id = open_id(pool, requested).await?;
+    if let Err(error) = super::translations::request(pool, &[id], lang).await {
+        tracing::warn!(%error, "could not request episode translations");
+    }
     if let Some(item) = super::read(pool, id, lang).await? {
         return Ok(Detail::Saved(Box::new(item)));
     }

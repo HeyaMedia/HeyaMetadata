@@ -266,14 +266,17 @@ pub async fn publish(
         }
     }
     let mut claims = facts.ids.clone();
-    // A merged recording has a permanent redirect. Resolve ownership using
+    // A merged music entity has a permanent redirect. Resolve ownership using
     // the verified target, but keep the receipt on its original source key.
     let target = claims
         .get("musicbrainz")
         .filter(|id| {
-            key.provider == "musicbrainz" && key.kind == "recording" && **id != key.external
+            key.provider == "musicbrainz"
+                && super::music::mergeable(&key.kind)
+                && super::music::mbid(&key.external).is_some()
+                && **id != key.external
         })
-        .map(|id| SourceKey::new("musicbrainz", "recording", id, &key.language));
+        .map(|id| SourceKey::new("musicbrainz", &key.kind, id, &key.language));
     let identity = target.as_ref().unwrap_or(key);
     if identity.provider == "musicbrainz" && claims.get("musicbrainz") == Some(&identity.external) {
         music_claims(tx, &identity.kind, &mut claims).await?;
@@ -298,6 +301,9 @@ pub async fn publish(
         .bind(&claims["tvmaze"])
         .execute(&mut **tx)
         .await?;
+    }
+    if key.provider == "tvdb" {
+        super::translations::following(tx, key, facts).await?;
     }
     let normalized = serde_json::to_value(facts)?;
     let digest = Sha256::digest(serde_json::to_vec(&normalized)?).to_vec();
@@ -427,6 +433,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     .fetch_all(&mut **tx)
     .await?;
     let mut sources = Vec::new();
+    let mut translations = Vec::new();
     let mut languages = BTreeSet::new();
     // Watch availability is independent of the requested text language.
     // A standalone refresh must not replace the primary TMDb detail.
@@ -450,6 +457,11 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
             if external.ends_with("/watch/providers") {
                 continue;
             }
+        }
+        // Episode names in other languages do not describe this record.
+        if provider == "tvdb" && super::translations::is_page(&external) {
+            translations.push((language, facts));
+            continue;
         }
         if provider == "anidb" && facts.detail.is_some() {
             facts = super::anime::scoped_entry(&external, facts);
@@ -528,6 +540,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         });
         save(tx, record, &links).await?;
     }
+    super::translations::apply(tx, &translations).await?;
     if anime && let Some(root) = ids.get("tmdb") {
         super::anime::seasons::withdraw(tx, root, &mapped).await?;
     }

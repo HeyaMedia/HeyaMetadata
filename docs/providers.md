@@ -150,6 +150,14 @@ The table gives the [default minimum interval](../migrations/0001_initial.sql) b
 | Fanart.tv (`fanart`) | 1 s | [Fanart v3.2](https://api.fanart.tv/) says most keys have no rate restrictions. Certain keys have token buckets with increasing penalties. Respect 429, `Retry-After` and `X-RateLimit-*`. Heya uses a project key. |
 | Wikidata (`wikidata`) | 1.2 s | Heya fetches [Special:EntityData JSON](https://www.wikidata.org/wiki/Wikidata:Data_access). [Wikimedia's 2026 guidance](https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits) lists **200/min** for a compliant identified bot, **10/min** for unidentified traffic and recommends at most three concurrent requests. Exact classification of this Special page is unverified. Keep an identifiable User-Agent with contact information and respect 429. |
 
+TVDB names the episodes of a series in its original language. When a read in
+another language meets an episode that only TVDB describes, the service requests
+`series/{id}/episodes/default/{language}`, one request for each page of 500. Each
+page is its own saved source under the TVDB limits. The names and overviews
+become a language variant of the same episode record. An episode without a
+translation keeps the original text. A saved page is requested again after it
+expires. TMDB-backed records are not changed.
+
 ### Music, storefronts and lyrics
 
 | Service | Heya spacing | Provider rules and scope |
