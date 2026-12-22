@@ -16,6 +16,7 @@ pub(crate) use search::{ArtistPreview, SearchHit, maintain_ranking};
 mod record;
 mod source;
 mod store;
+mod videos;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};

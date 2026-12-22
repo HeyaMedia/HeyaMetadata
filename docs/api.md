@@ -324,6 +324,8 @@ Use [the artist explorer](http://127.0.0.1:3071/music/connections) or read the s
 | `GET /v1/catalog/{id}/similar` | Recommendations and similar titles for one seed |
 | `POST /v1/recommendations` | Ranked suggestions for 1–50 published UUIDs in `seeds`, with optional `kinds` and up to 1,000 IDs in `exclude` |
 | `GET /v1/artists/{id}/connections` | Memberships, shared credits and related artists, up to 15 per class |
+| `GET /v1/artists/{id}/memberships` | Band members and groups with instruments and periods. Discogs members fill in for a group that MusicBrainz lists none for |
+| `GET /v1/artists/{id}/videos` | Up to 48 YouTube links of MusicBrainz video recordings, the artist's own first |
 
 The first two endpoints accept `limit` from 1 to 100 and default to 25. Suggestions exclude seeds and explicit exclusions. They group by Heya UUID or by exact typed provider ID and rank by distinct seeds, providers and reciprocal rank. `saved` signals a published record. `because` preserves each provider's target, rank and score.
 

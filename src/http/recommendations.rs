@@ -14,6 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+use heya_metadata_api::{ArtistMemberships, ArtistVideos};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json as DbJson};
@@ -30,6 +31,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("libraryRecommendations").summary("Recommend additions to a library")
             .description("Send 1–50 published Heya UUIDs. Seeds and up to 1000 exclusions are removed. Sort by distinct seed count, provider count, then reciprocal rank. Scores from different providers are never added. The library is not stored. No upstream calls.")
             .response::<200,Json<Recommendations>>()))
+        .api_route("/v1/artists/{id}/memberships",get_with(memberships,|op|shared::authenticated("Music",op)
+            .id("artistMemberships").summary("Read band members and groups")
+            .description("MusicBrainz memberships with instruments and periods. Discogs members fill in for a group that MusicBrainz lists none for. Reads saved data and the local mirror only.")
+            .response::<200,Json<ArtistMemberships>>()))
+        .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::authenticated("Music",op)
+            .id("artistVideos").summary("Read an artist's official videos")
+            .description("MusicBrainz video recordings with a YouTube link. Reads saved data and the local mirror only.")
+            .response::<200,Json<ArtistVideos>>()))
         .api_route("/v1/artists/{id}/connections",get_with(connections,|op|shared::authenticated("Music",op)
             .id("artistConnections").summary("Explore artist relationships and shared credits")
             .description("Membership, collaborators, other artist relationships and similar artists. Up to 15 per class. Totals describe the bounded local graph. Equal names alone never establish an identity.")
@@ -93,6 +102,34 @@ fn missing() -> ApiError {
 }
 fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")
+}
+
+async fn memberships(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<RecommendationIdentity>,
+) -> Result<Json<ArtistMemberships>, ApiError> {
+    let id = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    graph::members::read(&pool, id)
+        .await?
+        .map(Json)
+        .ok_or_else(missing)
+}
+
+async fn videos(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<RecommendationIdentity>,
+) -> Result<Json<ArtistVideos>, ApiError> {
+    let id = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    graph::videos::read(&pool, id)
+        .await?
+        .map(Json)
+        .ok_or_else(missing)
 }
 
 async fn connections(

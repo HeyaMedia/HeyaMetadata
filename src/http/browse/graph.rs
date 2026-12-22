@@ -5,7 +5,9 @@
 //!
 //! Each view reads direct links and saved reverse credits. The catalogue also
 //! reads artist relationships from the published MusicBrainz mirror.
+pub(in crate::http) mod members;
 mod mirror;
+pub(in crate::http) mod videos;
 
 use super::*;
 use crate::{

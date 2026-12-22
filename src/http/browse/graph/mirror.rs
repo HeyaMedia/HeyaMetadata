@@ -15,7 +15,7 @@ pub(super) fn target_id(link: &Link) -> Option<Uuid> {
     parse_id(&target.value)
 }
 
-async fn raw(mbid: Uuid) -> anyhow::Result<Option<Value>> {
+pub(super) async fn raw(mbid: Uuid) -> anyhow::Result<Option<Value>> {
     let Some(mirror) = Mirror::published().await?.filter(|m| m.has("artist")) else {
         return Ok(None);
     };
@@ -41,7 +41,10 @@ pub(super) async fn relationships(pool: &PgPool, center: &mut Saved) -> Result<(
     Ok(())
 }
 
-async fn target_ids(pool: &PgPool, links: &[Link]) -> Result<BTreeMap<Uuid, Uuid>, ApiError> {
+pub(super) async fn target_ids(
+    pool: &PgPool,
+    links: &[Link],
+) -> Result<BTreeMap<Uuid, Uuid>, ApiError> {
     let ids: BTreeSet<_> = links.iter().filter_map(target_id).collect();
     if ids.is_empty() {
         return Ok(BTreeMap::new());

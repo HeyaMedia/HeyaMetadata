@@ -393,7 +393,7 @@ fn role(link: Link) -> ArtistRole {
 }
 
 impl Mirror {
-    async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+    pub(super) async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let sql =
             format!("{sql} SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow");
         let text = self
@@ -428,7 +428,7 @@ impl Mirror {
     }
 
     /// Links belong to one version of a record. A newer version replaces all.
-    async fn relations(
+    pub(super) async fn relations(
         &self,
         kind: &str,
         items: &HashMap<Uuid, Value>,
