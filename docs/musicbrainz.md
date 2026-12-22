@@ -9,15 +9,25 @@ See [operations](operations.md) for deployment and scheduling.
 
 For a new installation, use the [ClickHouse catalog](operations.md#clickhouse-catalog).
 Set `HEYA_METADATA_MUSICBRAINZ_READ=true` on the server and worker.
-ClickHouse stores the source documents, full-text index, active batches, sequence, and gaps.
+ClickHouse stores the records, full-text index, active batches, sequence, and gaps.
+
+| Table | One row for each |
+| --- | --- |
+| `heya_mb_item` | Artist, release group, release, recording, work, label, area, place, event, series or instrument |
+| `heya_mb_track` | Track of a release, including pregap and data tracks |
+| `heya_mb_link` | Relationship, such as a composer, conductor, performer, band member or website |
+
+Every field has its own column. MusicBrainz repeats artists, labels and recordings inside each release.
+Heya stores each of them once and puts a complete record back together when you read it.
+MusicBrainz publishes most recordings only inside releases. The importer gives each one its own row, so a song search doesn't open any releases.
+ClickHouse tables have numbered migrations in `src/archive/schema`. `heya-metadata musicbrainz snapshot` applies new ones first.
+
 PostgreSQL serializes writers with an advisory lock.
 
 The importer checks each compressed file against the signed inventory.
-It streams the original JSON directly to ClickHouse in bounded batches.
-If the connection drops, the importer checks whether ClickHouse is still writing the batch.
-It accepts a complete batch and retries an absent batch with bounded backoff.
-Partial or duplicate writes stop publication.
-After processing the archive, it checks the schema, sequence, row count, and unique identities.
+It reads the JSON on several threads and sends compressed rows to ClickHouse in bounded chunks.
+If the connection drops, the importer sends the same chunk again. ClickHouse recognizes a chunk that it already saved.
+After processing the archive, it checks the schema, the sequence and the row count of each table.
 Only the ClickHouse manifest publishes those rows.
 
 Use `heya-metadata musicbrainz snapshot --types all --progressive` to browse verified types during the first import.
@@ -133,6 +143,7 @@ A missing file or row in an hourly packet never deletes anything. [Upstream's de
 ## Read the data
 
 Use `musicbrainz get`, `groups`, `releases` and `status` for either store.
+Use `musicbrainz check <type> <archive>` to compare a sample of records from the tables with their source documents. The sample isn't published.
 The `groups` and `releases` commands return complete lists.
 The worker reads up to 100 release groups or editions per page.
 Use `musicbrainz get artist <mbid>`, `musicbrainz groups <artist-mbid>`, or `musicbrainz releases <release-group-mbid>`.
@@ -149,7 +160,6 @@ Only the standalone PostgreSQL mirror needs temporary PostgreSQL storage for a f
 
 The importer accepts schema 31 and JSON schema 1.
 ClickHouse accepts release records up to 256 MiB because box sets include all discs, tracks, and credits on one line.
-The importer sends a record larger than 16 MiB separately and waits for ClickHouse before reading the next record.
 Other record types and the standalone PostgreSQL importer retain the 64 MiB limit.
 These limits exclude the newline. The XZ decoder has a separate 128 MiB memory limit.
 A compressed snapshot file can reach 64 GiB. An hourly file can reach 2 GiB.
