@@ -13,6 +13,7 @@ pub mod episodic;
 pub mod extras;
 pub mod fingerprint;
 pub mod flows;
+pub mod found;
 pub mod lookup;
 mod merge;
 pub mod model;

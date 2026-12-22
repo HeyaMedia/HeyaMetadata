@@ -176,10 +176,17 @@ async fn admit(
         .bind(&d.kind)
         .fetch_one(&mut *tx)
         .await?;
-        if !found {
+        if found {
+            lookup::Plan::Ready(id)
+        } else if let Some((kind, ids, key)) = super::found::detail(&mut *tx, id, &lang).await?
+            && kind == d.kind
+        {
+            // A light search result. Fetch the full record now.
+            d.ids = ids;
+            lookup::Plan::Fetch(key)
+        } else {
             return Ok(Submission::Expired);
         }
-        lookup::Plan::Ready(id)
     } else {
         lookup::plan(&mut tx, &d, &lang, local).await?
     };

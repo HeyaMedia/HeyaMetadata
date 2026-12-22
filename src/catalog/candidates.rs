@@ -21,6 +21,11 @@ pub struct Choice {
     /// Fingerprint evidence, saved with the choice so receipts can replay it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<FingerprintRecording>,
+    /// Artist credit and length of a music result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
     /// Set on candidates that a store search found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreRecording>,
@@ -34,9 +39,24 @@ pub struct Query {
     pub query: String,
     pub year: Option<i32>,
     pub imdb: bool,
+    /// Artist of an album search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
     /// Recording evidence for the store fallback. MusicBrainz never receives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<super::store_search::Wanted>,
+}
+
+impl Query {
+    pub fn text(query: &str, year: Option<i32>, artist: Option<&str>) -> Self {
+        Self {
+            query: query.trim().to_lowercase(),
+            year,
+            imdb: false,
+            artist: artist.map(|name| name.trim().to_lowercase()),
+            store: None,
+        }
+    }
 }
 
 pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
@@ -62,6 +82,8 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     title: text(&m["title"]).or_else(|| text(&m["name"]))?,
                     date: text(&m["release_date"]).or_else(|| text(&m["first_air_date"])),
                     recording: None,
+                    artist: None,
+                    duration_ms: None,
                     store: None,
                     bind: false,
                 })
@@ -113,11 +135,12 @@ pub(super) async fn tokens(
             expires=CASE WHEN candidate.expires<=now() THEN excluded.expires ELSE candidate.expires END
          RETURNING position,token")
         .bind(actor).bind(generation).bind(choices.len() as i32).fetch_all(&mut **tx).await?;
+    let ids = super::found::save(tx, &choices).await?;
     let mut candidates = Vec::new();
     for (i, c) in choices.into_iter().enumerate() {
         let token = tokens.iter().find(|(pos, _)| *pos == i as i32).map(|p| p.1);
         candidates.push(Hit {
-            id: None,
+            id: ids[i],
             musicbrainz: c.ids.get("musicbrainz").and_then(|id| id.parse().ok()),
             kind: c.kind,
             title: c.title,
@@ -125,6 +148,9 @@ pub(super) async fn tokens(
             candidate: token,
             recording: c.recording,
             store: c.store,
+            artist: c.artist,
+            duration_ms: c.duration_ms,
+            exact: false,
         });
     }
     Ok(candidates)
@@ -188,6 +214,8 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     title: text(&m["name"]).or_else(|| text(&m["title"]))?,
                     date: text(&m["date"]).or_else(|| text(&m["first-release-date"])),
                     recording: None,
+                    artist: credit(m),
+                    duration_ms: m["length"].as_i64().filter(|n| *n > 0),
                     store: None,
                     bind: false,
                 })
@@ -195,4 +223,19 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
             .take(20)
             .collect(),
     )
+}
+
+/// The full artist credit of a MusicBrainz result.
+pub(super) fn credit(row: &Value) -> Option<String> {
+    let credit: String = list(&row["artist-credit"])
+        .iter()
+        .map(|c| {
+            format!(
+                "{}{}",
+                c["name"].as_str().unwrap_or_default(),
+                c["joinphrase"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    (!credit.is_empty()).then_some(credit)
 }

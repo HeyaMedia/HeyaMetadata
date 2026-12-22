@@ -270,6 +270,7 @@ pub(crate) async fn reserve(
                 EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,
                 coalesce(error_code='quota_exhausted' OR
                     (error_code='expired' AND attempts=0) OR
+                    (starts_with(kind,'search_') AND deadline<now()) OR
                     (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')),
                     false) AS retryable
          FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4 FOR UPDATE",

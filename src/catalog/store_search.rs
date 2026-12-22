@@ -5,7 +5,7 @@
 use super::{
     candidates::{Choice, Query},
     discography::{title_key, variant},
-    screen::{list, text},
+    screen::text,
 };
 use crate::movies::SourceKey;
 use anyhow::Result;
@@ -114,7 +114,22 @@ pub(crate) fn musicbrainz_query(key: &SourceKey, query: &Query) -> (String, &'st
             MUSICBRAINZ_LIMIT,
         );
     }
-    (query.query.clone(), "20")
+    let title = escape(&query.query);
+    let field = match key.kind.as_str() {
+        "search_release_group" => "releasegroup",
+        "search_release" => "release",
+        "search_artist" => return (format!("artist:\"{title}\" OR alias:\"{title}\""), "20"),
+        // A code search is already a finished query.
+        _ if query.store.as_ref().is_some_and(|s| s.isrc.is_some()) => {
+            return (query.query.clone(), "20");
+        }
+        _ => return (title, "20"),
+    };
+    let mut search = format!("{field}:\"{title}\"");
+    if let Some(artist) = &query.artist {
+        search += &format!(" AND artist:\"{}\"", escape(&split_featured(artist).0));
+    }
+    (search, "20")
 }
 
 // "(feat. X)" and "feat. X" name a credit and are not part of the title.
@@ -380,6 +395,8 @@ fn choice(entry: Entry, provider: &str, bind: bool) -> Choice {
         title: format!("{} — {}", entry.artist, entry.title),
         date: entry.date,
         recording: None,
+        artist: Some(entry.artist.clone()),
+        duration_ms: entry.duration_ms,
         store: Some(StoreRecording {
             provider: provider.into(),
             id: entry.id,
@@ -458,16 +475,7 @@ fn musicbrainz_entry(row: &Value) -> Entry {
         title: text(&row["title"]).unwrap_or_default(),
         album: String::new(),
         disambiguation: text(&row["disambiguation"]).unwrap_or_default(),
-        artist: list(&row["artist-credit"])
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}{}",
-                    c["name"].as_str().unwrap_or_default(),
-                    c["joinphrase"].as_str().unwrap_or_default()
-                )
-            })
-            .collect(),
+        artist: super::candidates::credit(row).unwrap_or_default(),
         duration_ms: row["length"].as_i64(),
         isrc: None,
         date: None,
@@ -524,6 +532,7 @@ fn search_key(
         query,
         year,
         imdb: false,
+        artist: None,
         store: Some(wanted),
     };
     Ok(SourceKey::new(

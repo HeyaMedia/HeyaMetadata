@@ -100,6 +100,8 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             title,
             date: None,
             recording: None,
+            artist: None,
+            duration_ms: None,
             store: None,
             bind: false,
         }]);

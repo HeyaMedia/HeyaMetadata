@@ -261,15 +261,14 @@ async fn finish(
             sqlx::query(
                 "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
                 checked_at=now(),fresh_until=now()+CASE
-                    WHEN $3 AND jsonb_array_length($2::jsonb)=0 THEN interval '30 days'
-                    WHEN provider<>'acoustid' THEN interval '1 hour'
+                    WHEN provider<>'acoustid' AND jsonb_array_length($2::jsonb)=0 THEN interval '1 day'
+                    WHEN provider<>'acoustid' THEN interval '7 days'
                     WHEN jsonb_array_length($2::jsonb)=0 THEN interval '7 days'
                     ELSE interval '90 days' END,document=$2,
                 revision=revision+(document IS DISTINCT FROM $2)::integer WHERE generation=$1",
             )
             .bind(generation)
             .bind(sqlx::types::Json(items))
-            .bind(crate::catalog::store_search::strict(key))
             .execute(&mut *tx)
             .await?;
         }

@@ -26,6 +26,7 @@ use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub fn routes() -> ApiRouter<PgPool> {
@@ -69,8 +70,8 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/search",
             get_with(search, |op| {
-                auth(op).id("search").summary("Search saved records")
-                    .description("Search saved titles, aliases and identifiers without contacting providers. Open an artist by its catalog ID or MusicBrainz ID. For other hits without a catalog ID, submit the MusicBrainz ID in discovery ids.")
+                auth(op).id("search").summary("Search records")
+                    .description("Search saved titles, aliases and identifiers. Without an exact title, the first page also asks the providers and waits up to three seconds. X-Heya-Search is complete, running or unavailable. Repeat a running search for its remaining results. Read a hit by its ID to fetch its full record. Open an artist by its catalog ID or MusicBrainz ID. For other hits without a catalog ID, submit the MusicBrainz ID in discovery ids.")
                     .response::<200, Json<Vec<Hit>>>()
             }),
         )
@@ -252,10 +253,11 @@ async fn recordings(
 }
 
 async fn search(
-    _: Actor,
+    Actor(actor): Actor,
     State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
     Query(q): Query<Search>,
-) -> Result<Json<Vec<Hit>>, ApiError> {
+) -> Result<Response, ApiError> {
     let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
     let limit = q.limit.unwrap_or(20);
     let offset = q.offset.unwrap_or_default();
@@ -268,10 +270,34 @@ async fn search(
     {
         return Err(invalid());
     }
-    catalog::search::all(&pool, &q.q, q.kind.as_deref(), lang, q.year, limit, offset)
-        .await
-        .map(Json)
-        .map_err(ApiError::unavailable)
+    let kind = q.kind.as_deref();
+    let local = async || {
+        catalog::search::all(&pool, &q.q, kind, lang, q.year, limit, offset)
+            .await
+            .map_err(ApiError::unavailable)
+    };
+    let mut hits = local().await?;
+    let mut state = "complete";
+    // A page or a title that we know needs nothing from outside.
+    if offset == 0 && !hits.iter().any(|hit| hit.exact) {
+        use catalog::found::{self, Ask, Progress};
+        let ask = Ask {
+            query: &q.q,
+            kind,
+            year: q.year,
+            language: lookup::locale(Some(lang)).unwrap_or("en-US"),
+        };
+        let progress = found::outside(&pool, &jobs, actor, &ask, Duration::from_secs(3))
+            .await
+            .map_err(ApiError::unavailable)?;
+        state = match progress {
+            Progress::Complete => "complete",
+            Progress::Running => "running",
+            Progress::Unavailable => "unavailable",
+        };
+        hits = local().await?;
+    }
+    Ok(([("x-heya-search", state)], Json(hits)).into_response())
 }
 async fn detail(
     Actor(actor): Actor,

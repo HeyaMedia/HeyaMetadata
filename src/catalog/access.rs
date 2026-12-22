@@ -38,10 +38,13 @@ pub async fn detail(
     if let Some(redirect) = retired {
         return Ok(Detail::Retired(redirect));
     }
-    let Some(link) = lookup::linked::find(pool, None, id).await? else {
+    let decision = if let Some(link) = lookup::linked::find(pool, None, id).await? {
+        link.request(pool, jobs, actor).await?
+    } else if let Some(decision) = super::found::request(pool, jobs, actor, id, lang).await? {
+        decision
+    } else {
         return Ok(Detail::Unknown);
     };
-    let decision = link.request(pool, jobs, actor).await?;
     // A worker can commit between the initial read and queue admission.
     if decision.entity_id == Some(id)
         && let Some(item) = super::read(pool, id, lang).await?

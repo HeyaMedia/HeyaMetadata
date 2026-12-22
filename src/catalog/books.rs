@@ -15,8 +15,7 @@ pub(super) fn valid(d: &Discovery) -> bool {
     if !is_book(&d.kind) {
         return details.is_none() && !d.hints.as_ref().is_some_and(|h| h.book_conflict);
     }
-    !d.upstream
-        && d.query.as_deref().is_none_or(book_text)
+    d.query.as_deref().is_none_or(book_text)
         && BookIdentifiers::normalize(&d.ids).is_some()
         && details.is_none_or(|b| b.format.kind() == d.kind)
         && d.hints.as_ref().is_none_or(|h| {

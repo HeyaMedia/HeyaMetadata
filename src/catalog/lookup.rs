@@ -204,13 +204,8 @@ pub async fn discover(
     if !valid_evidence(d) {
         return Ok(Decision::state("invalid"));
     }
-    // Explicit provider search asks for new choices even if a title is
-    // already saved. Durable lookups use upstream search only on a miss.
-    let local = if d.upstream {
-        Vec::new()
-    } else {
-        local_hits(pool, d, lang).await?
-    };
+    // Our own records come first. Without an agreeing one, ask a provider.
+    let local = local_hits(pool, d, lang).await?;
     if !d.ids.is_empty() {
         crate::archive::catalog::drain(pool).await?;
     }
@@ -277,6 +272,12 @@ pub async fn ensure_section(
             && let Some(link) = linked::find(pool, None, id).await?
         {
             return link.request_in(pool, jobs, actor, lang).await;
+        }
+        if section == "detail"
+            && !retry
+            && let Some(decision) = super::found::request(pool, jobs, actor, id, lang).await?
+        {
+            return Ok(decision);
         }
         return Ok(Decision::state("not_found"));
     };

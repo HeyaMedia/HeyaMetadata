@@ -177,6 +177,8 @@ pub(crate) struct Row {
     #[serde(default)]
     pub photo: String,
     #[serde(default)]
+    relevance: i64,
+    #[serde(default)]
     full_total: Option<i64>,
 }
 
@@ -388,7 +390,7 @@ impl Query<'_> {
                     c.provider_count AS provider_count,c.votes AS votes,c.relevance AS relevance
                 FROM catalog_rows c {joins}
              ) {paging}
-             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers,photo{count}
+             SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers,photo,relevance{count}
              FROM ({sources})
              ORDER BY relevance,{order} {tie}
              LIMIT {{limit:UInt64}} OFFSET {page_offset}
@@ -473,8 +475,7 @@ impl Query<'_> {
         Ok(results
             .into_iter()
             .map(|h| Hit {
-                store: None,
-                recording: None,
+                exact: h.relevance <= 1,
                 id: h
                     .id
                     .or_else(|| linked.get(&(h.kind.clone(), h.musicbrainz?)).copied())
@@ -483,7 +484,7 @@ impl Query<'_> {
                 kind: h.kind,
                 title: h.title,
                 date: (!h.date.is_empty()).then_some(h.date),
-                candidate: None,
+                ..Default::default()
             })
             .collect())
     }
@@ -536,7 +537,7 @@ pub async fn all(
     } else {
         Vec::new()
     };
-    Query {
+    let mut hits = Query {
         q: query,
         series: &aliases,
         kind: kind.unwrap_or_default(),
@@ -547,5 +548,9 @@ pub async fn all(
         ..Default::default()
     }
     .hits(Mirror::published().await?.as_ref())
-    .await
+    .await?;
+    if offset == 0 {
+        super::found::extend(pool, &mut hits, query, kind, year, limit).await?;
+    }
+    Ok(hits)
 }

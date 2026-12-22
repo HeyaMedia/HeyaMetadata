@@ -1,7 +1,7 @@
 //! Resolve evidence before choosing a queue or response format. Durable
 //! requests and immediate discovery differ only in how they report progress.
 use super::{Claims, Discovery, Hit, SourceKey, Uuid, primary};
-use crate::catalog::{self, books, candidates};
+use crate::catalog::{self, books, candidates, found};
 use anyhow::Result;
 use sqlx::{PgConnection, PgPool, types::Json};
 
@@ -50,11 +50,89 @@ pub(in crate::catalog) async fn local_hits(
             }
         }
     }
-    let mut hits = super::search(pool, q, Some(&d.kind), lang, d.year, 20, 0).await?;
-    if let Some(hints) = &d.hints {
-        super::rank(hints, pool, &mut hits, lang).await?;
+    let artist = d.hints.as_ref().and_then(|h| h.artist.as_deref());
+    let length = d.hints.as_ref().and_then(|h| h.duration_ms);
+    let strict = d.kind == "recording" && artist.is_some() && length.is_some();
+    // Sources can disagree on a year. Try the given one first.
+    let years = if d.year.is_some() {
+        vec![d.year, None]
+    } else {
+        vec![None]
+    };
+    for year in years {
+        let mut hits = super::search(pool, q, Some(&d.kind), lang, year, 20, 0).await?;
+        // A song with an artist and a length has stricter rules, which need
+        // the provider's full answer. A light record is not enough.
+        if !strict {
+            found::extend(pool, &mut hits, q, Some(&d.kind), year, 20).await?;
+        }
+        if let Some(hints) = &d.hints {
+            super::rank(hints, pool, &mut hits, lang).await?;
+        }
+        agreeing(pool, d, &mut hits).await?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
     }
-    Ok(hits)
+    Ok(Vec::new())
+}
+
+// Only a record that agrees with the request ends a search. Anything else
+// would hide the right one, which a provider can still know.
+async fn agreeing(pool: &PgPool, d: &Discovery, hits: &mut Vec<Hit>) -> Result<()> {
+    hits.retain(|hit| {
+        hit.exact
+            && d.year.is_none_or(|year| {
+                hit.date
+                    .as_deref()
+                    .and_then(|date| date.get(..4)?.parse::<i32>().ok())
+                    .is_none_or(|other| year.abs_diff(other) <= 1)
+            })
+    });
+    let hints = d.hints.as_ref();
+    let artist = hints
+        .and_then(|h| h.artist.as_deref())
+        .map(super::name_key)
+        .filter(|name| !name.is_empty());
+    let length = hints.and_then(|h| h.duration_ms);
+    if hits.is_empty()
+        || !matches!(d.kind.as_str(), "recording" | "release_group" | "release")
+        || (artist.is_none() && length.is_none())
+    {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = hits.iter().filter_map(|h| h.id).collect();
+    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
+    let saved: Vec<(Uuid, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT DISTINCT ON(entity_id) entity_id,
+            (SELECT string_agg(l->>'title',', ' ORDER BY n) FROM jsonb_array_elements(links)
+                WITH ORDINALITY x(l,n) WHERE l->>'relation'='artist_credit'),
+            (body#>>'{detail,data,duration_ms}')::bigint
+         FROM projection WHERE entity_id=ANY($1) ORDER BY entity_id,language",
+    )
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    drop(tx);
+    for (id, credit, duration) in saved {
+        if let Some(hit) = hits.iter_mut().find(|h| h.id == Some(id)) {
+            hit.artist = hit.artist.take().or(credit);
+            hit.duration_ms = hit.duration_ms.or(duration);
+        }
+    }
+    hits.retain(|hit| {
+        artist.as_ref().is_none_or(|name| {
+            hit.artist
+                .as_deref()
+                .is_some_and(|credit| super::name_key(credit).contains(name.as_str()))
+        }) && length.is_none_or(|ours| {
+            d.kind != "recording"
+                || hit
+                    .duration_ms
+                    .is_some_and(|theirs| ours.abs_diff(theirs) <= 3000)
+        })
+    });
+    Ok(())
 }
 
 // A claim identifies a possible owner. Only a published catalogue record
@@ -100,14 +178,11 @@ async fn known(
                 .iter()
                 .all(|(k, v)| k == "musicbrainz" || agrees((k, v)));
         hits.push(Hit {
-            recording: None,
             id: Some(id),
-            musicbrainz: None,
             kind: kind.into(),
             title: item.record.title,
             date: item.record.date,
-            candidate: None,
-            store: None,
+            ..Default::default()
         });
     }
     Ok(match (hits.len(), exact) {
@@ -160,38 +235,25 @@ pub(in crate::catalog) async fn plan(
             query: imdb.clone(),
             year: None,
             imdb: true,
+            artist: None,
             store: None,
         }
     } else if let Some(q) = d.query.as_deref() {
-        if !d.upstream {
-            return Ok(Plan::NoMatch);
-        }
+        let hints = d.hints.as_ref();
+        let artist = hints.and_then(|h| h.artist.as_deref());
         candidates::Query {
-            query: q.trim().to_lowercase(),
-            year: d.year,
-            imdb: false,
             // Only a text lookup can continue at the stores.
             store: (d.kind == "recording" && d.ids.is_empty()).then(|| {
-                let hints = d.hints.as_ref();
-                catalog::store_search::Wanted::new(
-                    q,
-                    hints.and_then(|h| h.artist.as_deref()),
-                    hints.and_then(|h| h.duration_ms),
-                )
+                catalog::store_search::Wanted::new(q, artist, hints.and_then(|h| h.duration_ms))
             }),
+            ..candidates::Query::text(
+                q,
+                d.year,
+                artist.filter(|_| matches!(d.kind.as_str(), "release_group" | "release")),
+            )
         }
     } else {
         return Ok(Plan::Invalid);
     };
-    let provider = match d.kind.as_str() {
-        "movie" | "tv" | "person" | "anime" => "tmdb",
-        kind if catalog::music::endpoint(kind).is_some() => "musicbrainz",
-        _ => return Ok(Plan::Invalid),
-    };
-    Ok(Plan::Fetch(SourceKey::new(
-        provider,
-        &format!("search_{}", d.kind),
-        &serde_json::to_string(&query)?,
-        lang,
-    )))
+    Ok(found::key(&d.kind, &query, lang)?.map_or(Plan::Invalid, Plan::Fetch))
 }
