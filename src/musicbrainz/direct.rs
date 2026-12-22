@@ -5,7 +5,7 @@ use super::{columnar::Mirror, store::Checkpoint, stream::Seen};
 use crate::archive::ClickHouse;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
@@ -160,7 +160,7 @@ impl Manifest {
         self.batches.push(batch);
         self.save(db).await?;
         eprintln!(
-            "Committed {n} · {count} written to ClickHouse · {} missing",
+            "Committed {n} · {count} written to ClickHouse · {} types omitted",
             missing.len()
         );
         Ok(())
@@ -176,13 +176,11 @@ pub(super) async fn status() -> Result<()> {
     let mirror = Mirror::from_manifest(db, &state)?;
     let mut report = mirror.stats().await?;
     report["checkpoint"] = json!(checkpoint);
-    let gaps = state.gaps.iter().flat_map(|(n, kinds)| {
-        kinds
-            .iter()
-            .map(move |kind| json!({"sequence":n,"kind":kind}))
-    });
-    report["gaps"] = json!(state.gaps.values().map(Vec::len).sum::<usize>());
-    report["first_gaps"] = Value::Array(gaps.take(20).collect());
+    let omissions = state
+        .gaps
+        .iter()
+        .flat_map(|(n, kinds)| kinds.iter().map(move |kind| (*n, kind.as_str())));
+    super::store::report_omissions(&mut report, checkpoint.sequence, omissions);
     crate::cli::json(&report)
 }
 

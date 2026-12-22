@@ -144,9 +144,16 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     cli("apply", 11, first)
     assert publication(cli("status")) == publication(status)
     assert cli("groups", uid(1)) == [] and cli("groups", uid(2))[0]["id"] == uid(3)
-    assert publication(sync(12)) == publication(status)  # fresh missing stream waits
-    assert sync(14, limit=1)["gaps"] == 2  # other signed evidence, record gaps
+    partial = sync(12)
+    assert partial["checkpoint"]["sequence"] == 12
+    assert partial["omissions_by_kind"] == {"release": 1, "release-group": 1}
+    assert partial["files_to_recheck"] == partial["gaps"] == 2
+    assert publication(sync(13)) == publication(partial)  # no signed data for hour 13
     archive(packet(12), "release", 12, [release])
+    repaired = sync(13)
+    assert repaired["checkpoint"]["sequence"] == 12
+    assert repaired["omissions_by_kind"] == {"release-group": 1}
+    assert repaired["files_to_recheck"] == 1
     archive(packet(12), "release-group", 12, [group(2)])
     cli("apply", 12, packet(12))
     assert cli("status")["gaps"] == 0

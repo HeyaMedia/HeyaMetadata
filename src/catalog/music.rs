@@ -163,9 +163,13 @@ fn link(value: &Value, kind: &str, relation: &str) -> Option<Link> {
             None
         },
         credits: credits(value),
-        duration_ms: value["length"].as_i64(),
+        duration_ms: provider_duration(value),
         ..Default::default()
     })
+}
+
+fn provider_duration(value: &Value) -> Option<i64> {
+    value["length"].as_i64().filter(|ms| *ms > 0)
 }
 
 fn release(f: &mut Facts, v: &Value) -> Option<Release> {
@@ -207,9 +211,9 @@ fn release(f: &mut Facts, v: &Value) -> Option<Release> {
             if t["artist-credit"].is_array() {
                 item.credits = credits(t);
             }
-            if let Some(length) = t["length"].as_i64() {
-                item.duration_ms = Some(length);
-            }
+            // An edition can differ from the recording. Only provider data
+            // belongs in the shared catalog, even when both lengths are absent.
+            item.duration_ms = provider_duration(t).or(item.duration_ms);
             f.links.push(item);
         }
     }
@@ -503,7 +507,7 @@ pub fn normalize(key: &SourceKey, v: &Value) -> Option<Facts> {
         }),
         "release" => Detail::Release(release(&mut f, v)?),
         "recording" => Detail::Recording(Recording {
-            duration_ms: v["length"].as_i64(),
+            duration_ms: provider_duration(v),
             video: v["video"].as_bool(),
             isrcs: strings(&v["isrcs"]),
             disambiguation,

@@ -25,6 +25,9 @@ use std::{path::PathBuf, time::Duration};
 use store::Checkpoint;
 use uuid::Uuid;
 
+// Revisit recent 404s without holding back unrelated signed updates.
+const RECHECK_PACKETS: i64 = 2;
+
 const TYPES: &[&str] = &[
     "area",
     "artist",
@@ -97,7 +100,7 @@ pub enum Command {
     },
     /// Remove superseded ClickHouse batches after a 24-hour grace period.
     Prune,
-    /// Show the checkpoint, storage size and unconfirmed missing files.
+    /// Show the checkpoint, storage size and per-type feed omissions.
     Status,
     /// Write a sample from an archive, rebuild it and compare every field.
     Check {
@@ -261,6 +264,12 @@ impl Command {
                     let mut state = store::required(&mut conn).await?;
                     let head = src.latest().await?;
                     eprintln!("Replication head {head} · local {}", state.sequence);
+                    // A late file can fill an already published hour. Only read
+                    // its omitted types, even when the head has not advanced.
+                    let start = state.snapshot.max(state.sequence - RECHECK_PACKETS);
+                    for n in start + 1..=state.sequence {
+                        packet(&mut conn, &src, &state, n, Some(head)).await?;
+                    }
                     for _ in 0..max_packets {
                         if state.sequence >= head {
                             break;
@@ -344,18 +353,16 @@ async fn packet(
             store::gaps(conn, n).await?
         };
         if gaps.is_empty() {
-            eprintln!("Packet {n} already covered");
+            if head.is_none() {
+                eprintln!("Packet {n} already covered");
+            }
             return Ok(true);
         }
         gaps
     } else {
         state.kinds.clone()
     };
-    let mut upload = if direct::enabled() {
-        Some(direct::Upload::start().await?)
-    } else {
-        None
-    };
+    let mut upload = None;
     let mut missing = Vec::new();
     for kind in &kinds {
         let Some(path) = src
@@ -363,16 +370,14 @@ async fn packet(
             .await
             .with_context(|| format!("packet {n} {kind}"))?
         else {
-            // A quiet stream may have no file. Give recent sequences time to
-            // publish, and never trust an hour with no signed evidence at all.
-            if head.is_none_or(|last| last - n < 2) {
-                eprintln!("Waiting for packet {n} {kind} to publish · checkpoint unchanged");
-                return Ok(false);
-            }
-            eprintln!("Packet {n} {kind} unavailable · recording a gap");
+            // MetaBrainz omits unchanged types. Missing signatures, network
+            // errors and other HTTP statuses have already failed above.
             missing.push(kind.clone());
             continue;
         };
+        if upload.is_none() && direct::enabled() {
+            upload = Some(direct::Upload::start().await?);
+        }
         let observed = match &mut upload {
             Some(u) => u.add(&path, kind).await?,
             None => archive::stage(conn, &path, kind).await?,
@@ -380,10 +385,20 @@ async fn packet(
         tokio::fs::remove_file(path).await?;
         ensure!(observed == n, "{kind} expected packet {n}, got {observed}");
     }
-    ensure!(
-        missing.len() < kinds.len(),
-        "no signed data for packet {n}, retry or reconcile with a snapshot"
-    );
+    if missing.len() == kinds.len() {
+        if n <= state.sequence {
+            // No late arrivals. Leave the existing publication intact.
+            return Ok(true);
+        }
+        if head.is_some_and(|last| last - n < RECHECK_PACKETS) {
+            eprintln!("Waiting for signed data for packet {n} · checkpoint unchanged");
+            return Ok(false);
+        }
+        anyhow::bail!("no signed data for packet {n}, retry or reconcile with a snapshot");
+    }
+    if !missing.is_empty() {
+        eprintln!("Packet {n} has no file for {}", missing.join(", "));
+    }
     match upload {
         Some(mut u) => u.finish(n, None, &missing, false).await?,
         None => store::publish(conn, Some(state), n, None, &missing).await?,

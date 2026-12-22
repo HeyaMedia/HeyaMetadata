@@ -146,33 +146,65 @@ pub(super) async fn publish(
         .await?;
     tx.commit().await?;
     eprintln!(
-        "Committed {n} · {written} written · {removed} removed · {} missing",
+        "Committed {n} · {written} written · {removed} removed · {} types omitted",
         missing.len()
     );
     Ok(())
+}
+
+/// The historical gaps fields count absent files, including quiet hours.
+/// Import failures stop the command before publication and never appear here.
+pub(super) fn report_omissions<'a>(
+    report: &mut Value,
+    sequence: i64,
+    omissions: impl Iterator<Item = (i64, &'a str)>,
+) {
+    let mut by_kind = std::collections::BTreeMap::new();
+    let mut recent = 0;
+    let mut total = 0;
+    let mut first = Vec::new();
+    for (n, kind) in omissions {
+        total += 1;
+        *by_kind.entry(kind).or_insert(0_u64) += 1;
+        if n > sequence - super::RECHECK_PACKETS {
+            recent += 1;
+        }
+        if first.len() < 20 {
+            first.push(json!({"sequence": n, "kind": kind}));
+        }
+    }
+    report["gaps"] = json!(total);
+    report["first_gaps"] = Value::Array(first);
+    report["omissions_by_kind"] = json!(by_kind);
+    report["files_to_recheck"] = json!(recent);
 }
 
 pub(super) async fn status(conn: &mut PgConnection) -> Result<()> {
     if direct::enabled() {
         return direct::status().await;
     }
-    let state = checkpoint(conn).await?;
-    if state.is_none() {
+    let Some(state) = checkpoint(conn).await? else {
         return crate::cli::json(&json!({"checkpoint":null}));
-    }
+    };
+    let omissions: Vec<(i64, String)> =
+        sqlx::query_as("SELECT sequence,kind FROM mb_index.gap ORDER BY sequence,kind")
+            .fetch_all(&mut *conn)
+            .await?;
     let mut info: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
         'checkpoint', (SELECT to_jsonb(c)-'singleton' FROM mb_index.checkpoint c),
         'storage_bytes',pg_total_relation_size('mb_index.document'),
-        'gaps',(SELECT count(*) FROM mb_index.gap),
-        'first_gaps',coalesce((SELECT jsonb_agg(g) FROM
-          (SELECT sequence,kind FROM mb_index.gap ORDER BY sequence,kind LIMIT 20) g),'[]'),
         'types',(SELECT jsonb_agg(s) FROM (
              SELECT kind,count(*) AS records,sum(raw_bytes) AS raw_bytes FROM mb_index.document
              GROUP BY kind ORDER BY kind) s))",
     )
     .fetch_one(&mut *conn)
     .await?;
+    report_omissions(
+        &mut info,
+        state.sequence,
+        omissions.iter().map(|(n, kind)| (*n, kind.as_str())),
+    );
     info["storage"] = json!("postgres");
     crate::cli::json(&info)
 }
