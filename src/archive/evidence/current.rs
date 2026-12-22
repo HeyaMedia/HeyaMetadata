@@ -31,6 +31,13 @@ impl Observation {
             serde_json::to_vec(self)?,
         ).await?;
         read(db, &[(self.id, hash.clone())]).await?;
+        // The rebuild that follows in this publication reads it at once.
+        super::keep(
+            "heya_evidence",
+            self.id,
+            hash.clone(),
+            self.body.as_str().into(),
+        );
         let movie_sha = if let Some(movie) = &self.movie {
             let sha = Sha256::digest(movie.as_bytes()).to_vec();
             db.execute(

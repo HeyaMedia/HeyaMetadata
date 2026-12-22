@@ -345,13 +345,27 @@ pub(crate) async fn join_references(
     key: &SourceKey,
     claims: &Claims,
 ) -> Result<u64> {
+    let (joined, parents) = join_claims(tx, key, claims).await?;
+    for id in parents {
+        rebuild_locked(tx, id).await?;
+    }
+    Ok(joined)
+}
+
+/// Join the records and name those that link to them. They still have to be
+/// rebuilt, which is slow and need not happen in the same transaction.
+pub(crate) async fn join_claims(
+    tx: &mut Tx<'_>,
+    key: &SourceKey,
+    claims: &Claims,
+) -> Result<(u64, Vec<Uuid>)> {
     let Some(Join {
         keep,
         others,
         parents,
     }) = joinable(tx, key, claims).await?
     else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     sqlx::query("UPDATE claim SET entity_id=$2 WHERE entity_id=ANY($1)")
         .bind(&others)
@@ -367,10 +381,18 @@ pub(crate) async fn join_references(
     for id in others {
         change(tx, id, "und", 1, "redirect", Some(keep)).await?;
     }
-    for id in parents {
-        rebuild_locked(tx, id).await?;
-    }
-    Ok(joined)
+    Ok((joined, parents))
+}
+
+/// Rebuild one record that links elsewhere, beside other publications. Asking
+/// for the whole gate would hold up every one of them until those under way
+/// have finished.
+pub(crate) async fn rebuild_alone(pool: &PgPool, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    lock_record(&mut tx, id).await?;
+    rebuild_locked(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn publish(
@@ -891,7 +913,7 @@ impl LocalEdition {
 }
 
 pub async fn read(pool: &PgPool, id: Uuid, language: &str) -> Result<Option<Edition>> {
-    crate::archive::catalog::drain(pool).await?;
+    crate::archive::catalog::drain_record(pool, id).await?;
     published(pool, id, language).await
 }
 

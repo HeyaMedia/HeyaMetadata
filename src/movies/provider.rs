@@ -470,7 +470,16 @@ impl Provider {
         let owner:Option<uuid::Uuid>=sqlx::query_scalar("SELECT entity_id FROM source_record WHERE generation=$1 AND state='ready' AND entity_id IS NOT NULL")
             .bind(generation).fetch_optional(pool).await?;
         let Some(owner) = owner else { return Ok(()) };
-        crate::musicbrainz::link_artists(pool, Some(owner), None, 100).await?;
+        // Beside the job, which has a time limit that rebuilding after a join
+        // can pass.
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                crate::musicbrainz::link_artists(&pool, Some(owner), None, 100).await
+            {
+                tracing::warn!(%error, "could not enrich suggestions");
+            }
+        });
         Ok(())
     }
 }

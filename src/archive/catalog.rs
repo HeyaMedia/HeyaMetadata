@@ -260,16 +260,33 @@ pub(crate) async fn publish(
 // The outbox holds only identifiers. Retrying an interrupted delivery sends
 // the same token/version. ClickHouse resolves concurrent retries by version.
 pub(crate) async fn drain(pool: &PgPool) -> Result<()> {
+    deliver(pool, None).await
+}
+
+/// Deliver what waits for one record, so that a read sees what was just
+/// published without first sending what everybody else has waiting.
+pub(crate) async fn drain_record(pool: &PgPool, id: Uuid) -> Result<()> {
+    deliver(pool, Some(id)).await
+}
+
+async fn deliver(pool: &PgPool, only: Option<Uuid>) -> Result<()> {
     if !super::catalog_enabled() {
         return Ok(());
     }
     loop {
-        let rows: Vec<(i64,Uuid,Uuid,String)>=sqlx::query_as(
-            "SELECT version,token,entity_id,language FROM catalog_delivery ORDER BY version LIMIT 256")
-            .fetch_all(pool).await?;
+        let rows: Vec<(i64, Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT version,token,entity_id,language FROM catalog_delivery
+             WHERE $1::uuid IS NULL OR entity_id=$1 ORDER BY version LIMIT 256",
+        )
+        .bind(only)
+        .fetch_all(pool)
+        .await?;
         if rows.is_empty() {
             return Ok(());
         }
+        // A short batch held all that waited. What arrives meanwhile is sent
+        // by whoever committed it.
+        let last = rows.len() < 256;
         let mut data = Vec::new();
         let mut tokens = Vec::new();
         for (version, token, id, language) in rows {
@@ -287,6 +304,9 @@ pub(crate) async fn drain(pool: &PgPool) -> Result<()> {
             .bind(tokens)
             .execute(pool)
             .await?;
+        if last {
+            return Ok(());
+        }
     }
 }
 

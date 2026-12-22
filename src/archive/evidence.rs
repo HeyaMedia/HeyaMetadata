@@ -9,6 +9,10 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
 use uuid::Uuid;
 
 const RELATIONS: &str = "CREATE VIEW IF NOT EXISTS heya_relationships AS
@@ -127,8 +131,9 @@ async fn read_table(
             .map(|(id, _)| format!("'{id}'"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql =
-            format!("SELECT id,body FROM {table} FINAL WHERE id IN ({ids}) FORMAT JSONEachRow");
+        // Without FINAL, which is slow here. A document that was sent twice
+        // comes back twice, and the checksum says which text is the one.
+        let sql = format!("SELECT id,body FROM {table} WHERE id IN ({ids}) FORMAT JSONEachRow");
         let data = db.query(&sql, &[], vec![]).await?;
         for line in data.lines() {
             #[derive(serde::Deserialize)]
@@ -137,7 +142,14 @@ async fn read_table(
                 body: String,
             }
             let row: Row = serde_json::from_str(line)?;
-            result.insert(row.id, row.body);
+            let hash = Sha256::digest(row.body.as_bytes());
+            if chunk
+                .iter()
+                .any(|(id, sha)| *id == row.id && hash.as_slice() == sha.as_slice())
+                || !result.contains_key(&row.id)
+            {
+                result.insert(row.id, row.body);
+            }
         }
         for (id, hash) in chunk {
             let text = result
@@ -167,13 +179,70 @@ async fn decode<T: serde::de::DeserializeOwned>(
     if refs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let db = ClickHouse::connect()?;
-    let docs = tokio::time::timeout(Duration::from_secs(3), read_table(&db, refs, table))
-        .await
-        .context("timed out retrieving source evidence")??;
+    let (mut docs, missing) = kept(table, refs);
+    if !missing.is_empty() {
+        let db = ClickHouse::connect()?;
+        let read = tokio::time::timeout(Duration::from_secs(3), read_table(&db, &missing, table))
+            .await
+            .context("timed out retrieving source evidence")??;
+        for (id, hash) in &missing {
+            if let Some(text) = read.get(id) {
+                let text: Arc<str> = text.as_str().into();
+                keep(table, *id, hash.clone(), text.clone());
+                docs.insert(*id, text);
+            }
+        }
+    }
     docs.into_iter()
         .map(|(id, s)| Ok((id, serde_json::from_str(&s)?)))
         .collect()
+}
+
+/// Evidence read or written lately. A document never changes and its checksum
+/// names it, so a record that is rebuilt again need not fetch it again.
+#[derive(Default)]
+struct Kept {
+    now: HashMap<Name, Arc<str>>,
+    before: HashMap<Name, Arc<str>>,
+    bytes: usize,
+}
+
+type Name = (&'static str, Uuid, Vec<u8>);
+
+/// What one of the two halves holds before the older one is dropped.
+const KEPT_BYTES: usize = 48 * 1024 * 1024;
+
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
+
+/// The documents that are at hand, and the ones that still have to be read.
+fn kept(
+    table: &'static str,
+    refs: &[(Uuid, Vec<u8>)],
+) -> (BTreeMap<Uuid, Arc<str>>, Vec<(Uuid, Vec<u8>)>) {
+    let cache = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut found = BTreeMap::new();
+    let mut missing = Vec::new();
+    for (id, hash) in refs {
+        let name = (table, *id, hash.clone());
+        match cache.now.get(&name).or_else(|| cache.before.get(&name)) {
+            Some(text) => {
+                found.insert(*id, text.clone());
+            }
+            None => missing.push((*id, hash.clone())),
+        }
+    }
+    (found, missing)
+}
+
+/// The text has to be the one its checksum was verified against.
+fn keep(table: &'static str, id: Uuid, hash: Vec<u8>, text: Arc<str>) {
+    let mut cache = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.bytes + text.len() > KEPT_BYTES {
+        cache.before = std::mem::take(&mut cache.now);
+        cache.bytes = 0;
+    }
+    cache.bytes += text.len();
+    cache.now.insert((table, id, hash), text);
 }
 
 pub(super) async fn latest(pool: &PgPool, provider: &str, entity: Uuid) -> Result<String> {

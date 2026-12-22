@@ -27,14 +27,22 @@ pub(crate) async fn facts(pool: &PgPool, key: &SourceKey) -> Result<Option<Facts
     let Some(mirror) = Mirror::published().await?.filter(|m| m.has("artist")) else {
         return Ok(None);
     };
-    let Some(mut doc) = mirror.get("artist", id).await? else {
+    let listed = mirror.has("release-group") && id != music::VARIOUS_ARTISTS;
+    // Neither read needs the other.
+    let (doc, groups) = tokio::try_join!(mirror.get("artist", id), async {
+        match listed {
+            true => mirror
+                .list(id, Relation::Groups, Some(music::MAX_GROUPS as i64), 0)
+                .await
+                .map(Some),
+            false => Ok(None),
+        }
+    })?;
+    let Some(mut doc) = doc else {
         return Ok(None);
     };
     let mut total = 0;
-    if mirror.has("release-group") && id != music::VARIOUS_ARTISTS {
-        let rows = mirror
-            .list(id, Relation::Groups, Some(music::MAX_GROUPS as i64), 0)
-            .await?;
+    if let Some(rows) = groups {
         total = rows.first().map_or(0, |row| row.0 as u64);
         doc["release-groups"] = Value::Array(rows.into_iter().map(|(_, value)| value).collect());
     }
@@ -231,10 +239,17 @@ pub(crate) async fn link_artists(
         if !crate::catalog::would_join(&mut *pool.acquire().await?, &key, &facts.ids).await? {
             continue;
         }
+        // The join commits first and each record that links to it is rebuilt
+        // by itself. Together they held every publication up for longer than
+        // a job may run, so the join was rolled back and tried again.
         let mut tx = pool.begin().await?;
         crate::catalog::lock(&mut tx).await?;
-        connected += crate::catalog::join_references(&mut tx, &key, &facts.ids).await?;
+        let (joined, parents) = crate::catalog::join_claims(&mut tx, &key, &facts.ids).await?;
         tx.commit().await?;
+        connected += joined;
+        for parent in parents {
+            crate::catalog::rebuild_alone(pool, parent).await?;
+        }
     }
     let next = if rows.len() > limit as usize {
         Some(rows[limit as usize - 1].0)
