@@ -365,8 +365,13 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
             if row["mbid"] != id {
                 return None;
             }
+            // The text ends with an HTML link back to the page. An artist
+            // without a biography has only that link.
             if let Some(summary) = text(&row["bio"]["summary"]) {
-                f.descriptions.insert("en".into(), summary);
+                let words = summary.split("<a href=").next().unwrap_or_default().trim();
+                if !words.is_empty() {
+                    f.descriptions.insert("en".into(), words.to_owned());
+                }
             }
             for name in ["listeners", "playcount"] {
                 if let Some(n) = text(&row["stats"][name]).and_then(|n| n.parse().ok()) {
