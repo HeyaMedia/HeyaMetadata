@@ -24,6 +24,22 @@ const FAMILY: &str = concat!(
     include_str!("family.sql")
 );
 
+// The archive read has already applied scope.sql. Expanding its JSON view
+// in a lateral join for every relative repeatedly spills the same rows.
+// This CTE is restricted to that transaction's documents, never the full
+// PostgreSQL projection table used by the standalone storage mode.
+const ARCHIVED_FAMILY: &str = concat!(
+    "WITH RECURSIVE projection AS MATERIALIZED (
+        SELECT entity_id,language,body,links FROM heya_read.projection
+    ), saved AS MATERIALIZED (
+        SELECT DISTINCT ON (p.entity_id) p.entity_id AS id,e.kind,p.language
+        FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired
+        ORDER BY p.entity_id,(p.language='en-US') DESC,(p.language='und') DESC,p.language
+    )\n",
+    include_str!("tree.sql"),
+    include_str!("family.sql")
+);
+
 #[derive(sqlx::FromRow)]
 pub struct Tile {
     pub id: Uuid,
@@ -302,7 +318,7 @@ impl Node {
 pub async fn family(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Node>> {
     // Bound the ClickHouse read by the same typed path the page uses.
     // A cast member or collection does not need its parents' entire graph.
-    let mut snapshot = if archive::catalog_enabled() {
+    let (mut snapshot, query) = if archive::catalog_enabled() {
         const IDS: &str = concat!(
             include_str!("scope.sql"),
             " SELECT id FROM saved LIMIT 4001"
@@ -313,11 +329,11 @@ pub async fn family(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Node>> {
                 "catalog relationship scope too large".into(),
             ));
         }
-        archive::catalog::scope(pool, &ids).await?
+        (archive::catalog::scope(pool, &ids).await?, ARCHIVED_FAMILY)
     } else {
-        pool.begin().await?
+        (pool.begin().await?, FAMILY)
     };
-    sqlx::query_as(FAMILY)
+    sqlx::query_as(query)
         .bind(id)
         .fetch_all(&mut *snapshot)
         .await
