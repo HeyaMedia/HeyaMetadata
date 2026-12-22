@@ -180,7 +180,11 @@ impl Cache {
             failures: AtomicU64::default(),
             origin: Mutex::new(LruCache::new(NonZeroUsize::new(65536).unwrap())),
             failed: Mutex::new(LruCache::new(NonZeroUsize::new(2048).unwrap())),
-            disk: Mutex::new(disk::Disk::open(dir, LIMIT)?),
+            disk: Mutex::new(disk::Disk::open(dir, LIMIT).map_err(|error| {
+                anyhow::Error::new(error).context(
+                    "open preview cache: set HEYA_METADATA_DATA_DIR to a writable data directory with a single writer for previews-v1",
+                )
+            })?),
             network,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             slots: Arc::new(Semaphore::new(5)),
