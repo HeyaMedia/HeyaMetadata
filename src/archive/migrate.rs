@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 const FILES: &[(u32, &str)] = &[
     (1, include_str!("schema/0001_musicbrainz.sql")),
     (2, include_str!("schema/0002_genre_notes.sql")),
+    (3, include_str!("schema/0003_drop_musicbrainz_json.sql")),
 ];
 
 pub(crate) async fn run(db: &ClickHouse) -> Result<()> {

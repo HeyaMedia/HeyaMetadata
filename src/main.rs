@@ -163,6 +163,17 @@ async fn roles(
         {
             tasks.spawn(musicbrainz::maintain_ranking(pool.clone(), stop.clone()));
         }
+        if musicbrainz::clickhouse_enabled() {
+            // Without ClickHouse the service still answers from PostgreSQL.
+            // The next start applies what is missing.
+            tasks.spawn(async {
+                let applied = async { musicbrainz::init(&archive::ClickHouse::connect()?).await };
+                if let Err(error) = applied.await {
+                    tracing::warn!(%error, "could not apply the ClickHouse migrations");
+                }
+                std::future::pending().await
+            });
+        }
     }
     if cron {
         tasks.spawn(scheduler::run(pool.clone(), stop.clone()));
