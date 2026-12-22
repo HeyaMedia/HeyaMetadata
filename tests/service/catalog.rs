@@ -24,11 +24,20 @@ fn rows(value: &Value) -> &[Value] {
 
 async fn baseline(service: &Service, db: &Database<'_>) {
     service.cli(&["migrate"]).await;
+    let versions = sqlx::migrate!("./migrations")
+        .iter()
+        .map(|migration| migration.version.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
     for (query, expected) in [
         ("SELECT service FROM service_identity", "heya-metadata"),
         (
             "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version",
-            "1\n2\n3\n4",
+            versions.as_str(),
+        ),
+        (
+            "SELECT convalidated FROM pg_constraint WHERE conrelid='source_record'::regclass AND conname='valid_continuation'",
+            "t",
         ),
         (
             "SELECT count(*) FROM task_schedule WHERE next_run IS NOT NULL",
