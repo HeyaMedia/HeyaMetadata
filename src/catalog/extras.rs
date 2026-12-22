@@ -341,7 +341,10 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
             }
             f.title = Some(text(&v[if artist { "name" } else { "title" }])?);
             if let Some(profile) = text(&v["profile"]) {
-                f.descriptions.insert("und".into(), profile);
+                let profile = discogs_text(&profile, v);
+                if !profile.is_empty() {
+                    f.descriptions.insert("und".into(), profile);
+                }
             }
             f.aliases = super::music::strings(&v["namevariations"]);
             for member in list(&v["members"]) {
@@ -533,4 +536,71 @@ impl Song {
         f.lyrics = Some(lyrics);
         Some(f)
     }
+}
+
+/// A Discogs text without its markup. A link by number takes its name from the
+/// artist's own lists. A sentence that links to a name we lack is left out.
+fn discogs_text(text: &str, artist: &Value) -> String {
+    let name = |id: &str| {
+        ["groups", "members", "aliases"]
+            .iter()
+            .flat_map(|key| list(&artist[*key]))
+            .find(|row| number_id(&row["id"]).is_some_and(|found| found.to_string() == id))
+            .and_then(|row| super::screen::text(&row["name"]))
+    };
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut kept = String::new();
+        for sentence in line.split_inclusive(". ") {
+            if let Some(plain) = discogs_sentence(sentence, &name) {
+                kept.push_str(&plain);
+            }
+        }
+        lines.push(kept.trim_end().to_owned());
+    }
+    lines.join("\n").trim().to_owned()
+}
+
+fn discogs_sentence(text: &str, name: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        plain.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(close) = rest.find(']') else { break };
+        let tag = &rest[1..close];
+        let lower = tag.to_ascii_lowercase();
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if matches!(
+            lower.trim_start_matches('/'),
+            "b" | "i" | "u" | "s" | "url" | "quote"
+        ) || lower.starts_with("url=")
+        {
+            // Only the tag goes, its text stays.
+        } else if let Some(link) = tag
+            .strip_prefix(['a', 'l', 'r', 'm', 'g'])
+            .filter(|link| link.starts_with('=') || digits(link))
+        {
+            let link = link.trim_start_matches('=');
+            let known = if digits(link) {
+                name(link).filter(|_| tag.starts_with('a'))?
+            } else {
+                link.to_owned()
+            };
+            plain.push_str(numbered(&known));
+        } else {
+            plain.push_str(&rest[..=close]);
+        }
+        rest = &rest[close + 1..];
+    }
+    plain.push_str(rest);
+    Some(plain)
+}
+
+/// Discogs tells namesakes apart by a number, as in "Avalon (2)".
+fn numbered(name: &str) -> &str {
+    name.strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(name, _)| name)
 }
