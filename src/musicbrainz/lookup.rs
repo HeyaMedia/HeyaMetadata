@@ -226,13 +226,9 @@ pub(crate) async fn link_artists(
         if facts.ids.len() < 2 {
             continue;
         }
-        // Only claims that already name two records can be joined. Skip the
-        // lock that stops every publication for all the others.
-        if crate::catalog::resolve(pool, &key.kind, &facts.ids)
-            .await?
-            .len()
-            < 2
-        {
+        // Most names have nothing to join, or records that must stay apart.
+        // Ask before taking the lock that stops every publication.
+        if !crate::catalog::would_join(&mut *pool.acquire().await?, &key, &facts.ids).await? {
             continue;
         }
         let mut tx = pool.begin().await?;

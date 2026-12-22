@@ -343,7 +343,7 @@ pub(crate) async fn reserve(
             // Leave a minute of the 15-minute lease for the final request.
             let (full, saturated): (bool, bool) = sqlx::query_as(
                 "WITH pending AS (
-                    SELECT count(*)>=500 OR count(*) FILTER (WHERE requested_by=$1)>=100 AS full,
+                    SELECT count(*)>=$4 OR count(*) FILTER (WHERE requested_by=$1)>=$5 AS full,
                            count(*) FILTER (WHERE state='queued' AND provider=$2) AS ahead,
                            count(*) FILTER (WHERE state='queued' AND provider=$2
                                AND (provider<>'youtube' OR continuation IS NULL)) AS credits
@@ -357,6 +357,8 @@ pub(crate) async fn reserve(
             .bind(caller)
             .bind(&key.provider)
             .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
+            .bind(crate::limits::ALL_QUEUE)
+            .bind(crate::limits::CLIENT_QUEUE)
             .fetch_one(&mut **tx)
             .await?;
             if saturated {

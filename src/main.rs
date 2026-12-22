@@ -6,6 +6,7 @@ mod clients;
 mod db;
 mod http;
 mod jobs;
+mod limits;
 mod movies;
 mod musicbrainz;
 mod response_body;

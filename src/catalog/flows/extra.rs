@@ -118,6 +118,9 @@ pub async fn dispatch(pool: &PgPool, jobs: &Client) -> Result<()> {
         } else {
             // Check once more while no publication can add a claim to this
             // record, so one cannot wake this row just before it goes to sleep.
+            // Waiting for that must not hold the admission lock.
+            tx.rollback().await?;
+            tx = pool.begin().await?;
             crate::catalog::lock_record(&mut tx, t.entity_id).await?;
             if t.key(&claims(&mut tx, t.entity_id).await?).is_some() {
                 delay = Some(0.0);

@@ -174,6 +174,7 @@ pub fn router(pool: PgPool) -> anyhow::Result<Router> {
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") })
         .layer(middleware::from_fn(browse::errors))
         .layer(middleware::from_fn(browse::identify))
+        .layer(middleware::from_fn(crate::limits::gate))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),
@@ -188,6 +189,10 @@ async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError>
     let mut stats = stats::read(&pool).await.map_err(ApiError::unavailable)?;
     stats.image_cache = browse::cache::stats().await;
     Ok(Json(stats))
+}
+
+pub(crate) fn too_many_requests() -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
 }
 
 async fn access_log(request: Request, next: Next) -> Response {

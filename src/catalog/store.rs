@@ -243,21 +243,35 @@ async fn music_claims(tx: &mut Tx<'_>, kind: &str, ids: &mut Claims) -> Result<(
     Ok(())
 }
 
-// A season and a TVDB order (or two discographies) can reserve separate
-// placeholders for one item. Only absorb untouched, single-claim placeholders
-// when the primary provider directly attests both IDs in this response.
-pub(crate) async fn join_references(
-    tx: &mut Tx<'_>,
+/// The placeholders that `join_references` would absorb, when it may.
+struct Join {
+    keep: Uuid,
+    others: Vec<Uuid>,
+    parents: Vec<Uuid>,
+}
+
+/// Whether `join_references` would join anything. It reads only, so a caller
+/// can ask before it stops every publication.
+pub(crate) async fn would_join(
+    conn: &mut sqlx::PgConnection,
     key: &SourceKey,
     claims: &Claims,
-) -> Result<u64> {
+) -> Result<bool> {
+    Ok(joinable(conn, key, claims).await?.is_some())
+}
+
+async fn joinable(
+    conn: &mut sqlx::PgConnection,
+    key: &SourceKey,
+    claims: &Claims,
+) -> Result<Option<Join>> {
     let scheme = match (key.provider.as_str(), key.kind.as_str()) {
         ("tmdb", "episode" | "anime_episode") => "tmdb_order",
         ("musicbrainz", "release" | "recording" | "artist") => "musicbrainz",
-        _ => return Ok(0),
+        _ => return Ok(None),
     };
     if claims.get(scheme) != Some(&key.external) || claims.len() < 2 {
-        return Ok(0);
+        return Ok(None);
     }
     let ids: Vec<(Uuid, String,bool)> = sqlx::query_as(
         "SELECT entity_id,scheme, EXISTS(SELECT FROM projection p WHERE p.entity_id=claim.entity_id)
@@ -266,7 +280,7 @@ pub(crate) async fn join_references(
     )
     .bind(&key.kind)
     .bind(Json(claims))
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?;
     let primary = ids.iter().find(|(_, s, _)| s == scheme);
     // When the authoritative MusicBrainz response arrives late, prefer the
@@ -278,7 +292,7 @@ pub(crate) async fn join_references(
         .or(primary)
         .or_else(|| (scheme == "musicbrainz").then(|| ids.first()).flatten())
     else {
-        return Ok(0);
+        return Ok(None);
     };
     let others: Vec<_> = ids
         .iter()
@@ -288,7 +302,7 @@ pub(crate) async fn join_references(
         .into_iter()
         .collect();
     if others.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
     let mut guarded = others.clone();
     if primary.is_none() && published.is_none() {
@@ -303,19 +317,42 @@ pub(crate) async fn join_references(
           AND NOT EXISTS(SELECT FROM source_record WHERE entity_id=ANY($1))
           AND NOT EXISTS(SELECT FROM imported_source WHERE entity_id=ANY($1))
           AND NOT EXISTS(SELECT FROM projection WHERE entity_id=ANY($1))")
-        .bind(&guarded).bind(keep).bind(Json(claims)).fetch_one(&mut **tx).await?;
+        .bind(&guarded).bind(keep).bind(Json(claims)).fetch_one(&mut *conn).await?;
     if !safe {
-        return Ok(0);
+        return Ok(None);
     }
     let parents: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT source FROM dependency WHERE target=ANY($1) ORDER BY source LIMIT 21",
     )
     .bind(&others)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?;
     if parents.len() > 20 {
-        return Ok(0);
+        return Ok(None);
     }
+    Ok(Some(Join {
+        keep,
+        others,
+        parents,
+    }))
+}
+
+// A season and a TVDB order (or two discographies) can reserve separate
+// placeholders for one item. Only absorb untouched, single-claim placeholders
+// when the primary provider directly attests both IDs in this response.
+pub(crate) async fn join_references(
+    tx: &mut Tx<'_>,
+    key: &SourceKey,
+    claims: &Claims,
+) -> Result<u64> {
+    let Some(Join {
+        keep,
+        others,
+        parents,
+    }) = joinable(tx, key, claims).await?
+    else {
+        return Ok(0);
+    };
     sqlx::query("UPDATE claim SET entity_id=$2 WHERE entity_id=ANY($1)")
         .bind(&others)
         .bind(keep)

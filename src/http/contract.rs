@@ -238,6 +238,7 @@ fn document(op: &mut Operation) {
                 | "catalogBatch"
                 | "catalogChanges"
                 | "lookupCompletions"
+                | "clientLimits"
                 | "matchFingerprint"
         ) {
             responses.shift_remove(&StatusCode::Code(404));
@@ -324,9 +325,38 @@ fn document(op: &mut Operation) {
             ),
             _ => {}
         }
+        if matches!(id, "submitLookup" | "lookupFingerprint") && matches!(n, 200 | 202 | 204 | 429)
+        {
+            for (name, description, value) in [
+                ("Heya-Queue-Open", "Requests waiting on providers.", 12),
+                (
+                    "Heya-Queue-Limit",
+                    "New provider requests are refused here.",
+                    100,
+                ),
+                ("Heya-Request-Limit", "Requests in progress at once.", 24),
+                (
+                    "Heya-Requests-Remaining",
+                    "Requests that may start now.",
+                    23,
+                ),
+            ] {
+                header(res, name, description, json!(value), true);
+            }
+            if *n == 429 {
+                header(
+                    res,
+                    "Retry-After",
+                    "Seconds to hold further lookups.",
+                    json!(10),
+                    true,
+                );
+            }
+        }
         res.description = match n {
             200 => op.summary.as_deref().unwrap_or("Success"),
             202 => "Request accepted. Poll the private receipt.",
+            204 => "Needs a queue place, which the request declined. Nothing was recorded.",
             304 => "The saved revision is unchanged. Freshness may have changed.",
             308 => "The identity was merged. Follow the local Location path.",
             400 => "Invalid parameters or JSON body.",
@@ -850,6 +880,9 @@ fn example(id: &str, status: u16) -> Option<Value> {
         ),
         "requestStatus" => {
             wire::<Progress>(json!({"state":"ready","attempts":1,"revision":1,"entity_id":ID}))
+        }
+        "clientLimits" => {
+            json!({"queue_open":12,"queue_limit":100,"requests_open":1,"request_limit":24})
         }
         "lookupCompletions" => {
             json!({"stream_id":STREAM,"next":1,"head":1,"completions":[{"seq":1,"result":{"state":"ready","request_id":RECEIPT,"entity_id":ID}}]})

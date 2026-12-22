@@ -10,10 +10,10 @@ use aide::axum::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use heya_metadata_api::{CompletionPage, Cursor, Lookup, LookupResult, LookupState};
+use heya_metadata_api::{ClientLimits, CompletionPage, Cursor, Lookup, LookupResult, LookupState};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -23,8 +23,9 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route("/v1/lookups",post_with(submit,|op|authenticated("Requests",op)
             .id("submitLookup").summary("Resolve a library item")
-            .description("Retry the identical body with the same installation-scoped key. A 202 returns a durable lookup at Location. For needs_selection, submit a fresh key, evidence.kind and exactly one of entity_id (local hit) or candidate (provider hit). A ready result links to the catalogue. Optional sections continue independently.")
+            .description("Retry the identical body with the same installation-scoped key. A 202 returns a durable lookup at Location. For needs_selection, submit a fresh key, evidence.kind and exactly one of entity_id (local hit) or candidate (provider hit). A ready result links to the catalogue. Optional sections continue independently. Send Heya-Queue: none when the queue is full: the service answers from what it holds or already asks for, and returns 204, recording nothing, for a lookup that needs a new provider request.")
             .response::<200,Json<LookupResult>>().response::<202,Json<PendingDecision>>()
+            .response::<204,()>()
             .response::<409,Json<Problem>>().response::<429,Json<Problem>>()))
         .api_route("/v1/lookups/fingerprint",post_with(fingerprint,|op|authenticated("Requests",op)
             .id("lookupFingerprint").summary("Identify a track by Chromaprint")
@@ -35,6 +36,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("lookupStatus").summary("Recover a private lookup")
             .description("Available for 30 days after completion, independent of provider cache refreshes.")
             .response::<200,Json<LookupResult>>()))
+        .api_route("/v1/limits",get_with(limits,|op|authenticated("Requests",op)
+            .id("clientLimits").summary("Read this installation's limits")
+            .description("The queue limit counts lookups waiting on providers. The request limit counts requests in progress. Pace lookups by both; a 429 names the one that was hit (queue_full or too_many_requests) and carries Retry-After.")
+            .response::<200,Json<ClientLimits>>()))
         .api_route("/v1/completions",get_with(completions,|op|authenticated("Requests",op)
             .id("lookupCompletions").summary("Read private lookup completions")
             .description("Read lookups that finished after returning pending. Immediate outcomes remain available by ID. Use this installation's own stream_id and after=next. On 409, reconcile outstanding lookups by ID. Catalogue revisions use a separate cursor on /v1/changes.")
@@ -50,9 +55,12 @@ async fn submit(
     Actor(client): Actor,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<riverqueue::Client>,
+    headers: HeaderMap,
     Json(input): Json<Lookup>,
 ) -> Result<Response, ApiError> {
-    reply(flows::submit(&pool, &jobs, client, input).await)
+    let queue = headers.get("heya-queue").is_none_or(|v| v != "none");
+    let answer = reply(flows::submit(&pool, &jobs, client, input, queue).await);
+    Ok(with_queue(&pool, client, answer).await)
 }
 
 async fn fingerprint(
@@ -61,13 +69,47 @@ async fn fingerprint(
     Extension(jobs): Extension<riverqueue::Client>,
     Json(input): Json<heya_metadata_api::FingerprintLookup>,
 ) -> Result<Response, ApiError> {
-    reply(flows::fingerprint(&pool, &jobs, client, input).await)
+    let answer = reply(flows::fingerprint(&pool, &jobs, client, input).await);
+    Ok(with_queue(&pool, client, answer).await)
+}
+
+/// Every lookup answer, refusals included, says how full the queue is.
+async fn with_queue(pool: &PgPool, client: Uuid, answer: Result<Response, ApiError>) -> Response {
+    let mut response = answer.unwrap_or_else(IntoResponse::into_response);
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+    }
+    if let Ok((open, limit)) = crate::limits::queue(pool, client).await {
+        let headers = response.headers_mut();
+        headers.insert("heya-queue-open", open.into());
+        headers.insert("heya-queue-limit", limit.into());
+    }
+    response
+}
+
+async fn limits(
+    Actor(client): Actor,
+    State(pool): State<PgPool>,
+    request: HeaderMap,
+) -> Result<Json<ClientLimits>, ApiError> {
+    let (queue_open, queue_limit) = crate::limits::queue(&pool, client)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Json(ClientLimits {
+        queue_open,
+        queue_limit,
+        requests_open: crate::limits::requests_open(&request),
+        request_limit: crate::limits::CLIENT_REQUESTS,
+    }))
 }
 
 fn reply(result: anyhow::Result<Submission>) -> Result<Response, ApiError> {
     match result.map_err(ApiError::unavailable)? {
         Submission::Invalid => Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")),
         Submission::Conflict => Err(ApiError::new(StatusCode::CONFLICT, "idempotency_conflict")),
+        Submission::NeedsPlace => Ok(StatusCode::NO_CONTENT.into_response()),
         Submission::Full => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "queue_full")),
         Submission::Paused => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

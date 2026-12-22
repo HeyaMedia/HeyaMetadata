@@ -25,6 +25,9 @@ pub enum Submission {
     Full,
     Paused,
     Expired,
+    /// The caller has no queue place, and this needs a new provider request.
+    /// Nothing was recorded.
+    NeedsPlace,
 }
 
 fn pending(id: Uuid) -> LookupResult {
@@ -83,11 +86,12 @@ pub async fn submit(
     jobs: &Client,
     actor: Uuid,
     input: Lookup,
+    queue: bool,
 ) -> Result<Submission> {
     if !valid(&input) {
         return Ok(Submission::Invalid);
     }
-    admit(pool, jobs, actor, input, None).await
+    admit(pool, jobs, actor, input, None, queue).await
 }
 
 pub async fn fingerprint(
@@ -112,8 +116,18 @@ pub async fn fingerprint(
         candidate: None,
         entity_id: None,
     };
-    admit(pool, jobs, actor, input, Some((source, request.input))).await
+    admit(
+        pool,
+        jobs,
+        actor,
+        input,
+        Some((source, request.input)),
+        true,
+    )
+    .await
 }
+
+const INTENT_SEED: i64 = 27090346;
 
 async fn admit(
     pool: &PgPool,
@@ -121,6 +135,7 @@ async fn admit(
     actor: Uuid,
     input: Lookup,
     acoustic: Option<(SourceKey, super::fingerprint::Input)>,
+    queue: bool,
 ) -> Result<Submission> {
     let mut d = input.evidence.clone();
     let mut lang = lookup::locale(d.language.as_deref()).unwrap().to_string();
@@ -135,9 +150,13 @@ async fn admit(
     }
     let local = lookup::local_hits(pool, &d, &lang).await?;
     let mut tx = pool.begin().await?;
-    // Use the same admission lock as direct provider requests, including on
-    // instant responses. Never keep it while doing provider I/O.
-    sqlx::query("SELECT pg_advisory_xact_lock(27090341)")
+    // One intent is admitted once. The admission lock that direct provider
+    // requests share is taken by `reserve`, and only when a source is needed:
+    // most lookups are answered here and must not queue behind each other.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text||$2::text,$3))")
+        .bind(actor)
+        .bind(input.key)
+        .bind(INTENT_SEED)
         .execute(&mut *tx)
         .await?;
     let previous: Option<(Uuid, Vec<u8>, Option<Json<LookupResult>>)> = sqlx::query_as(
@@ -204,9 +223,29 @@ async fn admit(
         lookup::Plan::Invalid => return Ok(Submission::Invalid),
         lookup::Plan::Fetch(key) => {
             let fingerprint = acoustic.as_ref().map(|(_, input)| input);
+            // Without a place, what is already asked for may be joined. A
+            // new request is undone with the transaction.
+            let asked: Option<Uuid> = if queue {
+                None
+            } else {
+                sqlx::query_scalar(
+                    "SELECT generation FROM source_record
+                     WHERE (provider,kind,external,language)=($1,$2,$3,$4)",
+                )
+                .bind(&key.provider)
+                .bind(&key.kind)
+                .bind(&key.external)
+                .bind(&key.language)
+                .fetch_optional(&mut *tx)
+                .await?
+            };
             let admission =
                 movies::reserve(&mut tx, jobs, actor, &key, None, false, fingerprint).await?;
             match admission {
+                Admission::Pending(r) if !queue && asked != Some(r.request_id) => {
+                    return Ok(Submission::NeedsPlace);
+                }
+                Admission::Full if !queue => return Ok(Submission::NeedsPlace),
                 Admission::Full => return Ok(Submission::Full),
                 Admission::Paused => return Ok(Submission::Paused),
                 Admission::Pending(r) => generation = Some(r.request_id),
