@@ -1,7 +1,7 @@
 name: Metadata
 
+# Pull requests run nothing, so code from outside never reaches a runner.
 on:
-  pull_request:
   push:
     branches: [main]
     tags: ['[0-9]+.[0-9]+.[0-9]+']

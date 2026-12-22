@@ -23,7 +23,7 @@ cargo run --locked --bin heya-metadata -- openapi > openapi.json
 
 ## Container
 
-Pushes to `main` and pull requests run lightweight checks. Only a numeric version tag matching the workspace version, such as `0.1.1`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
+Pushes to `main` run lightweight checks. Pull requests run nothing. Only a numeric version tag matching the workspace version, such as `0.1.1`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
 
 To retry an existing release without moving its tag, dispatch the Metadata workflow on `main` with `release_tag` set to the existing version. It checks out that exact commit for tests and the image.
 

@@ -1,0 +1,94 @@
+# Changelog
+
+What changed in Heya Metadata, newest first. Put new entries under **Unreleased**.
+A release moves them under its version.
+
+## Unreleased
+
+### Added
+
+- MusicBrainz as searchable fields in our own copy, with hourly updates. Every name search is answered from it.
+- Lyrics from LRCLIB, official music videos, band members and the credits of recordings and releases.
+- Songs and albums from Deezer and Apple that MusicBrainz does not have.
+- Absolute episode numbers and every TVDB season of an anime.
+- Titles that a person is known for.
+- Published queue and request limits, so that a media server can pace itself.
+- AcoustID scores, lengths and albums in fingerprint answers.
+
+### Changed
+
+- Records of music, movies and episodes are published side by side.
+- AniDB lookups send our user agent, keep a daily limit and respect bans.
+- Merged MusicBrainz records are followed, and empty provider answers count as missing.
+
+### Fixed
+
+- Wrong TVDB episode IDs from TMDB are dropped.
+- Lyrics that belong to another song are refused.
+
+## 0.1.15 - 2026-12-22
+
+- Check the built-in migrations before a release.
+
+## 0.1.14 - 2026-12-22
+
+- Follow a permanent MusicBrainz redirect between provider turns.
+- Build catalogue pages with fewer reads, and restart faster when nothing changed.
+
+## 0.1.13 - 2026-12-22
+
+- Follow merged MusicBrainz recordings, and treat empty Apple answers as missing.
+
+## 0.1.12 - 2026-12-22
+
+- Internal checks only.
+
+## 0.1.11 - 2026-12-22
+
+- Internal checks only.
+
+## 0.1.10 - 2026-12-22
+
+- Match books and audiobooks, and look up subtitles.
+- Read many records at once, and publish linked TVDB episodes and more music details.
+
+## 0.1.9 - 2026-12-19
+
+- Search the catalogue faster, and show artist artwork and screen credits.
+
+## 0.1.8 - 2026-12-19
+
+- Fill in published records from every configured provider, with live progress.
+
+## 0.1.7 - 2026-12-19
+
+- Show progress while an artist is filled in.
+
+## 0.1.6 - 2026-12-19
+
+- Reuse ranked search results, and show credits on compilation pages.
+
+## 0.1.5 - 2026-12-19
+
+- Describe catalogue pages for search engines and previews.
+- Stop repeated lookups of the same record.
+
+## 0.1.4 - 2026-12-19
+
+- Recover interrupted MusicBrainz uploads.
+
+## 0.1.3 - 2026-12-19
+
+- Unify MusicBrainz artists, and rank past releases.
+
+## 0.1.2 - 2026-12-19
+
+- Import very large MusicBrainz box sets.
+
+## 0.1.1 - 2026-12-19
+
+- Store and search the catalogue in ClickHouse, with signed MusicBrainz snapshots.
+
+## 0.1.0 - 2026-12-19
+
+- The first version: a shared metadata service with provider workers, a client library and a public catalogue.
