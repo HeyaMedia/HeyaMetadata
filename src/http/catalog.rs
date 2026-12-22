@@ -21,7 +21,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use heya_metadata_api::{AnimeTitle, LinkQuery, RecordingMatch, Search, Selection};
+use heya_metadata_api::{
+    AnimeTitle, CreditPage, CreditRequest, LinkQuery, RecordingMatch, Search, Selection,
+};
 use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -126,6 +128,14 @@ pub fn routes() -> ApiRouter<PgPool> {
                 auth(op).id("catalogBulk").summary("Read a saved hierarchy")
                     .description("Send 1 to 32 canonical IDs and a depth of 0 to 3. Returns full editions and links together. At most 96 records or 4 MiB of item data. Continue deferred IDs in smaller groups. Use individual detail reads for unavailable or oversized IDs. Only roots trigger enrichment.")
                     .response::<200, Json<heya_metadata_api::CatalogBulkPage>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/credits",
+            post_with(credits, |op| {
+                auth(op).id("musicCredits").summary("Read music credits")
+                    .description("Send up to 500 MusicBrainz recording IDs and 16 release IDs. Returns artist relationships of each, and the writers of each performed work, from the local MusicBrainz copy. Returns 503 until that copy is published.")
+                    .response::<200, Json<CreditPage>>()
             }),
         )
         .api_route(
@@ -371,6 +381,23 @@ async fn bulk(
             .map_err(ApiError::unavailable)?;
     }
     Ok(Json(page))
+}
+
+async fn credits(_: Actor, Json(input): Json<CreditRequest>) -> Result<Json<CreditPage>, ApiError> {
+    let count = input.recordings.len() + input.releases.len();
+    if count == 0 || input.recordings.len() > 500 || input.releases.len() > 16 {
+        return Err(invalid());
+    }
+    let mirror = crate::musicbrainz::Mirror::published()
+        .await
+        .map_err(ApiError::unavailable)?
+        .filter(|m| m.has("recording") && m.has("release") && m.has("work"))
+        .ok_or_else(|| ApiError::unavailable(anyhow::anyhow!("MusicBrainz is not published")))?;
+    mirror
+        .credits(&input.recordings, &input.releases)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn sources(

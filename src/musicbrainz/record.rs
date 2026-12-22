@@ -2,6 +2,7 @@
 //! JSON API. Only the newest published version of a record counts.
 use super::columnar::{Mirror, ids};
 use anyhow::Result;
+use heya_metadata_api::{ArtistRole, CreditPage, PerformedWork, RecordingCredits};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -365,6 +366,32 @@ fn relation(link: Link) -> Value {
     out
 }
 
+/// An artist relationship with the names as printed for it.
+fn role(link: Link) -> ArtistRole {
+    let credited: HashMap<_, _> = link
+        .credit_attributes
+        .into_iter()
+        .zip(link.credit_texts)
+        .collect();
+    ArtistRole {
+        role: link.r#type,
+        attributes: link
+            .attributes
+            .into_iter()
+            .map(|name| match credited.get(&name) {
+                Some(printed) if !printed.is_empty() => printed.clone(),
+                _ => name,
+            })
+            .collect(),
+        name: if link.target_credit.is_empty() {
+            link.target_name
+        } else {
+            link.target_credit
+        },
+        artist: link.target,
+    }
+}
+
 impl Mirror {
     async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let sql =
@@ -432,6 +459,73 @@ impl Mirror {
             }
         }
         Ok(found)
+    }
+
+    /// Artist and work links of the newest version of each record.
+    async fn credit_links(&self, kind: &str, wanted: &[Uuid]) -> Result<Vec<Link>> {
+        let mut found = Vec::new();
+        for chunk in wanted.chunks(CHUNK) {
+            let list = ids(chunk.iter().copied());
+            let batches = &self.batches;
+            found.extend(
+                self.rows::<Link>(&format!(
+                    "SELECT * EXCEPT(batch,sequence,source_kind,ord) FROM heya_mb_link
+                     WHERE source_kind='{kind}' AND source IN ({list}) AND batch IN ({batches})
+                       AND target_kind IN ('artist','work')
+                       AND (source,sequence) IN (
+                           SELECT mbid,max(sequence) FROM heya_mb_item
+                           WHERE kind='{kind}' AND mbid IN ({list}) AND batch IN ({batches})
+                           GROUP BY mbid)
+                     ORDER BY source,ord"
+                ))
+                .await?,
+            );
+        }
+        Ok(found)
+    }
+
+    /// Credits of many recordings and releases with a fixed number of reads.
+    pub(crate) async fn credits(
+        &self,
+        recordings: &[Uuid],
+        releases: &[Uuid],
+    ) -> Result<CreditPage> {
+        let mut page = CreditPage::default();
+        for link in self.credit_links("release", releases).await? {
+            if link.target_kind == "artist" {
+                let source = link.source;
+                page.releases.entry(source).or_default().push(role(link));
+            }
+        }
+        let mut performed: Vec<(Uuid, Uuid, String)> = Vec::new();
+        for link in self.credit_links("recording", recordings).await? {
+            let source = link.source;
+            if link.target_kind == "artist" {
+                let entry: &mut RecordingCredits = page.recordings.entry(source).or_default();
+                entry.credits.push(role(link));
+            } else if link.r#type == "performance" {
+                performed.push((source, link.target, link.target_name));
+            }
+        }
+        let works: BTreeSet<Uuid> = performed.iter().map(|(_, work, _)| *work).collect();
+        let works: Vec<Uuid> = works.into_iter().collect();
+        let mut writers: HashMap<Uuid, Vec<ArtistRole>> = HashMap::new();
+        for link in self.credit_links("work", &works).await? {
+            if link.target_kind == "artist" {
+                writers.entry(link.source).or_default().push(role(link));
+            }
+        }
+        for (recording, id, title) in performed {
+            let entry = page.recordings.entry(recording).or_default();
+            if !entry.works.iter().any(|work| work.id == id) {
+                entry.works.push(PerformedWork {
+                    id,
+                    title,
+                    credits: writers.get(&id).cloned().unwrap_or_default(),
+                });
+            }
+        }
+        Ok(page)
     }
 
     /// Complete records with their links, without the tracks of a release.
