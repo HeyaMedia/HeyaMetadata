@@ -56,7 +56,22 @@ pub(crate) async fn results(key: &SourceKey) -> Result<Option<Vec<Choice>>> {
             candidates::music(kind, &found)
         });
     }
-    let rows = mirror.named(path, &query).await?;
+    let mut rows = mirror.named(path, &query).await?;
+    // A rip's source tag hides the name. The untouched title has had its turn.
+    let readings = query.store.as_ref().map(|wanted| &wanted.readings);
+    for title in readings.into_iter().flatten() {
+        if !rows.is_empty() {
+            break;
+        }
+        let reading = Query {
+            query: title.clone(),
+            year: query.year,
+            imdb: false,
+            artist: query.artist.clone(),
+            store: None,
+        };
+        rows = mirror.named(path, &reading).await?;
+    }
     let mut found = json!({});
     found[format!("{path}s")] = Value::Array(rows);
     Ok(candidates::music(kind, &found))

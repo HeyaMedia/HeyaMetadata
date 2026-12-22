@@ -271,6 +271,7 @@ pub(in crate::catalog) async fn plan(
                 )),
                 "release_group" if artist.is_some() => Some(catalog::store_search::Wanted {
                     tracks: hints.and_then(|h| h.track_count),
+                    readings: catalog::store_search::untagged(q),
                     ..catalog::store_search::Wanted::new(q, artist, None)
                 }),
                 _ => None,

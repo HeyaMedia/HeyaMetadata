@@ -40,6 +40,10 @@ pub struct Wanted {
     /// Tracks we have of an album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracks: Option<i32>,
+    /// Other readings of an album title that ends in the source tag of a rip.
+    /// A record must still agree in every other way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readings: Vec<String>,
     /// Set on the one MusicBrainz check of a store's recording code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
@@ -62,6 +66,22 @@ impl Wanted {
     fn complete(&self) -> bool {
         self.artist.is_some() && self.duration_ms.is_some()
     }
+}
+
+/// "X EP WEB" also reads "X EP" and "X". Rips write the tag in capitals, and
+/// a name can truly end in such a word, so the untouched title comes first.
+pub(crate) fn untagged(title: &str) -> Vec<String> {
+    let Some((head, tag)) = title.trim().rsplit_once(' ') else {
+        return Vec::new();
+    };
+    if !matches!(tag, "WEB" | "CDS" | "CDM" | "CDR" | "VINYL") {
+        return Vec::new();
+    }
+    let head = head.trim_end().to_lowercase();
+    let short = head
+        .strip_suffix(" ep")
+        .map(|short| short.trim_end().to_owned());
+    std::iter::once(head).chain(short).collect()
 }
 
 fn wanted(key: &SourceKey) -> Option<(Query, Wanted)> {
@@ -150,6 +170,15 @@ pub(crate) fn musicbrainz_query(key: &SourceKey, query: &Query) -> (String, &'st
         _ => return (title, "20"),
     };
     let mut search = format!("{field}:\"{title}\"");
+    if let Some(wanted) = &query.store
+        && key.kind == GROUP_KIND
+        && !wanted.readings.is_empty()
+    {
+        for other in &wanted.readings {
+            search += &format!(" OR {field}:\"{}\"", escape(other));
+        }
+        search = format!("({search})");
+    }
     if let Some(artist) = &query.artist {
         search += &format!(" AND artist:\"{}\"", escape(&split_featured(artist).0));
     }
@@ -484,12 +513,8 @@ fn albums(provider: &str, data: &Value) -> Option<Vec<Album>> {
     )
 }
 
-fn same_album(wanted: &Wanted, album: &Album) -> bool {
-    let ours = reading(
-        &wanted.title,
-        "",
-        wanted.artist.as_deref().unwrap_or_default(),
-    );
+fn same_album(wanted: &Wanted, title: &str, album: &Album) -> bool {
+    let ours = reading(title, "", wanted.artist.as_deref().unwrap_or_default());
     let theirs = reading(&album.title, "", &album.artist);
     // A store shows one main artist where a joint album has several.
     let credited = ours.credits.agrees(&theirs.credits)
@@ -506,10 +531,17 @@ fn same_album(wanted: &Wanted, album: &Album) -> bool {
 /// album can share a title, so one loose track never names an album.
 fn parse_albums(key: &SourceKey, wanted: &Wanted, data: &Value) -> Option<Vec<Choice>> {
     let mut found: Vec<Album> = Vec::new();
-    for album in albums(&key.provider, data)? {
-        // Stores repeat an album for other regions and clean versions.
-        if same_album(wanted, &album) && found.iter().all(|other| other.tracks != album.tracks) {
-            found.push(album);
+    for title in std::iter::once(&wanted.title).chain(&wanted.readings) {
+        for album in albums(&key.provider, data)? {
+            // Stores repeat an album for other regions and clean versions.
+            if same_album(wanted, title, &album)
+                && found.iter().all(|other| other.tracks != album.tracks)
+            {
+                found.push(album);
+            }
+        }
+        if !found.is_empty() {
+            break;
         }
     }
     let ours = wanted.tracks.map(i64::from);
@@ -628,7 +660,9 @@ pub(crate) fn request(
 ) -> Option<reqwest::RequestBuilder> {
     let albums = key.kind == ALBUM_KIND;
     let (_, wanted) = if albums { album(key)? } else { wanted(key)? };
-    let title = split_featured(&wanted.title).0.replace('"', " ");
+    // The shortest reading finds the most. Results are compared with each one.
+    let asked = wanted.readings.last().unwrap_or(&wanted.title);
+    let title = split_featured(asked).0.replace('"', " ");
     let artist = wanted
         .artist
         .as_deref()
