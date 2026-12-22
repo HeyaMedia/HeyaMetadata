@@ -23,6 +23,9 @@ const ALBUM_KIND: &str = "search_release";
 pub(crate) const KINDS: [&str; 3] = [KIND, GROUP_KIND, ALBUM_KIND];
 const STORES: [&str; 2] = ["deezer", "apple"];
 const DURATION_MS: u64 = 3000;
+/// The part of a song's length by which the only agreeing entry may differ,
+/// when none is closer. Rips add silence, and sources measure differently.
+const LEEWAY: u64 = 10;
 // Store clocks round to seconds. Entries this close have the same length.
 const SAME_MS: u64 = 1000;
 const LIMIT: &str = "25";
@@ -363,7 +366,7 @@ fn reading(title: &str, note: &str, artist: &str) -> Reading {
     }
 }
 
-fn agrees(wanted: &Wanted, entry: &Entry) -> bool {
+fn agrees(wanted: &Wanted, entry: &Entry, near: bool) -> bool {
     let artist = wanted.artist.as_deref();
     let ours = reading(&wanted.title, "", artist.unwrap_or_default());
     let theirs = reading(&entry.title, &entry.disambiguation, &entry.artist);
@@ -375,9 +378,14 @@ fn agrees(wanted: &Wanted, entry: &Entry) -> bool {
         })
         && (artist.is_none() || ours.credits.agrees(&theirs.credits))
         && wanted.duration_ms.is_none_or(|ours| {
-            entry
-                .duration_ms
-                .is_some_and(|theirs| ours.abs_diff(theirs) <= DURATION_MS)
+            entry.duration_ms.is_some_and(|theirs| {
+                let slack = if near {
+                    DURATION_MS
+                } else {
+                    ours.unsigned_abs() / LEEWAY
+                };
+                theirs > 0 && ours.abs_diff(theirs) <= slack
+            })
         })
 }
 
@@ -573,6 +581,24 @@ fn parse_albums(key: &SourceKey, wanted: &Wanted, data: &Value) -> Option<Vec<Ch
     )
 }
 
+/// The agreeing entries, with those of one song together.
+fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> Vec<Vec<Entry>> {
+    let mut songs: Vec<Vec<Entry>> = Vec::new();
+    for entry in entries {
+        if !agrees(wanted, &entry, near) {
+            continue;
+        }
+        let (matching, mut others): (Vec<_>, Vec<_>) = songs
+            .into_iter()
+            .partition(|song| song.iter().any(|other| same_song(other, &entry)));
+        let mut song: Vec<_> = matching.into_iter().flatten().collect();
+        song.push(entry);
+        others.push(song);
+        songs = others;
+    }
+    songs
+}
+
 /// Keep one entry of each agreeing song. Only a single song can bind.
 pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     if let Some((_, wanted)) = album(key) {
@@ -585,18 +611,13 @@ pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     if !data["error"].is_null() || !data["errorMessage"].is_null() {
         return None;
     }
-    let mut songs: Vec<Vec<Entry>> = Vec::new();
-    for entry in entries(&key.provider, data)? {
-        if !agrees(&wanted, &entry) {
-            continue;
+    let mut songs = agreeing_songs(&wanted, entries(&key.provider, data)?, true);
+    if songs.is_empty() && wanted.complete() {
+        songs = agreeing_songs(&wanted, entries(&key.provider, data)?, false);
+        // Several versions with other lengths say nothing about ours.
+        if songs.len() > 1 {
+            songs.clear();
         }
-        let (matching, mut others): (Vec<_>, Vec<_>) = songs
-            .into_iter()
-            .partition(|song| song.iter().any(|other| same_song(other, &entry)));
-        let mut song: Vec<_> = matching.into_iter().flatten().collect();
-        song.push(entry);
-        others.push(song);
-        songs = others;
     }
     let bind = wanted.complete() && songs.len() == 1;
     Some(
@@ -618,18 +639,29 @@ pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
 pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     let (_, wanted) = wanted(key)?;
     let rows = data["recordings"].as_array()?;
-    let agreeing: Vec<&Value> = rows
-        .iter()
-        .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row)))
-        .collect();
-    // A store's code already names the song, so a person can still judge it.
-    if agreeing.is_empty() && wanted.isrc.is_some() {
-        return super::candidates::music("recording", data);
-    }
     // A cut list can hide another recording of the same request.
     let complete = data["count"]
         .as_u64()
         .is_none_or(|count| count <= rows.len() as u64);
+    let agreeing = |near| -> Vec<&Value> {
+        rows.iter()
+            .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row), near))
+            .collect()
+    };
+    let mut agreeing_rows = agreeing(true);
+    // One recording with another length is still our song. Of several, a store
+    // may know the right one, so those do not end the search.
+    if agreeing_rows.is_empty() && wanted.complete() {
+        agreeing_rows = agreeing(false);
+        if agreeing_rows.len() != 1 || !complete {
+            agreeing_rows.clear();
+        }
+    }
+    let agreeing = agreeing_rows;
+    // A store's code already names the song, so a person can still judge it.
+    if agreeing.is_empty() && wanted.isrc.is_some() {
+        return super::candidates::music("recording", data);
+    }
     let bind = agreeing.len() == 1 && complete && wanted.complete();
     let mut choices =
         super::candidates::music("recording", &serde_json::json!({"recordings": agreeing}))?;
