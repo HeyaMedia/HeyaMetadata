@@ -122,11 +122,14 @@ fn state(p: &Provider) -> (&'static str, String) {
 fn queue_card(p: &Provider) -> String {
     let (key, label) = state(p);
     let gap = f64::from(p.interval_ms) / 1000.0;
-    let pace = if p.slots > 1 {
+    let mut pace = if p.slots > 1 {
         format!("{} slots · {gap:.1} s apart", p.slots)
     } else {
         format!("1 slot · {gap:.1} s apart")
     };
+    if p.provider == "acoustid" {
+        pace.push_str(" · needs application and user keys");
+    }
     let mut out = format!(
         r#"<article class="queue-card" data-provider="{0}" data-state="{key}">{1}<div class="q-name"><b>{2}</b><small>{pace}</small></div><span class="pill" data-field="state">{label}</span><dl class="q-counts"><div><dt>Pending</dt><dd data-field="pending">{3}</dd></div><div><dt>Deferred</dt><dd data-field="deferred">{4}</dd></div><div><dt>Failed</dt><dd data-field="failed">{5}</dd></div></dl>"#,
         esc(&p.provider),

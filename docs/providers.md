@@ -14,11 +14,28 @@ Supply secrets to workers through the deployment secret manager. Never place tok
 | Optional stores and lyrics | `HEYA_METADATA_ENABLED=apple,deezer,lrclib,wikidata,openopus,kitsu,anilist` enables the listed adapters. Discogs uses `HEYA_METADATA_DISCOGS_TOKEN` and Last.fm uses `HEYA_METADATA_LASTFM_KEY`. LRCLIB needs title, artist credit, album and duration. Save the record ID, instrumental flag and checksums, excluding the lyrics themselves. |
 | [TIDAL](https://developer.tidal.com/documentation/api-sdk/api-sdk-authorization), [Spotify](https://developer.spotify.com/documentation/web-api/tutorials/client-credentials-flow) | Set `HEYA_METADATA_TIDAL_CLIENT_ID` and `HEYA_METADATA_TIDAL_CLIENT_SECRET`, or the corresponding `HEYA_METADATA_SPOTIFY_CLIENT_ID` and `HEYA_METADATA_SPOTIFY_CLIENT_SECRET`. Artist and album data use direct MusicBrainz URL relations. With both Spotify settings absent, the worker verifies known artist, album and track links through [Spotify oEmbed](https://developer.spotify.com/documentation/embeds/reference/oembed) and adds the title as a search alias. A partial credential pair disables automatic Spotify jobs. The worker never switches modes after a provider error. It keeps audio previews, embedded HTML and Spotify artwork out of catalog records. |
 | Anime detail | `HEYA_METADATA_ANIDB_CLIENT` is the registered lowercase client name for AniDB HTTP API version 1. Its endpoint uses plain HTTP and receives only the client name, version and anime ID. MyAnimeList uses `HEYA_METADATA_MAL_CLIENT_ID`. Kitsu and AniList need their individual opt-ins. |
-| [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and, for an authorized user scope, `HEYA_METADATA_ACOUSTID_USER_KEY`. App-only lookups work until 1 January 2027 UTC. From that date, the worker requires both keys and stops before sending any fingerprint without them. There is no per-user account linking UI. Disable when clients require separate upstream identities. |
+| [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and `HEYA_METADATA_ACOUSTID_USER_KEY`. See [AcoustID keys](#acoustid-keys). |
 | Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalogue ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
 | Playback | `HEYA_METADATA_YOUTUBE_API_KEY` enables video search. Include `deezer` in `HEYA_METADATA_ENABLED` for short previews. |
 
 TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the archived TVDB series for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
+
+### AcoustID keys
+
+Set both keys on each worker:
+
+| Variable | Value |
+| --- | --- |
+| `HEYA_METADATA_ACOUSTID_APP_KEY` | The application key. It is always required. |
+| `HEYA_METADATA_ACOUSTID_USER_KEY` | The key of an authorized user. It is required from 1 January 2027 UTC. |
+
+App-only lookups work before that date. Without a usable key, the worker sends no fingerprint and reports `provider_disabled`. If AcoustID refuses a key, the worker reports `credentials_rejected` and pauses AcoustID. There is no per-user account linking UI. Disable AcoustID when clients require separate upstream identities.
+
+To recover from a refused key:
+
+1. Correct the keys.
+2. Restart the workers.
+3. Run `heya-metadata provider resume --source acoustid`.
 
 TVDB, TIDAL and Spotify login requests each count as one charged call. Generated tokens are reused only in worker memory. A fresh worker may need another login. The fixture origin rejects real credentials. Use the same provider configuration on all replicas.
 

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::movies::SourceKey;
 use anyhow::Result;
+use heya_metadata_api::FingerprintRecording;
 use riverqueue::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,9 @@ pub struct Choice {
     pub ids: Claims,
     pub title: String,
     pub date: Option<String>,
+    /// Fingerprint evidence, saved with the choice so receipts can replay it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<FingerprintRecording>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +52,7 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     )]),
                     title: text(&m["title"]).or_else(|| text(&m["name"]))?,
                     date: text(&m["release_date"]).or_else(|| text(&m["first_air_date"])),
+                    recording: None,
                 })
             })
             .take(20)
@@ -107,6 +112,7 @@ pub(super) async fn tokens(
             title: c.title,
             date: c.date,
             candidate: token,
+            recording: c.recording,
         });
     }
     Ok(candidates)
@@ -169,6 +175,7 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     )]),
                     title: text(&m["name"]).or_else(|| text(&m["title"]))?,
                     date: text(&m["date"]).or_else(|| text(&m["first-release-date"])),
+                    recording: None,
                 })
             })
             .take(20)

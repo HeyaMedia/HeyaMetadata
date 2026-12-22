@@ -195,7 +195,44 @@ The `wikidata` section can supply search aliases and Wikipedia links for a verif
 - With ClickHouse catalog storage and MusicBrainz reads, search includes imported artists. Open an artist with the returned `id`. Other imported results can have a null `id`. Send their `kind` and `ids.musicbrainz` to `POST /v1/discoveries`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - Set `upstream:true` for one remote text search. An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
-- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`.
+- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
+
+### Fingerprint candidates
+
+Each fingerprint candidate can carry a `recording` object. It holds what AcoustID reported, so a media server can judge the candidate. Other searches and lookups omit it.
+
+```json
+{
+  "id": null,
+  "musicbrainz": "20000000-0000-4000-8000-000000000001",
+  "kind": "recording",
+  "title": "Example Artist — Example recording",
+  "date": null,
+  "candidate": "30000000-0000-4000-8000-000000000001",
+  "recording": {
+    "score": 0.97,
+    "duration_ms": 217000,
+    "title": "Example recording",
+    "artists": ["Example Artist"],
+    "release_groups": [
+      {"id": "40000000-0000-4000-8000-000000000001", "title": "Example album", "primary_type": "Album", "secondary_types": []}
+    ]
+  }
+}
+```
+
+A result has at most 20 candidates, ordered by score. A candidate has at most 8 artists and 20 release groups. Albums come first, then EPs and singles, then all others. `duration_ms` and `primary_type` are absent if AcoustID has no value. Answers cached before these fields existed omit `recording` until they expire.
+
+`no_match` means that AcoustID has no answer. A key problem gives `failed` with one of these `error_code` values:
+
+| `error_code` | Meaning |
+| --- | --- |
+| `provider_disabled` | The worker has no usable AcoustID key. |
+| `credentials_rejected` | AcoustID refused a key. The service pauses AcoustID. |
+
+Neither failure is cached as an answer. After the operator [fixes the key](providers.md#acoustid-keys), submit the same audio with a new `key`. An old `key` replays its saved outcome. While AcoustID is paused, new fingerprint requests return `503 provider_paused`.
+
+A request queued before the pause can fail with `expired`. Submit it again with a new `key`.
 
 ### Search the catalog website
 

@@ -399,6 +399,7 @@ fn is_submission(id: &str) -> bool {
             | "catalogDetail"
             | "catalogEnsure"
             | "matchFingerprint"
+            | "lookupFingerprint"
             | "ensureMovie"
             | "submitLookup"
     )
@@ -604,6 +605,18 @@ fn provider_hit(kind: &str, title: &str) -> Value {
     wire::<Hit>(json!({"candidate":CANDIDATE,"kind":kind,"title":title}))
 }
 
+fn fingerprint_hit() -> Value {
+    wire::<Hit>(json!({
+        "candidate":CANDIDATE, "kind":"recording", "title":"Example Artist — Example recording",
+        "musicbrainz":ID,
+        "recording":{
+            "score":0.97, "duration_ms":217000, "title":"Example recording",
+            "artists":["Example Artist"],
+            "release_groups":[{"id":RELEASE,"title":"Example album","primary_type":"Album","secondary_types":[]}]
+        }
+    }))
+}
+
 fn response_examples(media: &mut MediaType, id: &str, status: u16) {
     match (status, id) {
         (200, "catalogDetail") => {
@@ -634,7 +647,7 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                 let hit = if id == "discover" {
                     provider_hit("movie", "The Matrix")
                 } else {
-                    provider_hit("recording", "Example recording")
+                    fingerprint_hit()
                 };
                 named(
                     media,
@@ -682,6 +695,31 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                     "pending",
                     "Lookup is still in progress",
                     json!({"state":"pending","request_id":RECEIPT}),
+                );
+            }
+        }
+        (200, "lookupFingerprint") => {
+            named(
+                media,
+                "needs_selection",
+                "Recording candidates with AcoustID evidence",
+                json!({"state":"needs_selection","request_id":RECEIPT,"candidates":[fingerprint_hit()]}),
+            );
+            named(
+                media,
+                "no_match",
+                "AcoustID has no answer",
+                json!({"state":"no_match","request_id":RECEIPT}),
+            );
+            for (code, summary) in [
+                ("provider_disabled", "No usable AcoustID key is configured"),
+                ("credentials_rejected", "AcoustID refused the key"),
+            ] {
+                named(
+                    media,
+                    code,
+                    summary,
+                    json!({"state":"failed","request_id":RECEIPT,"error_code":code}),
                 );
             }
         }
@@ -821,7 +859,6 @@ fn example(id: &str, status: u16) -> Option<Value> {
             json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
         }
         "subtitles" => json!({"state":"disabled"}),
-        "lookupFingerprint" => json!({"state":"ready","request_id":RECEIPT,"entity_id":ID}),
         "catalogBatch" => wire::<Vec<BatchStatus>>(
             json!([{"id":ID,"language":"en-US","revision":1,"state":"unchanged"}]),
         ),

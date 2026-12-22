@@ -99,11 +99,12 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             ids: [("musicbrainz".into(), id)].into(),
             title,
             date: None,
+            recording: None,
         }]);
     }
     if let Some(kind) = key.kind.strip_prefix("search_") {
         let items = if key.provider == "acoustid" {
-            if matches!(data["error"]["code"].as_i64(), Some(4 | 5 | 21)) {
+            if super::music::acoustid_refused(&data) {
                 return Outcome::Unauthorized;
             }
             crate::catalog::fingerprint::parse(&data)

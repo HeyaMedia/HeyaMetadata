@@ -1,5 +1,6 @@
 use super::{Outcome, Prepared, Provider, SourceKey, login};
 use crate::catalog::extras;
+use reqwest::header::HeaderValue;
 
 // AcoustID permits application-only lookup until 2027-01-01 UTC. Check
 // per request so a worker kept running through the cutoff fails closed.
@@ -8,6 +9,33 @@ fn lookup_allowed(user: Option<&str>, now: std::time::SystemTime) -> bool {
         || now
             .duration_since(std::time::UNIX_EPOCH)
             .is_ok_and(|t| t.as_secs() < 1_798_761_600)
+}
+
+// Application and user keys for one request, or None without a usable pair.
+fn acoustid_keys(
+    app: Option<&str>,
+    user: Option<&str>,
+    now: std::time::SystemTime,
+) -> Option<(HeaderValue, Option<HeaderValue>)> {
+    let header = |key: &str| {
+        let mut value = HeaderValue::from_str(key).ok()?;
+        value.set_sensitive(true);
+        Some(value)
+    };
+    if !lookup_allowed(user, now) {
+        return None;
+    }
+    let user = match user {
+        Some(key) => Some(header(key)?),
+        None => None,
+    };
+    Some((header(app?)?, user))
+}
+
+// Invalid application key (4), invalid user key (6), request not allowed (12),
+// unknown application (17) and missing user key (21).
+pub(super) fn acoustid_refused(data: &serde_json::Value) -> bool {
+    matches!(data["error"]["code"].as_i64(), Some(4 | 6 | 12 | 17 | 21))
 }
 
 pub(super) fn recording_redirect(original: &str, location: &str) -> Option<String> {
@@ -35,15 +63,15 @@ impl Provider {
                     .client
                     .post(format!("{}/v2/lookup", self.base("api.acoustid.org")));
                 if !self.fixture {
-                    let Some(app) = &self.acoustid else {
+                    let Some((app, user)) = acoustid_keys(
+                        self.acoustid.as_deref(),
+                        self.acoustid_user.as_deref(),
+                        std::time::SystemTime::now(),
+                    ) else {
                         return Err(Outcome::Disabled);
                     };
-                    if !lookup_allowed(self.acoustid_user.as_deref(), std::time::SystemTime::now())
-                    {
-                        return Err(Outcome::Disabled);
-                    }
                     req = req.header("Acoustid-App-Key", app);
-                    if let Some(user) = &self.acoustid_user {
+                    if let Some(user) = user {
                         req = req.header("Acoustid-User-Key", user);
                     }
                 }
@@ -59,7 +87,7 @@ impl Provider {
                 // Fingerprints have been restricted to the URL-safe alphabet during admission.
                 req.header("Content-Type", "application/x-www-form-urlencoded")
                     .body(format!(
-                        "meta=recordings&duration={duration}&fingerprint={fp}"
+                        "meta=recordings+releasegroups&duration={duration}&fingerprint={fp}"
                     ))
             }
             "openopus" => self.client.get(format!(
@@ -385,6 +413,31 @@ impl Provider {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn acoustid_needs_usable_keys() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_798_761_600);
+        let before = start - Duration::from_secs(1);
+        assert!(acoustid_keys(None, None, before).is_none());
+        assert!(acoustid_keys(None, Some("user"), start).is_none());
+        assert!(acoustid_keys(Some("app"), None, before).is_some());
+        assert!(acoustid_keys(Some("app"), None, start).is_none());
+        assert!(acoustid_keys(Some("app\n"), Some("user"), start).is_none());
+        let (app, user) = acoustid_keys(Some("app"), Some("user"), start).unwrap();
+        assert!(app.is_sensitive() && user.unwrap().is_sensitive());
+    }
+
+    #[test]
+    fn acoustid_refusals_are_not_other_errors() {
+        let reply = |code| serde_json::json!({"status":"error","error":{"code":code}});
+        for code in [4, 6, 12, 17, 21] {
+            assert!(acoustid_refused(&reply(code)), "{code}");
+        }
+        // Bad fingerprint, internal error, outage and rate limit.
+        for code in [3, 5, 13, 14] {
+            assert!(!acoustid_refused(&reply(code)), "{code}");
+        }
+    }
 
     #[test]
     fn acoustid_user_key_cutover() {

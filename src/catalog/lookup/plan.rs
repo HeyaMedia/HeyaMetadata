@@ -100,6 +100,7 @@ async fn known(
                 .iter()
                 .all(|(k, v)| k == "musicbrainz" || agrees((k, v)));
         hits.push(Hit {
+            recording: None,
             id: Some(id),
             musicbrainz: None,
             kind: kind.into(),

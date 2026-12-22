@@ -266,7 +266,9 @@ pub(crate) async fn reserve(
         "SELECT generation, state, coalesce(fresh_until>now(),false) AS fresh,
                 EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,
                 coalesce(error_code='quota_exhausted' OR
-                    (error_code='expired' AND attempts=0),false) AS retryable
+                    (error_code='expired' AND attempts=0) OR
+                    (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')),
+                    false) AS retryable
          FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4 FOR UPDATE",
     )
     .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
@@ -285,6 +287,8 @@ pub(crate) async fn reserve(
         Some(m) if m.state == "missing" && m.fresh => return Ok(Admission::Missing),
         // A lease can expire while the provider gate is closed. A new demand
         // may requeue unstarted work through the same quota and spacing checks.
+        // A fingerprint that failed for want of a working key is not an answer
+        // either. A refused key also pauses the gate until the operator resumes.
         Some(m) if m.state == "failed" && !retry && !m.retryable => return Ok(Admission::Failed),
         Some(m) if matches!(m.state.as_str(), "queued" | "running") => m.generation,
         _ => {

@@ -233,6 +233,14 @@ impl Provider {
                 return Outcome::Invalid;
             }
             StatusCode::NOT_FOUND => return Outcome::Missing,
+            // AcoustID rejects a bad key with 400 and an error code.
+            StatusCode::BAD_REQUEST if key.provider == "acoustid" => {
+                let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
+                return match serde_json::from_slice(&body) {
+                    Ok(data) if music::acoustid_refused(&data) => Outcome::Unauthorized,
+                    _ => Outcome::Invalid,
+                };
+            }
             StatusCode::FORBIDDEN if key.provider == "youtube" => {
                 let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
                 if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -281,6 +289,8 @@ impl Provider {
         // for seasons. Keep larger reads bounded per concurrent fetch.
         let limit = match (key.provider.as_str(), key.kind.as_str()) {
             ("tmdb", "tv" | "anime" | "season" | "anime_season") => 16 * MIB,
+            // A popular song has many recordings, each with many release groups.
+            ("acoustid", _) => 8 * MIB,
             _ => 2 * MIB,
         };
         let body = match response_body::read(response, limit).await {

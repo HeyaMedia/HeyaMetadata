@@ -1,7 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use axum::{Json, response::IntoResponse};
-use reqwest::{Method, Url, header};
+use reqwest::{Method, StatusCode, Url, header};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -340,16 +343,110 @@ fn acoustid(stub: &Movies, valid: bool) {
         let query=Url::parse(&format!("http://fixture/?{}",std::str::from_utf8(body).unwrap())).unwrap();
         let q=query.query_pairs().collect::<BTreeMap<_,_>>();
         assert_eq!(q.len(),3);
-        assert_eq!(q["meta"],"recordings");
+        assert_eq!(q["meta"],"recordings releasegroups");
         assert_eq!(q["duration"],"222");
         assert_eq!(q["fingerprint"],MARKER);
         let reply=if valid {json!({"status":"ok","results":[
             {"score":0.65,"recordings":[{"id":mbid(22),"title":"Maybe"}]},
-            {"score":1,"recordings":[{"id":mbid(7),"title":"One recording","artists":[{"name":"Ado"}]}]},
+            {"score":1,"recordings":[{"id":mbid(7),"title":"One recording","duration":222.0,"artists":[{"name":"Ado"}],
+                "releasegroups":[{"id":mbid(3),"title":"Fixture","type":"Album"}]}]},
             {"score":0.9,"recordings":[{"id":mbid(7),"title":"Duplicate"}]}
         ]})} else {json!({"status":"invalid"})};
         Json(reply).into_response()
     });
+}
+
+fn acoustid_refuses(stub: &Movies) {
+    stub.request_route("/v2/lookup", |_, _| {
+        let reply = json!({"status":"error","error":{"code":6,"message":"invalid user API key"}});
+        (StatusCode::BAD_REQUEST, Json(reply)).into_response()
+    });
+}
+
+// Submit one durable intent, expecting `code`, and wait for its saved outcome.
+async fn lookup(check: &Check<'_>, intent: &Value, code: u16) -> Value {
+    let first = check.post("/v1/lookups/fingerprint", intent, code).await;
+    let path = format!("/v1/lookups/{}", text(&first["request_id"]));
+    for _ in 0..600 {
+        let result = check.get(&path).await;
+        if result["state"] != "pending" {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("fingerprint lookup did not settle");
+}
+
+fn intent(payload: &Value) -> Value {
+    json!({"key":Uuid::new_v4(),"input":payload})
+}
+
+// A missing or refused key is a failure with its own code, never a miss, and
+// the same audio is answered once the operator fixes the key.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn fingerprint_keys_are_not_misses_and_can_be_fixed() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let stub = Movies::start().await;
+    // Without a fixture origin or keys the worker disables AcoustID before
+    // it sends anything. This database holds no other provider work.
+    let mut bare = Service::metadata(db.url());
+    bare.settings
+        .insert("HEYA_METADATA_DATA_DIR", String::new());
+    bare.cli(&["migrate"]).await;
+    let token = bare.cli(&["client", "add", "fingerprint-keys"]).await;
+    let running = bare.start("serve").await;
+    let check = Check {
+        service: &bare,
+        api: running.api(),
+        token,
+        stub: &stub,
+        db: &db,
+    };
+    let payload = json!({"duration":222,"fingerprint":MARKER});
+    let unconfigured = bare.start("worker").await;
+    let first = intent(&payload);
+    let failed = lookup(&check, &first, 202).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["error_code"], "provider_disabled");
+    unconfigured.stop().await;
+
+    let mut fixed = Service::metadata(db.url());
+    fixed
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    fixed
+        .settings
+        .insert("HEYA_METADATA_DATA_DIR", String::new());
+    let worker = fixed.start("worker").await;
+    acoustid_refuses(&stub);
+    let second = intent(&payload);
+    let refused = lookup(&check, &second, 202).await;
+    assert_eq!(refused["state"], "failed");
+    assert_eq!(refused["error_code"], "credentials_rejected");
+    assert_eq!(stub.count("/v2/lookup"), 1);
+    // Saved outcomes replay for their own intent. New intents wait for the operator.
+    assert_eq!(lookup(&check, &first, 200).await, failed);
+    assert_eq!(lookup(&check, &second, 200).await, refused);
+    let paused = check
+        .post("/v1/lookups/fingerprint", &intent(&payload), 503)
+        .await;
+    assert_eq!(paused["code"], "provider_paused");
+    assert_eq!(stub.count("/v2/lookup"), 1);
+
+    bare.cli(&["provider", "resume", "--source", "acoustid"])
+        .await;
+    acoustid(&stub, true);
+    let answered = lookup(&check, &intent(&payload), 202).await;
+    assert_eq!(answered["state"], "needs_selection");
+    assert_eq!(
+        answered["candidates"][0]["recording"]["duration_ms"],
+        222000
+    );
+    assert_eq!(stub.count("/v2/lookup"), 2);
+    worker.stop().await;
+    running.stop().await;
 }
 
 async fn fingerprints(check: &Check<'_>, track: &str) {
@@ -371,6 +468,30 @@ async fn fingerprints(check: &Check<'_>, track: &str) {
     assert_eq!(found["state"], "needs_selection");
     assert_eq!(rows(&found["candidates"]).len(), 2);
     assert_eq!(found["candidates"][0]["title"], "Ado — One recording");
+    let evidence = json!({"score":1.0,"duration_ms":222000,"title":"One recording","artists":["Ado"],
+        "release_groups":[{"id":mbid(3),"title":"Fixture","primary_type":"Album","secondary_types":[]}]});
+    assert_eq!(found["candidates"][0]["recording"], evidence);
+    // A durable lookup of the cached source saves the evidence in its receipt.
+    let durable = intent(&payload);
+    let answered = lookup(check, &durable, 200).await;
+    assert_eq!(answered["state"], "needs_selection");
+    assert_eq!(answered["candidates"][0]["recording"], evidence);
+    assert_eq!(lookup(check, &durable, 200).await, answered);
+    // Rows cached before the evidence existed still answer, without a refetch.
+    check
+        .db
+        .sql(
+            "UPDATE source_record SET document=(SELECT jsonb_agg(c - 'recording' ORDER BY i)
+             FROM jsonb_array_elements(document) WITH ORDINALITY x(c,i))
+             WHERE provider='acoustid' AND state='ready'",
+        )
+        .await;
+    let old = check.post(path, &payload, 200).await;
+    assert_eq!(old["candidates"][0]["title"], "Ado — One recording");
+    assert!(old["candidates"][0].get("recording").is_none());
+    let old = lookup(check, &intent(&payload), 200).await;
+    assert_eq!(old["state"], "needs_selection");
+    assert!(old["candidates"][0].get("recording").is_none());
     assert_eq!(check.db.sql("SELECT head FROM stream").await, head);
     let candidate = &found["candidates"][0]["candidate"];
     let private = json!({"candidate":candidate});
