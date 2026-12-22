@@ -260,7 +260,10 @@ async fn finish(
         Outcome::Results(items) => {
             sqlx::query(
                 "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
-                checked_at=now(),fresh_until=now()+interval '1 hour',document=$2,
+                checked_at=now(),fresh_until=now()+CASE
+                    WHEN provider<>'acoustid' THEN interval '1 hour'
+                    WHEN jsonb_array_length($2::jsonb)=0 THEN interval '7 days'
+                    ELSE interval '90 days' END,document=$2,
                 revision=revision+(document IS DISTINCT FROM $2)::integer WHERE generation=$1",
             )
             .bind(generation)
@@ -393,15 +396,18 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
 
 // Long cooldowns wait in the indexed admission set. A paused provider consumes
 // no new River jobs. Dispatch at most one waiting source per open provider.
-pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<()> {
+pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<Duration> {
     let mut tx = begin_postgres(pool).await?;
     let rows: Vec<(Uuid,i32)>=sqlx::query_as(
         "SELECT s.generation,s.attempts FROM provider_gate g
          CROSS JOIN LATERAL (
-           SELECT generation,attempts FROM source_record r
+           SELECT generation,attempts,deadline FROM source_record r
            WHERE r.provider=g.provider AND state='queued' AND deferred AND deadline>now()
            ORDER BY deadline LIMIT 1 FOR UPDATE SKIP LOCKED
          ) s WHERE NOT g.paused AND g.next_start<=now()
+         AND NOT EXISTS (SELECT FROM source_record a WHERE a.provider=g.provider
+            AND a.state='queued' AND NOT a.deferred AND a.attempts=0 AND a.deadline<=s.deadline
+            AND a.deadline>now())
          AND (SELECT count(*) FROM source_record a WHERE a.state='running' AND a.provider=g.provider)<g.slots
          ORDER BY g.next_start LIMIT 4 FOR UPDATE OF g SKIP LOCKED")
         .fetch_all(&mut *tx).await?;
@@ -418,16 +424,17 @@ pub async fn dispatch(pool: &PgPool, jobs: &riverqueue::Client) -> Result<()> {
         .tx(&mut tx)
         .await?;
     }
-    // Reuse the deferred-source check instead of waking a second timer and
-    // locking admission once a second when there is no optional work.
-    let due: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM lookup_extra WHERE due<=now() AND deadline>now())",
+    // Sleep until a provider can make progress. Bound the wake rate while
+    // workers claim newly dispatched jobs and retain the idle cadence.
+    let wait_ms: i64 = sqlx::query_scalar(
+        "SELECT coalesce(ceil(extract(epoch FROM min(g.next_start)-clock_timestamp())*1000)::bigint,3000)
+         FROM provider_gate g WHERE NOT g.paused AND EXISTS (
+            SELECT FROM source_record r WHERE r.provider=g.provider AND r.state='queued'
+              AND r.deferred AND r.deadline>now()
+         )",
     )
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    if due {
-        crate::catalog::flows::dispatch(pool, jobs).await?;
-    }
-    Ok(())
+    Ok(Duration::from_millis(wait_ms.clamp(250, 3000) as u64))
 }

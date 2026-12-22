@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::shared::{Actor, authenticated};
+use crate::response_body;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -121,15 +122,13 @@ fn reset_in(body: &Value) -> u64 {
     3600
 }
 
-async fn bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Reply> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Reply::Unavailable)? {
-        if chunk.len() > limit - body.len() {
-            return Err(Reply::InvalidSubtitle);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+async fn bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Reply> {
+    response_body::read(response, limit)
+        .await
+        .map_err(|error| match error {
+            response_body::Error::TooLarge => Reply::InvalidSubtitle,
+            response_body::Error::Read(_) => Reply::Unavailable,
+        })
 }
 
 impl Provider {

@@ -58,6 +58,18 @@ impl Provider {
                 self.base("api.openopus.org"),
                 key.external
             )),
+            // Public link previews share the normal Spotify queue, cache and
+            // backoff. Never change authentication mode in response to a 429.
+            "spotify"
+                if !self.fixture && self.spotify_id.is_none() && self.spotify_secret.is_none() =>
+            {
+                let kind =
+                    crate::catalog::optional::spotify_resource(key).ok_or(Outcome::Invalid)?;
+                let url = format!("https://open.spotify.com/{kind}/{}", key.external);
+                self.client
+                    .get("https://open.spotify.com/oembed")
+                    .query(&[("url", url)])
+            }
             "tidal" | "spotify" => {
                 let spotify = key.provider == "spotify";
                 let (session, id, secret, endpoint) = if spotify {
@@ -263,7 +275,9 @@ impl Provider {
             "lrclib" => {
                 song = match extras::song(pool, key).await {
                     Ok(Some(s)) => Some(s),
-                    Ok(None) => return Err(Outcome::Invalid),
+                    // No usable album, artist or length yet. No HTTP response
+                    // was received. Let a later enrichment retry after the TTL.
+                    Ok(None) => return Err(Outcome::Missing),
                     Err(_) => return Err(Outcome::Transient),
                 };
                 self.client

@@ -240,8 +240,12 @@ pub fn scoped_entry(id: &str, mut facts: Facts) -> Facts {
 }
 
 pub fn mappings(tvdb: &str, v: &Value) -> Result<Facts> {
+    mappings_from_rows(tvdb, list(v))
+}
+
+pub(super) fn mappings_from_rows(tvdb: &str, rows: &[Value]) -> Result<Facts> {
     let mut f = Facts::default();
-    for row in list(v) {
+    for row in rows {
         if row["tvdb_id"].as_u64().map(|n| n.to_string()).as_deref() != Some(tvdb) {
             continue;
         }

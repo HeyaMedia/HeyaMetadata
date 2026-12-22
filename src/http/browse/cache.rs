@@ -204,7 +204,7 @@ impl Cache {
             }
             url
         };
-        let mut res = self.network.get(url).send().await.ok()?;
+        let res = self.network.get(url).send().await.ok()?;
         if !res.status().is_success()
             || res.content_length().is_some_and(|n| n > MAX_INPUT as u64)
             || res
@@ -218,14 +218,7 @@ impl Cache {
         {
             return None;
         }
-        let mut data = Vec::new();
-        while let Some(chunk) = res.chunk().await.ok()? {
-            if chunk.len() > MAX_INPUT - data.len() {
-                return None;
-            }
-            data.extend_from_slice(&chunk);
-        }
-        Some(data)
+        crate::response_body::read(res, MAX_INPUT).await.ok()
     }
 
     async fn resolve(self: &Shared, key: &str) -> Option<(Bytes, &'static str)> {

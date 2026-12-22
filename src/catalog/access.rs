@@ -111,6 +111,46 @@ pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> 
     Ok(id)
 }
 
+/// Prefer a recording already published inside a release. A later lookup
+/// can also fill an expired or throttled source from the mirror without
+/// retrying the upstream request or changing an earlier client's result.
+pub(super) async fn prepare_music(
+    pool: &PgPool,
+    actor: Uuid,
+    intent: Uuid,
+    kind: &str,
+    external: &str,
+) -> Result<()> {
+    if !musicbrainz::read_enabled()
+        || !musicbrainz::clickhouse_enabled()
+        || super::music::endpoint(kind).is_none()
+    {
+        return Ok(());
+    }
+    let Ok(mbid) = Uuid::parse_str(external) else {
+        return Ok(());
+    };
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM lookup_request WHERE client_id=$3 AND intent=$4)
+           AND NOT EXISTS (SELECT FROM claim c JOIN entity e ON e.id=c.entity_id
+               WHERE c.kind=$1 AND c.scheme='musicbrainz' AND c.value=$2 AND e.retired)
+           AND coalesce((SELECT s.state='failed' AND s.error_code IN ('expired','rate_limited')
+                                AND s.document IS NULL FROM source_record s
+                WHERE s.provider='musicbrainz' AND s.kind=$1 AND s.external=$2 AND s.language='und'),
+                $1='recording')",
+    )
+    .bind(kind)
+    .bind(external)
+    .bind(actor)
+    .bind(intent)
+    .fetch_one(pool)
+    .await?;
+    if eligible {
+        publish_snapshot(pool, kind, mbid).await?;
+    }
+    Ok(())
+}
+
 async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Option<Uuid>> {
     let mut adapter = match kind {
         "artist" => super::music::ARTIST_ADAPTER,
@@ -120,6 +160,7 @@ async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Optio
     let external = mbid.to_string();
     let existing: Option<(Option<Uuid>, bool)> = sqlx::query_as(
         "SELECT entity_id,(state='ready' AND adapter<$3) OR (state='queued' AND document IS NULL)
+             OR (state='failed' AND error_code IN ('expired','rate_limited') AND document IS NULL)
          FROM source_record WHERE provider='musicbrainz'
          AND kind=$2 AND external=$1 AND language='und'",
     )
@@ -163,6 +204,7 @@ async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Optio
          ON CONFLICT (provider,kind,external,language) DO UPDATE SET state='running',
              deadline=excluded.deadline, lease_until=excluded.lease_until,adapter=excluded.adapter
          WHERE (s.adapter<excluded.adapter AND s.state='ready') OR (s.state='queued' AND s.document IS NULL)
+            OR (s.state='failed' AND s.error_code IN ('expired','rate_limited') AND s.document IS NULL)
          RETURNING generation",
     )
     .bind(&external)

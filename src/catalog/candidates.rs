@@ -102,7 +102,7 @@ pub(super) async fn tokens(
         let token = tokens.iter().find(|(pos, _)| *pos == i as i32).map(|p| p.1);
         candidates.push(Hit {
             id: None,
-            musicbrainz: None,
+            musicbrainz: c.ids.get("musicbrainz").and_then(|id| id.parse().ok()),
             kind: c.kind,
             title: c.title,
             date: c.date,

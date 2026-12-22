@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build the launcher without passing application credentials to Cargo.
+set -eu
+manifest=$1
+target=${CARGO_TARGET_DIR:-$2}
+shift 2
+(
+    for key in $(env | sed -n 's/^\(\(HEYA_\|INFISICAL_\)[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$key"
+    done
+    unset MAKEFLAGS MFLAGS MAKEOVERRIDES
+    cargo build --locked --manifest-path "$manifest" --target-dir "$target" -p heya-metadata --bin heya-dev
+)
+exec "$target/debug/heya-dev" "$@"

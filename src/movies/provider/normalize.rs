@@ -234,7 +234,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
     };
     match facts {
         Some(facts)
-            if facts.links.len() <= 10000
+            if facts.links.len() <= crate::catalog::episodic::link_limit(key)
                 && facts.artwork.len() + facts.album_covers.len() <= 2500 =>
         {
             Outcome::Found(Box::new(Payload { facts, movie: None }))

@@ -1,0 +1,316 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::{Parser, ValueEnum};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::Url;
+use serde::Deserialize;
+use tokio::{process::Command, time::timeout};
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Service {
+    Backend,
+    Metadata,
+    MetadataOnce,
+}
+
+#[derive(Parser)]
+#[command(about = "Build and reload a Heya development service")]
+pub struct Args {
+    /// Select a service. Uses standalone metadata when no workspace is given.
+    #[arg(value_enum, default_value = "metadata")]
+    service: Service,
+    /// Run the queue worker instead of HTTP.
+    #[arg(long)]
+    worker: bool,
+    /// Use the combined Heya workspace rooted at this directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Run workspace build cache maintenance after each successful build.
+    #[arg(long, requires = "workspace")]
+    auto_cleanup: bool,
+}
+
+type Environment = BTreeMap<OsString, OsString>;
+
+pub struct Launch {
+    pub service: Service,
+    pub root: PathBuf,
+    pub manifest_root: PathBuf,
+    pub packages: Vec<PathBuf>,
+    pub name: &'static str,
+    pub auto_cleanup: bool,
+    app_env: Environment,
+    build_env: Environment,
+    worker: bool,
+}
+
+impl Launch {
+    pub async fn configure(args: Args) -> Result<Self> {
+        let combined = args.workspace.is_some();
+        ensure!(
+            combined || args.service == Service::Metadata,
+            "selecting this service requires --workspace"
+        );
+        ensure!(
+            args.service != Service::MetadataOnce || !args.worker,
+            "metadata-once only serves HTTP"
+        );
+        let root = match args.workspace {
+            Some(path) => path.canonicalize()?,
+            None => env::current_dir()?,
+        };
+        let mut app_env: Environment = env::vars_os().collect();
+        let mut build_env = app_env.clone();
+        build_env.retain(|key, _| {
+            let key = key.to_string_lossy();
+            !key.starts_with("HEYA_")
+                && !key.starts_with("INFISICAL_")
+                && !matches!(&*key, "MAKEFLAGS" | "MFLAGS" | "MAKEOVERRIDES")
+        });
+        let metadata_dir = if combined {
+            root.join("metadata")
+        } else {
+            root.clone()
+        };
+        let data = root.join(".data");
+        app_env
+            .entry("HEYA_DATA_DIR".into())
+            .or_insert_with(|| data.clone().into_os_string());
+        app_env
+            .entry("HEYA_METADATA_DATA_DIR".into())
+            .or_insert_with(|| {
+                if combined {
+                    data.join("metadata").into_os_string()
+                } else {
+                    data.into_os_string()
+                }
+            });
+
+        let (manifest_root, packages, name) = if args.service == Service::Backend {
+            local_backend(&mut app_env)?;
+            let backend = root.join("backend");
+            let vendor = backend.join("vendor/metadata");
+            (
+                root.clone(),
+                vec![backend, vendor.join("api"), vendor.join("client")],
+                "heya",
+            )
+        } else {
+            if combined && !args.worker {
+                live_metadata(&mut app_env).await?;
+            }
+            if args.service == Service::Metadata && !args.worker {
+                app_env.insert("HEYA_METADATA_DEV_ASSETS".into(), "1".into());
+            }
+            let crates = metadata_dir.join("crates");
+            (
+                metadata_dir.clone(),
+                vec![metadata_dir, crates.join("api"), crates.join("client")],
+                "heya-metadata",
+            )
+        };
+        Ok(Self {
+            service: args.service,
+            root,
+            manifest_root,
+            packages,
+            name,
+            auto_cleanup: args.auto_cleanup,
+            app_env,
+            build_env,
+            worker: args.worker,
+        })
+    }
+
+    pub fn build_command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(&self.build_env)
+            .current_dir(&self.root)
+            .kill_on_drop(true);
+        command
+    }
+
+    pub fn cleanup(&self) -> Command {
+        let mut command = self.build_command("make");
+        for key in ["HEYA_TARGET_GIB", "HEYA_CACHE_AGE_MINUTES"] {
+            if let Some(value) = self.app_env.get(std::ffi::OsStr::new(key)) {
+                command.env(key, value);
+            }
+        }
+        command.args(["-s", "--no-print-directory", "cleanup-auto"]);
+        command
+    }
+
+    pub fn cargo(&self, task: &str) -> Command {
+        let mut cargo = self.build_command("cargo");
+        cargo
+            .args([task, "--locked", "--manifest-path"])
+            .arg(self.manifest_root.join("Cargo.toml"));
+        cargo
+    }
+
+    pub async fn binary(&self) -> Result<PathBuf> {
+        #[derive(Deserialize)]
+        struct CargoMetadata {
+            target_directory: PathBuf,
+        }
+        let output = timeout(
+            Duration::from_secs(30),
+            self.cargo("metadata")
+                .args(["--no-deps", "--format-version", "1"])
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)?;
+        Ok(metadata.target_directory.join("debug").join(self.name))
+    }
+
+    pub fn command(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .envs(&self.app_env)
+            .current_dir(&self.root)
+            .kill_on_drop(true);
+        command
+    }
+
+    pub fn application(&self, binary: &Path) -> Command {
+        let mut command = self.command(binary);
+        command.arg(if self.worker { "worker" } else { "serve" });
+        command
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    env::home_dir().context("Could not find the home directory")
+}
+
+fn local_backend(config: &mut Environment) -> Result<()> {
+    let Some(database) = config
+        .get(std::ffi::OsStr::new("HEYA_DATABASE_URL"))
+        .and_then(|value| value.to_str())
+        .and_then(|value| Url::parse(value).ok())
+    else {
+        return Ok(());
+    };
+    if (database.host_str(), database.port(), database.path())
+        != (Some("127.0.0.1"), Some(5470), "/heya")
+    {
+        return Ok(());
+    }
+    let origin = config
+        .get(std::ffi::OsStr::new("HEYA_METADATA_URL"))
+        .and_then(|value| value.to_str())
+        .unwrap_or("http://127.0.0.1:3071");
+    if config.contains_key(std::ffi::OsStr::new("HEYA_METADATA_TOKEN"))
+        || origin.trim_end_matches('/') != "http://127.0.0.1:3071"
+    {
+        return Ok(());
+    }
+    let token = home()?.join(".config/heya/metadata-local.token");
+    match fs::metadata(&token) {
+        Ok(file) if file.is_file() => {
+            ensure!(
+                file.permissions().mode() & 0o077 == 0,
+                "Set permissions on the local metadata token to 0600."
+            );
+            config.insert(
+                "HEYA_METADATA_TOKEN".into(),
+                fs::read_to_string(token)?.trim().into(),
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+async fn secret(name: &str, field: &str) -> Result<String> {
+    const CONTEXT: &str = "k0s-kmininas";
+    let kubeconfig = home()?
+        .join(".kube/configs")
+        .join(format!("{CONTEXT}.yaml"));
+    let template = format!("go-template={{{{index .data \"{field}\"}}}}");
+    let mut kubectl = Command::new("kubectl");
+    kubectl
+        .kill_on_drop(true)
+        .arg("--kubeconfig")
+        .arg(kubeconfig)
+        .args([
+            "--context",
+            CONTEXT,
+            "--namespace",
+            "heya",
+            "get",
+            "secret",
+            name,
+            "-o",
+            &template,
+        ]);
+    let output = timeout(Duration::from_secs(15), kubectl.output()).await??;
+    ensure!(
+        output.status.success(),
+        "Could not read {name}/{field} from Kubernetes ({})",
+        output.status
+    );
+    let value = STANDARD
+        .decode(output.stdout)
+        .with_context(|| format!("Invalid Kubernetes data for {name}/{field}"))?;
+    ensure!(!value.is_empty(), "Missing {name}/{field}");
+    String::from_utf8(value).with_context(|| format!("Invalid UTF-8 for {name}/{field}"))
+}
+
+async fn live_metadata(config: &mut Environment) -> Result<()> {
+    const DOMAIN: &str = "drum-ray.ts.net";
+    const DATABASE: &str = "heya_catalog";
+    let password = secret("heya-secrets", "APP_PASSWORD").await?;
+    let pg = utf8_percent_encode(&password, NON_ALPHANUMERIC);
+    let ch = secret("heya-secrets", "HEYA_METADATA_CLICKHOUSE_PASSWORD").await?;
+    let ca = secret("clickhouse-server", "ca.crt").await?;
+    config.retain(|key, _| {
+        !key.to_string_lossy().starts_with("HEYA_METADATA_") || key == "HEYA_METADATA_DATA_DIR"
+    });
+    config.extend(
+        [
+            ("HEYA_METADATA_LISTEN", "127.0.0.1:3071".into()),
+            (
+                "HEYA_METADATA_DATABASE_URL",
+                format!("postgres://heya:{pg}@kmininas-heya-postgres.{DOMAIN}:5432/{DATABASE}"),
+            ),
+            (
+                "HEYA_METADATA_CLICKHOUSE_URL",
+                format!("https://kmininas-heya-clickhouse.{DOMAIN}:8443"),
+            ),
+            ("HEYA_METADATA_CLICKHOUSE_CA_PEM", ca),
+            ("HEYA_METADATA_CLICKHOUSE_USER", "heya".into()),
+            ("HEYA_METADATA_CLICKHOUSE_PASSWORD", ch),
+            ("HEYA_METADATA_CLICKHOUSE_DATABASE", DATABASE.into()),
+            ("HEYA_METADATA_CATALOG_STORAGE", "clickhouse".into()),
+            ("HEYA_METADATA_MUSICBRAINZ_STORAGE", "clickhouse".into()),
+            ("HEYA_METADATA_MUSICBRAINZ_READ", "true".into()),
+            ("HEYA_METADATA_CRON", "false".into()),
+            ("HEYA_METADATA_WORKER", "false".into()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into())),
+    );
+    println!("Serving locally with production metadata over Tailscale. Workers stay on kmininas.");
+    Ok(())
+}

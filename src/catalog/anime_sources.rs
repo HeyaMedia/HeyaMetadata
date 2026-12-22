@@ -6,10 +6,11 @@ use super::{
     model::*,
     screen::{image, text},
 };
-use crate::movies::SourceKey;
+use crate::{movies::SourceKey, response_body};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(super) async fn saved<'a>(
@@ -230,9 +231,10 @@ pub fn parse(key: &SourceKey, body: &[u8]) -> Option<Facts> {
 
 const LISTS_URL: &str =
     "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json";
+const LISTS_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 async fn download(url: &str) -> Result<Vec<u8>> {
-    let mut res = reqwest::Client::builder()
+    let response = reqwest::Client::builder()
         .no_proxy()
         .user_agent("HeyaMetadata/0.1 (Anime Lists import)")
         .redirect(reqwest::redirect::Policy::none())
@@ -243,15 +245,24 @@ async fn download(url: &str) -> Result<Vec<u8>> {
         .send()
         .await?
         .error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await? {
-        ensure!(
-            bytes.len() + chunk.len() <= 12 * 1024 * 1024,
-            "mapping file too large"
-        );
-        bytes.extend_from_slice(&chunk);
+    response_body::read(response, LISTS_MAX_BYTES)
+        .await
+        .map_err(|error| match error {
+            response_body::Error::TooLarge => anyhow::anyhow!("mapping file too large"),
+            response_body::Error::Read(error) => error.into(),
+        })
+}
+
+type ListsIndex = BTreeMap<u64, Vec<Value>>;
+
+fn index_lists(rows: Vec<Value>) -> ListsIndex {
+    let mut by_tvdb = ListsIndex::new();
+    for row in rows {
+        if let Some(id) = row["tvdb_id"].as_u64() {
+            by_tvdb.entry(id).or_default().push(row);
+        }
     }
-    Ok(bytes)
+    by_tvdb
 }
 
 // One lazy download per worker per day. Keep only TVDB-indexed extracts
@@ -262,7 +273,7 @@ pub(crate) struct Lists {
 }
 struct Snapshot {
     until: std::time::Instant,
-    by_tvdb: Option<std::collections::BTreeMap<u64, Vec<Value>>>,
+    by_tvdb: Option<ListsIndex>,
 }
 impl Lists {
     pub(crate) async fn lookup(
@@ -280,13 +291,8 @@ impl Lists {
             });
             let url = fixture.map(|origin| format!("{origin}/anime-list-mini.json"));
             let bytes = download(url.as_deref().unwrap_or(LISTS_URL)).await?;
-            let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
-            let mut by_tvdb = std::collections::BTreeMap::<_, Vec<_>>::new();
-            for row in rows {
-                if let Some(id) = row["tvdb_id"].as_u64().filter(|n| *n > 0) {
-                    by_tvdb.entry(id).or_default().push(row);
-                }
-            }
+            let mut by_tvdb = index_lists(serde_json::from_slice(&bytes)?);
+            by_tvdb.remove(&0);
             ensure!(!by_tvdb.is_empty(), "empty Anime Lists snapshot");
             *cache = Some(Snapshot {
                 until: now + std::time::Duration::from_secs(86400),
@@ -300,12 +306,11 @@ impl Lists {
         let Some(rows) = index.get(&number) else {
             return Ok(None);
         };
-        let rows = Value::Array(rows.clone());
-        let Ok(mut facts) = anime::mappings(tvdb, &rows) else {
+        let Ok(mut facts) = anime::mappings_from_rows(tvdb, rows) else {
             return Ok(None);
         };
         facts.ids.insert("tvdb".into(), tvdb.into());
-        Ok(Some((facts, serde_json::to_vec(&rows)?)))
+        Ok(Some((facts, serde_json::to_vec(rows)?)))
     }
 }
 
@@ -333,28 +338,25 @@ pub async fn fetch_lists(
         let mut bytes = Vec::new();
         tokio::fs::File::open(path)
             .await?
-            .take(12 * 1024 * 1024 + 1)
+            .take((LISTS_MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await?;
-        ensure!(bytes.len() <= 12 * 1024 * 1024, "mapping file too large");
+        ensure!(bytes.len() <= LISTS_MAX_BYTES, "mapping file too large");
         bytes
     } else {
         download(LISTS_URL).await?
     };
     let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
     anime::recommendations::index(pool, &rows).await?;
+    let by_tvdb = index_lists(rows);
     for (id, tvdb) in selected {
         let number = tvdb.parse::<u64>()?;
-        let filtered: Vec<_> = rows
-            .iter()
-            .filter(|v| v["tvdb_id"].as_u64() == Some(number))
-            .collect();
-        if filtered.is_empty() {
+        let Some(rows) = by_tvdb.get(&number) else {
             println!("{id} · no mapping");
             continue;
-        }
-        anime::import(pool, id, "anime_lists", &serde_json::to_vec(&filtered)?).await?;
-        println!("{id} · {} candidate rows", filtered.len());
+        };
+        anime::import(pool, id, "anime_lists", &serde_json::to_vec(rows)?).await?;
+        println!("{id} · {} candidate rows", rows.len());
     }
     Ok(())
 }

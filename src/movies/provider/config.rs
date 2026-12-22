@@ -131,7 +131,7 @@ impl Provider {
             ("lastfm", self.lastfm.is_some()),
             (
                 "spotify",
-                self.spotify_id.is_some() && self.spotify_secret.is_some(),
+                self.spotify_id.is_some() == self.spotify_secret.is_some(),
             ),
             (
                 "tidal",

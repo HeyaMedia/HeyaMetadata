@@ -112,7 +112,9 @@ pub fn primary(kind: &str, ids: &Claims, lang: &str) -> Option<SourceKey> {
             }
         }
         "season" | "episode" | "anime_season" | "anime_episode" => {
-            let path = ids.get("tmdb_order")?;
+            let Some(path) = ids.get("tmdb_order") else {
+                return section_key(kind, ids, lang, "tvdb");
+            };
             catalog::episodic::parent_path(path, kind.ends_with("episode"))?;
             Some(SourceKey::new("tmdb", kind, path, lang))
         }

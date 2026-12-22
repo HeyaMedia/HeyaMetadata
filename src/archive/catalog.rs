@@ -290,7 +290,7 @@ pub(crate) async fn drain(pool: &PgPool) -> Result<()> {
     }
 }
 
-async fn documents(db: &ClickHouse, ids: &[Uuid]) -> Result<Vec<Row>> {
+pub(crate) async fn documents(db: &ClickHouse, ids: &[Uuid]) -> Result<Vec<Row>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -348,12 +348,17 @@ pub(crate) async fn scope(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Tx<'stati
 pub(crate) async fn linked_scope(
     pool: &PgPool,
     owners: &[Uuid],
-    target: Uuid,
+    targets: &[Uuid],
 ) -> Result<Tx<'static>> {
     if !super::catalog_enabled() {
         return Ok(pool.begin().await?);
     }
     let db = ClickHouse::connect()?;
+    let wanted = targets
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     let mut rows = Vec::new();
     for page in owners.chunks(256) {
         let keys = page
@@ -365,14 +370,14 @@ pub(crate) async fn linked_scope(
             .query(
                 &format!(
                     "SELECT entity_id,language,revision,toJSONString(map('title',title)) AS body,
-                if(entity_id={{target:UUID}},'[]',concat('[',arrayStringConcat(arrayFilter(l ->
-                    JSONExtractString(l,'entity_id')=toString({{target:UUID}}),
-                    JSONExtractArrayRaw(p.links)),','),']')) AS links,
+                concat('[',arrayStringConcat(arrayFilter(l ->
+                    JSONExtractString(l,'entity_id') IN ({wanted}),
+                    JSONExtractArrayRaw(p.links)),','),']') AS links,
                 '{{}}' AS localized,[] AS names
              FROM heya_catalog p WHERE entity_id IN ({keys}) AND deleted=0
              SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow"
                 ),
-                &[("target", &target.to_string())],
+                &[],
                 vec![],
             )
             .await?;

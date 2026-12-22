@@ -22,6 +22,15 @@ pub async fn discover(
     input: &Input,
     retry: bool,
 ) -> anyhow::Result<Decision> {
+    let Some(key) = source(actor, input) else {
+        return Ok(Decision::state("invalid"));
+    };
+    let result = movies::admit(pool, jobs, actor, &key, None, retry, Some(input)).await?;
+    let response = lookup::decision(pool, &key, result).await?;
+    candidates::saved(pool, actor, &key, response).await
+}
+
+pub(super) fn source(actor: Uuid, input: &Input) -> Option<SourceKey> {
     if !(1..=86400).contains(&input.duration)
         || !(16..=65536).contains(&input.fingerprint.len())
         || !input
@@ -29,17 +38,19 @@ pub async fn discover(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Ok(Decision::state("invalid"));
+        return None;
     }
     let digest = Sha256::new()
         .chain_update(actor.as_bytes())
         .chain_update(input.duration.to_be_bytes())
         .chain_update(input.fingerprint.as_bytes())
         .finalize();
-    let key = SourceKey::new("acoustid", "search_recording", &hex::encode(digest), "und");
-    let result = movies::admit(pool, jobs, actor, &key, None, retry, Some(input)).await?;
-    let response = lookup::decision(pool, &key, result).await?;
-    candidates::saved(pool, actor, &key, response).await
+    Some(SourceKey::new(
+        "acoustid",
+        "search_recording",
+        &hex::encode(digest),
+        "und",
+    ))
 }
 
 pub fn parse(v: &Value) -> Option<Vec<Choice>> {

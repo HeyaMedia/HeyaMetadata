@@ -8,6 +8,7 @@ mod http;
 mod jobs;
 mod movies;
 mod musicbrainz;
+mod response_body;
 mod scheduler;
 mod stats;
 mod storage;

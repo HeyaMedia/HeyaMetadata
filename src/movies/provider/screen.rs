@@ -87,6 +87,8 @@ impl Provider {
                 };
                 let group = match key.kind.as_str() {
                     "tv" | "anime" => "series",
+                    "episode" | "anime_episode" => "episodes",
+                    "season" | "anime_season" => "seasons",
                     "movie" => "movies",
                     "person" => "people",
                     _ => return Err(Outcome::Invalid),
@@ -96,6 +98,8 @@ impl Provider {
                     .get(format!("{origin}/v4/{group}/{}/extended", key.external));
                 if group == "series" {
                     req = req.query(&[("meta", "episodes")]);
+                } else if group == "episodes" {
+                    req = req.query(&[("meta", "translations")]);
                 }
                 if let Some(token) = self.tvdb.clone().or_else(|| self.tvdb_session.bearer()) {
                     req.bearer_auth(token)

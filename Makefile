@@ -12,10 +12,11 @@ override LOCAL = HEYA_METADATA_CATALOG_STORAGE="$(HEYA_METADATA_CATALOG_STORAGE)
 override TARGET = $(shell cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 override METADATA = $(LOCAL) "$(TARGET)/debug/heya-metadata"
 
-.PHONY: hooks secrets audit
+.PHONY: hooks secrets audit fmt
 .PHONY: help build setup dev worker cron all-in-one meta seed check acceptance columnar workload scale down
 help:
 	@echo "make hooks            Enable repository hooks in this clone"
+	@echo "make fmt              Format the Rust workspace"
 	@echo "make secrets          Scan tracked content and Git history"
 	@echo "make audit            Check dependencies against RustSec"
 	@echo "make build            Build the server, API types and Rust client"
@@ -44,8 +45,11 @@ setup: build .env.clickhouse-password
 	@$(METADATA) migrate
 	@$(METADATA) archive enable
 
+# The launcher shares the combined target when this checkout is inside Heya.
+DEV_TARGET := $(if $(and $(wildcard ../backend/Cargo.toml),$(wildcard ../.cargo/config.toml)),$(abspath ../target),$(CURDIR)/target)
+
 dev worker: .env.clickhouse-password
-	@$(LOCAL) python3 -u dev.py $(if $(filter worker,$@),--worker)
+	@$(LOCAL) sh scripts/dev "$(CURDIR)/Cargo.toml" "$(DEV_TARGET)" $(if $(filter worker,$@),--worker)
 
 cron: build .env.clickhouse-password
 	@$(METADATA) cron
@@ -59,10 +63,30 @@ meta: build .env.clickhouse-password
 seed: build .env.clickhouse-password
 	@$(METADATA) catalog seed seeds/showcase.json
 
+fmt:
+	@cargo fmt --all
+
 hooks:
 	@command -v gitleaks >/dev/null || { echo "Install Gitleaks v8 first."; exit 1; }
 	@cargo audit --version >/dev/null
-	@git config --local core.hooksPath .githooks
+	@cargo fmt --version >/dev/null
+	@command -v timeout >/dev/null || command -v gtimeout >/dev/null || { echo "Install timeout or GNU coreutils first."; exit 1; }
+	@test -x .githooks/pre-commit && test -x .githooks/pre-push && test -x scripts/check-tree || \
+		{ echo 'Make .githooks/pre-commit, .githooks/pre-push and scripts/check-tree executable first.' >&2; exit 1; }
+	@set -e; hooks_path=$$(git config --get core.hooksPath || true); \
+		case "$$hooks_path" in \
+			.githooks|"$(CURDIR)/.githooks") ;; \
+			'') default_hooks=$$(git rev-parse --git-path hooks); \
+				if [ -d "$$default_hooks" ]; then \
+					custom_hooks=$$(find "$$default_hooks" -maxdepth 1 \( -type f -o -type l \) ! -name '*.sample' -print); \
+					if [ -n "$$custom_hooks" ]; then \
+						printf 'Move or chain the existing Git hooks before running make hooks:\n%s\n' "$$custom_hooks" >&2; \
+						exit 1; \
+					fi; \
+				fi; \
+				git config --local core.hooksPath .githooks ;; \
+			*) printf 'Existing core.hooksPath is %s. Chain the repository hooks from that directory.\n' "$$hooks_path" >&2; exit 1 ;; \
+		esac
 	@echo "Enabled .githooks for this repository"
 
 secrets:
@@ -77,14 +101,23 @@ check:
 	@cargo clippy --locked --workspace --all-targets -- -D warnings
 	@cargo test --locked --workspace
 
-SUITES := acceptance catalog optional languages availability album_tracks flows readiness \
-          coverage api_contract linked enrichment recommendations musicbrainz scheduler previews
-
 acceptance: build
-	@set -e; for suite in $(SUITES); do python3 -u tests/$$suite.py; done
+	@cargo test --locked -p heya-metadata --test service -- --ignored --test-threads=1 --skip columnar:: --skip exchange:: --skip opt_in:: --skip scale:: --skip workload::
+	@python3 -u tests/musicbrainz.py
 
-columnar workload scale: build
-	@python3 -u tests/$@.py
+columnar: build
+	@cargo test --locked -p heya-metadata --test service columnar:: -- --ignored --test-threads=1
+	@python3 -u tests/columnar.py
+
+.PHONY: idle
+idle:
+	@cargo test --locked -p heya-metadata --test service opt_in::idle_activity -- --ignored --nocapture
+
+scale:
+	@cargo test --locked -p heya-metadata --test service scale::browse_query_scale -- --ignored --nocapture
+
+workload:
+	@cargo test --locked -p heya-metadata --test service workload:: -- --ignored --nocapture
 
 down:
 	@docker compose down

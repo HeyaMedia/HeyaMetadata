@@ -8,7 +8,7 @@ mod requests;
 mod screen;
 
 use super::{Movie, SourceKey, login};
-use crate::catalog::model::Facts;
+use crate::{catalog::model::Facts, response_body};
 use normalize::parse;
 use requests::Prepared;
 use reqwest::{
@@ -17,6 +17,7 @@ use reqwest::{
 };
 use std::time::SystemTime;
 const MIB: usize = 1024 * 1024;
+const QUOTA_BODY_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct Provider {
@@ -166,7 +167,7 @@ impl Provider {
                 Err(outcome) => return outcome,
             }
         };
-        let Ok(mut response) = req.send().await else {
+        let Ok(response) = req.send().await else {
             return Outcome::Transient;
         };
         if login_step.is_some()
@@ -220,13 +221,7 @@ impl Provider {
             }
             StatusCode::NOT_FOUND => return Outcome::Missing,
             StatusCode::FORBIDDEN if key.provider == "youtube" => {
-                let mut body = Vec::new();
-                while let Ok(Some(chunk)) = response.chunk().await {
-                    if body.len() + chunk.len() > 16384 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk);
-                }
+                let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
                 if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
                     && matches!(
                         data["error"]["errors"][0]["reason"].as_str(),
@@ -249,13 +244,7 @@ impl Provider {
             StatusCode::TOO_MANY_REQUESTS => {
                 let delay = retry_after(after);
                 if key.provider == "spotify" {
-                    let mut body = Vec::new();
-                    while let Ok(Some(chunk)) = response.chunk().await {
-                        if body.len() + chunk.len() > 16384 {
-                            break;
-                        }
-                        body.extend_from_slice(&chunk);
-                    }
+                    let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
                     if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
                         && data["error"]["reason"] == "QUOTA_EXCEEDED"
                     {
@@ -275,22 +264,17 @@ impl Provider {
             }
             _ => return Outcome::Invalid,
         }
-        // TMDB embeds the full episode list, including guest credits, in a season.
+        // TMDb includes the full guest cast for series and episode lists
+        // for seasons. Keep larger reads bounded per concurrent fetch.
         let limit = match (key.provider.as_str(), key.kind.as_str()) {
-            ("tmdb", "season" | "anime_season") => 4 * MIB,
+            ("tmdb", "tv" | "anime" | "season" | "anime_season") => 16 * MIB,
             _ => 2 * MIB,
         };
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if body.len() + chunk.len() <= limit => {
-                    body.extend_from_slice(&chunk)
-                }
-                Ok(Some(_)) => return Outcome::Invalid,
-                Ok(None) => break,
-                Err(_) => return Outcome::Transient,
-            }
-        }
+        let body = match response_body::read(response, limit).await {
+            Ok(body) => body,
+            Err(response_body::Error::TooLarge) => return Outcome::Invalid,
+            Err(response_body::Error::Read(_)) => return Outcome::Transient,
+        };
         if let Some(target) = youtube_song {
             return target.parse(&body, continuation);
         }

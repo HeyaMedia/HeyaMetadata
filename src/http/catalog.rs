@@ -120,6 +120,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/catalog/bulk",
+            post_with(bulk, |op| {
+                auth(op).id("catalogBulk").summary("Read a saved hierarchy")
+                    .description("Send 1 to 32 canonical IDs and a depth of 0 to 3. Returns full editions and links together. At most 96 records or 4 MiB of item data. Continue deferred IDs in smaller groups. Use individual detail reads for unavailable or oversized IDs. Only roots trigger enrichment.")
+                    .response::<200, Json<heya_metadata_api::CatalogBulkPage>>()
+            }),
+        )
+        .api_route(
             "/v1/batch",
             post_with(batch, |op| {
                 auth(op).id("catalogBatch").summary("Compare revisions")
@@ -310,12 +318,32 @@ async fn detail(
     .map_err(ApiError::unavailable)?;
     // Two requests can share the same source revision while selecting
     // different embedded translations.
-    let tag = format!(
-        "\"{}-{}-{}-{}\"",
-        id, item.record.language, lang, item.revision
-    );
+    let tag = catalog::bulk::tag(&item, lang);
     shared::conditional(headers, tag, item, fresh)
 }
+async fn bulk(
+    Actor(actor): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Json(input): Json<heya_metadata_api::CatalogBulk>,
+) -> Result<Json<heya_metadata_api::CatalogBulkPage>, ApiError> {
+    if !(1..=32).contains(&input.ids.len()) || input.ids.iter().any(Uuid::is_nil) || input.depth > 3
+    {
+        return Err(invalid());
+    }
+    let lang = lookup::read_locale(input.language.as_deref()).ok_or_else(invalid)?;
+    let roots = input.queue_missing.then(|| input.ids.clone());
+    let mut page = catalog::bulk::read(&pool, input, lang)
+        .await
+        .map_err(ApiError::unavailable)?;
+    if let Some(roots) = roots {
+        lookup::linked::enqueue_missing(&pool, &jobs, actor, &roots, &mut page)
+            .await
+            .map_err(ApiError::unavailable)?;
+    }
+    Ok(Json(page))
+}
+
 async fn sources(
     _: Actor,
     State(pool): State<PgPool>,

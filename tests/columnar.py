@@ -338,8 +338,4 @@ def linked_records(base, sql, settings, query):
 if __name__ == "__main__":
     with postgres(storage="512m") as (base, sql), clickhouse() as (settings, query):
         run(base, sql, settings, query)
-        from provider_storage import run as providers
-        from search_ch import run as search
-        providers(base, sql, settings, query)
         linked_records(base, sql, settings, query)
-        search(base, sql, settings, query)

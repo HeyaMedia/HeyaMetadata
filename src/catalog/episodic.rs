@@ -71,6 +71,15 @@ pub(super) fn strings(v: &Value) -> Vec<String> {
     values
 }
 
+// Aggregate credits produce a link per role, including repeat guest appearances.
+// Keep the expansion guard and the final provider validation in agreement.
+pub(crate) fn link_limit(key: &SourceKey) -> usize {
+    match (key.provider.as_str(), key.kind.as_str()) {
+        ("tmdb", "tv" | "anime") => 50_000,
+        _ => 10_000,
+    }
+}
+
 pub fn tmdb(key: &SourceKey, v: &Value) -> Option<Facts> {
     let anime = key.kind.starts_with("anime");
     let mut f = screen::common(v, &key.language, false);
@@ -213,12 +222,16 @@ pub fn tmdb(key: &SourceKey, v: &Value) -> Option<Facts> {
             });
         }
     }
-    for (group, roles, field) in [("cast", "roles", "character"), ("crew", "jobs", "job")] {
+    let limit = link_limit(key);
+    'credits: for (group, roles, field) in [("cast", "roles", "character"), ("crew", "jobs", "job")]
+    {
         for p in list(&v["aggregate_credits"][group]) {
             for r in list(&p[roles]) {
                 // Cloning a full cast member for each role would copy the roles array quadratically.
-                if f.links.len() >= 10000 {
-                    return None;
+                if f.links.len() >= limit {
+                    // Keep the series and all season links if optional credits overflow.
+                    tracing::warn!(limit, "truncated oversized TMDb aggregate credits");
+                    break 'credits;
                 }
                 let mut row = serde_json::json!({"id":p["id"],"name":p["name"],"order":p["order"],
                     "department":p["department"],"profile_path":p["profile_path"]});
@@ -245,6 +258,12 @@ pub fn tvdb(key: &SourceKey, data: &Value) -> Option<Facts> {
     let v = &data["data"];
     if v["id"].as_i64()?.to_string() != key.external {
         return None;
+    }
+    if matches!(key.kind.as_str(), "episode" | "anime_episode") {
+        return super::tvdb::episode(v, key.kind == "anime_episode");
+    }
+    if matches!(key.kind.as_str(), "season" | "anime_season") {
+        return super::tvdb::season(v, key.kind == "anime_season");
     }
     let mut f = Facts {
         title: Some(text(&v["name"])?),
@@ -277,29 +296,11 @@ pub fn tvdb(key: &SourceKey, data: &Value) -> Option<Facts> {
         let (Some(season), Some(n)) = (number(&ep["seasonNumber"]), number(&ep["number"])) else {
             continue;
         };
-        let target = ep["id"].as_i64().map(|id| Reference {
-            kind: if key.kind == "anime" {
-                "anime_episode"
-            } else {
-                "episode"
-            }
-            .into(),
-            scheme: "tvdb".into(),
-            value: id.to_string(),
-        });
-        f.links.push(Link {
-            relation: "placement".into(),
-            title: text(&ep["name"]).unwrap_or_else(|| format!("Episode {n}")),
-            target,
-            date: text(&ep["aired"]),
-            placements: vec![Placement {
-                scheme: "tvdb".into(),
-                season,
-                episode: n.to_string(),
-                absolute: number(&ep["absoluteNumber"]).map(|v| v.to_string()),
-            }],
-            ..Default::default()
-        });
+        if let Some(link) =
+            super::tvdb::placement(ep, &key.external, season, n, key.kind == "anime")
+        {
+            f.links.push(link);
+        }
     }
     let series = Series {
         status: text(&v["status"]["name"]),

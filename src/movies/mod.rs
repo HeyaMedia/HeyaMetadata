@@ -99,23 +99,42 @@ pub struct FetchSource {
 }
 
 pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
-    let progress: Option<Progress> = sqlx::query_as(
-        "SELECT state, attempts, revision, error_code, entity_id FROM source_record
-        JOIN receipt USING (generation) WHERE client_id=$1 AND id=$2",
+    Ok(progress_batch(pool, client, &[request])
+        .await?
+        .remove(&request))
+}
+
+/// Resolve private receipts together. An unknown ID and a receipt issued to
+/// another installation are both absent from the result.
+pub async fn progress_batch(
+    pool: &PgPool,
+    client: Uuid,
+    requests: &[Uuid],
+) -> Result<std::collections::BTreeMap<Uuid, Progress>> {
+    #[derive(sqlx::FromRow)]
+    struct Entry {
+        id: Uuid,
+        #[sqlx(flatten)]
+        progress: Progress,
+    }
+    let rows = sqlx::query_as::<_, Entry>(
+        "SELECT r.id, s.state, s.attempts, s.revision, s.error_code, s.entity_id
+         FROM receipt r JOIN source_record s USING (generation)
+         WHERE r.client_id=$1 AND r.id=ANY($2)",
     )
     .bind(client)
-    .bind(request)
-    .fetch_optional(pool)
+    .bind(requests)
+    .fetch_all(pool)
     .await?;
-    // The receipt can become visible just before the worker delivers its
-    // publication token. Readers expect an immediate detail lookup to work.
-    if progress
-        .as_ref()
-        .is_some_and(|p| p.state == "ready" && p.entity_id.is_some())
+    // A worker can settle a receipt just before delivering its publication.
+    // Flush once for the whole page before advertising ready editions.
+    if rows
+        .iter()
+        .any(|entry| entry.progress.state == "ready" && entry.progress.entity_id.is_some())
     {
         crate::archive::catalog::drain(pool).await?;
     }
-    Ok(progress)
+    Ok(rows.into_iter().map(|row| (row.id, row.progress)).collect())
 }
 
 pub async fn explain(pool: &PgPool, key: &Key) -> sqlx::Result<Option<Progress>> {
@@ -146,7 +165,7 @@ struct Current {
     state: String,
     fresh: bool,
     retired: bool,
-    exhausted: bool,
+    retryable: bool,
 }
 
 // All starts (including CLI retries) use one short admission transaction. The gate
@@ -246,7 +265,8 @@ pub(crate) async fn reserve(
     let current: Option<Current> = sqlx::query_as(
         "SELECT generation, state, coalesce(fresh_until>now(),false) AS fresh,
                 EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,
-                coalesce(error_code='quota_exhausted',false) AS exhausted
+                coalesce(error_code='quota_exhausted' OR
+                    (error_code='expired' AND attempts=0),false) AS retryable
          FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4 FOR UPDATE",
     )
     .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
@@ -263,19 +283,38 @@ pub(crate) async fn reserve(
             return Ok(Admission::Fresh);
         }
         Some(m) if m.state == "missing" && m.fresh => return Ok(Admission::Missing),
-        Some(m) if m.state == "failed" && !retry && !m.exhausted => return Ok(Admission::Failed),
+        // A lease can expire while the provider gate is closed. A new demand
+        // may requeue unstarted work through the same quota and spacing checks.
+        Some(m) if m.state == "failed" && !retry && !m.retryable => return Ok(Admission::Failed),
         Some(m) if matches!(m.state.as_str(), "queued" | "running") => m.generation,
         _ => {
-            if paused || super::budget::exhausted(tx, &key.provider).await? {
+            if paused {
                 return Ok(Admission::Paused);
             }
-            let full: bool = sqlx::query_scalar(
-                "SELECT count(*)>=500 OR count(*) FILTER (WHERE requested_by=$1)>=100
-                 FROM source_record WHERE state IN ('queued','running')",
+            // Recheck headroom after locking the gate. Count unstarted work
+            // against remaining credits, but only charge actual HTTP starts.
+            // Leave a minute of the 15-minute lease for the final request.
+            let (full, saturated): (bool, bool) = sqlx::query_as(
+                "WITH pending AS (
+                    SELECT count(*)>=500 OR count(*) FILTER (WHERE requested_by=$1)>=100 AS full,
+                           count(*) FILTER (WHERE state='queued' AND provider=$2) AS ahead,
+                           count(*) FILTER (WHERE state='queued' AND provider=$2
+                               AND (provider<>'youtube' OR continuation IS NULL)) AS credits
+                    FROM source_record WHERE state IN ('queued','running')
+                 ) SELECT p.full, coalesce(p.credits>=b.remaining,false) OR
+                     (NOT $3 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
+                         >= now()+interval '14 minutes')
+                 FROM pending p JOIN provider_gate g ON g.provider=$2
+                 LEFT JOIN provider_usage b ON b.provider=g.provider",
             )
             .bind(caller)
+            .bind(&key.provider)
+            .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
             .fetch_one(&mut **tx)
             .await?;
+            if saturated {
+                return Ok(Admission::Paused);
+            }
             if full {
                 return Ok(Admission::Full);
             }

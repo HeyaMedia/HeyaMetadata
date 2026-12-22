@@ -935,19 +935,22 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "heya-metadata"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aide",
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "hex",
  "heya-metadata-api",
  "httpdate",
  "image",
+ "libc",
  "liblzma",
  "lru",
+ "percent-encoding",
  "quick-xml",
  "reqwest",
  "riverqueue",
@@ -973,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-api"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "schemars",
  "serde",
@@ -983,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-client"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "heya-metadata-api",

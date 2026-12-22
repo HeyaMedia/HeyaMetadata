@@ -411,34 +411,71 @@ pub async fn song(pool: &PgPool, key: &SourceKey) -> anyhow::Result<Option<Song>
     let Some((local, id, sha)) = row else {
         return Ok(None);
     };
-    Ok(super::store::source_facts(local, id, sha)
-        .await?
-        .and_then(|f| {
-            let Detail::Recording(r) = f.detail? else {
-                return None;
-            };
-            let artist_name = f
-                .links
-                .iter()
-                .filter(|l| l.relation == "artist_credit")
-                .flat_map(|l| l.credits.iter())
-                .map(|c| format!("{}{}", c.name, c.join_phrase))
-                .collect::<String>();
-            if artist_name.is_empty() {
-                return None;
-            }
-            Some(Song {
-                track_name: f.title?,
-                artist_name,
-                album_name: f
-                    .links
-                    .iter()
-                    .find(|l| l.relation == "release")?
-                    .title
-                    .clone(),
-                duration: r.duration_ms.filter(|n| *n > 0)? / 1000,
+    let Some(facts) = super::store::source_facts(local, id, sha).await? else {
+        return Ok(None);
+    };
+    // Some editions link to a recording whose own document has no releases.
+    // Follow the reverse edge and require the exact MBID in the track list.
+    let album = match facts.links.iter().find(|l| l.relation == "release") {
+        Some(link) => Some(link.title.clone()),
+        None => recording_album(pool, &key.external).await?,
+    };
+    let (Some(Detail::Recording(recording)), Some(track_name), Some(album_name)) =
+        (facts.detail, facts.title, album)
+    else {
+        return Ok(None);
+    };
+    let Some(duration) = recording.duration_ms.filter(|ms| *ms >= 1000) else {
+        return Ok(None);
+    };
+    let artist_name = facts
+        .links
+        .iter()
+        .filter(|link| link.relation == "artist_credit")
+        .flat_map(|link| link.credits.iter())
+        .map(|credit| format!("{}{}", credit.name, credit.join_phrase))
+        .collect::<String>();
+    if artist_name.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Song {
+        track_name,
+        artist_name,
+        album_name,
+        duration: duration / 1000,
+    }))
+}
+
+async fn recording_album(pool: &PgPool, mbid: &str) -> anyhow::Result<Option<String>> {
+    let rows = sqlx::query_as(
+        "SELECT CASE WHEN NOT $2 OR s.archive_id IS NULL THEN s.document END,
+                CASE WHEN $2 THEN s.archive_id END, s.archive_sha
+         FROM claim c JOIN dependency d ON d.target=c.entity_id
+         JOIN entity e ON e.id=d.source AND e.kind='release' AND NOT e.retired AND e.redirect IS NULL
+         JOIN source_record s ON s.entity_id=e.id AND s.kind='release' AND s.provider='musicbrainz'
+         WHERE c.kind='recording' AND c.scheme='musicbrainz' AND c.value=$1
+           AND s.state='ready' AND s.document IS NOT NULL
+         ORDER BY s.external LIMIT 3",
+    )
+    .bind(mbid)
+    .bind(crate::archive::catalog_enabled())
+    .fetch_all(pool)
+    .await?;
+    for (local, id, sha) in rows {
+        if let Some(release) = super::store::source_facts(local, id, sha).await?
+            && release.links.iter().any(|link| {
+                link.relation == "track"
+                    && link.target.as_ref().is_some_and(|target| {
+                        target.scheme == "musicbrainz"
+                            && target.kind == "recording"
+                            && target.value == mbid
+                    })
             })
-        }))
+        {
+            return Ok(release.title);
+        }
+    }
+    Ok(None)
 }
 
 impl Song {

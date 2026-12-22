@@ -2,6 +2,7 @@
 use crate::{
     archive::{ClickHouse, catalog_enabled},
     catalog::lookup::name_key,
+    response_body,
 };
 use anyhow::{Context, Result, ensure};
 use heya_metadata_api::AnimeTitle;
@@ -62,7 +63,7 @@ fn rows(mut bytes: Vec<u8>) -> Result<Vec<Row>> {
 }
 
 async fn download() -> Result<Vec<u8>> {
-    let mut r = reqwest::Client::builder()
+    let response = reqwest::Client::builder()
         .user_agent("heya-media/1.0 anidb-titles-sync")
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -76,18 +77,15 @@ async fn download() -> Result<Vec<u8>> {
         .await?
         .error_for_status()?;
     ensure!(
-        r.status() == reqwest::StatusCode::OK,
+        response.status() == reqwest::StatusCode::OK,
         "AniDB title download incomplete"
     );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = r.chunk().await? {
-        ensure!(
-            bytes.len() + chunk.len() <= COMPRESSED,
-            "AniDB archive too large"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    response_body::read(response, COMPRESSED)
+        .await
+        .map_err(|error| match error {
+            response_body::Error::TooLarge => anyhow::anyhow!("AniDB archive too large"),
+            response_body::Error::Read(error) => error.into(),
+        })
 }
 
 #[derive(Serialize)]

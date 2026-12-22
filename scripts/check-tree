@@ -2,21 +2,41 @@
 # Scan an exported index or commit, including compressed fixtures.
 set -euo pipefail
 
-root=${1:?usage: check-tree DIRECTORY}
+root=${1:?usage: check-tree DIRECTORY [GITLEAKS_CONFIG] [--staged]}
+root=$(cd -- "$root" && pwd -P)
+config=${2:-"$root/.gitleaks.toml"}
+if [[ ! -f "$config" || -L "$config" || -L "$root/.gitleaksignore" ]]; then
+    echo 'The Gitleaks configuration and any ignore file must be regular files.' >&2
+    exit 1
+fi
 if ! command -v gitleaks >/dev/null; then
     echo "Install Gitleaks v8 before running repository checks." >&2
     exit 1
 fi
 
-while IFS= read -r -d '' file; do
+find "$root" -type f -print0 | while IFS= read -r -d '' file; do
     case "${file##*/}" in
         .env.example) ;;
-        .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.gpg|*.asc|*.dump|*.sql.gz|.netrc|.pgpass|id_rsa|id_ed25519)
+        .env|.env.*|*.local.toml|*.local.json|*.local.yaml|*.local.yml|*.token|*.pem|*.key|*.p12|*.pfx|*.p8|*.cer|*.crt|*.jks|*.keystore|*.mobileprovision|*.provisionprofile|*.gpg|*.asc|*.dump|*.sql.gz|*.sql.zst|*.sqlite|*.sqlite3|*.db|.netrc|.pgpass|id_rsa|id_ed25519)
             printf 'Refusing a private configuration, key or dump file: %q\n' "$file" >&2
             exit 1
             ;;
     esac
-done < <(find "$root" -type f -print0)
+done
 
-gitleaks dir --config "$root/.gitleaks.toml" --redact --no-banner --max-archive-depth 2 "$root"
-(cd "$root" && cargo fmt --all --check)
+gitleaks dir --config "$config" --gitleaks-ignore-path "$root" --redact --no-banner --max-archive-depth 2 "$root"
+
+if [[ ${3:-} == --staged ]]; then
+    # A staged module can reference children outside the snapshot.
+    rs_files=()
+    while IFS= read -r -d '' file; do
+        rs_files+=("$file")
+    done < <(find "$root" -type f -name '*.rs' -print0)
+    [[ ${#rs_files[@]} -gt 0 ]] || exit 0
+    rustfmt --edition 2024 --config skip_children=true --check --files-with-diff "${rs_files[@]}" || {
+        echo 'Rust formatting failed. Run make fmt, review the changes and stage them again.' >&2
+        exit 1
+    }
+else
+    (cd "$root" && cargo fmt --all --check)
+fi

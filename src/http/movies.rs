@@ -53,6 +53,16 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/requests/batch",
+            post_with(status_batch, |op| {
+                authenticated("Requests", op)
+                    .id("requestStatusBatch")
+                    .summary("Check up to 32 private receipts in one request")
+                    .description("Send an array of request IDs. The response maps known IDs to their status. Expired and unknown IDs are omitted.")
+                    .response::<200, Json<ReceiptStatuses>>()
+            }),
+        )
+        .api_route(
             "/v1/requests/{request_id}",
             get_with(status, |op| {
                 authenticated("Requests",op)
@@ -140,6 +150,22 @@ async fn ensure_movie(
             "provider_paused",
         )),
     }
+}
+
+type ReceiptStatuses = std::collections::BTreeMap<Uuid, Progress>;
+
+async fn status_batch(
+    Actor(caller): Actor,
+    State(pool): State<PgPool>,
+    Json(ids): Json<Vec<Uuid>>,
+) -> Result<Json<ReceiptStatuses>, ApiError> {
+    if !(1..=32).contains(&ids.len()) || ids.iter().any(Uuid::is_nil) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_receipts"));
+    }
+    movies::progress_batch(&pool, caller, &ids)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn status(

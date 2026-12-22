@@ -362,7 +362,13 @@ pub async fn rebuild_locked(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     // A cached source season can arrive after the mapping. Republish only its
     // parent and the derived seasons, never enqueue work from this path.
     let parent: Option<(Uuid,bool)> = sqlx::query_as(
-        "SELECT a.entity_id, c.scheme='thexem_order' FROM claim c
+        "SELECT a.entity_id,true FROM claim c
+           JOIN claim a ON a.kind=CASE c.kind WHEN 'anime_season' THEN 'anime' ELSE 'tv' END
+              AND a.scheme='tvdb' AND a.value=split_part(c.value,'/',1)
+           JOIN entity e ON e.id=a.entity_id AND NOT e.retired AND e.redirect IS NULL
+         WHERE c.entity_id=$1 AND c.kind IN ('season','anime_season') AND c.scheme='tvdb_order'
+         UNION ALL
+         SELECT a.entity_id, c.scheme='thexem_order' FROM claim c
            JOIN claim a ON a.kind='anime' AND a.scheme='tmdb' AND a.value=split_part(c.value,'/',1)
            JOIN entity e ON e.id=a.entity_id AND NOT e.retired
          WHERE c.entity_id=$1 AND c.kind='anime_season'
@@ -492,6 +498,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         if anime {
             super::anime::seasons::write(tx, &mut record, &links, &mut mapped).await?;
         }
+        super::tvdb::fill_seasons(tx, &mut record, &mut links).await?;
         // Only a verified ID can collapse duplicate credits. Preserve distinct roles,
         // disc positions, and numbering assertions even if names or dates coincide.
         let mut seen = BTreeSet::new();
@@ -690,47 +697,60 @@ pub(super) async fn published<'a>(
     language: &str,
 ) -> Result<Option<Edition>> {
     if crate::archive::catalog_enabled() {
-        use crate::archive::catalog::{edition, localized_text};
-        let Some(row) = edition(id, language).await? else {
-            return Ok(None);
-        };
-        let body: Record = serde_json::from_str(&row.body)?;
-        let variants: serde_json::Value = serde_json::from_str(&row.localized)?;
-        let mut languages: Vec<_> = variants
+        return crate::archive::catalog::edition(id, language)
+            .await?
+            .map(|row| decode_edition(&row, language))
+            .transpose();
+    }
+    published_postgres(db, id, language).await
+}
+
+pub(super) fn decode_edition(
+    row: &crate::archive::catalog::Row,
+    language: &str,
+) -> Result<Edition> {
+    use crate::archive::catalog::localized_text;
+    let body: Record = serde_json::from_str(&row.body)?;
+    let variants: serde_json::Value = serde_json::from_str(&row.localized)?;
+    let mut languages: Vec<_> = variants
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    if row.language == "und"
+        && localized_text(&variants, "en-US", "title").is_some_and(|t| t["value"] != body.title)
+        && !variants
             .as_object()
             .into_iter()
-            .flat_map(|m| m.keys().cloned())
-            .collect();
-        if row.language == "und"
-            && localized_text(&variants, "en-US", "title").is_some_and(|t| t["value"] != body.title)
-            && !variants
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.values())
-                .any(|v| v["title"]["value"] == body.title)
-        {
-            languages.push("und".to_owned());
-        }
-        let text = |field| -> Result<Option<Json<LocalText>>> {
-            if row.language == language {
-                return Ok(None);
-            }
-            Ok(localized_text(&variants, language, field)
-                .map(serde_json::from_value)
-                .transpose()?
-                .map(Json))
-        };
-        return Ok(Some(
-            LocalEdition {
-                revision: row.revision,
-                body: Json(body),
-                languages,
-                title: text("title")?,
-                overview: text("overview")?,
-            }
-            .select(language),
-        ));
+            .flat_map(|m| m.values())
+            .any(|v| v["title"]["value"] == body.title)
+    {
+        languages.push("und".to_owned());
     }
+    let text = |field| -> Result<Option<Json<LocalText>>> {
+        if row.language == language {
+            return Ok(None);
+        }
+        Ok(localized_text(&variants, language, field)
+            .map(serde_json::from_value)
+            .transpose()?
+            .map(Json))
+    };
+    Ok(LocalEdition {
+        revision: row.revision,
+        body: Json(body),
+        languages,
+        title: text("title")?,
+        overview: text("overview")?,
+    }
+    .select(language))
+}
+
+async fn published_postgres<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    id: Uuid,
+    language: &str,
+) -> Result<Option<Edition>> {
     let row:Option<LocalEdition>=sqlx::query_as(
         "SELECT revision,body,ARRAY(
               SELECT jsonb_object_keys(localized)

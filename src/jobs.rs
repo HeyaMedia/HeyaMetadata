@@ -25,6 +25,18 @@ async fn probe(_: WorkContext, job: Job<Probe>) -> Result<WorkOutcome> {
     Ok(WorkOutcome::Complete)
 }
 
+async fn dispatch_extras(pool: &PgPool, client: &Client) -> Result<()> {
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM lookup_extra WHERE due<=now() AND deadline>now())",
+    )
+    .fetch_one(pool)
+    .await?;
+    if due {
+        crate::catalog::flows::dispatch(pool, client).await?;
+    }
+    Ok(())
+}
+
 pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Result<()> {
     let mut workers = Workers::new();
     workers.add_fn(probe)?;
@@ -35,7 +47,9 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     workers.add_fn(move |ctx, job| crate::movies::fetch(provider.clone(), db.clone(), ctx, job))?;
     let client = Client::builder(pool.clone())
         .workers(workers)
-        .queue("default", QueueConfig::new(2))
+        // Match the database-wide fetch ceiling. A slow optional source and
+        // a worker waiting for its gate must not occupy the entire pool.
+        .queue("default", QueueConfig::new(4))
         .queue("maintenance", QueueConfig::new(1))
         .job_timeout(Duration::from_secs(30))
         .soft_stop_timeout(Duration::from_secs(15))
@@ -50,18 +64,27 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
     let mut dispatch = tokio::time::interval(Duration::from_secs(3));
     dispatch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut publication = tokio::time::interval(Duration::from_secs(3));
+    publication.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let stopped = run.wait();
     tokio::pin!(stopped);
     loop {
         tokio::select! {
             result=&mut stopped => {result?; break;}
-            _=dispatch.tick() => {
-                if let Err(error)=crate::archive::catalog::drain(&pool).await {
+            _ = dispatch.tick() => {
+                match crate::movies::dispatch(&pool, &client).await {
+                    Ok(delay) => dispatch.reset_after(delay),
+                    Err(error) => tracing::error!(%error, "could not dispatch deferred sources"),
+                }
+            }
+            _ = publication.tick() => {
+                if let Err(error) = crate::archive::catalog::drain(&pool).await {
                     tracing::error!(%error, "could not publish pending catalog records");
                 }
-                if let Err(error)=crate::movies::dispatch(&pool,&client).await {
-                tracing::error!(%error, "could not dispatch deferred sources");
-            }},
+                if let Err(error) = dispatch_extras(&pool, &client).await {
+                    tracing::error!(%error, "could not dispatch optional sources");
+                }
+            }
             _=cleanup.tick() => if let Err(error)=crate::movies::park_abandoned(&pool).await {
                 tracing::error!(%error, "could not check expired leases");
             }

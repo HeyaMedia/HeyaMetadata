@@ -1,0 +1,202 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result};
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep, timeout};
+
+use super::config::Launch;
+
+type Snapshot = BTreeMap<PathBuf, (SystemTime, u64, u64)>;
+
+fn remember(path: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
+    match fs::metadata(path) {
+        Ok(info) => {
+            snapshot.insert(path.into(), (info.modified()?, info.len(), info.ino()));
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sources(directory: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            sources(&path, snapshot)?;
+        } else if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("rs" | "sql" | "html")
+        ) {
+            remember(&path, snapshot)?;
+        }
+    }
+    Ok(())
+}
+
+fn snapshot(launch: &Launch) -> io::Result<Snapshot> {
+    let mut snapshot = Snapshot::new();
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        remember(&launch.manifest_root.join(name), &mut snapshot)?;
+    }
+    for package in &launch.packages {
+        for name in ["Cargo.toml", "build.rs"] {
+            remember(&package.join(name), &mut snapshot)?;
+        }
+        for name in ["src", "migrations"] {
+            sources(&package.join(name), &mut snapshot)?;
+        }
+    }
+    Ok(snapshot)
+}
+
+pub struct ManagedChild {
+    child: Child,
+    group: libc::pid_t,
+    reaped: bool,
+}
+
+impl ManagedChild {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        let child = command.process_group(0).spawn()?;
+        let group = child.id().expect("new process has a PID") as libc::pid_t;
+        Ok(Self {
+            child,
+            group,
+            reaped: false,
+        })
+    }
+
+    fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+        // A negative PID addresses the process group created for this child.
+        if unsafe { libc::kill(-self.group, signal) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    pub async fn stop(&mut self) -> io::Result<()> {
+        if !self.reaped {
+            self.signal(libc::SIGTERM)?;
+            match timeout(Duration::from_secs(20), self.wait()).await {
+                Ok(status) => {
+                    status?;
+                }
+                Err(_) => {
+                    self.signal(libc::SIGKILL)?;
+                    self.wait().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(status)
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.signal(libc::SIGKILL);
+        }
+    }
+}
+
+async fn ready(launch: &Launch, binary: &Path) -> bool {
+    let mut command = launch.command(binary);
+    command
+        .args(["stats", "--json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(timeout(Duration::from_secs(10), command.status()).await, Ok(Ok(status)) if status.success())
+}
+
+pub async fn build(launch: &Launch) -> Result<bool> {
+    println!("[dev] Building {}", launch.name);
+    let mut cargo = launch.cargo("build");
+    cargo.args(["-p", launch.name, "--bin", launch.name]);
+    let built = ManagedChild::spawn(&mut cargo)
+        .context("start cargo build")?
+        .wait()
+        .await?
+        .success();
+    if !built {
+        println!("[dev] Build failed. Waiting for the next edit.");
+    } else if launch.auto_cleanup {
+        let result = launch.cleanup().status().await;
+        if !matches!(result, Ok(status) if status.success()) {
+            eprintln!("[dev] Automatic build cache maintenance failed.");
+        }
+    }
+    Ok(built)
+}
+
+pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>) -> Result<()> {
+    let mut seen = None;
+    let mut readiness = None;
+    loop {
+        let current = snapshot(launch)?;
+        if seen.as_ref() != Some(&current) {
+            sleep(Duration::from_millis(350)).await;
+            // Edits during compilation must trigger another build.
+            seen = Some(snapshot(launch)?);
+            readiness = build(launch).await?.then_some((Instant::now(), true));
+        }
+        if let Some((check_at, first_check)) = readiness
+            && Instant::now() >= check_at
+        {
+            if ready(launch, binary).await {
+                readiness = None;
+                if let Some(previous) = app {
+                    previous.stop().await?;
+                }
+                let child = ManagedChild::spawn(&mut launch.application(binary))
+                    .context("start service")?;
+                println!("[dev] Started {} (PID {})", launch.name, child.group);
+                *app = Some(child);
+            } else {
+                if first_check {
+                    println!(
+                        "[dev] Waiting for {} database readiness. Check PostgreSQL and pending migrations.",
+                        launch.name
+                    );
+                }
+                readiness = Some((Instant::now() + Duration::from_secs(5), false));
+            }
+        }
+        if let Some(child) = app
+            && let Some(status) = child.try_wait()?
+        {
+            println!("[dev] Server exited ({status}). Waiting for the next edit.");
+            *app = None;
+        }
+        sleep(Duration::from_millis(650)).await;
+    }
+}

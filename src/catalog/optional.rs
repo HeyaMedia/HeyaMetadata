@@ -180,19 +180,44 @@ pub fn spotify_id(id: &str) -> bool {
     id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-// Keep a verified service link. No audio, preview URL or provider artwork.
-pub fn spotify(key: &SourceKey, v: &Value) -> Option<Facts> {
-    let kind = match key.kind.as_str() {
-        "artist" => "artist",
-        "recording" => "track",
-        "release" | "release_group" => "album",
-        _ => return None,
-    };
-    let expected = format!("https://open.spotify.com/{kind}/{}", key.external);
-    if v["id"] != key.external || v["type"] != kind || v["external_urls"]["spotify"] != expected {
+pub(crate) fn spotify_resource(key: &SourceKey) -> Option<&'static str> {
+    if !spotify_id(&key.external) {
         return None;
     }
+    match key.kind.as_str() {
+        "artist" => Some("artist"),
+        "recording" => Some("track"),
+        "release" | "release_group" => Some("album"),
+        _ => None,
+    }
+}
+
+// Keep a verified service link. No audio, preview URL or provider artwork.
+pub fn spotify(key: &SourceKey, v: &Value) -> Option<Facts> {
+    let kind = spotify_resource(key)?;
+    let expected = format!("https://open.spotify.com/{kind}/{}", key.external);
     let mut f = Facts::default();
+    if v["type"] == "rich" {
+        // Never render provider HTML. A title alone cannot establish identity.
+        let iframe = v["iframe_url"].as_str()?.split('?').next()?;
+        if v["provider_name"] != "Spotify"
+            || iframe != format!("https://open.spotify.com/embed/{kind}/{}", key.external)
+        {
+            return None;
+        }
+        let alias =
+            text(&v["title"]).filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))?;
+        f.aliases.push(alias);
+    } else {
+        if v["id"] != key.external || v["type"] != kind || v["external_urls"]["spotify"] != expected
+        {
+            return None;
+        }
+        f.genres = super::music::strings(&v["genres"]);
+        if kind == "album" {
+            f.date = text(&v["release_date"]);
+        }
+    }
     f.ids.insert("spotify".into(), key.external.clone());
     f.links.push(Link {
         relation: "url".into(),
@@ -200,9 +225,5 @@ pub fn spotify(key: &SourceKey, v: &Value) -> Option<Facts> {
         role: Some("Spotify".into()),
         ..Default::default()
     });
-    f.genres = super::music::strings(&v["genres"]);
-    if kind == "album" {
-        f.date = text(&v["release_date"]);
-    }
     Some(f)
 }

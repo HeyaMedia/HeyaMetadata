@@ -188,15 +188,15 @@ pub(super) async fn import(pool: &PgPool, path: &Path) -> Result<Uuid> {
         .await?
         .context("conflicting edition IDs")?;
     // One reviewed observation per edition. Retain the first source key when new IDs arrive.
-    let previous: Option<(String, Option<Json<Facts>>, Option<Uuid>, Option<Vec<u8>>)> =
-        sqlx::query_as(
-            "SELECT external,CASE WHEN archive_id IS NULL THEN facts END,archive_id,archive_sha
-             FROM imported_source WHERE entity_id=$1 AND provider=$2",
-        )
-        .bind(id)
-        .bind(SOURCE)
-        .fetch_optional(&mut *tx)
-        .await?;
+    type EditionSource = (String, Option<Json<Facts>>, Option<Uuid>, Option<Vec<u8>>);
+    let previous: Option<EditionSource> = sqlx::query_as(
+        "SELECT external,CASE WHEN archive_id IS NULL THEN facts END,archive_id,archive_sha
+         FROM imported_source WHERE entity_id=$1 AND provider=$2",
+    )
+    .bind(id)
+    .bind(SOURCE)
+    .fetch_optional(&mut *tx)
+    .await?;
     let external = if let Some((key, local, archive, hash)) = previous {
         let old = store::source_facts(local, archive, hash)
             .await?

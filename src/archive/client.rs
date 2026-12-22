@@ -1,3 +1,4 @@
+use crate::response_body;
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, Url, header::HeaderValue};
@@ -154,7 +155,7 @@ impl ClickHouse {
         } else {
             request.query(&[("query", sql)]).body(data)
         };
-        let mut response = request.send().await.map_err(transport)?;
+        let response = request.send().await.map_err(transport)?;
         ensure!(
             response.status().is_success()
                 && !response
@@ -163,14 +164,12 @@ impl ClickHouse {
             "ClickHouse rejected request (HTTP {})",
             response.status().as_u16()
         );
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            ensure!(
-                body.len() + chunk.len() <= limit,
-                "ClickHouse response too large"
-            );
-            body.extend_from_slice(&chunk);
-        }
+        let body = response_body::read(response, limit)
+            .await
+            .map_err(|error| match error {
+                response_body::Error::TooLarge => anyhow::anyhow!("ClickHouse response too large"),
+                response_body::Error::Read(error) => transport(error),
+            })?;
         String::from_utf8(body).context("invalid ClickHouse response")
     }
     pub async fn execute(&self, sql: &str, body: Vec<u8>) -> Result<()> {

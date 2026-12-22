@@ -87,10 +87,52 @@ pub async fn submit(
     if !valid(&input) {
         return Ok(Submission::Invalid);
     }
+    admit(pool, jobs, actor, input, None).await
+}
+
+pub async fn fingerprint(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    request: heya_metadata_api::FingerprintLookup,
+) -> Result<Submission> {
+    let Some(source) = super::fingerprint::source(actor, &request.input) else {
+        return Ok(Submission::Invalid);
+    };
+    if request.key.is_nil() {
+        return Ok(Submission::Invalid);
+    }
+    let input = Lookup {
+        key: request.key,
+        evidence: lookup::Discovery {
+            kind: "recording".into(),
+            ..Default::default()
+        },
+        sections: Vec::new(),
+        candidate: None,
+        entity_id: None,
+    };
+    admit(pool, jobs, actor, input, Some((source, request.input))).await
+}
+
+async fn admit(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    input: Lookup,
+    acoustic: Option<(SourceKey, super::fingerprint::Input)>,
+) -> Result<Submission> {
     let mut d = input.evidence.clone();
     let mut lang = lookup::locale(d.language.as_deref()).unwrap().to_string();
-    let digest = Sha256::digest(serde_json::to_vec(&input)?).to_vec();
-    // Read-only ranking happens outside the short admission transaction.
+    let digest = match &acoustic {
+        Some((source, _)) => Sha256::digest(format!("fingerprint:{}", source.external)).to_vec(),
+        None => Sha256::digest(serde_json::to_vec(&input)?).to_vec(),
+    };
+    // Snapshot I/O and ranking must finish before taking the admission lock.
+    // The normal planner still verifies every supplied identifier.
+    if let Some(mbid) = d.ids.get("musicbrainz") {
+        super::access::prepare_music(pool, actor, input.key, &d.kind, mbid).await?;
+    }
     let local = lookup::local_hits(pool, &d, &lang).await?;
     let mut tx = pool.begin().await?;
     // Use the same admission lock as direct provider requests, including on
@@ -123,7 +165,9 @@ pub async fn submit(
         lang = language;
     }
     let mut outcome = pending(Uuid::new_v4());
-    let next = if let Some(id) = input.entity_id {
+    let next = if let Some((source, _)) = &acoustic {
+        lookup::Plan::Fetch(source.clone())
+    } else if let Some(id) = input.entity_id {
         let found: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM entity e
              JOIN projection p ON e.id=p.entity_id WHERE e.id=$1 AND e.kind=$2 AND NOT e.retired)",
@@ -152,7 +196,9 @@ pub async fn submit(
         lookup::Plan::NoMatch => outcome.state = State::NoMatch,
         lookup::Plan::Invalid => return Ok(Submission::Invalid),
         lookup::Plan::Fetch(key) => {
-            let admission = movies::reserve(&mut tx, jobs, actor, &key, None, false, None).await?;
+            let fingerprint = acoustic.as_ref().map(|(_, input)| input);
+            let admission =
+                movies::reserve(&mut tx, jobs, actor, &key, None, false, fingerprint).await?;
             match admission {
                 Admission::Full => return Ok(Submission::Full),
                 Admission::Paused => return Ok(Submission::Paused),

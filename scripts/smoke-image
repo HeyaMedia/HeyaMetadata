@@ -35,10 +35,10 @@ if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 --retr
     docker logs "$server" >&2
     exit 1
 fi
-curl -fsS -H 'Host: heya.media' "http://$port/" | grep -q 'Browse the catalogue'
+curl -fsS -H 'Host: heya.media' "http://$port/" | grep 'Browse the catalogue' >/dev/null
 docker run --rm "${run[@]}" "$image" queue-ping
 for _ in {1..30}; do
-    if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM river_job WHERE kind='probe'" | grep -qx completed; then
+    if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM river_job WHERE kind='probe'" | grep -x completed >/dev/null; then
         echo "Container passed migrations, HTTP readiness and queue processing."
         exit 0
     fi

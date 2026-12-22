@@ -63,40 +63,82 @@ pub(crate) async fn find(
     parent: Option<Uuid>,
     id: Uuid,
 ) -> Result<Option<Reference>> {
+    Ok(find_many(pool, parent, &[id]).await?.pop())
+}
+
+async fn find_many(pool: &PgPool, parent: Option<Uuid>, ids: &[Uuid]) -> Result<Vec<Reference>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     // Only the child and its immediate parents can verify this edge. Loading
     // siblings or a three-hop graph can exceed the relationship scope on a
     // single prolific artist or a long-running series.
     let mut owners: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
-         WHERE d.target=$1 AND ($2::uuid IS NULL OR d.source=$2)
-           AND NOT e.retired AND e.redirect IS NULL ORDER BY d.source",
+        "SELECT DISTINCT d.source FROM dependency d JOIN entity e ON e.id=d.source
+         WHERE d.target=ANY($1) AND ($2::uuid IS NULL OR d.source=$2)
+           AND NOT e.retired AND e.redirect IS NULL ORDER BY d.source
+         LIMIT CASE WHEN cardinality($1)>1 THEN 257 END",
     )
-    .bind(id)
+    .bind(ids)
     .bind(parent)
     .fetch_all(pool)
     .await?;
-    if owners.is_empty() {
-        return Ok(None);
+    if owners.is_empty() || (ids.len() > 1 && owners.len() > 256) {
+        return Ok(Vec::new());
     }
-    owners.push(id);
-    let mut snapshot = crate::archive::catalog::linked_scope(pool, &owners, id).await?;
+    owners.extend(ids);
+    owners.sort_unstable();
+    owners.dedup();
+    let mut snapshot = crate::archive::catalog::linked_scope(pool, &owners, ids).await?;
     sqlx::query_as(
-        "SELECT d.target AS id,p.entity_id AS parent,p.body->>'title' AS title,l AS link,
-            EXISTS(SELECT FROM projection WHERE entity_id=$2) AS saved
+        "SELECT DISTINCT ON (d.target) d.target AS id,p.entity_id AS parent,p.body->>'title' AS title,l AS link,
+            EXISTS(SELECT FROM projection WHERE entity_id=d.target) AS saved
         FROM dependency d JOIN projection p ON p.entity_id=d.source
         JOIN entity e ON e.id=d.target AND NOT e.retired AND e.redirect IS NULL
         JOIN entity owner ON owner.id=d.source AND NOT owner.retired AND owner.redirect IS NULL
         CROSS JOIN LATERAL jsonb_array_elements(p.links) l
         JOIN claim c ON c.entity_id=e.id AND c.scheme=l#>>'{target,scheme}'
             AND c.value=l#>>'{target,value}' AND c.kind=l#>>'{target,kind}'
-        WHERE ($1::uuid IS NULL OR d.source=$1) AND d.target=$2 AND l->>'entity_id'=$2::text
-        ORDER BY (l->>'relation'='episode') DESC,(p.language='en-US') DESC,(p.language='und') DESC,p.entity_id,p.language,l#>>'{target,scheme}' LIMIT 1",
+        WHERE ($1::uuid IS NULL OR d.source=$1) AND d.target=ANY($2) AND l->>'entity_id'=d.target::text
+        ORDER BY d.target,(l->>'relation'='episode') DESC,(p.language='en-US') DESC,(p.language='und') DESC,p.entity_id,p.language,l#>>'{target,scheme}'",
     )
     .bind(parent)
-    .bind(id)
-    .fetch_optional(&mut *snapshot)
+    .bind(ids)
+    .fetch_all(&mut *snapshot)
     .await
     .map_err(Into::into)
+}
+
+/// Verify all requested roots together. The same per-provider admission gate
+/// handles each verified edge and joins any work that is already in flight.
+pub(crate) async fn enqueue_missing(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    roots: &[Uuid],
+    page: &mut heya_metadata_api::CatalogBulkPage,
+) -> Result<()> {
+    let missing: Vec<_> = page
+        .unavailable
+        .iter()
+        .copied()
+        .filter(|id| roots.contains(id))
+        .collect();
+    for link in find_many(pool, None, &missing).await? {
+        if link.saved {
+            continue;
+        }
+        let decision = link.request(pool, jobs, actor).await?;
+        match (decision.state.as_str(), decision.request_id) {
+            ("pending", Some(receipt)) => {
+                page.pending.insert(link.id, receipt);
+            }
+            ("full" | "paused", _) => page.busy.push(link.id),
+            _ => continue,
+        }
+        page.unavailable.retain(|id| *id != link.id);
+    }
+    Ok(())
 }
 
 impl Reference {
@@ -118,6 +160,13 @@ impl Reference {
         let Some(key) = self.key_in(lang) else {
             return Ok(Decision::state("invalid"));
         };
+        if key.provider == "tvdb"
+            && key.kind.ends_with("episode")
+            && crate::catalog::tvdb::materialize(pool, &[self.id]).await? > 0
+        {
+            crate::archive::catalog::drain(pool).await?;
+            return Ok(Decision::matched(self.id));
+        }
         let decision = super::request(pool, jobs, actor, &key, Some(self.id), false).await?;
         if decision.entity_id.is_some_and(|id| id != self.id) {
             return Ok(Decision::state("no_match"));

@@ -3,7 +3,7 @@ members = ["crates/api", "crates/client"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 publish = false
 
@@ -27,6 +27,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [package]
 name = "heya-metadata"
+default-run = "heya-metadata"
 description = "Heya metadata"
 version.workspace = true
 edition.workspace = true
@@ -63,6 +64,11 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+base64 = "0.22"
+libc = "0.2"
+percent-encoding = "2"
 
 [dev-dependencies]
 tower.workspace = true

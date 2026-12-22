@@ -1,0 +1,48 @@
+#![cfg(unix)]
+
+#[path = "service/acceptance.rs"]
+mod acceptance;
+#[path = "service/album_tracks.rs"]
+mod album_tracks;
+#[path = "service/api_contract.rs"]
+mod api_contract;
+#[path = "service/availability.rs"]
+mod availability;
+#[path = "service/catalog.rs"]
+mod catalog;
+#[path = "service/columnar.rs"]
+mod columnar;
+#[path = "service/coverage.rs"]
+mod coverage;
+#[path = "service/enrichment.rs"]
+mod enrichment;
+#[path = "service/exchange.rs"]
+mod exchange;
+#[path = "service/fixtures.rs"]
+mod fixtures;
+#[path = "service/flows.rs"]
+mod flows;
+#[path = "service/languages.rs"]
+mod languages;
+#[path = "service/linked.rs"]
+mod linked;
+#[path = "service/mirror.rs"]
+mod mirror;
+#[path = "service/idle.rs"]
+mod opt_in;
+#[path = "service/optional.rs"]
+mod optional;
+#[path = "service/previews.rs"]
+mod previews;
+#[path = "service/readiness.rs"]
+mod readiness;
+#[path = "service/recommendations.rs"]
+mod recommendations;
+#[path = "service/scale.rs"]
+mod scale;
+#[path = "service/scheduler.rs"]
+mod scheduler;
+#[path = "service/support.rs"]
+mod support;
+#[path = "service/workload.rs"]
+mod workload;

@@ -75,9 +75,14 @@ Set `HEYA_METADATA_TOKEN` on the Heya media server. Its default service address 
 
 Read the [contribution instructions](AGENTS.md) before you start.
 
-Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit). Run `make hooks` once per clone. This sets the repository's local `core.hooksPath` to `.githooks`.
+Install rustfmt, Clippy, [Gitleaks v8](https://github.com/gitleaks/gitleaks) and [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit). Run `make hooks` once per clone to enable `.githooks`. If it reports an existing hook path or custom hooks, chain the repository hooks from your custom setup.
 
-- Commits check staged content for whitespace errors, secret files, leaked credentials and Rust formatting.
+The commit hook requires `timeout` or `gtimeout` from GNU coreutils if your system lacks `timeout`.
+It stops the commit after 13 seconds and allows one more second for tools to exit.
+Run `make fmt` to format the workspace. Review the diff and stage the changes you want.
+Run `git hook run pre-commit` with Git 2.36 or later to check the staged files again.
+
+- Commits check staged files for whitespace errors, private files, leaked credentials and Rust formatting. The hook leaves your staging choices intact.
 - Pushes scan outgoing history and check the exact committed files with rustfmt and RustSec. Version tag pushes also run strict Clippy and Rust tests. The advisory update requires network access.
 - Run `make secrets`, `make check` and `make audit` manually as needed. Release CI also runs [integration tests](docs/operations.md#verification) and checks the container.
 

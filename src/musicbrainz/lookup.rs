@@ -86,10 +86,15 @@ async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
         })));
     }
 
-    if !has(kind) {
-        return Ok(None);
-    }
-    let Some(mut doc) = store::document(pool, mirror.as_ref(), kind, id).await? else {
+    let document = if has(kind) {
+        store::document(pool, mirror.as_ref(), kind, id).await?
+    } else {
+        None
+    };
+    let Some(mut doc) = document else {
+        if kind == "recording" && has("release") {
+            return embedded_recording(pool, mirror.as_ref(), id).await;
+        }
         return Ok(None);
     };
     let (relation, field) = match kind {
@@ -104,6 +109,59 @@ async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
         }
     }
     Ok(Some(doc))
+}
+
+/// Release dumps embed recordings that have no standalone snapshot row.
+/// A published link only narrows the search. Recheck the recording MBID in
+/// the current edition so stale links and reordered tracks cannot misbind.
+async fn embedded_recording(
+    pool: &PgPool,
+    mirror: Option<&Mirror>,
+    id: Uuid,
+) -> Result<Option<Value>> {
+    let external = id.to_string();
+    let releases: Vec<String> = sqlx::query_scalar(
+        "SELECT r.value FROM claim c
+         JOIN entity song ON song.id=c.entity_id AND NOT song.retired
+         JOIN dependency d ON d.target=song.id
+         JOIN entity edition ON edition.id=d.source AND NOT edition.retired
+         JOIN claim r ON r.entity_id=edition.id AND r.kind='release' AND r.scheme='musicbrainz'
+         WHERE c.kind='recording' AND c.scheme='musicbrainz' AND c.value=$1
+         ORDER BY r.value LIMIT 3",
+    )
+    .bind(&external)
+    .fetch_all(pool)
+    .await?;
+    for release in releases.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
+        let Some(mut doc) = store::document(pool, mirror, "release", release).await? else {
+            continue;
+        };
+        // Keep a compact back-reference for downstream album and lyrics
+        // lookups. Copying the full media array here would duplicate the album.
+        let parent = json!({"id":release, "title":doc["title"], "date":doc["date"]});
+        for medium in doc
+            .get_mut("media")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for track in medium
+                .get_mut("tracks")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if track["recording"]["id"].as_str() == Some(&external) {
+                    let mut recording = track["recording"].take();
+                    if recording["releases"].as_array().is_none_or(Vec::is_empty) {
+                        recording["releases"] = Value::Array(vec![parent]);
+                    }
+                    return Ok(Some(recording));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 // Process one keyset page. A co-occurring name is never evidence. Only a

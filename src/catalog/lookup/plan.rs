@@ -26,6 +26,30 @@ pub(in crate::catalog) async fn local_hits(
     let Some(q) = d.query.as_deref().filter(|_| d.ids.is_empty()) else {
         return Ok(Vec::new());
     };
+    // Resolve a single exact mirror result to a selectable catalogue UUID.
+    // The client must still corroborate the candidate or ask for review.
+    if d.kind == "artist" && crate::musicbrainz::read_enabled() && crate::archive::catalog_enabled()
+    {
+        let name = super::name_key(q);
+        if !name.is_empty() {
+            let mut exact = catalog::search::all(pool, q, Some("artist"), lang, None, 20, 0)
+                .await?
+                .into_iter()
+                .filter(|hit| super::name_key(&hit.title) == name);
+            if let Some(mut hit) = exact.next()
+                && exact.next().is_none()
+                && let Some(mbid) = hit.musicbrainz
+            {
+                let id = catalog::access::open_id(pool, mbid).await?;
+                if let Some(saved) = catalog::store::published(pool, id, lang).await?
+                    && saved.record.ids.get("musicbrainz") == Some(&mbid.to_string())
+                {
+                    hit.id = Some(id);
+                    return Ok(vec![hit]);
+                }
+            }
+        }
+    }
     let mut hits = super::search(pool, q, Some(&d.kind), lang, d.year, 20, 0).await?;
     if let Some(hints) = &d.hints {
         super::rank(hints, pool, &mut hits, lang).await?;

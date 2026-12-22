@@ -26,6 +26,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .description("Retry the identical body with the same installation-scoped key. A 202 returns a durable lookup at Location. For needs_selection, submit a fresh key, evidence.kind and exactly one of entity_id (local hit) or candidate (provider hit). A ready result links to the catalogue. Optional sections continue independently.")
             .response::<200,Json<LookupResult>>().response::<202,Json<PendingDecision>>()
             .response::<409,Json<Problem>>().response::<429,Json<Problem>>()))
+        .api_route("/v1/lookups/fingerprint",post_with(fingerprint,|op|authenticated("Requests",op)
+            .id("lookupFingerprint").summary("Identify a track by Chromaprint")
+            .description("Send duration and compressed Chromaprint with a new request key. Results use private lookup receipts and require explicit selection. Only a digest and the results remain after processing.")
+            .response::<200,Json<LookupResult>>().response::<202,Json<PendingDecision>>()
+            .response::<409,Json<Problem>>().response::<429,Json<Problem>>()))
         .api_route("/v1/lookups/{request_id}",get_with(status,|op|authenticated("Requests",op)
             .id("lookupStatus").summary("Recover a private lookup")
             .description("Available for 30 days after completion, independent of provider cache refreshes.")
@@ -47,10 +52,20 @@ async fn submit(
     Extension(jobs): Extension<riverqueue::Client>,
     Json(input): Json<Lookup>,
 ) -> Result<Response, ApiError> {
-    match flows::submit(&pool, &jobs, client, input)
-        .await
-        .map_err(ApiError::unavailable)?
-    {
+    reply(flows::submit(&pool, &jobs, client, input).await)
+}
+
+async fn fingerprint(
+    Actor(client): Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<riverqueue::Client>,
+    Json(input): Json<heya_metadata_api::FingerprintLookup>,
+) -> Result<Response, ApiError> {
+    reply(flows::fingerprint(&pool, &jobs, client, input).await)
+}
+
+fn reply(result: anyhow::Result<Submission>) -> Result<Response, ApiError> {
+    match result.map_err(ApiError::unavailable)? {
         Submission::Invalid => Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")),
         Submission::Conflict => Err(ApiError::new(StatusCode::CONFLICT, "idempotency_conflict")),
         Submission::Full => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "queue_full")),

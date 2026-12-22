@@ -3,6 +3,7 @@ pub mod access;
 pub mod anime;
 pub mod anime_sources;
 mod books;
+pub(crate) mod bulk;
 pub mod candidates;
 pub mod commands;
 mod coverage;
@@ -27,6 +28,7 @@ mod store;
 pub mod suggestions;
 pub mod sync;
 pub mod tracklist;
+mod tvdb;
 pub mod tvmaze;
 pub mod watch;
 
