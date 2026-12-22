@@ -142,7 +142,11 @@ async fn build(pool: &sqlx::PgPool) -> Result<bool> {
             cursor = next;
         }
         let count = slices.len() as u32;
-        futures_util::future::try_join_all(slices.iter().map(|rows| insert(db, rows))).await?;
+        let run = async |at: usize| match slices.get(at) {
+            Some(rows) => insert(db, rows).await,
+            None => Ok(()),
+        };
+        tokio::try_join!(run(0), run(1), run(2))?;
         step += count;
         tracing::info!(slices = step, "indexed songs from MusicBrainz releases");
         if !last {
