@@ -138,13 +138,14 @@ pub(super) async fn fill_seasons(
         }) else {
             continue;
         };
-        let [pos] = link.placements.as_slice() else {
+        // TheXEM can add other numberings to the same link.
+        let Some(pos) = link.placements.iter().find(|p| p.scheme == "tvdb") else {
             continue;
         };
         let Ok(n) = pos.episode.parse::<i32>() else {
             continue;
         };
-        if pos.scheme != "tvdb" || n < 1 || pos.season < 0 {
+        if n < 1 || pos.season < 0 {
             continue;
         }
         if let Some(old) = seen.insert(&target.value, pos.season) {

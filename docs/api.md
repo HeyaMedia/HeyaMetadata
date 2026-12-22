@@ -347,11 +347,34 @@ For premiere dates and broadcast schedules, request `section=tvmaze`. A TVmaze I
 
 Request `section=numbering` for a series with a TVDB ID. Heya splits a single TMDB season only when TheXEM covers all regular episodes exactly once under a consistent order. It prefers AniDB, then scene, then TVDB, and takes the first that covers every episode. Specials retain their original structure.
 
+An anime series without a TheXEM split can carry `heya_absolute` placements on its TVDB links. Each names the season, episode and absolute position. Heya publishes them only when the TVDB positions are unique and complete, and TVDB and TMDB have the same seasons.
+
 Follow `relation=season` on the series, then `relation=episode` on the season. `detail.data.season_order` gives the inclusive source ranges. Episode UUIDs and TMDB addresses remain stable. `relation=source_season` preserves the original season. To find a particular placement, use `GET /v1/catalog/{id}/links?order=thexem&season=2&number=1`. See [anime mappings](operations.md#anime-mappings) for imports and entry details.
 
 ## Artists and releases
 
 A Deezer or Apple Music artist can gain a MusicBrainz ID later. Request `section=musicbrainz` or discover the MBID directly. A verified storefront URL can confirm the existing UUID. A conflicting Last.fm MBID parks that source. Two independently published profiles require a [reviewed correction](operations.md#operator-commands).
+
+### Music credits
+
+Send MusicBrainz IDs to `POST /v1/catalog/credits` to read who made each recording.
+Send all recordings of an album in one request.
+
+| Request field | Content |
+| --- | --- |
+| `recordings` | Up to 500 recording IDs |
+| `releases` | Up to 16 release IDs |
+
+The response maps each ID with credits.
+A recording has `credits` and the `works` that it performs. Each work has an `id`, a `title` and `credits`.
+A release has a list of credits.
+
+Each credit has a `role`, `attributes`, a `name` and an `artist` ID.
+`role` is the MusicBrainz relationship type. `attributes` holds instruments, voices and qualifiers.
+`name` is the name as credited.
+
+The service reads only its local MusicBrainz copy.
+It returns `503` until that copy is published.
 
 ### MusicBrainz release groups
 

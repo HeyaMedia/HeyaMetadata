@@ -508,6 +508,7 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
             super::anime::seasons::write(tx, &mut record, &links, &mut mapped).await?;
         }
         super::tvdb::fill_seasons(tx, &mut record, &mut links).await?;
+        super::anime::publish_absolute(&record, &mut links);
         // Only a verified ID can collapse duplicate credits. Preserve distinct roles,
         // disc positions, and numbering assertions even if names or dates coincide.
         let mut seen = BTreeSet::new();

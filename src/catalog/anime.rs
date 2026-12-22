@@ -1,4 +1,5 @@
 //! Translate numbering evidence without merging series and cour identities.
+mod absolute;
 pub mod order;
 pub(super) mod recommendations;
 pub mod seasons;
@@ -316,6 +317,8 @@ pub fn partition(links: &mut [Link]) {
         }
     }
 }
+
+pub(super) use absolute::publish as publish_absolute;
 
 // Offline imports are privileged CLI operations. Only rows for the selected entity
 // enter storage. Untrusted API users cannot inject mappings or arbitrary source URLs.
