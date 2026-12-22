@@ -291,10 +291,21 @@ async fn resolve(
             let id = source.entity_id.context("missing provider identity")?;
             let matched: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM projection p JOIN entity e ON p.entity_id=e.id
-                WHERE e.id=$1 AND NOT e.retired AND p.body->'ids' @> $2::jsonb)",
+                WHERE e.id=$1 AND NOT e.retired AND (
+                    p.body->'ids' @> $2::jsonb OR (
+                        e.kind='recording' AND p.body->'ids' ? 'musicbrainz'
+                        AND p.body->'ids' @> ($2::jsonb - 'musicbrainz')
+                        AND EXISTS (SELECT FROM source_record s WHERE s.generation=$3
+                            AND s.entity_id=e.id AND s.provider='musicbrainz' AND s.kind=e.kind
+                            AND s.state='ready' AND s.external=$2->>'musicbrainz')
+                        AND NOT EXISTS (SELECT FROM claim c JOIN projection other ON other.entity_id=c.entity_id
+                            WHERE c.kind=e.kind AND c.scheme='musicbrainz' AND c.value=$2->>'musicbrainz'
+                              AND c.entity_id<>e.id)
+                    )))",
             )
             .bind(id)
             .bind(&req.ids)
+            .bind(generation)
             .fetch_one(&mut **tx)
             .await?;
             if matched {

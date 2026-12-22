@@ -10,6 +10,15 @@ fn lookup_allowed(user: Option<&str>, now: std::time::SystemTime) -> bool {
             .is_ok_and(|t| t.as_secs() < 1_798_761_600)
 }
 
+pub(super) fn recording_redirect(original: &str, location: &str) -> Option<String> {
+    let target = location
+        .strip_prefix("https://musicbrainz.org/ws/2/recording/")?
+        .split('?')
+        .next()?;
+    let canonical = crate::catalog::music::mbid(target)?;
+    (canonical != original && canonical == target).then_some(canonical)
+}
+
 impl Provider {
     pub(super) async fn music(
         &self,
@@ -330,8 +339,15 @@ impl Provider {
                         ("query", params.query.as_str()),
                     ])
                 } else {
+                    let id = match continuation {
+                        Some(target) if kind == "recording" => crate::catalog::music::mbid(target)
+                            .filter(|id| id != &key.external)
+                            .ok_or(Outcome::Invalid)?,
+                        Some(_) => return Err(Outcome::Invalid),
+                        None => key.external.clone(),
+                    };
                     self.client
-                        .get(format!("{origin}/ws/2/{path}/{}", key.external))
+                        .get(format!("{origin}/ws/2/{path}/{id}"))
                         .query(&[("fmt", "json"), ("inc", includes)])
                 }
             }

@@ -171,6 +171,14 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             _ => Outcome::Invalid,
         };
     }
+    if key.provider == "apple"
+        && data["resultCount"] == 0
+        && data["results"].as_array().is_some_and(Vec::is_empty)
+        && data["errorMessage"].is_null()
+        && data["error"].is_null()
+    {
+        return Outcome::Missing;
+    }
     if key.provider == "deezer" && data["error"]["code"] == 4 {
         return Outcome::Limited(60);
     }

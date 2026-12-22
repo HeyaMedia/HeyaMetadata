@@ -266,10 +266,19 @@ pub async fn publish(
         }
     }
     let mut claims = facts.ids.clone();
-    if key.provider == "musicbrainz" && claims.get("musicbrainz") == Some(&key.external) {
-        music_claims(tx, &key.kind, &mut claims).await?;
+    // A merged recording has a permanent redirect. Resolve ownership using
+    // the verified target, but keep the receipt on its original source key.
+    let target = claims
+        .get("musicbrainz")
+        .filter(|id| {
+            key.provider == "musicbrainz" && key.kind == "recording" && **id != key.external
+        })
+        .map(|id| SourceKey::new("musicbrainz", "recording", id, &key.language));
+    let identity = target.as_ref().unwrap_or(key);
+    if identity.provider == "musicbrainz" && claims.get("musicbrainz") == Some(&identity.external) {
+        music_claims(tx, &identity.kind, &mut claims).await?;
     }
-    join_references(tx, key, &claims).await?;
+    join_references(tx, identity, &claims).await?;
     let Some(id) = identify(tx, &key.kind, &claims).await? else {
         return Ok(false);
     };

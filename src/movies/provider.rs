@@ -194,6 +194,19 @@ impl Provider {
         match response.status() {
             StatusCode::OK => {}
             StatusCode::MOVED_PERMANENTLY
+                if key.provider == "musicbrainz"
+                    && key.kind == "recording"
+                    && continuation.is_none() =>
+            {
+                // Queue another rate-limited request. Never pass a redirect URL
+                // or its query string to the HTTP client.
+                return headers
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|url| music::recording_redirect(&key.external, url))
+                    .map_or(Outcome::Invalid, |id| Outcome::Continue(Some(id)));
+            }
+            StatusCode::MOVED_PERMANENTLY
                 if key.provider == "tvmaze"
                     && continuation.is_none()
                     && crate::catalog::tvmaze::lookup(&key.external).is_some() =>
@@ -289,6 +302,15 @@ impl Provider {
             && !matches!(key.kind.as_str(), "album_preview" | "track_video")
         {
             *raw = Some(body.clone());
+        }
+        if key.provider == "musicbrainz"
+            && key.kind == "recording"
+            && let Some(id) = continuation
+        {
+            // Parsing against the verified target still rejects an unrelated
+            // response. The original source key remains the receipt identity.
+            let target = SourceKey::new("musicbrainz", "recording", id, &key.language);
+            return parse(&body, &target);
         }
         if key.provider == "tvmaze"
             && let Some(id) = continuation
@@ -400,6 +422,54 @@ mod tests {
             assert!(matches!(parse(body.as_bytes(), &key), Outcome::Missing));
             assert!(matches!(parse(b"{}", &key), Outcome::Invalid));
         }
+    }
+
+    #[test]
+    fn apple_empty_recording_lookup_is_a_miss_only_for_a_consistent_response() {
+        let key = SourceKey::new("apple", "recording", "123", "und");
+        let result = |body: &str| parse(body.as_bytes(), &key);
+        assert!(matches!(
+            result(r#"{"resultCount":0,"results":[]}"#),
+            Outcome::Missing
+        ));
+        for body in [
+            r#"{"resultCount":1,"results":[]}"#,
+            r#"{"resultCount":0}"#,
+            r#"{"resultCount":0,"results":[],"errorMessage":"invalid"}"#,
+        ] {
+            assert!(matches!(result(body), Outcome::Invalid));
+        }
+    }
+
+    #[test]
+    fn a_recording_redirect_requires_a_new_mbid_at_the_same_endpoint() {
+        let old = "0cc4c900-309b-464a-aa44-f795ff8e144b";
+        let current = "8aefc52f-cad1-49d5-9136-d674ff4d59dc";
+        let base = "https://musicbrainz.org/ws/2/recording";
+        let url = format!("{base}/{current}?fmt=json&inc=artist-credits");
+        assert_eq!(
+            music::recording_redirect(old, &url).as_deref(),
+            Some(current)
+        );
+        for other in [
+            format!("{base}/{old}"),
+            format!("{base}/bad-id"),
+            format!("{base}/{current}/extra"),
+            url.replace("recording", "release"),
+            url.replace("musicbrainz.org", "musicbrainz.org.example"),
+        ] {
+            assert!(music::recording_redirect(old, &other).is_none());
+        }
+        let key = SourceKey::new("musicbrainz", "recording", current, "und");
+        let body = |id| format!(r#"{{"id":"{id}","title":"Track"}}"#);
+        assert!(matches!(
+            parse(body(old).as_bytes(), &key),
+            Outcome::Invalid
+        ));
+        assert!(matches!(
+            parse(body(current).as_bytes(), &key),
+            Outcome::Found(_)
+        ));
     }
 
     #[test]

@@ -111,6 +111,28 @@ pub fn combine(
     let mut detail = primary.facts.detail.clone()?;
     let (title, selected) = pick(&inputs, language, false)?;
     let mut evidence = BTreeMap::from([("title".to_owned(), selected)]);
+    // Keep every attested former MBID without creating additional owners
+    // or changing the canonical ID when another source wins the title.
+    if let Some(current) = ids.get("musicbrainz")
+        && matches!(detail, Detail::Recording(_))
+    {
+        for input in &inputs {
+            if input.provider == "musicbrainz"
+                && input.facts.ids.get("musicbrainz") == Some(current)
+                && input.external != *current
+                && super::music::mbid(&input.external).is_some()
+            {
+                evidence.insert(
+                    format!("ids.musicbrainz.{}", input.external),
+                    Evidence {
+                        source: input.provider.clone(),
+                        language: None,
+                        rule: "permanent_redirect".into(),
+                    },
+                );
+            }
+        }
+    }
     if let Detail::Book(book) | Detail::Audiobook(book) = &detail {
         evidence.insert(
             "detail".into(),
