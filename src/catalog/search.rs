@@ -523,7 +523,11 @@ pub async fn all(
             )
         })
     {
-        return lookup::search(pool, query, kind, language, year, limit, offset).await;
+        let mut hits = lookup::search(pool, query, kind, language, year, limit, offset).await?;
+        if offset == 0 {
+            super::found::extend(pool, &mut hits, query, kind, year, limit).await?;
+        }
+        return Ok(hits);
     }
     if query.trim().is_empty()
         || query.len() > 256

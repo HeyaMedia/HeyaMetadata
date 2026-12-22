@@ -52,7 +52,11 @@ pub(in crate::catalog) async fn local_hits(
     }
     let artist = d.hints.as_ref().and_then(|h| h.artist.as_deref());
     let length = d.hints.as_ref().and_then(|h| h.duration_ms);
-    let strict = d.kind == "recording" && artist.is_some() && length.is_some();
+    // A song with an artist and a length binds by strict rules, which need every
+    // recording that the provider knows. A name match here cannot replace them.
+    if d.kind == "recording" && artist.is_some() && length.is_some() {
+        return Ok(Vec::new());
+    }
     // Sources can disagree on a year. Try the given one first.
     let years = if d.year.is_some() {
         vec![d.year, None]
@@ -61,11 +65,7 @@ pub(in crate::catalog) async fn local_hits(
     };
     for year in years {
         let mut hits = super::search(pool, q, Some(&d.kind), lang, year, 20, 0).await?;
-        // A song with an artist and a length has stricter rules, which need
-        // the provider's full answer. A light record is not enough.
-        if !strict {
-            found::extend(pool, &mut hits, q, Some(&d.kind), year, 20).await?;
-        }
+        found::extend(pool, &mut hits, q, Some(&d.kind), year, 20).await?;
         if let Some(hints) = &d.hints {
             super::rank(hints, pool, &mut hits, lang).await?;
         }
