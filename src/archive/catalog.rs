@@ -389,6 +389,16 @@ pub(crate) async fn linked_scope(
 }
 
 pub(crate) async fn family_scope(pool: &PgPool, id: Uuid) -> sqlx::Result<Tx<'static>> {
+    related_scope(pool, id, 3).await
+}
+
+/// The record and what it links to, or what links to it. An artist's releases
+/// need this alone: their tracks and other artists can be thousands more.
+pub(crate) async fn direct_scope(pool: &PgPool, id: Uuid) -> sqlx::Result<Tx<'static>> {
+    related_scope(pool, id, 1).await
+}
+
+async fn related_scope(pool: &PgPool, id: Uuid, depth: i32) -> sqlx::Result<Tx<'static>> {
     if !super::catalog_enabled() {
         return pool.begin().await;
     }
@@ -396,10 +406,11 @@ pub(crate) async fn family_scope(pool: &PgPool, id: Uuid) -> sqlx::Result<Tx<'st
         "WITH RECURSIVE family(id,depth) AS (SELECT $1::uuid,0 UNION
             SELECT n.id,f.depth+1 FROM family f CROSS JOIN LATERAL
             (SELECT target AS id FROM dependency WHERE source=f.id UNION
-             SELECT source FROM dependency WHERE target=f.id) n WHERE depth<3)
+             SELECT source FROM dependency WHERE target=f.id) n WHERE depth<$2)
          SELECT DISTINCT f.id FROM family f JOIN projection p ON p.entity_id=f.id LIMIT 4001",
     )
     .bind(id)
+    .bind(depth)
     .fetch_all(pool)
     .await?;
     if ids.len() > 4000 {

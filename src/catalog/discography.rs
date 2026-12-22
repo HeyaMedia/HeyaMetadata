@@ -39,7 +39,7 @@ pub async fn read(pool: &PgPool, artist_id: Uuid) -> sqlx::Result<Option<Discogr
     if !artist {
         return Ok(None);
     }
-    let mut snapshot = crate::archive::catalog::family_scope(pool, artist_id).await?;
+    let mut snapshot = crate::archive::catalog::direct_scope(pool, artist_id).await?;
     let rows = sqlx::query_as::<_, Row>(include_str!("discography.sql"))
         .bind(artist_id)
         .fetch_all(&mut *snapshot)
@@ -77,7 +77,7 @@ pub async fn review(
             && (1..=500).contains(&reason.trim().chars().count()),
         "provide actor and reason"
     );
-    let mut tx = crate::archive::catalog::family_scope(pool, artist).await?;
+    let mut tx = crate::archive::catalog::direct_scope(pool, artist).await?;
     sqlx::query("SELECT id FROM entity WHERE id=$1 AND kind='artist' AND NOT retired FOR UPDATE")
         .bind(artist)
         .fetch_one(&mut *tx)
