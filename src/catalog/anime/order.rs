@@ -13,15 +13,16 @@ fn mapping(links: &[Link], count: i32) -> Option<Vec<(usize, i32, i32)>> {
     if !(2..=10_000).contains(&count) {
         return None;
     }
-    let mut by_number = BTreeMap::new();
     // Prefer a complete split over a continuous alternate numbering (e.g.
-    // Detective Conan). Never switch schemes halfway through an order.
-    let scheme = ["anidb", "scene", "tvdb"].into_iter().find(|s| {
-        links
-            .iter()
-            .filter(|l| l.source.as_deref() == Some("thexem") && l.relation == "placement")
-            .any(|l| place(l, s).is_some_and(|p| p.season > 1))
-    })?;
+    // Detective Conan). Never switch schemes halfway through an order. A
+    // partial split in one scheme does not hide a complete one in the next.
+    ["anidb", "scene", "tvdb"]
+        .into_iter()
+        .find_map(|scheme| split(links, count, scheme))
+}
+
+fn split(links: &[Link], count: i32, scheme: &str) -> Option<Vec<(usize, i32, i32)>> {
+    let mut by_number = BTreeMap::new();
     for (index, link) in links.iter().enumerate() {
         if link.source.as_deref() != Some("thexem") || link.relation != "placement" {
             continue;

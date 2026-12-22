@@ -345,7 +345,7 @@ For premiere dates and broadcast schedules, request `section=tvmaze`. A TVmaze I
 
 ### Anime season order
 
-Request `section=numbering` for a series with a TVDB ID. Heya splits a single TMDB season only when TheXEM covers all regular episodes exactly once under a consistent order. It prefers AniDB, then scene, then TVDB. Specials retain their original structure.
+Request `section=numbering` for a series with a TVDB ID. Heya splits a single TMDB season only when TheXEM covers all regular episodes exactly once under a consistent order. It prefers AniDB, then scene, then TVDB, and takes the first that covers every episode. Specials retain their original structure.
 
 Follow `relation=season` on the series, then `relation=episode` on the season. `detail.data.season_order` gives the inclusive source ranges. Episode UUIDs and TMDB addresses remain stable. `relation=source_season` preserves the original season. To find a particular placement, use `GET /v1/catalog/{id}/links?order=thexem&season=2&number=1`. See [anime mappings](operations.md#anime-mappings) for imports and entry details.
 
