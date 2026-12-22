@@ -376,6 +376,30 @@ Each credit has a `role`, `attributes`, a `name` and an `artist` ID.
 The service reads only its local MusicBrainz copy.
 It returns `503` until that copy is published.
 
+### Song lyrics
+
+Send one song to `POST /v1/lyrics` when a listener opens it.
+
+| Request field | Content |
+| --- | --- |
+| `artist`, `title` | Required |
+| `album` | Send it when known. It must then match. |
+| `duration_ms` | Required |
+
+| `state` | Meaning |
+| --- | --- |
+| `found` | `synced` (LRC) and `plain` text, or `instrumental` |
+| `missing` | No record matches |
+| `busy` | Ask again after `retry_seconds`. |
+| `disabled` | `lrclib` is not in `HEYA_METADATA_ENABLED`. |
+| `unavailable` | The provider did not answer. |
+
+The artist, title and album must match, without regard to case or to the kind of hyphen or apostrophe.
+The length must be within 2.5 seconds. Without an album, the service searches and applies the same rules.
+
+The service asks LRCLIB with the client name `MetadataClient/1.0`. It shares the `lrclib` request spacing with the workers.
+It does not store the text. It remembers a song without a record for one day, until it restarts.
+
 ### MusicBrainz release groups
 
 An artist profile can include only the first 25 groups. Use `section=release_groups` to request the first 100. Compare `record.metrics["musicbrainz.release_groups.through"]` with `record.metrics["musicbrainz.release_groups.total"]`. While behind, request the next offset, such as `release_groups:100`, up to 1,900. Each page has its own budget. A changed total can reset the contiguous range.
