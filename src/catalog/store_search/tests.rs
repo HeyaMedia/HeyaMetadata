@@ -4,7 +4,7 @@ use serde_json::json;
 
 fn key(provider: &str, artist: Option<&str>, duration: Option<i64>, title: &str) -> SourceKey {
     let wanted = Wanted::new(title, artist, duration);
-    search_key(provider, title.to_lowercase(), None, wanted).unwrap()
+    search_key(provider, KIND, title.to_lowercase(), None, wanted).unwrap()
 }
 
 fn row(id: u64, title: &str, artist: &str, seconds: u64, isrc: &str) -> Value {

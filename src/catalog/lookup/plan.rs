@@ -243,9 +243,19 @@ pub(in crate::catalog) async fn plan(
         let artist = hints.and_then(|h| h.artist.as_deref());
         candidates::Query {
             // Only a text lookup can continue at the stores.
-            store: (d.kind == "recording" && d.ids.is_empty()).then(|| {
-                catalog::store_search::Wanted::new(q, artist, hints.and_then(|h| h.duration_ms))
-            }),
+            store: match d.kind.as_str() {
+                _ if !d.ids.is_empty() => None,
+                "recording" => Some(catalog::store_search::Wanted::new(
+                    q,
+                    artist,
+                    hints.and_then(|h| h.duration_ms),
+                )),
+                "release_group" if artist.is_some() => Some(catalog::store_search::Wanted {
+                    tracks: hints.and_then(|h| h.track_count),
+                    ..catalog::store_search::Wanted::new(q, artist, None)
+                }),
+                _ => None,
+            },
             ..candidates::Query::text(
                 q,
                 d.year,

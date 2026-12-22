@@ -302,9 +302,10 @@ async fn following(
 pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
     let waiting: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.id FROM lookup_request r JOIN source_record s ON s.generation=r.generation
-         WHERE r.outcome IS NULL AND s.kind='search_recording' AND s.state='ready'
+         WHERE r.outcome IS NULL AND s.kind=ANY($1) AND s.state='ready'
          ORDER BY r.created_at,r.id LIMIT 16",
     )
+    .bind(super::store_search::KINDS.as_slice())
     .fetch_all(pool)
     .await?;
     for id in waiting {

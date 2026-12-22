@@ -16,6 +16,11 @@ use sqlx::{PgPool, types::Json};
 use std::collections::BTreeSet;
 
 const KIND: &str = "search_recording";
+/// Stores list editions. MusicBrainz groups them.
+const GROUP_KIND: &str = "search_release_group";
+const ALBUM_KIND: &str = "search_release";
+/// Every search that can continue at another provider.
+pub(crate) const KINDS: [&str; 3] = [KIND, GROUP_KIND, ALBUM_KIND];
 const STORES: [&str; 2] = ["deezer", "apple"];
 const DURATION_MS: u64 = 3000;
 // Store clocks round to seconds. Entries this close have the same length.
@@ -32,6 +37,9 @@ pub struct Wanted {
     pub title: String,
     pub artist: Option<String>,
     pub duration_ms: Option<i64>,
+    /// Tracks we have of an album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<i32>,
     /// Set on the one MusicBrainz check of a store's recording code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
@@ -65,6 +73,17 @@ fn wanted(key: &SourceKey) -> Option<(Query, Wanted)> {
     Some((query, wanted))
 }
 
+/// An album search that carries our artist, at MusicBrainz or a store.
+fn album(key: &SourceKey) -> Option<(Query, Wanted)> {
+    match (key.provider.as_str(), key.kind.as_str()) {
+        ("musicbrainz", GROUP_KIND) | ("deezer" | "apple", ALBUM_KIND) => {}
+        _ => return None,
+    }
+    let mut query: Query = serde_json::from_str(&key.external).ok()?;
+    let wanted = query.store.take()?;
+    Some((query, wanted))
+}
+
 pub(crate) fn requested(key: &SourceKey) -> Option<Wanted> {
     wanted(key).map(|(_, wanted)| wanted)
 }
@@ -87,6 +106,7 @@ fn deezer_search() -> bool {
 /// send. It waits behind lookups by ID, and its empty answer stays for 30 days.
 pub(crate) fn strict(key: &SourceKey) -> bool {
     wanted(key).is_some_and(|(_, w)| w.isrc.is_none() && w.complete())
+        || (key.kind == ALBUM_KIND && album(key).is_some())
 }
 
 // Lucene reads these as operators, also in parts of a quoted phrase.
@@ -424,8 +444,111 @@ fn choice(entry: Entry, provider: &str, bind: bool) -> Choice {
     }
 }
 
+struct Album {
+    id: String,
+    title: String,
+    artist: String,
+    tracks: i64,
+    date: Option<String>,
+}
+
+fn albums(provider: &str, data: &Value) -> Option<Vec<Album>> {
+    let apple = provider == "apple";
+    let rows = data[if apple { "results" } else { "data" }].as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                let id = row[if apple { "collectionId" } else { "id" }]
+                    .as_u64()
+                    .filter(|n| *n > 0)?;
+                let mut title = text(&row[if apple { "collectionName" } else { "title" }])?;
+                for suffix in [" - Single", " - EP"] {
+                    if apple && let Some(plain) = title.strip_suffix(suffix) {
+                        title = plain.to_owned();
+                    }
+                }
+                Some(Album {
+                    id: id.to_string(),
+                    title,
+                    artist: if apple {
+                        text(&row["artistName"])
+                    } else {
+                        text(&row["artist"]["name"])
+                    }?,
+                    tracks: row[if apple { "trackCount" } else { "nb_tracks" }].as_i64()?,
+                    date: text(&row["releaseDate"])
+                        .and_then(|v| v.split('T').next().map(str::to_owned)),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn same_album(wanted: &Wanted, album: &Album) -> bool {
+    let ours = reading(
+        &wanted.title,
+        "",
+        wanted.artist.as_deref().unwrap_or_default(),
+    );
+    let theirs = reading(&album.title, "", &album.artist);
+    // A store shows one main artist where a joint album has several.
+    let credited = ours.credits.agrees(&theirs.credits)
+        || ours.credits.joint.contains(&theirs.credits.head)
+        || theirs.credits.joint.contains(&ours.credits.head);
+    !ours.title.is_empty()
+        && ours.title == theirs.title
+        && ours.versions == theirs.versions
+        && credited
+}
+
+/// Albums with our title and artist. One binds when its track count fits: the
+/// same number, or more when we have several of its tracks. A single and an
+/// album can share a title, so one loose track never names an album.
+fn parse_albums(key: &SourceKey, wanted: &Wanted, data: &Value) -> Option<Vec<Choice>> {
+    let mut found: Vec<Album> = Vec::new();
+    for album in albums(&key.provider, data)? {
+        // Stores repeat an album for other regions and clean versions.
+        if same_album(wanted, &album) && found.iter().all(|other| other.tracks != album.tracks) {
+            found.push(album);
+        }
+    }
+    let ours = wanted.tracks.map(i64::from);
+    let fits = |album: &&Album| ours == Some(album.tracks);
+    let larger = |album: &&Album| ours.is_some_and(|n| n > 1 && album.tracks > n);
+    let bound = found.iter().find(fits).or_else(|| {
+        let mut larger = found.iter().filter(larger);
+        larger.next().filter(|_| larger.next().is_none())
+    });
+    let bound = bound.map(|album| album.id.clone());
+    if let Some(id) = &bound {
+        found.retain(|album| album.id == *id);
+    }
+    Some(
+        found
+            .into_iter()
+            .map(|album| Choice {
+                kind: "release".into(),
+                ids: [(key.provider.clone(), album.id)].into(),
+                title: album.title,
+                date: album.date,
+                recording: None,
+                artist: Some(album.artist),
+                duration_ms: None,
+                store: None,
+                bind: bound.is_some(),
+            })
+            .collect(),
+    )
+}
+
 /// Keep one entry of each agreeing song. Only a single song can bind.
 pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
+    if let Some((_, wanted)) = album(key) {
+        if !data["error"].is_null() || !data["errorMessage"].is_null() {
+            return None;
+        }
+        return parse_albums(key, &wanted, data);
+    }
     let (_, wanted) = wanted(key)?;
     if !data["error"].is_null() || !data["errorMessage"].is_null() {
         return None;
@@ -503,7 +626,8 @@ pub(crate) fn request(
     origin: &str,
     key: &SourceKey,
 ) -> Option<reqwest::RequestBuilder> {
-    let (_, wanted) = wanted(key)?;
+    let albums = key.kind == ALBUM_KIND;
+    let (_, wanted) = if albums { album(key)? } else { wanted(key)? };
     let title = split_featured(&wanted.title).0.replace('"', " ");
     let artist = wanted
         .artist
@@ -511,12 +635,14 @@ pub(crate) fn request(
         .map(|a| split_featured(a).0.replace('"', " "));
     let request = match key.provider.as_str() {
         "deezer" => {
+            // Deezer answers its quoted field filters with nothing.
             let query = match artist {
-                Some(artist) => format!("artist:\"{artist}\" track:\"{title}\""),
-                None => format!("track:\"{title}\""),
+                Some(artist) => format!("{artist} {title}"),
+                None => title,
             };
+            let path = if albums { "album" } else { "track" };
             client
-                .get(format!("{origin}/search/track"))
+                .get(format!("{origin}/search/{path}"))
                 .query(&[("q", query.as_str()), ("limit", LIMIT)])
         }
         "apple" => {
@@ -527,7 +653,7 @@ pub(crate) fn request(
             client.get(format!("{origin}/search")).query(&[
                 ("term", term.as_str()),
                 ("media", "music"),
-                ("entity", "song"),
+                ("entity", if albums { "album" } else { "song" }),
                 ("country", "US"),
                 ("limit", LIMIT),
             ])
@@ -539,6 +665,7 @@ pub(crate) fn request(
 
 fn search_key(
     provider: &str,
+    kind: &str,
     query: String,
     year: Option<i32>,
     wanted: Wanted,
@@ -552,14 +679,14 @@ fn search_key(
     };
     Ok(SourceKey::new(
         provider,
-        KIND,
+        kind,
         &serde_json::to_string(&query)?,
         "und",
     ))
 }
 
-fn detail(provider: &str, id: &str) -> SourceKey {
-    SourceKey::new(provider, "recording", id, "und")
+fn detail(provider: &str, kind: &str, id: &str) -> SourceKey {
+    SourceKey::new(provider, kind, id, "und")
 }
 
 // A store without a configured worker adapter cannot answer.
@@ -583,8 +710,13 @@ pub(crate) async fn follow(
     key: &SourceKey,
     choices: &[Choice],
 ) -> Result<Option<SourceKey>> {
-    let Some((query, mut wanted)) = wanted(key) else {
+    let Some((query, mut wanted)) = wanted(key).or_else(|| album(key)) else {
         return Ok(None);
+    };
+    let (search, kind) = if key.kind == KIND {
+        (KIND, "recording")
+    } else {
+        (ALBUM_KIND, "release")
     };
     let bound = match choices {
         [only] if only.bind => Some(only),
@@ -594,21 +726,34 @@ pub(crate) async fn follow(
         "musicbrainz" if bound.is_some() => {
             return Ok(bound
                 .and_then(|only| only.ids.get("musicbrainz"))
-                .map(|id| detail("musicbrainz", id)));
+                .map(|id| detail("musicbrainz", kind, id)));
         }
         "musicbrainz" if choices.is_empty() && wanted.isrc.is_some() => {
-            return Ok(wanted.picked.map(|(provider, id)| detail(&provider, &id)));
+            return Ok(wanted
+                .picked
+                .map(|(provider, id)| detail(&provider, kind, &id)));
         }
         "musicbrainz" if choices.is_empty() => &STORES[..],
         provider @ ("deezer" | "apple") => {
+            if key.kind == ALBUM_KIND
+                && let Some(id) = bound.and_then(|c| c.ids.get(provider))
+            {
+                return Ok(Some(detail(provider, kind, id)));
+            }
             if let Some(store) = bound.and_then(|c| c.store.as_ref()) {
                 let Some(code) = store.isrc.clone() else {
-                    return Ok(Some(detail(provider, &store.id)));
+                    return Ok(Some(detail(provider, kind, &store.id)));
                 };
                 wanted.isrc = Some(code.clone());
                 wanted.picked = Some((provider.into(), store.id.clone()));
                 let text = format!("isrc:{code}");
-                return Ok(Some(search_key("musicbrainz", text, query.year, wanted)?));
+                return Ok(Some(search_key(
+                    "musicbrainz",
+                    KIND,
+                    text,
+                    query.year,
+                    wanted,
+                )?));
             }
             if provider == "apple" || !choices.is_empty() {
                 return Ok(None);
@@ -619,7 +764,13 @@ pub(crate) async fn follow(
     };
     for &store in stores {
         if enabled(&mut *db, store).await? {
-            return Ok(Some(search_key(store, query.query, query.year, wanted)?));
+            return Ok(Some(search_key(
+                store,
+                search,
+                query.query,
+                query.year,
+                wanted,
+            )?));
         }
     }
     Ok(None)

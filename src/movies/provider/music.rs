@@ -169,7 +169,7 @@ impl Provider {
                     login::client_credentials(&self.client, &endpoint, id, secret)
                 }
             }
-            "deezer" | "apple" if key.kind == "search_recording" => {
+            "deezer" | "apple" if key.kind.starts_with("search_") => {
                 let host = if key.provider == "deezer" {
                     "api.deezer.com"
                 } else {

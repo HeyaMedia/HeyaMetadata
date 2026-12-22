@@ -255,7 +255,7 @@ impl Provider {
             }
             // The anonymous iTunes search refuses excess traffic with 403.
             // There is no credential to reject, so do not pause the provider.
-            StatusCode::FORBIDDEN if key.provider == "apple" && key.kind == "search_recording" => {
+            StatusCode::FORBIDDEN if key.provider == "apple" && key.kind.starts_with("search_") => {
                 return Outcome::Limited(retry_after(after));
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
