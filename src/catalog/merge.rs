@@ -114,7 +114,10 @@ pub fn combine(
     // Keep every attested former MBID without creating additional owners
     // or changing the canonical ID when another source wins the title.
     if let Some(current) = ids.get("musicbrainz")
-        && matches!(detail, Detail::Recording(_))
+        && matches!(
+            detail,
+            Detail::Artist(_) | Detail::ReleaseGroup(_) | Detail::Release(_) | Detail::Recording(_)
+        )
     {
         for input in &inputs {
             if input.provider == "musicbrainz"

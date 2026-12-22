@@ -484,12 +484,38 @@ async fn recording_album(pool: &PgPool, mbid: &str) -> anyhow::Result<Option<Str
 }
 
 impl Song {
+    /// The entry of this song holds no lyrics.
+    pub fn empty(&self, v: &Value) -> bool {
+        self.names(v)
+            && v["instrumental"] == false
+            && text(&v["plainLyrics"]).is_none()
+            && text(&v["syncedLyrics"]).is_none()
+    }
+
+    /// LRCLIB spells names in its own case and punctuation, for example
+    /// `A; B` for `A & B`.
+    fn names(&self, v: &Value) -> bool {
+        let fold = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        [
+            ("trackName", &self.track_name),
+            ("artistName", &self.artist_name),
+            ("albumName", &self.album_name),
+        ]
+        .into_iter()
+        .all(|(field, wanted)| {
+            v[field].as_str().is_some_and(|got| {
+                got == wanted.as_str() || !fold(wanted).is_empty() && fold(got) == fold(wanted)
+            })
+        })
+    }
+
     pub fn parse(&self, key: &SourceKey, v: &Value) -> Option<Facts> {
-        if v["trackName"] != self.track_name
-            || v["artistName"] != self.artist_name
-            || v["albumName"] != self.album_name
-            || (v["duration"].as_f64()? - self.duration as f64).abs() > 2.0
-        {
+        if !self.names(v) || (v["duration"].as_f64()? - self.duration as f64).abs() > 2.0 {
             return None;
         }
         let mut f = Facts::default();

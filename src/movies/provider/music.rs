@@ -38,9 +38,12 @@ pub(super) fn acoustid_refused(data: &serde_json::Value) -> bool {
     matches!(data["error"]["code"].as_i64(), Some(4 | 6 | 12 | 17 | 21))
 }
 
-pub(super) fn recording_redirect(original: &str, location: &str) -> Option<String> {
+pub(super) fn merged_redirect(kind: &str, original: &str, location: &str) -> Option<String> {
+    let (endpoint, _) = crate::catalog::music::endpoint(kind)?;
     let target = location
-        .strip_prefix("https://musicbrainz.org/ws/2/recording/")?
+        .strip_prefix("https://musicbrainz.org/ws/2/")?
+        .strip_prefix(endpoint)?
+        .strip_prefix('/')?
         .split('?')
         .next()?;
     let canonical = crate::catalog::music::mbid(target)?;
@@ -381,9 +384,11 @@ impl Provider {
                     ])
                 } else {
                     let id = match continuation {
-                        Some(target) if kind == "recording" => crate::catalog::music::mbid(target)
-                            .filter(|id| id != &key.external)
-                            .ok_or(Outcome::Invalid)?,
+                        Some(target) if crate::catalog::music::mergeable(kind) => {
+                            crate::catalog::music::mbid(target)
+                                .filter(|id| id != &key.external)
+                                .ok_or(Outcome::Invalid)?
+                        }
                         Some(_) => return Err(Outcome::Invalid),
                         None => key.external.clone(),
                     };

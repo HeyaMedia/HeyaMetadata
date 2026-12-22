@@ -271,7 +271,12 @@ pub(crate) async fn reserve(
                 coalesce(error_code='quota_exhausted' OR
                     (error_code='expired' AND attempts=0) OR
                     (starts_with(kind,'search_') AND deadline<now()) OR
-                    (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')),
+                    (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')) OR
+                    -- A lookup by ID that never made a record, such as one for
+                    -- a merged ID, can be asked again once its budget ran out.
+                    (provider='musicbrainz' AND entity_id IS NULL
+                        AND (error_code='expired'
+                            OR error_code IN ('invalid_response','rate_limited') AND deadline<now())),
                     false) AS retryable
          FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4 FOR UPDATE",
     )

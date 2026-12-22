@@ -68,6 +68,10 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
     for (i, row) in rows.iter().take(100).enumerate() {
         let (target_scheme, value, title, score) = match key.provider.as_str() {
             "listenbrainz" => {
+                // A row without a reference says nothing about this request.
+                if row["reference_mbid"].is_null() {
+                    continue;
+                }
                 if row["reference_mbid"] != id {
                     return None;
                 }

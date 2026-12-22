@@ -8,6 +8,12 @@ use reqwest::Url;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// MusicBrainz merges entities of these kinds. It redirects a lookup of the
+/// old ID to the record that remains.
+pub fn mergeable(kind: &str) -> bool {
+    matches!(kind, "artist" | "release_group" | "release" | "recording")
+}
+
 pub fn mbid(value: &str) -> Option<String> {
     Uuid::parse_str(value)
         .ok()

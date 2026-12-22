@@ -33,16 +33,22 @@ async fn mirror(
     if !crate::musicbrainz::read_enabled() {
         return Ok(None);
     }
-    let key: Option<SourceKey> = sqlx::query_as(
-        "SELECT provider,kind,external,language FROM source_record WHERE generation=$1
-           AND state='queued' AND NOT deferred AND attempts=$2 AND provider='musicbrainz'
-           AND deadline>now() AND continuation IS NULL",
+    // A continuation of an entity lookup is the target of a merged ID.
+    let row: Option<Claim> = sqlx::query_as(
+        "SELECT provider,kind,external,language,attempts,continuation,false AS expired
+         FROM source_record WHERE generation=$1 AND state='queued' AND attempts=$2
+           AND provider='musicbrainz' AND deadline>now()
+           AND (continuation IS NULL AND NOT deferred
+             OR continuation IS NOT NULL AND kind IN ('artist','release_group','release','recording'))",
     )
     .bind(args.generation)
     .bind(args.previous_attempts)
     .fetch_optional(pool)
     .await?;
+    let target = row.as_ref().and_then(|row| row.continuation.clone());
+    let key = row.map(|row| row.key);
     if let Some(key) = &key
+        && target.is_none()
         && key.kind.starts_with("search_")
     {
         // Our copy is complete, so its answer is the answer. A failure here
@@ -63,9 +69,13 @@ async fn mirror(
         )));
     }
     if let Some(key) = key
+        && let lookup = target.as_ref().map_or_else(
+            || key.clone(),
+            |id| SourceKey::new("musicbrainz", &key.kind, id, &key.language),
+        )
         && let Ok(Ok(Some(facts))) = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::musicbrainz::facts(pool, &key),
+            crate::musicbrainz::facts(pool, &lookup),
         )
         .await
         && facts.links.len() <= 10000
@@ -80,6 +90,44 @@ async fn mirror(
         )));
     }
     Ok(None)
+}
+
+/// Read the target of a merged artist or release in the same job. Only a
+/// recording can save its target on the source.
+async fn merged(
+    provider: &Provider,
+    pool: &PgPool,
+    key: &SourceKey,
+    attempt: i32,
+    reply: super::provider::Reply,
+) -> super::provider::Reply {
+    let Outcome::Continue(Some(target)) = &reply.outcome else {
+        return reply;
+    };
+    if key.provider != "musicbrainz"
+        || key.kind == "recording"
+        || !crate::catalog::music::mergeable(&key.kind)
+    {
+        return reply;
+    }
+    let lookup = SourceKey::new("musicbrainz", &key.kind, target, &key.language);
+    if crate::musicbrainz::read_enabled()
+        && let Ok(Ok(Some(facts))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::musicbrainz::facts(pool, &lookup),
+        )
+        .await
+        && facts.links.len() <= 10000
+    {
+        return super::provider::Reply {
+            outcome: Outcome::Found(Box::new(super::provider::Payload { movie: None, facts })),
+            hold: None,
+            raw: None,
+        };
+    }
+    // A second request keeps the MusicBrainz rate limit.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    provider.load(pool, key, Some(target), attempt).await
 }
 
 async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) -> Result<Start> {
@@ -196,8 +244,13 @@ pub async fn fetch(
                 .await
         }
     };
+    let outcome = merged(&provider, &pool, &key, attempt, outcome).await;
     let found = matches!(outcome.outcome, Outcome::Found(_));
-    finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await?;
+    if let Err(error) = finish(&pool, &ctx, &key, job.args.generation, attempt, outcome).await {
+        // The lease then runs out, and the source reads only as expired.
+        tracing::warn!(provider = %key.provider, kind = %key.kind, external = %key.external, "could not save a source reply: {error:#}");
+        return Err(error);
+    }
     if found
         && let Err(error) = provider
             .reconcile_suggestions(&pool, &key, job.args.generation)

@@ -144,6 +144,25 @@ async fn known(
     lang: &str,
 ) -> Result<Option<Plan>> {
     let kind = d.kind.as_str();
+    // A merged MusicBrainz ID keeps the receipt that proved the redirect.
+    // It stands for the current ID of that record.
+    let mut ids = ids.clone();
+    if catalog::music::mergeable(kind)
+        && let Some(old) = ids.get("musicbrainz")
+        && let Some(current) = sqlx::query_scalar::<_, String>(
+            "SELECT c.value FROM source_record s JOIN claim c ON c.entity_id=s.entity_id
+               AND c.kind=s.kind AND c.scheme='musicbrainz'
+             WHERE s.provider='musicbrainz' AND s.kind=$1 AND s.external=$2
+               AND s.language='und' AND c.value<>s.external",
+        )
+        .bind(kind)
+        .bind(old)
+        .fetch_optional(&mut *conn)
+        .await?
+    {
+        ids.insert("musicbrainz".into(), current);
+    }
+    let ids = &ids;
     let owners: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT DISTINCT e.id,e.retired FROM jsonb_each_text($2) x
          JOIN claim c ON c.scheme=x.key AND c.value=x.value

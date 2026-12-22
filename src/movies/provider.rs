@@ -195,7 +195,7 @@ impl Provider {
             StatusCode::OK => {}
             StatusCode::MOVED_PERMANENTLY
                 if key.provider == "musicbrainz"
-                    && key.kind == "recording"
+                    && crate::catalog::music::mergeable(&key.kind)
                     && continuation.is_none() =>
             {
                 // Queue another rate-limited request. Never pass a redirect URL
@@ -203,7 +203,7 @@ impl Provider {
                 return headers
                     .get(reqwest::header::LOCATION)
                     .and_then(|h| h.to_str().ok())
-                    .and_then(|url| music::recording_redirect(&key.external, url))
+                    .and_then(|url| music::merged_redirect(&key.kind, &key.external, url))
                     .map_or(Outcome::Invalid, |id| Outcome::Continue(Some(id)));
             }
             StatusCode::MOVED_PERMANENTLY
@@ -288,7 +288,10 @@ impl Provider {
             s if s.is_server_error() || s == StatusCode::REQUEST_TIMEOUT => {
                 return Outcome::Transient;
             }
-            _ => return Outcome::Invalid,
+            status => {
+                tracing::warn!(provider = %key.provider, kind = %key.kind, %status, "unexpected provider status");
+                return Outcome::Invalid;
+            }
         }
         // TMDb includes the full guest cast for series and episode lists
         // for seasons. Keep larger reads bounded per concurrent fetch.
@@ -318,14 +321,19 @@ impl Provider {
         {
             *raw = Some(body.clone());
         }
-        if key.provider == "musicbrainz"
-            && key.kind == "recording"
-            && let Some(id) = continuation
-        {
+        if key.provider == "musicbrainz" && crate::catalog::music::mergeable(&key.kind) {
+            // MusicBrainz can also answer a merged ID with the current record.
+            let target = continuation.map(str::to_owned).or_else(|| {
+                crate::catalog::music::mbid(&key.external)?;
+                let data: serde_json::Value = serde_json::from_slice(&body).ok()?;
+                crate::catalog::music::mbid(data["id"].as_str()?)
+            });
             // Parsing against the verified target still rejects an unrelated
             // response. The original source key remains the receipt identity.
-            let target = SourceKey::new("musicbrainz", "recording", id, &key.language);
-            return parse(&body, &target);
+            if let Some(id) = target.filter(|id| *id != key.external) {
+                let target = SourceKey::new("musicbrainz", &key.kind, &id, &key.language);
+                return parse(&body, &target);
+            }
         }
         if key.provider == "tvmaze"
             && let Some(id) = continuation
@@ -359,6 +367,9 @@ impl Provider {
             return outcome;
         }
         if let Some(song) = song {
+            if serde_json::from_slice(&body).is_ok_and(|v| song.empty(&v)) {
+                return Outcome::Missing;
+            }
             return serde_json::from_slice(&body)
                 .ok()
                 .and_then(|v| song.parse(key, &v))
@@ -463,7 +474,7 @@ mod tests {
         let base = "https://musicbrainz.org/ws/2/recording";
         let url = format!("{base}/{current}?fmt=json&inc=artist-credits");
         assert_eq!(
-            music::recording_redirect(old, &url).as_deref(),
+            music::merged_redirect("recording", old, &url).as_deref(),
             Some(current)
         );
         for other in [
@@ -473,7 +484,7 @@ mod tests {
             url.replace("recording", "release"),
             url.replace("musicbrainz.org", "musicbrainz.org.example"),
         ] {
-            assert!(music::recording_redirect(old, &other).is_none());
+            assert!(music::merged_redirect("recording", old, &other).is_none());
         }
         let key = SourceKey::new("musicbrainz", "recording", current, "und");
         let body = |id| format!(r#"{{"id":"{id}","title":"Track"}}"#);

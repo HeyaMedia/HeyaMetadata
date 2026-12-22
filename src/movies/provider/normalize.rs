@@ -62,9 +62,11 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         if items.as_array().is_some_and(Vec::is_empty) {
             return Outcome::Missing;
         }
-        return crate::catalog::suggestions::parse(key, &data).map_or(Outcome::Invalid, |facts| {
-            Outcome::Found(Box::new(Payload { movie: None, facts }))
-        });
+        let Some(facts) = crate::catalog::suggestions::parse(key, &data) else {
+            tracing::warn!(provider = %key.provider, "unusable similar list");
+            return Outcome::Invalid;
+        };
+        return Outcome::Found(Box::new(Payload { movie: None, facts }));
     }
     // Bound arrays before expanding nested provider credits into typed references.
     if data.as_object().is_none()
@@ -159,8 +161,22 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             Some("Movie not found!") => Outcome::Missing,
             Some("Invalid API key!") => Outcome::Unauthorized,
             Some("Request limit reached!") => Outcome::Parked("provider_quota", 86400),
-            _ => Outcome::Invalid,
+            // OMDb's answer for an episode that it lists but holds no data for.
+            Some("Error getting data.") => Outcome::Missing,
+            error => {
+                tracing::warn!(error, "unusable OMDb answer");
+                Outcome::Invalid
+            }
         };
+    }
+    // The IMDb ID names another kind of title, such as the series of an
+    // episode. OMDb has nothing for the one that was asked for.
+    if key.provider == "omdb"
+        && data["Response"] == "True"
+        && data["imdbID"] == key.external
+        && screen::omdb_type(&key.kind).is_some_and(|expected| data["Type"] != expected)
+    {
+        return Outcome::Missing;
     }
     // An identified title may have no reviews yet. Cache the absence of
     // ratings briefly so a later request can pick them up after release.
@@ -206,6 +222,23 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
         && data["result"] == "failure"
         && data["data"].as_array().is_some_and(Vec::is_empty)
         && data["message"] == format!("no show with the tvdb_id {} found", key.external)
+    {
+        return Outcome::Missing;
+    }
+    // TheXEM knows the show but maps none of its numbers.
+    if key.provider == "thexem"
+        && data["result"] == "failure"
+        && data["data"].as_array().is_some_and(Vec::is_empty)
+        && data["message"] == "no single connection"
+    {
+        return Outcome::Missing;
+    }
+    // Deezer replaced this album. The requested ID has no record any more.
+    if key.provider == "deezer"
+        && key.kind == "release"
+        && data["id"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() != key.external)
     {
         return Outcome::Missing;
     }
@@ -255,6 +288,12 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
                 && facts.artwork.len() + facts.album_covers.len() <= 2500 =>
         {
             Outcome::Found(Box::new(Payload { facts, movie: None }))
+        }
+        // An item without a name or a page in the languages that we read.
+        None if key.provider == "wikidata"
+            && crate::catalog::optional::wikidata_item(key, &data).is_some() =>
+        {
+            Outcome::Missing
         }
         _ => Outcome::Invalid,
     }

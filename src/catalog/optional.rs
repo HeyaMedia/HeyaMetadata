@@ -10,11 +10,18 @@ use serde_json::Value;
 pub fn wikidata_id(s: &str) -> bool {
     s.strip_prefix('Q').is_some_and(positive)
 }
+/// The item that answers a request. Wikidata answers a merged ID with the one
+/// item that it was merged into.
+pub fn wikidata_item<'a>(key: &SourceKey, value: &'a Value) -> Option<&'a Value> {
+    let entities = value["entities"].as_object()?;
+    let (id, item) = entities
+        .get_key_value(&key.external)
+        .or_else(|| entities.iter().next().filter(|_| entities.len() == 1))?;
+    (item["id"] == id.as_str() && item["type"] == "item").then_some(item)
+}
+
 pub fn wikidata(key: &SourceKey, value: &Value) -> Option<Facts> {
-    let item = &value["entities"][&key.external];
-    if item["id"] != key.external || item["type"] != "item" {
-        return None;
-    }
+    let item = wikidata_item(key, value)?;
     let mut facts = Facts::default();
     facts.ids.insert("wikidata".into(), key.external.clone());
     // Keep actual labels for verified music IDs. Aliases alone (including
