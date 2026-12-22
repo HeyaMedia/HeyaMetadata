@@ -82,6 +82,29 @@ async fn configure(conn: &mut PgConnection, enable: bool) -> Result<()> {
 
 pub(super) async fn enable(pool: &PgPool, db: &ClickHouse) -> Result<()> {
     let mut conn = locked(pool).await?;
+    let unchanged: bool =
+        sqlx::query_scalar("SELECT hybrid AND catalog_storage=$1 FROM service_identity")
+            .bind(if catalog_enabled() {
+                "clickhouse"
+            } else {
+                "postgres"
+            })
+            .fetch_one(&mut conn)
+            .await?;
+    if unchanged {
+        // A restart should still catch a missing or misdirected archive.
+        // Check a single pointer, leaving a complete audit to archive verify.
+        let sample: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT archive_id,archive_sha FROM source_record
+             WHERE archive_id IS NOT NULL ORDER BY archive_id LIMIT 1",
+        )
+        .fetch_optional(&mut conn)
+        .await?;
+        if let Some(pointer) = sample {
+            read(db, &[pointer]).await?;
+        }
+        return Ok(());
+    }
     scan(&mut conn, db, false).await?;
     configure(&mut conn, true).await
 }
