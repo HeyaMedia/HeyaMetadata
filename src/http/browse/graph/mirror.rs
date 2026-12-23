@@ -26,7 +26,13 @@ pub(super) async fn relationships(pool: &PgPool, center: &mut Saved) -> Result<(
     let Some(mbid) = center.mbid else {
         return Ok(());
     };
-    match raw(pool, mbid).await {
+    let read = async {
+        match Mirror::published(pool).await?.filter(|m| m.has("artist")) {
+            Some(mirror) => mirror.artist_relations(mbid).await,
+            None => Ok(None),
+        }
+    };
+    match read.await {
         Ok(Some(doc)) => {
             let links: Vec<_> = music::relationship_links(&doc)
                 .into_iter()

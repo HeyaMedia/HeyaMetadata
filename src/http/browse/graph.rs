@@ -146,7 +146,7 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
         Option<String>,
         Option<String>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows = sqlx::query_as::<_, Row>(
         "SELECT r.type,r.provider,r.position,o.uuid,o.title,a.url,a.thumbnail_url
          FROM relations r JOIN items o ON o.id=r.other_id AND o.kind='artist'
          LEFT JOIN artwork a ON a.id=o.image_id
@@ -154,9 +154,9 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
          ORDER BY r.type,r.provider,r.position,o.id LIMIT 500",
     )
     .bind(item)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)?;
+    .fetch_all(pool);
+    let (rows, art) =
+        tokio::try_join!(rows, data::images(pool, id)).map_err(ApiError::unavailable)?;
     let links = rows
         .into_iter()
         .map(
@@ -172,9 +172,6 @@ async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
             },
         )
         .collect();
-    let art = data::images(pool, id)
-        .await
-        .map_err(ApiError::unavailable)?;
     Ok(Some(Saved {
         kind: "artist".into(),
         title,
@@ -437,10 +434,11 @@ fn artist_view(
 
 /// Builds the view centred on one record, or None for a kind without one.
 pub(in crate::http) async fn build(pool: &PgPool, id: Uuid) -> Result<Option<Graph>, ApiError> {
-    let Some(center) = artist_center(pool, id).await? else {
+    let (center, credited) = tokio::try_join!(artist_center(pool, id), linking(pool, id))?;
+    let Some(center) = center else {
         return Ok(None);
     };
-    assemble(pool, center, id, false).await.map(Some)
+    assemble(pool, center, credited, id, false).await.map(Some)
 }
 
 async fn artist_center(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
@@ -454,10 +452,10 @@ async fn artist_center(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiErro
 async fn assemble(
     pool: &PgPool,
     center: Saved,
+    credited: Vec<Back>,
     heya_id: Uuid,
     browser: bool,
 ) -> Result<Graph, ApiError> {
-    let credited = linking(pool, heya_id).await?;
     let (nodes, mut classes) = artist_view(&center, heya_id, &credited, browser);
     let (title, image) = (center.title.clone(), cover(&center.art));
     let mut nodes = cut(nodes, &mut classes);
@@ -512,11 +510,13 @@ async fn browser(pool: &PgPool, id: Uuid) -> Result<Option<(Uuid, Graph)>, ApiEr
     let heya_id = catalog::access::open_id(pool, id)
         .await
         .map_err(ApiError::unavailable)?;
-    let Some(center) = artist_center(pool, heya_id).await? else {
+    let (center, credited) =
+        tokio::try_join!(artist_center(pool, heya_id), linking(pool, heya_id))?;
+    let Some(center) = center else {
         return Ok(None);
     };
     let canonical = center.mbid.unwrap_or(id);
-    let graph = assemble(pool, center, heya_id, true).await?;
+    let graph = assemble(pool, center, credited, heya_id, true).await?;
     Ok(Some((canonical, graph)))
 }
 

@@ -452,6 +452,8 @@ enum Only {
     All,
     /// Those with artists and works.
     Credits,
+    /// Those with artists.
+    Artists,
 }
 
 /// The web addresses of record `i`, as relationships.
@@ -478,6 +480,7 @@ fn links_column(only: Only) -> String {
         let filter = match only {
             Only::All => String::new(),
             Only::Credits => format!("AND {kind} IN ('artist','work')"),
+            Only::Artists => format!("AND {kind}='artist'"),
         };
         format!(
             "SELECT l.{own}_position AS ord, json_build_object(
@@ -506,7 +509,7 @@ fn links_column(only: Only) -> String {
     };
     let addresses = match only {
         Only::All => format!("UNION ALL {ADDRESSES}"),
-        Only::Credits => String::new(),
+        Only::Credits | Only::Artists => String::new(),
     };
     format!(
         "(SELECT json_agg(x.link ORDER BY x.ord)::text FROM ({} UNION ALL {} {addresses}) x)",
@@ -948,6 +951,27 @@ impl Mirror {
                 .push(record::on_release(release, &row));
         }
         Ok(found)
+    }
+
+    /// The document of an artist with only its relationships to other artists,
+    /// which are a few among what can be thousands.
+    pub(crate) async fn artist_relations(&self, id: Uuid) -> Result<Option<Value>> {
+        let sql = format!(
+            "SELECT {} FROM items i WHERE i.uuid=$1 AND i.kind='artist' AND {RECORD}",
+            links_column(Only::Artists)
+        );
+        let found: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(links) = found else {
+            return Ok(None);
+        };
+        let links: Vec<Value> = parse_links(links)?
+            .into_iter()
+            .map(record::relation)
+            .collect();
+        Ok(Some(json!({ "relations": links })))
     }
 
     /// The artist and work links of records.
