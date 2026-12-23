@@ -1,5 +1,6 @@
 //! Translate numbering evidence without merging series and cour identities.
 pub(super) mod absolute;
+mod merged;
 pub(super) mod order;
 pub(super) mod seasons;
 pub mod titles;

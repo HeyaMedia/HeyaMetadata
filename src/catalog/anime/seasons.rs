@@ -17,6 +17,7 @@ pub(in crate::catalog) async fn place(
     facts: &Facts,
     provider: &str,
 ) -> Result<u64> {
+    let merged = super::merged::place(tx, show).await?;
     let kept;
     let links = if provider == "thexem" {
         &facts.links
@@ -29,19 +30,19 @@ pub(in crate::catalog) async fn place(
         .fetch_optional(&mut **tx)
         .await?;
         let Some((source, tvdb)) = source else {
-            return Ok(0);
+            return Ok(merged);
         };
         let Some(body) = sources::body(tx, source).await? else {
-            return Ok(0);
+            return Ok(merged);
         };
         let Some(found) = super::xem(&tvdb, &serde_json::from_slice(&body)?) else {
-            return Ok(0);
+            return Ok(merged);
         };
         kept = found.links;
         &kept
     };
     let changed = number(tx, show, links).await?;
-    Ok(changed + mapped(tx, show).await?)
+    Ok(merged + changed + mapped(tx, show).await?)
 }
 
 async fn number(tx: &mut Tx<'_>, show: i32, links: &[Link]) -> Result<u64> {

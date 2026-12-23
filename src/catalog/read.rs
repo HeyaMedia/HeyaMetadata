@@ -360,6 +360,16 @@ edges AS (
   JOIN episodes e ON e.season_id=o.item_id
   WHERE m.item_id=ANY($1) AND m.number<0
   UNION ALL
+  -- A season with no episodes of its own lists those of season 1 numbered for it.
+  SELECT m.item_id,e.item_id,'episode',NULL,n.number::int,NULL,NULL,NULL,NULL,NULL,
+    e.runtime_minutes*60000,NULL
+  FROM seasons m JOIN seasons o ON o.show_id=m.show_id AND o.number=1
+  JOIN episodes e ON e.season_id=o.item_id
+  JOIN episode_numbers n ON n.episode_id=e.item_id AND n.provider='anime_lists'
+    AND n.season=m.number
+  WHERE m.item_id=ANY($1) AND m.number>1
+    AND NOT EXISTS (SELECT FROM episodes own WHERE own.season_id=m.item_id)
+  UNION ALL
   SELECT s.show_id,e.item_id,'placement',NULL,e.number,NULL,NULL,NULL,s.number,NULL,NULL,NULL
   FROM seasons s JOIN episodes e ON e.season_id=s.item_id
   WHERE s.show_id=ANY($1)

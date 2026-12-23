@@ -233,7 +233,8 @@ pub(crate) async fn save(
                 .await?
         };
         if let Some(show) = show
-            && (provider == "thexem" || facts.links.iter().any(|l| l.relation == "episode"))
+            && (matches!(provider, "thexem" | "kitsu")
+                || facts.links.iter().any(|l| l.relation == "episode"))
         {
             written += super::anime::seasons::place(tx, show, facts, provider).await?;
         }
