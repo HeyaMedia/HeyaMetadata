@@ -21,7 +21,7 @@ use std::{
 use uuid::Uuid;
 
 /// An artist with more than this is split: each album is its own document.
-const MOST: usize = 4_000;
+const MOST: usize = 8_000;
 /// What a document holds is looked up again after this.
 const KNOWN_FOR: Duration = Duration::from_secs(300);
 /// Providers answer one after another. Changes of one document within this
