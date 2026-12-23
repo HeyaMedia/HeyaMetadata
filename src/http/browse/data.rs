@@ -492,77 +492,92 @@ pub(super) async fn genre(
         return Ok((Vec::new(), 0));
     }
     let music = matches!(kind, "artist" | "release_group" | "recording");
-    let genres: Vec<i32> = sqlx::query_scalar(
-        "SELECT id FROM genres WHERE type='genre' AND lower(name)=$1
-           AND (musicbrainz_id IS NOT NULL)=$2",
-    )
+    let (genres, used): (Vec<i32>, i64) = sqlx::query_as(AssertSqlSafe(format!(
+        "WITH named AS MATERIALIZED (
+           SELECT id FROM genres WHERE type='genre' AND lower(name)=$1
+             AND (musicbrainz_id IS NOT NULL)=$2)
+         SELECT ARRAY(SELECT id FROM named),
+           (SELECT count(*) FROM (SELECT 1 FROM item_genres
+              WHERE genre_id=ANY(ARRAY(SELECT id FROM named)) LIMIT {SAMPLE}) f)"
+    )))
     .bind(name.to_lowercase())
     .bind(music)
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await?;
     if genres.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    // A rare genre is found from its own list: walking an order index would
-    // pass nearly every item. No index orders albums, so theirs always is.
-    let used: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT count(*) FROM (SELECT 1 FROM item_genres WHERE genre_id=ANY($1) LIMIT {SAMPLE}) f"
-    )))
-    .bind(&genres)
-    .fetch_one(pool)
-    .await?;
     let (item, filter) = scope(kind);
     let order = match kind {
         "release_group" => "i.popularity DESC NULLS LAST,i.date DESC NULLS LAST,i.id",
         "collection" => "lower(i.title),i.id",
         _ => "i.votes DESC NULLS LAST,i.id",
     };
+    // A genre holds far more songs than anything else. The table of the kind
+    // tells them apart without reading each item.
+    let of_kind = |ids: &str| match kind {
+        "movie" => format!("{ids} JOIN movies k ON k.item_id=g.item_id"),
+        "tv" => format!("{ids} JOIN shows k ON k.item_id=g.item_id AND NOT k.anime"),
+        "anime" => format!("{ids} JOIN shows k ON k.item_id=g.item_id AND k.anime"),
+        "artist" => format!("{ids} JOIN artists a ON a.item_id=g.item_id"),
+        "release_group" => format!("{ids} JOIN albums k ON k.item_id=g.item_id"),
+        "recording" => format!("{ids} JOIN songs k ON k.item_id=g.item_id"),
+        _ => format!("{ids} JOIN items k ON k.id=g.item_id AND k.kind='{item}'"),
+    };
+    // $1 the genres. An artist has all it is ordered by in its own table.
     let sql = if used < SAMPLE || kind == "release_group" {
-        let (join, order) = match kind {
-            "artist" => (
-                " JOIN artists a ON a.item_id=i.id",
-                "a.latest_release DESC NULLS LAST,a.item_id",
-            ),
-            _ => ("", order),
-        };
-        format!(
-            "SELECT i.id FROM (SELECT DISTINCT item_id FROM
-               (SELECT item_id FROM item_genres WHERE genre_id=ANY($1) LIMIT {SAMPLE}) f) g
-             JOIN items i ON i.id=g.item_id{join} WHERE i.kind='{item}'{filter}
-             ORDER BY {order} OFFSET $2 LIMIT $3"
-        )
-    } else {
-        let condition = format!(
-            "i.kind='{item}'{filter} AND EXISTS(
-               SELECT FROM item_genres g WHERE g.item_id=i.id AND g.genre_id=ANY($1))"
-        );
+        let from = of_kind(&format!(
+            "(SELECT DISTINCT item_id FROM
+               (SELECT item_id FROM item_genres WHERE genre_id=ANY($1) LIMIT {SAMPLE}) f) g"
+        ));
         match kind {
             "artist" => format!(
-                "SELECT i.id FROM artists a JOIN items i ON i.id=a.item_id WHERE {condition}
+                "SELECT a.item_id FROM {from}
                  ORDER BY a.latest_release DESC NULLS LAST,a.item_id OFFSET $2 LIMIT $3"
             ),
             _ => format!(
-                "SELECT i.id FROM items i WHERE {condition} ORDER BY {order} OFFSET $2 LIMIT $3"
+                "SELECT i.id FROM {from}
+                 CROSS JOIN LATERAL (SELECT * FROM items i WHERE i.id=g.item_id OFFSET 0) i
+                 ORDER BY {order} OFFSET $2 LIMIT $3"
+            ),
+        }
+    } else {
+        let has = |id: &str| {
+            format!("EXISTS(SELECT FROM item_genres g WHERE g.item_id={id} AND g.genre_id=ANY($1))")
+        };
+        match kind {
+            "artist" => format!(
+                "SELECT a.item_id FROM artists a WHERE {}
+                 ORDER BY a.latest_release DESC NULLS LAST,a.item_id OFFSET $2 LIMIT $3",
+                has("a.item_id")
+            ),
+            _ => format!(
+                "SELECT i.id FROM items i WHERE i.kind='{item}'{filter} AND {}
+                 ORDER BY {order} OFFSET $2 LIMIT $3",
+                has("i.id")
             ),
         }
     };
-    let ids: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
+    let count = format!(
+        "SELECT count(*) FROM {}",
+        of_kind(&format!(
+            "(SELECT DISTINCT item_id FROM
+               (SELECT item_id FROM item_genres WHERE genre_id=ANY($1) LIMIT {COUNTED}) f) g"
+        ))
+    );
+    let ids = sqlx::query_scalar::<_, i32>(AssertSqlSafe(sql))
         .bind(&genres)
         .bind(offset)
         .bind(limit)
-        .fetch_all(pool)
-        .await?;
+        .fetch_all(pool);
+    let counted = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count))
+        .bind(&genres)
+        .fetch_one(pool);
+    let (ids, counted) = tokio::try_join!(ids, counted)?;
     let total = if (ids.len() as i64) < limit {
         offset + ids.len() as i64
     } else {
-        sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT count(*) FROM (SELECT DISTINCT i.id FROM
-               (SELECT item_id FROM item_genres WHERE genre_id=ANY($1) LIMIT {COUNTED}) g
-               JOIN items i ON i.id=g.item_id WHERE i.kind='{item}'{filter}) f"
-        )))
-        .bind(&genres)
-        .fetch_one(pool)
-        .await?
+        counted
     };
     Ok((ids, total.max(offset + limit.min(1))))
 }

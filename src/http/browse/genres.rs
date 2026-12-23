@@ -349,8 +349,18 @@ fn wall(scope: Scope, sections: &[(&str, &str, i64, Vec<data::Tile>)]) -> String
 async fn page(pool: &PgPool, scope: Scope, name: &str) -> Result<Html<String>, ApiError> {
     let key = key(name)?;
     let mut sections = Vec::new();
-    for (anchor, title, kind) in scope.sections() {
-        let rows = titles(pool, &key, kind, FIRST, 0).await?;
+    // The sections do not depend on each other.
+    let mut reads = tokio::task::JoinSet::new();
+    for (at, (_, _, kind)) in scope.sections().iter().enumerate() {
+        let (pool, key, kind) = (pool.clone(), key.clone(), *kind);
+        reads.spawn(async move { (at, titles(&pool, &key, kind, FIRST, 0).await) });
+    }
+    let mut shelves: Vec<Vec<data::Tile>> = scope.sections().iter().map(|_| Vec::new()).collect();
+    while let Some(read) = reads.join_next().await {
+        let (at, rows) = read.map_err(ApiError::unavailable)?;
+        shelves[at] = rows?;
+    }
+    for ((anchor, title, _), rows) in scope.sections().iter().zip(shelves) {
         if let Some(total) = rows.first().map(|r| r.total) {
             sections.push((*anchor, *title, total, rows));
         }
