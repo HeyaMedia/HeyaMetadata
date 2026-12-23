@@ -3,8 +3,7 @@
 //! stay reachable but unlisted, since they are thin until someone loads them.
 use super::{
     ApiError,
-    browse::{companies, genres},
-    directory,
+    browse::{companies, genres, kept::Kept},
     ui::{self, esc},
 };
 use axum::{
@@ -15,7 +14,7 @@ use axum::{
     routing::get,
 };
 use sqlx::PgPool;
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 use uuid::Uuid;
 
 /// `/sitemap.xml` is an index of the files under `/sitemaps/`. A record file
@@ -85,11 +84,12 @@ fn rules() -> String {
 
 async fn index(State(pool): State<PgPool>) -> Result<Response, ApiError> {
     let (saved, browse) = tokio::try_join!(saved(&pool), browse(&pool))?;
+    let counts = counted(&saved);
     let mut files = Vec::new();
     for (name, kinds) in FILES {
-        let count = saved
+        let count = counts
             .iter()
-            .filter(|(kind, _)| stored(kinds).contains(&kind.as_str()))
+            .filter(|(kind, _)| stored(kinds).contains(kind))
             .map(|(_, count)| count)
             .sum();
         files.extend(record_files(name, count));
@@ -238,17 +238,36 @@ fn stored(kinds: &[&str]) -> Vec<&'static str> {
     out
 }
 
-/// Records that a provider answered for, by stored kind, counted in one pass
-/// for the index. What is only mentioned or only in MusicBrainz stays unlisted.
-async fn saved(pool: &PgPool) -> Result<Vec<(String, i64)>, ApiError> {
-    sqlx::query_as(
-        "SELECT i.kind::text,count(*) FROM items i
-         WHERE EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
-         GROUP BY i.kind",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)
+/// Records that a provider answered for, with their stored kind, in the order
+/// of their IDs. What is only mentioned or only in MusicBrainz stays unlisted.
+/// They are few beside the catalogue, so one list an hour serves every file.
+pub(super) async fn saved(pool: &PgPool) -> Result<Arc<Vec<(Uuid, String)>>, ApiError> {
+    static SAVED: Kept<Vec<(Uuid, String)>> = Kept::new();
+    let pool = pool.clone();
+    SAVED
+        .get(async move {
+            let mut rows: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT i.uuid,i.kind::text
+                 FROM (SELECT DISTINCT item_id FROM sources
+                       WHERE state='ready' AND item_id IS NOT NULL) s
+                 JOIN items i ON i.id=s.item_id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            rows.sort_unstable();
+            Ok::<_, sqlx::Error>(rows)
+        })
+        .await
+        .map_err(ApiError::unavailable)
+}
+
+/// How many saved records each stored kind has.
+fn counted(saved: &[(Uuid, String)]) -> HashMap<&str, i64> {
+    let mut counts = HashMap::new();
+    for (_, kind) in saved {
+        *counts.entry(kind.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 async fn records(
@@ -256,22 +275,15 @@ async fn records(
     kinds: &[&str],
     (first, last): (Uuid, Uuid),
 ) -> Result<Vec<Entry>, ApiError> {
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT i.uuid FROM items i
-         WHERE i.uuid BETWEEN $2 AND $3 AND i.kind=ANY($1::item_kind[])
-           AND EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
-         ORDER BY i.uuid LIMIT $4",
-    )
-    .bind(stored(kinds))
-    .bind(first)
-    .bind(last)
-    .bind(MAX_URLS as i64)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)?;
-    Ok(rows
-        .into_iter()
-        .map(|id| Entry {
+    let saved = saved(pool).await?;
+    let kinds = stored(kinds);
+    let start = saved.partition_point(|(id, _)| *id < first);
+    Ok(saved[start..]
+        .iter()
+        .take_while(|(id, _)| *id <= last)
+        .filter(|(_, kind)| kinds.contains(&kind.as_str()))
+        .take(MAX_URLS)
+        .map(|(id, _)| Entry {
             path: format!("/catalog/{id}"),
             lastmod: None,
         })
@@ -303,11 +315,11 @@ async fn browse(pool: &PgPool) -> Result<Vec<String>, ApiError> {
 /// One scope's genres, named as the genres page links them. A genre page
 /// accepts names of up to 80 bytes and matches them case-insensitively.
 async fn genre_names(pool: &PgPool, scope: genres::Scope) -> Result<Vec<String>, ApiError> {
-    let mut names: Vec<String> = directory::genre_counts(pool, &scope.kinds(), None)
+    let mut names: Vec<String> = genres::cards(pool, scope)
         .await
         .map_err(ApiError::unavailable)?
-        .into_iter()
-        .map(|genre| genre.name)
+        .iter()
+        .map(|genre| genre.name().to_owned())
         .collect();
     names.retain(|name| (1..=80).contains(&name.trim().len()));
     names.sort_by_cached_key(|name| name.to_lowercase());

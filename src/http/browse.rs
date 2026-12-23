@@ -11,7 +11,7 @@ pub(super) mod genres;
 pub(super) mod graph;
 mod home;
 mod images;
-mod kept;
+pub(super) mod kept;
 mod language;
 mod limits;
 mod musicbrainz;
@@ -150,6 +150,9 @@ pub async fn warm(pool: PgPool) {
     }
     if companies::ranking(&pool).await.is_err() {
         tracing::warn!("could not prepare the studios");
+    }
+    if super::seo::saved(&pool).await.is_err() {
+        tracing::warn!("could not prepare the sitemap");
     }
 }
 

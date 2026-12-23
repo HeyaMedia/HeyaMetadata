@@ -8,10 +8,10 @@ use std::{
 
 const FRESH: Duration = Duration::from_secs(3600);
 
-pub(super) struct Kept<T>(Mutex<Option<(Instant, Arc<T>)>>);
+pub(in crate::http) struct Kept<T>(Mutex<Option<(Instant, Arc<T>)>>);
 
 impl<T: Send + Sync + 'static> Kept<T> {
-    pub(super) const fn new() -> Self {
+    pub(in crate::http) const fn new() -> Self {
         Self(Mutex::new(None))
     }
 
@@ -21,7 +21,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         value
     }
 
-    pub(super) async fn get<E>(
+    pub(in crate::http) async fn get<E>(
         &'static self,
         compute: impl Future<Output = Result<T, E>> + Send + 'static,
     ) -> Result<Arc<T>, E>

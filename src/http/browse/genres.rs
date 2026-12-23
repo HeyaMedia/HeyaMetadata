@@ -61,10 +61,16 @@ impl Scope {
     }
 }
 
-pub(super) struct Genre {
+pub(in crate::http) struct Genre {
     name: String,
     titles: i64,
     art: Vec<Vec<Image>>,
+}
+
+impl Genre {
+    pub(in crate::http) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// The most used genres get a card. The long tail follows as plain links.
@@ -129,7 +135,7 @@ async fn ranked(pool: PgPool, scope: Scope) -> anyhow::Result<Vec<Genre>> {
         .collect())
 }
 
-pub(super) async fn cards(pool: &PgPool, scope: Scope) -> anyhow::Result<Arc<Vec<Genre>>> {
+pub(in crate::http) async fn cards(pool: &PgPool, scope: Scope) -> anyhow::Result<Arc<Vec<Genre>>> {
     static SCREEN: kept::Kept<Vec<Genre>> = kept::Kept::new();
     static MUSIC: kept::Kept<Vec<Genre>> = kept::Kept::new();
     let slot = if scope == Scope::Music {
