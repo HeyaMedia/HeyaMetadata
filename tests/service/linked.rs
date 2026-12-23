@@ -259,26 +259,15 @@ impl Check<'_> {
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn linked_records_share_one_request() {
     let pg = Postgres::start("256m").await;
-    let db = pg.database("metadata").await;
-    check_linked(&pg, &db, Service::metadata(db.url()), false).await;
-}
-
-pub(super) async fn check_linked(
-    pg: &Postgres,
-    db: &Database<'_>,
-    mut service: Service,
-    columnar: bool,
-) {
+    let db = &pg.database("metadata").await;
+    let mut service = Service::metadata(db.url());
     let stub = Movies::start().await;
     fixture(&stub);
     service
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    if columnar {
-        service.cli(&["archive", "enable"]).await;
-    }
-    db.sql("UPDATE provider_gate SET interval_ms=10").await;
+    db.sql("UPDATE providers SET interval_ms=10").await;
     let token = service.cli(&["client", "add", "linked"]).await;
     let running = service.start("serve").await;
     let api = running.api();

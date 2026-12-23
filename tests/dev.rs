@@ -34,9 +34,6 @@ fn main() {
             let keyring = std::env::var_os("HEYA_METADATA_MUSICBRAINZ_KEYRING").unwrap();
             assert_eq!(std::fs::read(keyring).unwrap(), b"fixture");
         }
-        assert_eq!(std::env::var("HEYA_METADATA_CLICKHOUSE_PASSWORD").unwrap(), "fixture");
-        assert_eq!(std::env::var("HEYA_METADATA_CLICKHOUSE_CA_PEM").unwrap(), "fixture");
-        assert_eq!(std::env::var("HEYA_METADATA_CATALOG_STORAGE").unwrap(), "clickhouse");
         assert!(std::env::var("HEYA_METADATA_DATABASE_URL").unwrap().contains("fixture%40pg@"));
         assert!(std::env::var("HEYA_METADATA_TEST_OVERRIDE").is_err());
     } else {

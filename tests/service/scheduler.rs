@@ -14,7 +14,6 @@ async fn scheduler_roles_and_refresh() {
     service.settings.extend([
         ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
         ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb".into()),
-        ("HEYA_METADATA_ARCHIVE_RAW", "1".into()),
     ]);
     service.cli(&["migrate"]).await;
     let list = service.json(&["cron", "list"]).await;
@@ -32,26 +31,26 @@ async fn scheduler_roles_and_refresh() {
     service.cli(&["cron", "set", "refresh", "1 4 * * *"]).await;
     service.cli(&["cron", "pause", "refresh"]).await;
     assert_eq!(
-        db.sql("SELECT count(*) FROM task_schedule WHERE next_run IS NOT NULL")
+        db.sql("SELECT count(*) FROM tasks WHERE isfinite(next_run_at)")
             .await,
         "1"
     );
     let once = || service.cli(&["cron", "once"]);
     tokio::join!(once(), once(), once(), once());
-    assert_eq!(db.sql("SELECT count(*) FROM task_run").await, "1");
+    assert_eq!(db.sql("SELECT count(*) FROM task_runs").await, "1");
     service.cli_result(&["cron", "run", "cleanup"], false).await;
-    db.sql("UPDATE task_schedule SET next_run=now()-interval '10 days' WHERE name='cleanup'")
+    db.sql("UPDATE tasks SET next_run_at=now()-interval '10 days' WHERE name='cleanup'")
         .await;
     let cron = service.start("cron").await;
     eventually("cron advances cleanup", async || {
-        (db.sql("SELECT count(*) FROM task_schedule WHERE next_run>now()")
+        (db.sql("SELECT count(*) FROM tasks WHERE isfinite(next_run_at) AND next_run_at>now()")
             .await
             == "1")
             .then_some(())
     })
     .await;
     cron.stop().await;
-    assert_eq!(db.sql("SELECT count(*) FROM task_run").await, "1");
+    assert_eq!(db.sql("SELECT count(*) FROM task_runs").await, "1");
     assert_eq!(
         db.sql("SELECT state FROM river_job WHERE kind='maintenance'")
             .await,
@@ -59,12 +58,12 @@ async fn scheduler_roles_and_refresh() {
     );
     let worker = service.start("worker").await;
     eventually("cleanup completion", async || {
-        (db.sql("SELECT outcome FROM task_run").await == "completed").then_some(())
+        (db.sql("SELECT outcome FROM task_runs").await == "completed").then_some(())
     })
     .await;
     service.cli(&["cron", "run", "musicbrainz_snapshot"]).await;
     eventually("snapshot failure", async || {
-        (db.sql("SELECT outcome FROM task_run WHERE name='musicbrainz_snapshot'")
+        (db.sql("SELECT outcome FROM task_runs WHERE name='musicbrainz_snapshot'")
             .await
             == "failed")
             .then_some(())
@@ -87,7 +86,7 @@ async fn scheduler_roles_and_refresh() {
         ("HEYA_METADATA_WORKER", "true".into()),
     ]);
     service.cli(&["cron", "resume", "refresh"]).await;
-    db.sql("UPDATE task_schedule SET next_run=now()-interval '1 day' WHERE name='cleanup'")
+    db.sql("UPDATE tasks SET next_run_at=now()-interval '1 day' WHERE name='cleanup'")
         .await;
     let server = service.start("serve").await;
     let api = server.api();
@@ -98,13 +97,13 @@ async fn scheduler_roles_and_refresh() {
             .contains("Scheduled work")
     );
     eventually("combined HTTP and cron cleanup", async || {
-        (db.sql("SELECT count(*) FROM task_run WHERE outcome='completed'")
+        (db.sql("SELECT count(*) FROM task_runs WHERE outcome='completed'")
             .await
             == "2")
             .then_some(())
     })
     .await;
-    fixture.reply(77, 200, json!({"title": "Original", "upstreamOnly": true}));
+    fixture.reply(77, 200, json!({"title": "Original"}));
     let discovery = api
         .send(
             api.request(Method::POST, "/v1/discoveries", Some(&token))
@@ -128,38 +127,29 @@ async fn scheduler_roles_and_refresh() {
         }
     })
     .await;
-    assert_eq!(
-        db.sql("SELECT body::jsonb->>'upstreamOnly' FROM archive_pending")
-            .await,
-        "true"
-    );
-    fixture.reply(77, 200, json!({"title": "New", "preview": "private"}));
-    db.sql("UPDATE source_record SET checked_at=now()-interval '31 days',fresh_until=now()-interval '1 day'").await;
-    db.sql("UPDATE provider_gate SET next_start=now() WHERE provider='tmdb'")
+    assert_eq!(db.sql("SELECT count(*) FROM answers").await, "1");
+    fixture.reply(77, 200, json!({"title": "New"}));
+    db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
+        .await;
+    db.sql("UPDATE providers SET next_start_at=now() WHERE provider='tmdb'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
     eventually("scheduled refresh", async || {
-        (db.sql("SELECT document->>'title' FROM source_record WHERE external='77'")
-            .await
-            == "New")
-            .then_some(())
+        (db.sql("SELECT title FROM items WHERE kind='movie'").await == "New").then_some(())
     })
     .await;
-    assert_eq!(db.sql("SELECT count(*) FROM archive_pending").await, "1");
     assert_eq!(
-        db.sql("SELECT affected FROM task_run WHERE name='refresh'")
+        db.sql("SELECT affected FROM task_runs WHERE name='refresh'")
             .await,
         "1"
     );
     assert_eq!(fixture.calls(77, "en-US"), 2);
-    service.cli_result(&["archive", "flush"], false).await;
-    assert_eq!(db.sql("SELECT count(*) FROM archive_pending").await, "1");
     assert_eq!(
         api.get("/stats", 200).await.json()["schedules"]
             .as_array()
             .unwrap()
             .len(),
-        6
+        5
     );
     server.stop().await;
 }

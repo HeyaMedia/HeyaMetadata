@@ -10,8 +10,6 @@ mod api_contract;
 mod availability;
 #[path = "service/catalog.rs"]
 mod catalog;
-#[path = "service/columnar.rs"]
-mod columnar;
 #[path = "service/coverage.rs"]
 mod coverage;
 #[path = "service/enrichment.rs"]

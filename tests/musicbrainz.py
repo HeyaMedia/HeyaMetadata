@@ -51,7 +51,6 @@ def run(sandbox, service, sql):
 set -eu
 test -z "${HEYA_METADATA_METABRAINZ_TOKEN:-}"
 test -z "${HEYA_METADATA_DATABASE_URL:-}"
-test -z "${HEYA_METADATA_CLICKHOUSE_PASSWORD:-}"
 test -z "${HEYA_METADATA_TMDB_TOKEN:-}"
 test -z "${APP_PASSWORD:-}"
 signer=D5E63B4BDCCE195642948684B8FC2375C777580F
@@ -81,14 +80,6 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
         cli("sync", "--directory", sandbox, "--max-packets", limit, ok=ok)
         return cli("status")
 
-    def publication(status):
-        # Staged batches and background merges change the physical byte count
-        # even when ClickHouse readers still see the same publication.
-        if status.get("storage") == "clickhouse":
-            assert status["storage_bytes"] > 0
-            return {k: v for k, v in status.items() if k != "storage_bytes"}
-        return status
-
     def packet(n):
         return sandbox / "json-dumps" / f"json-dump-{n}"
 
@@ -117,8 +108,6 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     assert cli("get", "artist", uid(1)) == artist
     assert cli("groups", uid(1))[0]["id"] == uid(3)
     assert cli("releases", uid(3))[0]["id"] == uid(4)
-    if service.env.get("HEYA_METADATA_MUSICBRAINZ_STORAGE") != "clickhouse":
-        assert sql("SELECT pg_column_compression(body) FROM mb_index.document WHERE mbid='" + uid(1) + "'", "metadata") == "lz4"
     cli("snapshot", "--directory", sandbox, "--types", "artist", ok=False)
 
     # Interrupted publication, duplicate MBID, wrong signer, late bad marker.
@@ -142,13 +131,13 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     status = sync(12, limit=1)
     assert status["checkpoint"]["sequence"] == 11
     cli("apply", 11, first)
-    assert publication(cli("status")) == publication(status)
+    assert cli("status") == status
     assert cli("groups", uid(1)) == [] and cli("groups", uid(2))[0]["id"] == uid(3)
     partial = sync(12)
     assert partial["checkpoint"]["sequence"] == 12
     assert partial["omissions_by_kind"] == {"release": 1, "release-group": 1}
     assert partial["files_to_recheck"] == partial["gaps"] == 2
-    assert publication(sync(13)) == publication(partial)  # no signed data for hour 13
+    assert sync(13) == partial  # no signed data for hour 13
     archive(packet(12), "release", 12, [release])
     repaired = sync(13)
     assert repaired["checkpoint"]["sequence"] == 12
@@ -212,22 +201,19 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
     assert [g["id"] for g in cli("groups", prolific["id"])] == [g["id"] for g in reversed(albums)]
     assert [r["id"] for r in cli("releases", albums[-1]["id"])] == [r["id"] for r in reversed(editions)]
     assert cli("status")["checkpoint"]["sequence"] == 12
-    assert sql("SELECT count(*) FROM entity", "metadata") == "0"
     del service.env["HEYA_METADATA_TMDB_TOKEN"], service.env["APP_PASSWORD"]
-    print("MusicBrainz · JSONB/LZ4, signature pin, rollback, replay, gaps, credit replacement and reconciliation")
+    print("MusicBrainz · signature pin, rollback, replay, gaps, credit replacement and reconciliation")
 
 
 def paging(service):
     token = service.cli("client", "add", "paging").strip()
     stub = Stub()
     with stub.serve() as origin:
-        service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin, HEYA_METADATA_MUSICBRAINZ_READ="true")
+        service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin)
         with service.run("serve") as url, service.run("worker"):
             api = Api(url, token)
             path = "/v1/catalog/" + api.fetch("artist", {"musicbrainz": uid(1000)})
-            # A local ClickHouse profile can include the complete discography
-            # immediately. Explicit provider pages must still be idempotent.
-            initial = 116 if service.env.get("HEYA_METADATA_MUSICBRAINZ_STORAGE") == "clickhouse" else 100
+            initial = 100
             assert api.get(path)["record"]["counts"]["release_group"] == initial
             for section, through in (("release_groups", 100), ("release_groups:100", 116)):
                 api.wait(api.post(path + "/ensure?section=" + section, code=202))
