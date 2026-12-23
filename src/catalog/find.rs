@@ -71,19 +71,20 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
     );
     let branch = |tier: &str, before: &str, item: &str, title: &str| {
         format!(
-            "(SELECT i.id,{tier} AS tier FROM items i,q WHERE {before} {item} AND {strict} LIMIT $5)
+            "(SELECT i.id,{tier} AS tier FROM items i WHERE {before} {item} AND {strict} LIMIT $5)
              UNION ALL
-             (SELECT i.id,{tier} FROM q, titles t JOIN items i ON i.id=t.item_id
+             (SELECT i.id,{tier} FROM titles t JOIN items i ON i.id=t.item_id
                 WHERE {before} {title} AND {strict} LIMIT $5)"
         )
     };
-    let exact = branch("0", "", "fold(i.title)=q.folded", "fold(t.title)=q.folded");
+    let exact = branch("0", "", "fold(i.title)=fold($1)", "fold(t.title)=fold($1)");
+    let words = "plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' '))";
     // A later way of searching runs only when the ones before found too little.
     let word = branch(
         "1",
         "(SELECT count(*) FROM exact)<$4 AND",
-        "words(i.title) @@ q.words",
-        "words(t.title) @@ q.words",
+        &format!("words(i.title) @@ {words}"),
+        &format!("words(t.title) @@ {words}"),
     );
     // Songs, albums and releases are too many for a search by part of a word.
     let part = match kind {
@@ -99,10 +100,7 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
         _ => String::new(),
     };
     let sql = format!(
-        "WITH q AS (
-           SELECT fold($1) AS folded,
-             plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' ')) AS words
-         ), exact AS MATERIALIZED ({exact}
+        "WITH exact AS MATERIALIZED ({exact}
          ), word AS MATERIALIZED ({word}
          ), matched AS (
            SELECT id,min(tier) AS tier FROM (
@@ -111,7 +109,9 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
          SELECT m.id FROM matched m JOIN items i ON i.id=m.id
          ORDER BY m.tier,i.popularity DESC NULLS LAST,i.votes DESC NULLS LAST,i.id LIMIT $4"
     );
+    // Planned anew each time: a rare word and a common one need different plans.
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .persistent(false)
         .bind(query)
         .bind(anime)
         .bind(pattern)

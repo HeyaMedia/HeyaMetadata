@@ -248,21 +248,23 @@ pub async fn search(
     };
     // Every branch stops early, so that a common word stays cheap.
     let rows: Vec<(i32, i32)> = sqlx::query_as(concat!(
-        "WITH q AS (
-            SELECT $1::text AS text,fold($1) AS name,
-                plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' ')) AS words
-         ), found AS (
-            (SELECT i.id,0 AS rank FROM items i,q
-             WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=q.name AND q.name<>'' LIMIT 500)
+        "WITH found AS (
+            (SELECT i.id,0 AS rank FROM items i
+             WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=fold($1) AND fold($1)<>''
+               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
             UNION ALL
-            (SELECT t.item_id,1 FROM titles t JOIN items i ON i.id=t.item_id,q WHERE fold(t.title)=q.name
-             AND q.name<>'' AND i.kind=ANY($2::text[]::item_kind[]) LIMIT 500)
+            (SELECT t.item_id,1 FROM titles t JOIN items i ON i.id=t.item_id WHERE fold(t.title)=fold($1)
+             AND fold($1)<>'' AND i.kind=ANY($2::text[]::item_kind[])
+               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
             UNION ALL
-            (SELECT e.item_id,0 FROM external_ids e,q WHERE e.kind=ANY($2::text[]::item_kind[])
-             AND e.provider=ANY($7) AND e.value=q.text LIMIT 20)
+            (SELECT e.item_id,0 FROM external_ids e WHERE e.kind=ANY($2::text[]::item_kind[])
+             AND e.provider=ANY($7) AND e.value=$1 LIMIT 20)
             UNION ALL
-            (SELECT i.id,2 FROM items i,q
-             WHERE words(i.title) @@ q.words AND i.kind=ANY($2::text[]::item_kind[]) LIMIT 500)
+            (SELECT i.id,2 FROM items i
+             WHERE words(i.title) @@
+                 plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' '))
+               AND i.kind=ANY($2::text[]::item_kind[])
+               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
          )
          SELECT i.id,min(f.rank) FROM found f JOIN items i ON i.id=f.id
          WHERE ($3::text IS NULL OR left(i.date,4)=$3)
@@ -273,6 +275,8 @@ pub async fn search(
          ORDER BY min(f.rank),i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,i.title,i.id
          LIMIT $5 OFFSET $6"
     ))
+    // Planned anew each time: a rare word and a common one need different plans.
+    .persistent(false)
     .bind(q)
     .bind(kinds)
     .bind(year.map(|y| y.to_string()))

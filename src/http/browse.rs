@@ -1071,11 +1071,29 @@ const SEARCHED: [(&str, &str, &str, &str); 8] = [
 const SEARCHED_EACH: i64 = 12;
 
 /// The best matches of each group, searched at the same time.
-async fn searched(pool: &PgPool, query: &str) -> Result<(Vec<data::Tile>, Vec<usize>), ApiError> {
-    let kinds = SEARCHED.map(|group| group.0);
-    let found = data::found(pool, query, &kinds, SEARCHED_EACH)
+/// The music tab has three kinds of its own, so it shows more of each.
+async fn searched(
+    pool: &PgPool,
+    query: &str,
+    music: bool,
+) -> Result<(Vec<data::Tile>, Vec<usize>), ApiError> {
+    let wanted = |group: &(&str, &str, &str, &str)| !music || group.2 == "music";
+    let kinds: Vec<&str> = SEARCHED.iter().filter(|g| wanted(g)).map(|g| g.0).collect();
+    let each = if music { 48 } else { SEARCHED_EACH };
+    let mut hits = data::found(pool, query, &kinds, each)
         .await
-        .map_err(ApiError::unavailable)?;
+        .map_err(ApiError::unavailable)?
+        .into_iter();
+    let found: Vec<Vec<i32>> = SEARCHED
+        .iter()
+        .map(|group| {
+            if wanted(group) {
+                hits.next().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
     let ids: Vec<i32> = found.iter().flatten().copied().collect();
     let mut rows = data::load(pool, &ids, ids.len() as i64)
         .await
@@ -1094,13 +1112,13 @@ async fn index(
     filter.limit = PAGE;
     // A search over everything shows each kind apart.
     let grouped = !filter.q.is_empty()
-        && filter.group.is_empty()
+        && matches!(filter.group.as_str(), "" | "music")
         && filter.genre.is_empty()
         && filter.provider.is_empty();
     let ((rows, sizes), strip) = tokio::try_join!(
         async {
             if grouped {
-                return searched(&pool, &filter.q).await;
+                return searched(&pool, &filter.q, filter.group == "music").await;
             }
             data::tiles(&pool, &filter, true)
                 .await
