@@ -39,11 +39,12 @@ const KNOWN: usize = 4_000;
 /// Records that are read in one step, and steps at the same time.
 const STEP: usize = 100;
 const STEPS: usize = 5;
-/// Changes with the format, so that old files are not served.
-const FORMAT: &str = "2";
+/// Changes with the format, so that old files are not served. That makes every
+/// document again, for every media server: only for what they could not read.
+const FORMAT: &str = "1";
 /// Beside each document: what links show of its items. Change the number with
 /// what that covers.
-const FACES: &str = ".faces2";
+const FACES: &str = ".faces1";
 
 /// What one document holds, without its records.
 struct Plan {
@@ -456,7 +457,7 @@ async fn previous(address: &DocumentAddress) -> Option<Previous> {
     let mut newest = None;
     while let Ok(Some(entry)) = files.next_entry().await {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| n.ends_with(FACES)) else {
+        let Some(name) = name.to_str().filter(|n| n.ends_with(".json.gz")) else {
             continue;
         };
         if name.rsplit_once('-').is_none_or(|(n, _)| n != same) {
@@ -470,8 +471,10 @@ async fn previous(address: &DocumentAddress) -> Option<Previous> {
         }
     }
     let (_, at) = newest?;
-    let faces = tokio::fs::read(&at).await.ok()?;
-    let body = tokio::fs::read(at.with_extension("json.gz")).await.ok()?;
+    let body = tokio::fs::read(&at).await.ok()?;
+    // Without them, everything that changed counts as showing something else.
+    let beside = at.to_string_lossy().replace(".json.gz", FACES);
+    let faces = tokio::fs::read(beside).await.unwrap_or_default();
     tokio::task::block_in_place(|| {
         let mut text = String::new();
         GzDecoder::new(&body[..]).read_to_string(&mut text).ok()?;
@@ -587,10 +590,15 @@ async fn renew(
     // Links to these show something else now. The rest of `before` is gone.
     let mut moved: HashSet<Uuid> = before.into_keys().collect();
     let lists_differ = !moved.is_empty() || !new.is_empty();
+    let again: HashSet<i32> = fresh.iter().copied().collect();
+    let root_is_fresh = root.is_some_and(|root| again.contains(&root.0));
     moved.extend(
         shown
             .iter()
-            .filter(|(id, face)| old.faces.get(*id) != Some(*face))
+            .filter(|(id, face)| match old.faces.get(*id) {
+                Some(before) => before != *face,
+                None => **id != plan.root || root_is_fresh,
+            })
             .map(|(id, _)| *id),
     );
     let stale: Vec<i32> = tokio::task::block_in_place(|| {
