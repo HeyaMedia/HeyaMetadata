@@ -1,8 +1,11 @@
+use super::cost;
 use crate::response_body;
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, Url, header::HeaderValue};
 use std::{
+    future::Future,
+    panic::Location,
     sync::{Mutex, PoisonError},
     time::Duration,
 };
@@ -142,22 +145,31 @@ impl ClickHouse {
         })
     }
 
-    pub async fn query(&self, sql: &str, params: &[(&str, &str)], data: Vec<u8>) -> Result<String> {
-        self.query_with_limit(sql, params, data, 128 << 20).await
+    // These name their caller for the cost log, so they hand out the future.
+    #[track_caller]
+    pub fn query<'a>(
+        &'a self,
+        sql: &'a str,
+        params: &'a [(&'a str, &'a str)],
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<String>> + 'a {
+        self.query_with_limit(sql, params, data, 128 << 20)
     }
 
-    pub(crate) async fn query_with_limit(
-        &self,
-        sql: &str,
-        params: &[(&str, &str)],
+    #[track_caller]
+    pub(crate) fn query_with_limit<'a>(
+        &'a self,
+        sql: &'a str,
+        params: &'a [(&'a str, &'a str)],
         data: Vec<u8>,
         limit: usize,
-    ) -> Result<String> {
-        self.send(sql, params, data.into(), limit).await
+    ) -> impl Future<Output = Result<String>> + 'a {
+        self.send(Location::caller(), sql, params, data.into(), limit)
     }
 
     async fn send(
         &self,
+        caller: &'static Location<'static>,
         sql: &str,
         params: &[(&str, &str)],
         data: Bytes,
@@ -175,12 +187,16 @@ impl ClickHouse {
         for (name, value) in params {
             request = request.query(&[(format!("param_{name}"), value)]);
         }
+        let sent = data.len() as u64;
         let request = if data.is_empty() {
             request.body(sql.to_owned())
         } else {
             request.query(&[("query", sql)]).body(data)
         };
+        let mut cost = cost::Query::new(caller, sql);
+        cost.bytes = sent;
         let response = request.send().await.map_err(transport)?;
+        cost.summary(response.headers());
         ensure!(
             response.status().is_success()
                 && !response
@@ -195,12 +211,32 @@ impl ClickHouse {
                 response_body::Error::TooLarge => anyhow::anyhow!("ClickHouse response too large"),
                 response_body::Error::Read(error) => transport(error),
             })?;
+        cost.bytes += body.len() as u64;
+        cost.done = true;
         String::from_utf8(body).context("invalid ClickHouse response")
     }
     /// Insert one gzip chunk of JSON rows. The table remembers the token, so
     /// sending the same chunk again after a lost answer changes nothing.
-    pub(crate) async fn insert(&self, table: &str, token: &str, gzip: Bytes) -> Result<()> {
+    #[track_caller]
+    pub(crate) fn insert<'a>(
+        &'a self,
+        table: &'a str,
+        token: &'a str,
+        gzip: Bytes,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        self.send_rows(Location::caller(), table, token, gzip)
+    }
+
+    async fn send_rows(
+        &self,
+        caller: &'static Location<'static>,
+        table: &str,
+        token: &str,
+        gzip: Bytes,
+    ) -> Result<()> {
         let sql = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let mut cost = cost::Query::new(caller, &sql);
+        cost.bytes = gzip.len() as u64;
         let response = self
             .client
             .post(self.endpoint.clone())
@@ -219,11 +255,13 @@ impl ClickHouse {
             .send()
             .await
             .map_err(transport)?;
+        cost.summary(response.headers());
         if response.status().is_success()
             && !response
                 .headers()
                 .contains_key("X-ClickHouse-Exception-Code")
         {
+            cost.done = true;
             return Ok(());
         }
         let status = response.status().as_u16();
@@ -239,17 +277,28 @@ impl ClickHouse {
         }
         anyhow::bail!("ClickHouse refused rows for {table} (HTTP {status}, code {code})")
     }
-    pub async fn execute(&self, sql: &str, body: Vec<u8>) -> Result<()> {
-        self.execute_bytes(sql, body.into()).await
+    #[track_caller]
+    pub fn execute<'a>(
+        &'a self,
+        sql: &'a str,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        self.execute_bytes(sql, body.into())
     }
-    pub(crate) async fn execute_bytes(&self, sql: &str, body: Bytes) -> Result<()> {
-        ensure!(
-            self.send(sql, &[], body, 128 << 20)
-                .await?
-                .trim()
-                .is_empty(),
-            "unexpected ClickHouse write response"
-        );
-        Ok(())
+
+    #[track_caller]
+    pub(crate) fn execute_bytes<'a>(
+        &'a self,
+        sql: &'a str,
+        body: Bytes,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        let reply = self.send(Location::caller(), sql, &[], body, 128 << 20);
+        async move {
+            ensure!(
+                reply.await?.trim().is_empty(),
+                "unexpected ClickHouse write response"
+            );
+            Ok(())
+        }
     }
 }

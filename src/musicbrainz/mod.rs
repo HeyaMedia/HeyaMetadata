@@ -1,5 +1,6 @@
 //! Optional MusicBrainz source mirror. No worker jobs or catalogue writes.
 mod archive;
+mod cache;
 mod check;
 mod columnar;
 mod direct;

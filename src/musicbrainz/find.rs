@@ -13,6 +13,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+const LIMIT: usize = 16 << 20;
+
 /// Whether our copy answers this search, now or once its song index is built.
 pub(crate) fn searches(key: &SourceKey) -> bool {
     super::read_enabled()
@@ -102,8 +104,7 @@ impl Mirror {
             search::relevance(&q),
         );
         let text = self
-            .db
-            .query(
+            .answer(
                 &sql,
                 &[
                     ("mb_kind", path),
@@ -116,7 +117,7 @@ impl Mirror {
                         &query.year.map(|y| y.to_string()).unwrap_or_default(),
                     ),
                 ],
-                vec![],
+                LIMIT,
             )
             .await?;
         let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();
@@ -157,8 +158,7 @@ impl Mirror {
         };
         let list: Vec<_> = artists.iter().map(|name| format!("'{name}'")).collect();
         let text = self
-            .db
-            .query(
+            .answer(
                 &format!(
                     "SELECT mbid {} ORDER BY empty(isrcs),mbid LIMIT {limit} FORMAT TSV",
                     self.current_kind(filter, "'recording'")
@@ -168,7 +168,7 @@ impl Mirror {
                     ("isrc", isrc.unwrap_or_default()),
                     ("artists", &format!("[{}]", list.join(","))),
                 ],
-                vec![],
+                LIMIT,
             )
             .await?;
         let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();

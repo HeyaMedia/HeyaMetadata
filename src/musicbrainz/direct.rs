@@ -61,11 +61,36 @@ fn now() -> u64 {
 
 impl Manifest {
     pub async fn load(db: &ClickHouse) -> Result<Self> {
-        let doc = db.query(&format!("SELECT manifest FROM heya_mb_head WHERE id={HEAD} ORDER BY version DESC LIMIT 1 FORMAT RawBLOB"),&[],vec![]).await?;
+        Self::parse(&Self::stored(db).await?)
+    }
+
+    /// For readers, which asked many times a second. A manifest a moment old
+    /// still names whole batches, and those stay a day after they are retired.
+    pub(super) async fn recent(db: &ClickHouse) -> Result<Self> {
+        static RECENT: tokio::sync::Mutex<Option<(std::time::Instant, String)>> =
+            tokio::sync::Mutex::const_new(None);
+        let mut recent = RECENT.lock().await;
+        if let Some((read, doc)) = recent.as_ref()
+            && read.elapsed() < std::time::Duration::from_secs(2)
+        {
+            return Self::parse(doc);
+        }
+        let read = std::time::Instant::now();
+        let doc = Self::stored(db).await?;
+        let manifest = Self::parse(&doc)?;
+        *recent = Some((read, doc));
+        Ok(manifest)
+    }
+
+    async fn stored(db: &ClickHouse) -> Result<String> {
+        db.query(&format!("SELECT manifest FROM heya_mb_head WHERE id={HEAD} ORDER BY version DESC LIMIT 1 FORMAT RawBLOB"),&[],vec![]).await
+    }
+
+    fn parse(doc: &str) -> Result<Self> {
         if doc.is_empty() {
             return Ok(Self::default());
         }
-        Ok(serde_json::from_str(&doc)?)
+        Ok(serde_json::from_str(doc)?)
     }
 
     pub async fn save(&mut self, db: &ClickHouse) -> Result<()> {

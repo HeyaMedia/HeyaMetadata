@@ -64,6 +64,7 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     // Dispatch beside the loop below. Its other passes take seconds, and a
     // free provider slot must not wait for them.
     let dispatch = tokio::spawn(dispatch_sources(pool.clone(), client.clone()));
+    let watch = tokio::spawn(watch_locks(pool.clone()));
     let mut publication = tokio::time::interval(Duration::from_secs(3));
     publication.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let stopped = run.wait();
@@ -88,6 +89,66 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
         }
     }
     dispatch.abort();
+    watch.abort();
+    Ok(())
+}
+
+// For finding who holds the service-wide locks and what our sessions wait for,
+// since the database is shared with slow storage. Two catalog reads each time,
+// and only with debug logging.
+async fn watch_locks(pool: PgPool) {
+    let mut every = tokio::time::interval(Duration::from_secs(10));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while tracing::enabled!(tracing::Level::DEBUG) {
+        every.tick().await;
+        if let Err(error) = lock_report(&pool).await {
+            tracing::warn!(%error, "could not look for lock holders");
+        }
+    }
+}
+
+async fn lock_report(pool: &PgPool) -> sqlx::Result<()> {
+    let started = std::time::Instant::now();
+    let mut conn = pool.acquire().await?;
+    let acquire_ms = started.elapsed().as_millis() as u64;
+    let waits: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(concat(wait,' ',state,'=',n),', ' ORDER BY n DESC),'') FROM (
+           SELECT coalesce(wait_event_type||'/'||wait_event,'running') AS wait,state,count(*) AS n
+           FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user
+             AND pid<>pg_backend_pid() AND state<>'idle' GROUP BY 1,2) a",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    // A bigint advisory key below 2^32 is shown with classid 0 and objsubid 1.
+    let holders: String = sqlx::query_scalar(
+        "WITH gate AS (
+           SELECT CASE l.objid WHEN 27090341 THEN 'admission' WHEN 27090342 THEN 'claim'
+                    ELSE 'identity' END AS name, l.mode, l.granted, a.pid, a.state,
+                  coalesce(a.wait_event_type||'/'||a.wait_event,'running') AS wait,
+                  round(extract(epoch FROM clock_timestamp()-a.query_start)*1000) AS query_ms,
+                  round(extract(epoch FROM clock_timestamp()-a.xact_start)*1000) AS xact_ms,
+                  regexp_replace(left(a.query,90),'\\s+',' ','g') AS query
+           FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+           WHERE l.locktype='advisory' AND l.classid=0 AND l.objsubid=1
+             AND l.objid IN (27090341,27090342,27090343)
+             AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+         )
+         SELECT concat(
+           'waiting: ',coalesce((SELECT string_agg(concat(name,' ',mode,'=',n),', ') FROM (
+              SELECT name,mode,count(*) AS n FROM gate WHERE NOT granted GROUP BY 1,2) w),'none'),
+           '; holding: ',coalesce((SELECT string_agg(concat(name,' ',mode,' ',state,' ',wait,
+              ' query_ms=',query_ms,' xact_ms=',xact_ms,' [',query,']'),' | ') FROM (
+              SELECT * FROM gate WHERE granted ORDER BY mode<>'ExclusiveLock',xact_ms DESC LIMIT 5) h),'none'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    tracing::debug!(
+        acquire_ms,
+        took_ms = started.elapsed().as_millis() as u64,
+        sessions = %waits,
+        locks = %holders,
+        "database sessions"
+    );
     Ok(())
 }
 

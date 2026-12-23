@@ -6,6 +6,7 @@ pub(crate) fn catalog_enabled() -> bool {
 }
 
 mod client;
+mod cost;
 pub(crate) mod evidence;
 pub(crate) mod migrate;
 pub(crate) use client::{ClickHouse, transient};

@@ -1,15 +1,20 @@
 //! Put a record back together from its rows, in the shape of the MusicBrainz
 //! JSON API. Only the newest published version of a record counts.
-use super::columnar::{Mirror, ids};
+use super::{
+    cache,
+    columnar::{Mirror, ids},
+};
 use anyhow::Result;
 use heya_metadata_api::{ArtistRole, CreditPage, PerformedWork, RecordingCredits};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 /// Keep the ID list of one query below ClickHouse's 256 KiB default.
 const CHUNK: usize = 2048;
+// Lookups by key are small. More threads only wait for each other.
+const LOOKUP: &str = "max_threads=2,output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow";
 
 type Texts = Vec<String>;
 
@@ -394,12 +399,8 @@ fn role(link: Link) -> ArtistRole {
 
 impl Mirror {
     pub(super) async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        let sql =
-            format!("{sql} SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow");
-        let text = self
-            .db
-            .query_with_limit(&sql, &[], vec![], 512 << 20)
-            .await?;
+        let sql = format!("{sql} SETTINGS {LOOKUP}");
+        let text = self.answer(&sql, &[], 512 << 20).await?;
         text.lines()
             .map(|line| Ok(serde_json::from_str(line)?))
             .collect()
@@ -408,19 +409,48 @@ impl Mirror {
     /// The newest row of each record, by ID.
     pub(super) async fn items(&self, kind: &str, wanted: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
         let mut found = HashMap::new();
-        for chunk in wanted.chunks(CHUNK) {
-            let rows: Vec<Value> = self
-                .rows(&format!(
-                    "SELECT * EXCEPT(search_text,name_key,credit_key,batch) FROM heya_mb_item
-                     WHERE kind='{kind}' AND mbid IN ({}) AND batch IN ({})
-                     ORDER BY sequence DESC LIMIT 1 BY mbid",
-                    ids(chunk.iter().copied()),
-                    self.batches
-                ))
+        // Kept by record, since the same few are wanted in ever new company.
+        let key = |id: Uuid| cache::key(["item", &self.batches, kind, &id.to_string()]);
+        let mut missing = Vec::new();
+        for &id in wanted {
+            match cache::get(&key(id)).filter(|_| self.version > 0) {
+                Some(row) if row.is_empty() => {}
+                Some(row) => {
+                    found.insert(id, serde_json::from_str(&row)?);
+                }
+                None => missing.push(id),
+            }
+        }
+        for chunk in missing.chunks(CHUNK) {
+            let text = self
+                .db
+                .query_with_limit(
+                    &format!(
+                        "SELECT * EXCEPT(search_text,name_key,credit_key,batch) FROM heya_mb_item
+                         WHERE kind='{kind}' AND mbid IN ({}) AND batch IN ({})
+                         ORDER BY sequence DESC LIMIT 1 BY mbid SETTINGS {LOOKUP}",
+                        ids(chunk.iter().copied()),
+                        self.batches
+                    ),
+                    &[],
+                    vec![],
+                    512 << 20,
+                )
                 .await?;
-            for row in rows {
+            let mut unknown: HashSet<Uuid> = chunk.iter().copied().collect();
+            for line in text.lines() {
+                let row: Value = serde_json::from_str(line)?;
                 if let Some(id) = row["mbid"].as_str().and_then(|id| id.parse().ok()) {
+                    unknown.remove(&id);
+                    if self.version > 0 {
+                        cache::put(key(id), line);
+                    }
                     found.insert(id, row);
+                }
+            }
+            if self.version > 0 {
+                for id in unknown {
+                    cache::put(key(id), "");
                 }
             }
         }

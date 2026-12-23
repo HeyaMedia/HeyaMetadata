@@ -80,7 +80,7 @@ impl Mirror {
             return Ok(None);
         }
         let db = ClickHouse::connect()?;
-        let state = Manifest::load(&db).await?;
+        let state = Manifest::recent(&db).await?;
         if state.checkpoint.is_none() {
             return Ok(None);
         }
@@ -139,11 +139,11 @@ impl Mirror {
         // Sort narrow keys first. Aggregating every summary and full JSON
         // document before LIMIT exhausted memory on compilation credits.
         let current = self.current_kind(filter, &format!("'{kind}'"));
-        let keys = self.db.query(
+        let keys = self.answer(
             &format!("SELECT count() OVER (),mbid {current}
                       ORDER BY nullIf(date,'') DESC NULLS LAST,mbid
                       {page} SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow"),
-            &[("id", &id.to_string())], vec![]
+            &[("id", &id.to_string())], 128 << 20
         ).await?;
         let keys: Vec<(i64, Uuid)> = keys
             .lines()

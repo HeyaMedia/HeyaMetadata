@@ -18,6 +18,13 @@ struct Claim {
     continuation: Option<String>,
 }
 
+#[derive(sqlx::FromRow)]
+struct Queued {
+    #[sqlx(flatten)]
+    row: Claim,
+    running: [i64; 4],
+}
+
 /// Requests that may wait for providers at once, over all of them. Each
 /// provider has its own slots and spacing below this.
 const FETCHES: i64 = 8;
@@ -199,7 +206,49 @@ async fn kept(
     }))
 }
 
+/// Claim a lookup that our copy of MusicBrainz has answered, in one statement.
+/// Nothing leaves for a provider, so there is no limit to keep exact: this
+/// takes no lock, and two that run at once may go a little over the counts
+/// below. The number of workers bounds that. None when it cannot be claimed as
+/// it is, and the full path then says why.
+async fn claim_answered(
+    pool: &PgPool,
+    args: &FetchSource,
+    key: &SourceKey,
+) -> Result<Option<Start>> {
+    let claimed: Option<(i32, Option<String>)> = sqlx::query_as(
+        "UPDATE source_record s SET state='running', attempts=s.attempts+1,
+            lease_until=now()+interval '45 seconds'
+         WHERE s.generation=$1 AND s.state='queued' AND NOT s.deferred AND s.attempts=$2
+           AND s.attempts<3 AND s.deadline>now()
+           AND (s.provider,s.kind,s.external,s.language)=($3,$4,$5,$6)
+           AND EXISTS(SELECT FROM provider_gate g WHERE g.provider=s.provider AND NOT g.paused)
+           AND (SELECT count(*) FILTER(WHERE NOT deferred)<$7
+                    AND count(*) FILTER(WHERE provider=$3 AND deferred)<$8
+                    AND count(*) FILTER(WHERE deferred)<$9
+                FROM source_record WHERE state='running')
+         RETURNING s.attempts,s.continuation",
+    )
+    .bind(args.generation)
+    .bind(args.previous_attempts)
+    .bind(&key.provider)
+    .bind(&key.kind)
+    .bind(&key.external)
+    .bind(&key.language)
+    .bind(FETCHES)
+    .bind(PUBLISHING_EACH)
+    .bind(PUBLISHING)
+    .fetch_optional(pool)
+    .await?;
+    Ok(claimed.map(|(attempt, next)| Start::Claimed(key.clone(), attempt, next)))
+}
+
 async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) -> Result<Start> {
+    if let Some(key) = cached.filter(|key| key.provider == "musicbrainz")
+        && let Some(start) = claim_answered(pool, args, key).await?
+    {
+        return Ok(start);
+    }
     let mut tx = begin_postgres(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(27090342)")
         .execute(&mut *tx)
@@ -210,15 +259,23 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
          FROM provider_gate WHERE provider=(SELECT provider FROM source_record WHERE generation=$1) FOR NO KEY UPDATE",
     )
     .bind(args.generation).fetch_optional(&mut *tx).await? else {return Ok(Start::Stop);};
-    let row: Option<Claim> = sqlx::query_as(
-        "SELECT provider,kind,external,language,attempts,continuation,deadline<=now() AS expired FROM source_record
+    // With the row, how many are running: (this provider's, all) that fetch,
+    // then (this provider's, all) that publish.
+    let queued: Option<Queued> = sqlx::query_as(
+        "SELECT provider,kind,external,language,attempts,continuation,deadline<=now() AS expired,
+           (SELECT ARRAY[count(*) FILTER(WHERE r.provider=s.provider AND NOT r.deferred),
+                         count(*) FILTER(WHERE NOT r.deferred),
+                         count(*) FILTER(WHERE r.provider=s.provider AND r.deferred),
+                         count(*) FILTER(WHERE r.deferred)]
+            FROM source_record r WHERE r.state='running') AS running
+         FROM source_record s
          WHERE generation=$1 AND state='queued' AND NOT deferred AND attempts=$2 FOR UPDATE",
     )
     .bind(args.generation)
     .bind(args.previous_attempts)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(row) = row else {
+    let Some(Queued { row, running }) = queued else {
         return Ok(Start::Stop);
     };
     if row.expired || row.attempts >= 3 {
@@ -251,11 +308,7 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
         }));
     }
     // A running source that is `deferred` has its answer and is publishing it.
-    let (busy,fetching,answers,publishing):(i64,i64,i64,i64)=sqlx::query_as(
-        "SELECT count(*) FILTER(WHERE provider=$1 AND NOT deferred),count(*) FILTER(WHERE NOT deferred),
-                count(*) FILTER(WHERE provider=$1 AND deferred),count(*) FILTER(WHERE deferred)
-         FROM source_record WHERE state='running'")
-        .bind(&row.key.provider).fetch_one(&mut *tx).await?;
+    let [busy, fetching, answers, publishing] = running;
     if (!local && busy >= i64::from(slots))
         || fetching >= FETCHES
         || answers >= PUBLISHING_EACH
@@ -306,15 +359,19 @@ async fn claim(pool: &PgPool, args: &FetchSource, cached: Option<&SourceKey>) ->
         .execute(&mut *tx)
         .await?;
     }
-    if !local {
-        sqlx::query("UPDATE provider_gate SET next_start=clock_timestamp()+$2*interval '1 millisecond' WHERE provider=$1")
-        .bind(&row.key.provider).bind(interval as f64).execute(&mut *tx).await?;
-    }
+    // The provider's next start moves with the claim, in one statement.
     sqlx::query(
-        "UPDATE source_record SET state='running', attempts=attempts+1,
-        lease_until=now()+interval '45 seconds' WHERE generation=$1",
+        "WITH spaced AS (
+            UPDATE provider_gate SET next_start=clock_timestamp()+$3*interval '1 millisecond'
+            WHERE provider=$2 AND $4
+         )
+         UPDATE source_record SET state='running', attempts=attempts+1,
+            lease_until=now()+interval '45 seconds' WHERE generation=$1",
     )
     .bind(args.generation)
+    .bind(&row.key.provider)
+    .bind(interval as f64)
+    .bind(!local)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

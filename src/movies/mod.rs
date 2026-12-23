@@ -287,13 +287,27 @@ async fn admission(
     crate::catalog::suggestions::gate(tx, &key.provider).await?;
     // A ban locks the gate for update, so it still waits for this admission.
     // Claims and dispatch only move the next start and can go on.
-    let (paused,banned,defer):(bool,bool,bool)=sqlx::query_as(
+    // With the gate, whether the provider can take no more: its credits are
+    // spoken for, or what waits already fills its spacing.
+    let (paused, banned, defer, saturated): (bool, bool, bool, bool) = sqlx::query_as(
         "SELECT paused OR coalesce(blocked_until>clock_timestamp()+interval '15 minutes',false),
         coalesce(banned_until>clock_timestamp(),false),
-        next_start>clock_timestamp()+interval '1500 milliseconds' FROM provider_gate WHERE provider=$1 FOR KEY SHARE")
-            .bind(&key.provider)
-            .fetch_one(&mut **tx)
-            .await?;
+        next_start>clock_timestamp()+interval '1500 milliseconds',
+        (SELECT coalesce(p.credits>=b.remaining,false) OR
+             (NOT $2 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
+                 >= now()+interval '14 minutes')
+         FROM (
+            SELECT count(*) FILTER (WHERE state='queued') AS ahead,
+                   count(*) FILTER (WHERE state='queued'
+                       AND (provider<>'youtube' OR continuation IS NULL)) AS credits
+            FROM source_record WHERE state IN ('queued','running') AND provider=$1
+         ) p LEFT JOIN provider_usage b ON b.provider=g.provider)
+        FROM provider_gate g WHERE provider=$1 FOR KEY SHARE",
+    )
+    .bind(&key.provider)
+    .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
+    .fetch_one(&mut **tx)
+    .await?;
     // Give a configured local mirror a chance during normal start spacing.
     // The worker still enforces the shared gate on every actual HTTP miss.
     // Strict text searches always wait in the deferred set, where dispatch
@@ -378,22 +392,6 @@ async fn admission(
                 } else {
                     follow_ups >= crate::limits::CLIENT_FOLLOW_UPS
                 };
-            let saturated: bool = sqlx::query_scalar(
-                "WITH pending AS (
-                    SELECT count(*) FILTER (WHERE state='queued') AS ahead,
-                           count(*) FILTER (WHERE state='queued'
-                               AND (provider<>'youtube' OR continuation IS NULL)) AS credits
-                    FROM source_record WHERE state IN ('queued','running') AND provider=$1
-                 ) SELECT coalesce(p.credits>=b.remaining,false) OR
-                     (NOT $2 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
-                         >= now()+interval '14 minutes')
-                 FROM pending p JOIN provider_gate g ON g.provider=$1
-                 LEFT JOIN provider_usage b ON b.provider=g.provider",
-            )
-            .bind(&key.provider)
-            .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
-            .fetch_one(&mut **tx)
-            .await?;
             if saturated {
                 return Ok(Admission::Paused);
             }
@@ -401,24 +399,17 @@ async fn admission(
                 return Ok(Admission::Full);
             }
             let generation = Uuid::new_v4();
+            // What the old generation had goes with it, in the same statement.
             sqlx::query(
-                "DELETE FROM candidate WHERE generation=(SELECT generation FROM source_record
-                WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4)",
-            )
-            .bind(&key.provider)
-            .bind(&key.kind)
-            .bind(&key.external)
-            .bind(&key.language)
-            .execute(&mut **tx)
-            .await?;
-            sqlx::query(
-                "DELETE FROM receipt WHERE generation =
-                (SELECT generation FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4)",
-            )
-            .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
-            .execute(&mut **tx).await?;
-            sqlx::query(
-                "INSERT INTO source_record(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,deferred)
+                "WITH old AS (
+                    SELECT generation FROM source_record
+                    WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4
+                 ), candidates AS (
+                    DELETE FROM candidate WHERE generation=(SELECT generation FROM old)
+                 ), receipts AS (
+                    DELETE FROM receipt WHERE generation=(SELECT generation FROM old)
+                 )
+                 INSERT INTO source_record(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,deferred)
                  VALUES($1,$2,$3,$4,$5,$6,'queued',now()+interval '15 minutes',$7,$8)
                  ON CONFLICT(provider,kind,external,language) DO UPDATE SET generation=$5,requested_by=$6,
                    state='queued',deferred=excluded.deferred,continuation=NULL,attempts=0,error_code=NULL,lease_until=NULL,deadline=excluded.deadline")
