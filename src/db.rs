@@ -8,7 +8,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-static MIGRATIONS: Migrator = sqlx::migrate!("./schema");
+static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
 /// The schema with every table of the service. Nothing else is on the path.
 const SCHEMA: &str = "heya";

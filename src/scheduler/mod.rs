@@ -26,7 +26,7 @@ pub(crate) struct Task {
 const TASKS: [(&str, &str, bool); 5] = [
     ("cleanup", "17 * * * *", true),
     ("refresh", "*/15 * * * *", false),
-    ("anidb_titles", "10 * * * *", false),
+    ("anidb_titles", "10 17 * * *", false),
     ("musicbrainz_sync", "25 * * * *", false),
     ("musicbrainz_snapshot", "40 2 * * 0", false),
 ];
