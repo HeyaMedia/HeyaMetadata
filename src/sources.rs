@@ -235,6 +235,8 @@ pub(crate) async fn queue(
          SELECT DISTINCT $1,w.provider,w.section,w.key,w.language_id,'waiting',now()
          FROM unnest($2::text[],$3::text[],$4::text[],$5::smallint[])
            w(provider,section,key,language_id)
+         -- The same order for everyone, so that two writers cannot wait in a circle.
+         ORDER BY 2,3,4,5
          ON CONFLICT(provider,section,key,language_id) DO UPDATE SET
            item_id=coalesce(s.item_id,excluded.item_id)",
     )
