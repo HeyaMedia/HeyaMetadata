@@ -46,6 +46,8 @@ pub(super) struct Packet<'a> {
 pub(super) struct Counts {
     pub records: usize,
     pub new: usize,
+    /// Items that are different now, which media servers hear about.
+    pub changed: usize,
     pub tracks: usize,
     pub links: usize,
     /// The items of the records written.
@@ -1421,7 +1423,8 @@ impl Writer {
         .execute(&mut *tx)
         .await?;
         newer_releases(&mut tx, &scope).await?;
-        notify(&mut tx, &changed.into_iter().collect::<Vec<_>>()).await?;
+        let changed: Vec<i32> = changed.into_iter().collect();
+        notify(&mut tx, &changed).await?;
         if let Some(packet) = packet {
             sqlx::query(
                 "INSERT INTO musicbrainz_updates(sequence,snapshot,missing_kinds)
@@ -1438,6 +1441,7 @@ impl Writer {
         Ok(Counts {
             records: scope.len(),
             new,
+            changed: changed.len(),
             tracks: track_count,
             links: link_count,
             ids: scope,

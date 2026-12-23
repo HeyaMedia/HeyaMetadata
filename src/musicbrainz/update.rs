@@ -55,7 +55,7 @@ pub(super) async fn packet(
         let missing = missing.flatten().unwrap_or_default();
         if missing.is_empty() {
             if head.is_none() {
-                eprintln!("Packet {n} already covered");
+                tracing::info!(packet = n, "MusicBrainz packet was already applied");
             }
             return Ok(true);
         }
@@ -95,7 +95,10 @@ pub(super) async fn packet(
             return Ok(true);
         }
         if head.is_some_and(|last| last - n < RECHECK_PACKETS) {
-            eprintln!("Waiting for signed data for packet {n}");
+            tracing::info!(
+                packet = n,
+                "Waiting for the signed files of a MusicBrainz packet"
+            );
             return Ok(false);
         }
         // Every hour changes recordings. When no later packet has any, the
@@ -113,26 +116,33 @@ pub(super) async fn packet(
                 .bind(&missing)
                 .execute(&mut *conn)
                 .await?;
-                eprintln!("Packet {n} was skipped by the feed, noted as a gap");
+                tracing::warn!(packet = n, "MusicBrainz skipped a packet, noted as a gap");
                 return Ok(true);
             }
         }
-        eprintln!("The feed is behind · waiting for packet {n}, newest number {last}");
+        tracing::info!(
+            packet = n,
+            newest = last,
+            "The MusicBrainz feed is behind, waiting"
+        );
         return Ok(false);
     }
+    tracing::info!(packet = n, "Applying MusicBrainz packet");
     let note = Packet { missing: &missing };
     let count = writer
         .apply(conn, n, rows, &hashes, Some(note))
         .await
         .with_context(|| format!("apply packet {n}"))?;
-    eprintln!(
-        "Packet {n} · {} records ({} new) · {} tracks · {} links · {} files absent · {:.1} s",
-        count.records,
-        count.new,
-        count.tracks,
-        count.links,
-        missing.len(),
-        started.elapsed().as_secs_f64()
+    tracing::info!(
+        packet = n,
+        records = count.records,
+        new = count.new,
+        changed = count.changed,
+        tracks = count.tracks,
+        links = count.links,
+        absent_files = missing.len(),
+        seconds = started.elapsed().as_secs(),
+        "Updated MusicBrainz packet"
     );
     Ok(true)
 }
