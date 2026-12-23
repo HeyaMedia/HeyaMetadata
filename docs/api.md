@@ -20,16 +20,14 @@ sequenceDiagram
     participant M as Heya Metadata
     participant Q as Provider workers
     participant DB as PostgreSQL
-    participant C as ClickHouse
     H->>H: Parse local tags, title, year and IDs
     H->>H: Save a durable intent and random key
     H->>M: POST /v1/lookups with artist evidence for Ado
-    M->>DB: Resolve identity claims
-    M->>C: Search published names and identifiers
+    M->>DB: Search saved names and external IDs
     alt Verified and readable
         M-->>H: 200 ready · entity fdsa1234 and Location
         H->>M: GET /v1/catalog/fdsa1234
-        M->>C: Read the current document
+        M->>DB: Read the record
         M-->>H: Current snapshot and ETag
     else Unknown or incomplete
         M->>DB: Save private request and join or enqueue shared work
@@ -38,9 +36,7 @@ sequenceDiagram
         Q->>Q: Search or fetch by a supplied provider ID
         Q-->>M: Provider result
         alt Usable verified identity
-            M->>C: Write and verify the source and combined document
-            M->>DB: Commit revision 1, events, delivery token and optional work
-            M->>C: Publish the committed token
+            M->>DB: Commit the answer, the record, events and optional work
             Note over Q,DB: Deezer is ready. MusicBrainz can wait.
             H->>M: GET /v1/completions or /v1/lookups/asdf1234
             M-->>H: asdf1234 ready · entity fdsa1234
@@ -114,32 +110,29 @@ sequenceDiagram
     participant M as Heya Metadata
     participant Q as Provider workers
     participant DB as PostgreSQL
-    participant C as ClickHouse
     Note over H,DB: asdf1234 is closed. Heya follows fdsa1234.
     Q-->>M: MusicBrainz returns release groups and a verified store link
     M->>M: Verify identity and combine saved sources
     alt Published data changed
-        M->>C: Write and verify the updated document
-        M->>DB: Commit revision 2, the delivery token and the upsert event
-        M->>C: Publish the committed token
+        M->>DB: Commit a new revision and the upsert event
     else Unchanged, conflicting or unavailable
         M->>DB: Record source status and retain the good snapshot
     end
     loop Every 10–15 minutes, at startup or on explicit sync
         H->>M: GET /v1/changes with stream_id and after
         M-->>H: Ordered events, next and head
-        H->>H: Filter to tracked IDs and affected languages
+        H->>H: Filter to tracked IDs
         H->>H: Commit refresh tasks, redirects, deletes and cursor together
         opt fdsa1234 needs a refresh
             H->>M: GET /v1/catalog/fdsa1234 with If-None-Match
-            M->>C: Read the published edition
+            M->>DB: Read the record
             M-->>H: 200 latest revision or 304 unchanged
         end
         H->>H: Save returned language, revision and ETag
     end
 ```
 
-The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` and an optional redirect target. It never includes a client's request ID, query or file path. Another server that already uses Ado can pick up revision 2 even if it never requested this enrichment.
+The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` and an optional redirect target. `language` is always `und`: a change covers every language. `action` is `upsert`, `redirect` or `delete`. It never includes a client's request ID, query or file path. Another server that already uses Ado can pick up the new revision even if it never requested this enrichment.
 
 ## Two feeds, two cursors
 
@@ -192,7 +185,7 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
 
 - `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Without an exact title, the first page also asks the providers and waits up to three seconds. `X-Heya-Search` is `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss. Use `limit` up to 100 and `offset` up to 10,000.
-- With ClickHouse catalog storage and MusicBrainz reads, search includes imported artists. Open an artist with the returned `id`. Other imported results can have a null `id`. Send their `kind` and `ids.musicbrainz` to `POST /v1/discoveries`.
+- Search includes imported MusicBrainz records. Open a result with the returned `id`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
 - `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
@@ -278,7 +271,7 @@ Use the MusicBrainz directory or the API's `kind` filter for albums, recordings 
 ## Read a record
 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
-With MusicBrainz reads enabled, `GET /v1/catalog/{id}` also accepts published MusicBrainz identifiers for release groups, releases, recordings and works.
+`GET /v1/catalog/{id}` also accepts imported MusicBrainz identifiers for release groups, releases, recordings and works.
 For every media kind, the first read returns the available metadata and schedules missing provider details. Each verified ID can unlock further providers for the same record.
 Save the returned `record.id` for change events and batch checks.
 The browser, API and catalog CLI share one record and one provider request.
@@ -304,7 +297,7 @@ The worker uses new provider IDs to fill gaps on the same record.
 Previous misses and failed requests follow the refresh and retry rules.
 
 - `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304. Reading a linked item that is not saved yet starts its lookup and returns 202 with the request to poll.
-- `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` explains selection, observed titles and dates, errors, attempts, deadlines and hashes. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
+- `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` shows each source with its state, error, attempts, freshness and the hash of its answer. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
 - `POST /v1/requests/batch` checks 1–32 provider receipts in a single read. Send a JSON array of request UUIDs. The response maps each known UUID to the same status as `GET /v1/requests/{request_id}`. Expired IDs and receipts belonging to another installation are omitted. Checking status never starts a fetch.
 - `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work. These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
 - `GET /v1/catalog/{id}/links` accepts `relation`, `offset`, `limit` up to 100, `order`, `season`, `number` and `language`. Follow `next` while the page revision stays constant. A referenced ID can be a stub. Pass its provider reference to discovery to load detail explicitly. A filtered order can return multiple placements.
@@ -333,7 +326,7 @@ The first two endpoints accept `limit` from 1 to 100 and default to 25. Suggesti
 
 Several anime seasons can recommend the same title. The catalogue combines repeated IDs and verified [Anime Lists matches](operations.md#anime-mappings) before counting or paging. `recommendation_sources` retains the best rank per provider and breaks ties by higher score. Ambiguous IDs stay separate even if names match.
 
-Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. The worker checks all applicable sources under the [shared provider budgets](providers.md). Suggested targets are never fetched recursively. See [artist reconciliation](musicbrainz.md#artist-identity-reconciliation) for resolving storefront references.
+Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. The worker checks all applicable sources under the [shared provider budgets](providers.md). Suggested targets are never fetched recursively.
 
 Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and networks. Use `/v1/genres` and `/v1/genres/titles?genre=Drama` for screen titles. Pass `group=music` to both genre routes for artists and album groups. Page with `limit` and use the returned `next` as `offset`.
 
@@ -435,7 +428,7 @@ Each record page displays saved metadata immediately. While the worker fetches m
 
 The browser watches for up to 30 seconds. When the work settles, it refreshes the record once if a newer revision is available. If someone is using the page, **Show updated details** lets them choose when to refresh. Work continues in the background after the timer expires.
 
-An in-flight lookup, an outstanding ClickHouse delivery or a newer revision than the rendered one prevents HTML caching. A settled public page can be cached again. Image caching is independent.
+An in-flight lookup or a newer revision than the rendered one prevents HTML caching. A settled public page can be cached again. Image caching is independent.
 
 ### Search engines
 

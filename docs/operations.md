@@ -2,7 +2,7 @@
 
 [Local setup](../README.md) · [Provider settings](providers.md) · [MusicBrainz](musicbrainz.md) · [Verification](#verification)
 
-[Service roles](#service-roles) · [Schedules](#schedules) · [ClickHouse catalog](#clickhouse-catalog) · [Hybrid storage](#hybrid-storage) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings)
+[Service roles](#service-roles) · [Database](#database) · [Settings](#settings) · [Schedules](#schedules) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings)
 
 ## Service roles
 
@@ -26,21 +26,42 @@ For deployment, run the binary directly. The workspace Make targets select the d
 
 Use `/health/live` for HTTP, `/health/ready` for database and migration checks, and `/stats` for provider and queue activity. Use `--log-json` for structured logs and `RUST_LOG` for filtering.
 
+## Database
+
+The service keeps everything in one PostgreSQL 18 database. All tables are in the schema `heya`. See the [schema notes](../migrations/README.md).
+
+- Connect directly or through session pooling. Each connection creates temporary tables for the change feed.
+- Run `heya-metadata migrate` with a role that can create schemas, tables and the `pg_trgm` extension.
+- Reserve tens of gigabytes for a full MusicBrainz mirror and its indexes.
+
+## Settings
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `HEYA_METADATA_DATABASE_URL` | None, required | The PostgreSQL database of every role |
+| `HEYA_METADATA_LISTEN` | `127.0.0.1:3071` | HTTP listener |
+| `HEYA_METADATA_PUBLIC_URL` | None | Base address of the public site |
+| `HEYA_METADATA_CRON` | `false` | Run the scheduler in `serve` or `worker` |
+| `HEYA_METADATA_WORKER` | `false` | Run a worker in `serve` |
+| `HEYA_METADATA_LOG_JSON` | `false` | Write JSON logs, as with `--log-json` |
+| `HEYA_METADATA_DATA_DIR` | `.data` | Image previews and MusicBrainz downloads |
+
+[Provider settings](providers.md#worker-configuration) lists credentials and provider switches. [MusicBrainz](musicbrainz.md) lists import settings. Set `RUST_LOG` to filter logs.
+
 ## Container
 
-The image runs as UID and GID 10001, listens on port 3071 and defaults to `serve`. It includes CA certificates and `gpgv`. Mount a verified MusicBrainz keyring separately for mirror imports. Give the import process writable temporary storage sized for its archives.
+The image runs as UID and GID 10001, listens on port 3071 and defaults to `serve`. It includes CA certificates and `gpgv`. Mount a verified MusicBrainz keyring separately for mirror imports. Give the import process writable storage sized for its archives.
 
-Put `HEYA_METADATA_DATABASE_URL` and the [ClickHouse catalog settings](#clickhouse-catalog) in a private environment file outside the repository. Set `HEYA_ENV_FILE` to its path. Make sure both databases are reachable from the container. This example initializes fresh databases and publishes HTTP on the host's loopback interface.
+Put `HEYA_METADATA_DATABASE_URL` in a private environment file outside the repository. Set `HEYA_ENV_FILE` to its path. Make sure the container can reach the database. This example publishes HTTP on the host's loopback interface.
 
 ```sh
 image=ghcr.io/heyamedia/heya-metadata:latest
 docker pull "$image"
 docker run --rm --env-file "$HEYA_ENV_FILE" "$image" migrate
-docker run --rm --env-file "$HEYA_ENV_FILE" "$image" archive enable
 docker run --rm --env-file "$HEYA_ENV_FILE" -p 127.0.0.1:3071:3071 "$image" serve
 ```
 
-Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers and [ClickHouse](#hybrid-storage) on all participating processes.
+Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers.
 
 `serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. All `/v1` routes still require an installation token.
 
@@ -64,99 +85,61 @@ Schedules use five UTC cron fields. `set` enables the schedule from its next slo
 
 | Task | Default UTC schedule | Initial state | Work |
 | --- | --- | --- | --- |
-| `cleanup` | `17 * * * *` | Enabled, first run due immediately | Bounded retention and lease recovery, plus removal of up to 5,000 task history rows older than 30 days |
+| `cleanup` | `17 * * * *` | Enabled, first run due immediately | Recover expired leases and remove [old data](#retention) |
 | `refresh` | `*/15 * * * *` | Paused | Admit at most five stale observations from the worker allowlist |
-| `anidb_titles` | `10 * * * *` | Paused | Check the title dump budget. The database permits one download attempt per 24 hours |
-| `musicbrainz_sync` | `25 * * * *` | Paused | Import at most 24 hourly sequences |
-| `musicbrainz_snapshot` | `40 2 * * 0` | Paused | Reconcile an existing subscription on Sunday. Can download many GB |
-| `clickhouse_flush` | `*/5 * * * *` | Paused | Drain at most ten batches of up to 100 observations each |
+| `anidb_titles` | `10 17 * * *` | Paused | Download the AniDB title list, at most once in 24 hours |
+| `musicbrainz_sync` | `25 * * * *` | Paused | Import the hourly packets that the feed has |
+| `musicbrainz_snapshot` | `40 2 * * 0` | Paused | Reconcile the loaded mirror with a full export on Sunday. Can download many GB |
 
-To enable stale refresh, configure `HEYA_METADATA_REFRESH_PROVIDERS=tmdb,musicbrainz` on workers with those providers available, then run `cron resume refresh`. The selection covers published records with an exact external claim and a successful expired observation. Recent or upcoming releases qualify as soon as the 24-hour cache expires. Artists, TV and anime qualify after seven days. Other covered titles qualify after 30 days. Provider pauses, quotas and admission limits still apply. Failed requests, child episodes, previews, searches and inferred links are excluded. The affected count measures admissions. Check provider outcomes separately.
+To enable stale refresh, configure `HEYA_METADATA_REFRESH_PROVIDERS=tmdb,musicbrainz` on workers with those providers available, then run `cron resume refresh`. The selection covers saved records that hold the provider's ID and whose last answer is old. Recent or upcoming releases qualify as soon as the 24-hour cache expires. Artists, TV and anime qualify after seven days. Other covered titles qualify after 30 days. Provider pauses, quotas and admission limits still apply. Failed requests, episodes, previews and searches are excluded. The affected count measures admissions. Check provider outcomes separately.
 
 Bootstrap a [MusicBrainz mirror](musicbrainz.md) manually before enabling its jobs. Supply the keyring and feed access token to the worker. Use `HEYA_METADATA_FEED_DIR` and `HEYA_METADATA_SNAPSHOT_DIR` for pre-downloaded directories. Choose one scheduling mechanism for the feed. Stop the standalone `sync --follow` process before scheduling `musicbrainz_sync`.
 
-Every ten seconds the producer locks due schedule rows, inserts jobs and advances the next slot in one PostgreSQL transaction. Replicas skip locked rows. Missed slots coalesce into one run. An outstanding run suppresses another dispatch of that task. River gives maintenance its own worker slot per worker process and a single attempt per slot. The next scheduled slot or an explicit manual run can try again. Operational worker checks for deferred lookups and expired leases continue independently, even without cron.
+Every ten seconds the scheduler locks due tasks, inserts jobs and advances the next slot in one transaction. Replicas skip locked rows. Missed slots coalesce into one run. An outstanding run suppresses another dispatch of that task. River gives maintenance its own worker slot per worker process and a single attempt per slot. The next scheduled slot or an explicit manual run can try again. Operational worker checks for deferred lookups and expired leases continue independently, even without cron.
 
 The status page and `/stats` show the next slot, last dispatch, latest outcome and affected count where applicable. `cron history` shows the latest 50 runs. A next slot describes configuration. An overdue slot can indicate the producer is down. Check River workers if runs remain available.
 
-## ClickHouse catalog
+### Retention
 
-Start with empty, dedicated PostgreSQL and ClickHouse databases.
-For a private ClickHouse certificate authority, set `HEYA_METADATA_CLICKHOUSE_CA_PEM` to its PEM certificate.
-Use ClickHouse 26.8 with [full-text indexes](https://clickhouse.com/docs/engines/table-engines/mergetree-family/textindexes).
-The service rejects a change of catalog storage on a populated PostgreSQL database.
+| Data | Removed after |
+| --- | --- |
+| Finished private lookups | 30 days |
+| Change feed entries | 90 days |
+| Searches that nobody repeated | 30 days |
+| Task history, up to 5,000 rows for each run | 30 days |
 
-ClickHouse stores normalized observations, eligible provider responses, translations, catalog records, relationships, and searchable names.
-PostgreSQL stores identities, claims, dependency identifiers, revision counters, queues, schedules, short-lived private requests, and feed cursors.
-Some relationship queries use a request-scoped PostgreSQL view over selected ClickHouse results.
-The view stores no documents. ClickHouse must remain available for catalog reads.
+The `cleanup` task and the worker apply these limits.
 
-Every publication writes and verifies an immutable document in ClickHouse.
-A committed delivery receipt publishes its token through `heya_visible`.
-The worker retries pending receipts after a restart. Readers use the `heya_catalog` view.
-Back up both databases together.
+## Backup and restore
 
-Set `HEYA_METADATA_CLICKHOUSE_URL` to the HTTP origin, for example `http://127.0.0.1:8123`. Remote origins require HTTPS. Set `HEYA_METADATA_CLICKHOUSE_DATABASE` to an existing dedicated database and provide `HEYA_METADATA_CLICKHOUSE_USER` and `HEYA_METADATA_CLICKHOUSE_PASSWORD` through secret configuration. Use the same endpoints and database on every participating process. The CLI disables redirects and proxy discovery.
+This procedure copies the database and restores it. The database holds the catalogue, the MusicBrainz mirror, queues, schedules and client tokens.
 
-```sh
-export HEYA_METADATA_CATALOG_STORAGE=clickhouse
-export HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse
-export HEYA_METADATA_MUSICBRAINZ_READ=true
-heya-metadata migrate
-heya-metadata archive enable
-heya-metadata archive verify
-heya-metadata archive status
-heya-metadata archive analytics
-```
+### Prerequisites
 
-For a local MusicBrainz mirror, [choose storage before the first snapshot](musicbrainz.md#storage). An existing subscription keeps its backend.
+- PostgreSQL 18 client tools
+- `DATABASE` set to the database URL
+- An empty target database, with `TARGET` set to its URL
 
-Apply these settings to every role.
-Use `archive evidence ENTITY_UUID` to inspect verified source facts.
-Use `archive get PROVIDER ENTITY_UUID` to read an eligible raw response.
-Use `--normalized` to read the normalized observation.
-The [MusicBrainz guide](musicbrainz.md) covers the initial import and hourly updates.
+### Procedure
 
-## Hybrid storage
+1. Run `pg_dump --format=custom --file=heya-metadata.dump "$DATABASE"`.
+2. Treat the dump as private. It holds provider answers and token hashes.
+3. Stop the API, workers and scheduler before a restore.
+4. Run `pg_restore --no-owner --exit-on-error --dbname="$TARGET" heya-metadata.dump`.
+5. Set `HEYA_METADATA_DATABASE_URL` to the target database.
+6. Run `heya-metadata migrate`.
+7. Run `heya-metadata catalog reset-stream`.
+8. Start the service.
 
-These commands apply only to the earlier PostgreSQL catalog with a ClickHouse archive.
-Keep `HEYA_METADATA_CATALOG_STORAGE=postgres` for that layout.
-The ClickHouse catalog rejects legacy backfill and restore commands.
+Clients must [reconcile both feeds](api.md#two-feeds-two-cursors) and refresh without old ETags.
 
-### Observation delivery and recovery
+### Verification
 
-`archive enable` initializes the ClickHouse tables and views, verifies previously offloaded observations, enables upstream capture and schedules delivery. Use `archive init` for schema creation alone. Run a scheduler and worker, or run `archive flush` manually. Each pass delivers at most ten raw batches and ten normalized batches. A batch holds up to 100 documents and targets 16 MiB. `archive backfill` runs additional normalized batches for existing saved sources. It never requests providers.
+Run `heya-metadata stats` and check the record counts. Run `heya-metadata musicbrainz status` and check the checkpoint.
 
-For a new observation the worker commits the published result and its full facts in PostgreSQL first. Delivery writes the observation to `heya_evidence`, reads it back and verifies the SHA-256 checksum. A conditional update then replaces the PostgreSQL facts with the verified pointer and a compact summary only if the generation, revision, owner and bytes still match. An interrupted or superseded delivery cannot publish stale evidence. An unchanged refresh preserves its existing pointer. A rebuild checks every referenced document and fails closed if any are missing or corrupt. The previous published revision stays readable.
+### Recovery
 
-`archive evidence ENTITY_UUID` reads current normalized facts regardless of location. `archive get PROVIDER ENTITY_UUID` reads the most recent eligible upstream response. `archive get PROVIDER ENTITY_UUID --normalized` reads the latest observation. Provider answers are in PostgreSQL. The ClickHouse views `heya_relationships` and `heya_provider_metrics` include historical observations. Use the committed observation IDs in PostgreSQL for current membership.
-
-### Restore normalized observations to PostgreSQL
-
-This procedure preserves ClickHouse history, raw archives, and MusicBrainz subscriptions.
-Keep ClickHouse available until the restore finishes.
-
-1. Stop the workers.
-2. Run `heya-metadata archive flush` until `heya-metadata archive status` reports zero pending documents.
-3. Run `heya-metadata archive verify`.
-4. Run `heya-metadata archive restore`.
-5. Check that `heya-metadata archive status` reports `hybrid: false` and zero archived observations.
-
-Restore disables offloading and pauses scheduled delivery before reading the first batch.
-If a batch fails, correct the archive or connection problem.
-Run `heya-metadata archive restore` again to restore the remaining observations.
-
-### Capture boundaries
-
-The ClickHouse catalog sends eligible responses directly to ClickHouse. Legacy hybrid mode buffers eligible responses in PostgreSQL. `HEYA_METADATA_ARCHIVE_RAW=1` also allows raw-only capture without normalized offload. In legacy mode, PostgreSQL holds pending upstream responses until ClickHouse acknowledges them. Delivery retries use the same sequence and replacement key. New captures stop at 10,000 buffered rows or 256 MiB. The receipt and published projection are independent of raw delivery. Earlier upstream bodies cannot be reconstructed from normalized evidence.
-
-Only identity-checked catalogue responses qualify. Authentication, searches, video and preview endpoints, fingerprint responses, lyrics and known sensitive fields are excluded. Responses with detected signed URLs or preview fields may be skipped. This filter cannot guarantee arbitrary upstream payloads are free of sensitive data. Use trusted providers and a private database. Set provider-specific retention and licensing policies before production. History has no automatic expiry yet.
-
-### Backup and restore
-
-Stop writers and workers. Save matching PostgreSQL and ClickHouse backups. Exclude temporary fingerprints and signed preview links from logical dumps with `pg_dump --exclude-table-data=public.fingerprint_input --exclude-table-data=public.deezer_preview`. Treat the backups as private.
-
-After restoring both stores, run `heya-metadata migrate`, `heya-metadata archive verify` for hybrid storage and `heya-metadata catalog reset-stream` before reopening traffic. Clients must [reconcile both feeds](api.md#two-feeds-two-cursors) and refresh without old ETags. Lost fingerprint input needs explicit resubmission.
+If the restore fails, keep the source database. Drop the incomplete target, create an empty one and repeat the restore.
 
 ## Image cache
 
@@ -176,15 +159,27 @@ heya-metadata catalog discover '{"kind":"tv","ids":{"tmdb":"1396"}}'
 heya-metadata catalog search 'Breaking Bad' --kind tv
 heya-metadata catalog get "$ID"
 heya-metadata catalog links "$ID" --relation cast --limit 10
-heya-metadata catalog rebuild "$ID"
 heya-metadata catalog changes --limit 25
 heya-metadata catalog failures
 ```
 
-- **Recovery** — Use `provider pause --source omdb` or `provider resume --source omdb`. Restart workers after correcting credentials. Retry an existing record with `catalog retry ID --section ratings`, an initial lookup with `catalog retry-source '<discovery JSON>'`, or permit a failed search to be sent again with `catalog allow-resubmit GENERATION`. A parked provider response requires operator action. Local quota exhaustion before a call is the exception.
-- **Corrections** — `catalog correct reject|merge OLD --target SURVIVOR --actor NAME --reason TEXT` records a decision. A merge moves compatible claims, rebuilds affected parents and redirects the old ID. `catalog correct retire ID --actor NAME --reason TEXT` publishes a deletion. Busy records, incompatible claims and corrections exceeding 500 affected parents are refused.
-- **Unpublished references** — A TMDB episode or MusicBrainz artist, release or recording can confirm two previously separate references in a single provider response. Only untouched single-claim placeholders without saved data or operator decisions can be absorbed. This emits a redirect and rebuilds up to 20 referring parents in the same transaction. Conflicting saved identities still require operator review.
+- **Recovery** — Use `provider pause --source omdb` or `provider resume --source omdb`. Restart workers after correcting credentials. Retry an existing record with `catalog retry ID --section ratings`, an initial lookup with `catalog retry-source '<discovery JSON>'`, or permit a failed search to be sent again with `catalog allow-resubmit SOURCE`. `catalog failures` shows the `source` number.
+- **Corrections** — `catalog correct merge ID --target SURVIVOR` moves everything of one record to another of the same kind. `catalog correct retire ID` removes a record. Clients learn of both from the change feed. Neither can be undone, so [back up](#backup-and-restore) first.
+- **Parsing again** — `reparse` reads the kept provider answers and saves them again. It contacts no provider. Limit it with `--provider NAME` and `--limit N`.
 - **Episode orders** — `catalog import ID orders FILE` takes a [reviewed order extract](../tests/fixtures/oneals.json). Anime also accepts `anime_lists` [rows](../tests/fixtures/cours.json) or `anidb` XML. Review the ID and scope first. These are privileged local operations. Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for their types and titles, and `relation=related_anime` for explicit edges. MAL, AniList and Kitsu remain cour-specific references.
+
+### Other commands
+
+| Command | Use |
+| --- | --- |
+| `migrate` | Apply the database and queue migrations |
+| `stats [--json]` | Show service and queue counts |
+| `queue-ping` | Queue a job to check a worker |
+| `client add NAME`, `client revoke NAME` | Manage installation tokens |
+| `provider pause` or `resume`, with `--source NAME` | Stop or allow new provider requests |
+| `budget NAME LIMIT` | Set the AniDB, OMDb, Last.fm or YouTube allowance |
+| `sql FILE` | Run a file of SQL steps. Each step starts with `-- step: name` and commits by itself |
+| `openapi` | Print the API contract without a database |
 
 ### Seeds and coverage
 
@@ -223,7 +218,7 @@ heya-metadata catalog grouping join "$ARTIST" "$A" "$B" --actor "$USER" --reason
 heya-metadata catalog grouping reset "$ARTIST" "$A" "$B" --actor "$USER" --reason 'Restore automatic grouping'
 ```
 
-Each command validates the entire selection. A join pins exactly the specified versions together. A separation pins each selected version on its own. Reset restores automatic matching for the specified IDs. The most recent decision per artist and member applies. Audit history stays in PostgreSQL. Identity claims, provider data and the change stream are untouched. Refresh the discography to see a review, even if the artist record's revision did not change.
+Each command validates the entire selection. A join pins exactly the specified versions together. A separation pins each selected version on its own. Reset restores automatic matching for the specified IDs. The most recent decision per artist and member applies. The decisions stay in PostgreSQL. IDs, provider data and the change stream are untouched. Refresh the discography to see a review, even if the artist record's revision did not change.
 
 ## Anime mappings
 
@@ -236,7 +231,7 @@ heya-metadata catalog links "$ANIME_ID" --relation cour
 
 With a matching ID in that output, request individual sections using `catalog ensure` or `POST /v1/catalog/{id}/ensure?section=...`. For 86 EIGHTY-SIX, examples include `anidb:15441`, `anidb:16172`, `kitsu:43066`, `anilist:116589` and `mal:41457`. Unmapped or ambiguous identifiers are rejected before admission. Inspect `franchise`, `entry_title`, `episode` and `placement` relationships. Different entries can have distinct titles, dates, roles and numbering.
 
-Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The shared database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`. Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. Only verified Anime Lists mappings add a Heya series UUID. Browsing and searching never download the dump.
+Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The shared database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`. Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. A title adds a series UUID only when that series has a TMDB or TVDB ID. Browsing and searching never download the dump.
 
 ## Verification
 
@@ -246,10 +241,8 @@ Run the checks from the repository root. Run `make build` before invoking a Pyth
 | --- | --- |
 | `cargo test --locked --test dev` | Reloads, build failures, shutdown, ignored assets and build environment isolation in temporary projects |
 | `make check` | Formatting, strict Clippy, Rust tests, API examples and client protocol checks |
-| `make acceptance` | Metadata HTTP and CLI, worker shutdown, private API, clean migration, sample seed, four domains, synchronization and synthetic backup restore |
+| `make acceptance` | Metadata HTTP and CLI, worker shutdown, private API, clean migration, sample seed, four domains, synchronization, synthetic backup restore and the MusicBrainz import |
 | `make workload` | Separate high-volume, timeout, failure, saturation, crash and recovery cases |
-| `make scale` | Seven query plans and concurrent reads on 200,000 synthetic projections in disposable PostgreSQL |
-| `make columnar` | ClickHouse delivery, offline reads, mirror checkpoints and pruning with disposable databases |
 | `make idle` | Measure 30 minutes of idle activity in a disposable database. Set `HEYA_IDLE_SECONDS=180 HEYA_IDLE_INTERVAL=60` for a shorter run. |
 
 The Rust [edition test](../src/catalog/discography/tests.rs) uses [public release metadata](../tests/validation/editions.json.gz) extracted from the legacy cache by [deterministic sampling](../tests/validation/sample.py). It hides album IDs and compares joined edition pairs with their original MusicBrainz groups. Run `cargo test --locked -p heya-metadata legacy_edition_validation -- --nocapture` to inspect the result.

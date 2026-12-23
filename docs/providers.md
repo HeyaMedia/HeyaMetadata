@@ -17,8 +17,9 @@ Supply secrets to workers through the deployment secret manager. Never place tok
 | [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and `HEYA_METADATA_ACOUSTID_USER_KEY`. See [AcoustID keys](#acoustid-keys). |
 | Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalogue ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
 | Playback | `HEYA_METADATA_YOUTUBE_API_KEY` enables video search. Include `deezer` in `HEYA_METADATA_ENABLED` for short previews. |
+| Subtitles | Set `HEYA_OPENSUBTITLES_INSTALLATION`, `HEYA_OPENSUBTITLES_API_KEY`, `HEYA_OPENSUBTITLES_USERNAME` and `HEYA_OPENSUBTITLES_PASSWORD` on the API. The first names the only installation that can use them. |
 
-TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the archived TVDB series for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
+TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the kept TVDB series answer for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
 
 ### AcoustID keys
 
@@ -43,7 +44,7 @@ TVDB, TIDAL and Spotify login requests each count as one charged call. Generated
 
 After a play request, the [worker](../src/movies/video.rs) checks up to eight YouTube matches for artist, title, version, duration, channel and availability. It reuses matches for 14 days and misses for one day. An [embed refusal](https://developers.google.com/youtube/iframe_api_reference#onError) is still possible. The browser streams directly from YouTube or Deezer.
 
-The unlogged `deezer_preview` table holds signed album preview links for five minutes. Exclude its data from [backups](operations.md#backup-and-restore). Playback does not publish a catalogue revision.
+Deezer preview addresses are signed and expire. Heya keeps Deezer's album answer and uses its addresses for five minutes. Playback does not publish a catalogue revision.
 
 ## Recording text lookups and store fallback
 
@@ -51,7 +52,7 @@ The [recording search](../src/catalog/store_search.rs) applies to a `recording` 
 
 With an artist and a duration, Heya sends MusicBrainz one quoted `recording` and `artist` query. It escapes Lucene characters and reads up to 100 results. Only agreeing recordings count, and video recordings never do. One agreeing recording binds if the result list is complete. Several become candidates, because a request carries no album to choose between them.
 
-These searches start after waiting lookups by ID at MusicBrainz. An empty answer from MusicBrainz or a store stays for 30 days, so daily scans do not ask again. A local MusicBrainz mirror has no such queue.
+Answers to a search, including empty ones, stay fresh for 7 days, so daily scans do not ask again.
 
 Without an artist or a duration, MusicBrainz receives the title alone. Every result stays a candidate for a person to browse.
 
@@ -78,7 +79,7 @@ Store entries with the same ISRC are one song. Entries with the same artist, tit
 
 A MusicBrainz recording found by ISRC must meet the same rules. Several agreeing recordings become candidates. If MusicBrainz returns recordings and none agree, a person must choose among them. An unknown ISRC leaves the Deezer song.
 
-Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Heya caches results and misses for one hour. Apple searches use the US store.
+Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Apple searches use the US store.
 
 [Deezer](https://developers.deezer.com/api/search) documents its search only for signed-in developers. Heya uses `/search/track` with `artist:""` and `track:""`. Deezer search lists only the main artist, so joint credits do not agree there.
 
@@ -88,17 +89,17 @@ Searches send the artist and title under the client name `MetadataClient/1.0`. T
 
 All workers sharing PostgreSQL share [start times](../src/movies/worker.rs) and [budgets](../src/budget.rs). Account for other applications, databases, IP addresses and credentials drawing on the same upstream allowance. A cache hit costs no HTTP call.
 
-Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. Four HTTP calls can run across replicas, with two per worker. Each resource has 15 minutes and at most three charged starts, including logins, redirect continuations and retries. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
+Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. A worker runs at most 16 requests at once. Each provider allows one request at a time, and TMDB two. Each request has at most three attempts. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
 
-A source that never made a record can be asked again after its budget ran out, or after a transient failure or rate limit, once its 15 minutes have passed. An unusable answer can be asked for again after a day. Each new request has a new budget. The `source fetch failed` warning names the provider, the kind, the error code and why an answer was unusable.
+A failed request can be asked again after 15 minutes. An unusable answer can be asked for again after a day, and AniDB after a day for any failure. The `source fetch failed` warning names the provider, the kind, the error code and why an answer was unusable.
 
 TMDB series can include several roles for each guest actor. Heya keeps up to 50,000 links per series, including season links. If aggregate credits exceed the remaining space, Heya logs a warning and keeps the series and its seasons.
 
 A detail read or successful publication queues missing sections for every configured provider that has a verified ID. The worker registers its capabilities at startup. It checks the same record again when new IDs arrive. A large backlog delays dispatch without dropping sections. The queue never follows links to other records automatically.
 
-Successful lookups and confirmed misses normally stay fresh for 24 hours. Candidate searches stay fresh for an hour. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 45 seconds.
+Successful lookups and confirmed misses normally stay fresh for 24 hours. Searches stay fresh for 7 days, and AcoustID answers for 90 days. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 60 seconds.
 
-Shared provider budgets reserve one start before work begins, including retries. AniDB defaults to 150 per rolling 24 hours, OMDb to 1,000, YouTube to 90 searches per rolling 24 hours, and Last.fm to 50,000 per UTC calendar month. Inspect `/stats` or `make meta ARGS='stats --json'`. For example, `make meta ARGS='budget omdb 800'` sets a smaller local allowance without resetting usage. For a paid key with a 500,000 request allowance, run `make meta ARGS='budget omdb 500000'` once per database. Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. Exhaustion blocks new cold work with `503 provider_paused`. A previously admitted item can finish as `quota_exhausted` without making a call. A new explicit request can proceed when capacity returns.
+Shared provider budgets reserve one start before work begins, including retries. AniDB defaults to 150 per rolling 24 hours, OMDb to 1,000, YouTube to 90 searches per rolling 24 hours, and Last.fm to 50,000 per UTC calendar month. Inspect `/stats` or `make meta ARGS='stats --json'`. For example, `make meta ARGS='budget omdb 800'` sets a smaller local allowance without resetting usage. For a paid key with a 500,000 request allowance, run `make meta ARGS='budget omdb 500000'` once per database. Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. A spent allowance stops new calls. Queued requests wait until capacity returns.
 
 Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`, `quota_limit`, `quota_remaining` and `next_credit_seconds` in `/stats`. The next credit can expire before usage falls below a newly lowered limit. Reservations survive worker crashes.
 
@@ -110,16 +111,16 @@ Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`
 
 ### Bans and daily limits
 
-A banned provider takes no new requests. Lookups that wait for it, and new ones, finish with what the other providers know. Their source record is `failed` with `later`. Saved data stays published.
+A banned provider takes no requests until the ban ends. Queued requests are tried again after 6 hours, within their attempts. During a ban of more than 15 minutes, a new lookup that needs the provider reports it as paused. Saved data stays published.
 
-| Provider | First ban | Repeated ban | Asked again, one at a time |
-| --- | ---: | --- | --- |
-| AniDB | 24 h | Doubles, up to 7 days | Every 10 minutes |
-| OMDb | 6 h | Doubles, up to 24 h | Every 5 seconds |
+| Provider | First ban | Each later ban |
+| --- | ---: | --- |
+| AniDB | 24 h | Doubles, up to 7 days |
+| OMDb | 6 h | Doubles, up to 24 h |
 
-A ban counts as repeated within 7 days of the end of the previous one. `provider_gate` keeps the count and the end of the ban, so a restart does not reopen it. `provider resume` does not end a ban. A lookup for either provider that expires before its first call is also marked `later`.
+The `providers` table keeps the number of bans and the end of the ban, so a restart does not reopen it. `provider resume` does not end a ban.
 
-Heya asks AniDB for one anime at most once in 24 hours. The `anidb_answer` table records each request and keeps the answer for other lookups of the same anime.
+Heya asks AniDB for one anime at most once in 24 hours. It keeps the answer for other lookups of the same anime.
 
 A MusicBrainz record that was merged into another needs a second request. It waits its turn at the same gate as the first.
 
@@ -134,7 +135,7 @@ Only import bibliographic data that you can share with every installation on the
 Exclude documents, recordings, cover images, chapter lists, personal notes, account data and file paths.
 The adapter records the source as `book_catalog` and retains its first edition key across updates.
 Scanner requests never publish claims. Conflicting identities or an incomplete refresh leave the saved edition intact.
-The service uses the existing imported source cache, catalog revisions and change feed.
+The service keeps the extract like a provider answer and uses the same revisions and change feed.
 
 The adapter has no network access to book providers. Open Library and Amazon identifiers refer only to supplied evidence.
 Without an authorized catalog extract, a lookup cannot supply missing records, descriptions, artwork or provider updates.
@@ -142,7 +143,7 @@ Operators must supply new and revised editions. No provider token or recurring f
 
 ## Request spacing
 
-The table gives the [default minimum interval](../migrations/0001_initial.sql) between worker starts. TMDB has two concurrent slots. Other providers have one. The provider notes reflect the December 2026 review. Check your account and response headers before changing a limit. **Reported** figures come from secondary sources. **Unknown** means no reliable numeric allowance was found for that endpoint.
+The table gives the [default minimum interval](../migrations/0001_tables.sql) between worker starts. TMDB has two concurrent slots. Other providers have one. The provider notes reflect the December 2026 review. Check your account and response headers before changing a limit. **Reported** figures come from secondary sources. **Unknown** means no reliable numeric allowance was found for that endpoint.
 
 ### Anime and episode mapping
 
@@ -161,7 +162,7 @@ The table gives the [default minimum interval](../migrations/0001_initial.sql) b
 | Service | Heya spacing | Provider rules and scope |
 | --- | ---: | --- |
 | TMDB (`tmdb`) | 0.5 s | [TMDB](https://developer.themoviedb.org/docs/rate-limiting) describes a changeable anti-scraping threshold around **40/s**. The former 40 per 10 s rule ended in 2019. Respect 429. Heya allows 2 starts/s across both slots. |
-| OMDb (`omdb`) | 1 s | [Free API key](https://www.omdbapi.com/apikey.aspx) **1,000/day**. Verify paid allocation and reset time for the configured key. The service can return an exhausted quota in JSON. Heya then cools down for 24 h. |
+| OMDb (`omdb`) | 1 s | [Free API key](https://www.omdbapi.com/apikey.aspx) **1,000/day**. Verify paid allocation and reset time for the configured key. The service can return an exhausted quota in JSON. Heya treats that as a [ban](#bans-and-daily-limits). |
 | TheTVDB (`tvdb`) | 1 s | **Unknown** for [v4](https://thetvdb.github.io/v4-api/) detail and login. [Access models](https://github.com/thetvdb/v4-api) vary. Heya charges login and the subsequent detail request separately. |
 | TVmaze (`tvmaze`) | 0.6 s | Public API allows [at least **20 calls/10 s per IP**](https://www.tvmaze.com/api#rate-limiting) at the origin. Edge cache hits can raise observed throughput. Back off on 429. Reuse connections and avoid leaving multiple idle connections open. |
 | Fanart.tv (`fanart`) | 1 s | [Fanart v3.2](https://api.fanart.tv/) says most keys have no rate restrictions. Certain keys have token buckets with increasing penalties. Respect 429, `Retry-After` and `X-RateLimit-*`. Heya uses a project key. |
@@ -199,8 +200,8 @@ removes an ID claimed earlier, unless a TVDB source describes the record.
 
 ### Optional recommendation sources
 
-Worker startup or the first explicit request registers a shared gate for ListenBrainz (1,500 ms), Apple Music catalogue views (3,200 ms) or Trakt (1,100 ms). These are local pacing choices with one concurrent request per source. Last.fm similarity uses the existing Last.fm allowance. TMDB similar titles and AniList recommendations are included in the detail request. Pauses and cooldowns apply to new requests. Reading recommendations and opening graphs never fetch upstream data.
+ListenBrainz, Apple Music catalogue views and Trakt start at 1,100 ms with one request at a time. These are local pacing choices. Last.fm similarity uses the existing Last.fm allowance. TMDB similar titles and AniList recommendations are included in the detail request. Pauses and cooldowns apply to new requests. Reading recommendations and opening graphs never fetch upstream data.
 
 ## Provider slots and publication
 
-A provider's slot is held from the claim until its answer has been read, at the provider's own spacing. The answer is then published while the next request runs. The source stays running until it is published, so it is not asked for again meanwhile. At most 8 answers wait for publication, 4 from one provider. If publication does not finish within 2 minutes, the request is queued again, within its attempt budget.
+A request holds its provider's slot until the worker has saved its answer. Starts keep the provider's own spacing. A request whose worker stopped is queued again, within its attempts.

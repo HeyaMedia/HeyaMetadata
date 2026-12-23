@@ -7,7 +7,7 @@ See [operations](operations.md) for deployment and scheduling.
 
 ## Storage
 
-PostgreSQL keeps MusicBrainz in the music tables, as described in [the schema notes](../schema/README.md). Every field has its own column. MusicBrainz repeats artists, labels and recordings inside each release. Heya stores each one once and puts a complete record together when you read it.
+PostgreSQL keeps MusicBrainz in the music tables, as described in [the schema notes](../migrations/README.md). Every field has its own column. MusicBrainz repeats artists, labels and recordings inside each release. Heya stores each one once and puts a complete record together when you read it.
 
 One writer runs at a time. Connect to PostgreSQL directly or through session pooling so it can hold its lock.
 
@@ -37,7 +37,7 @@ The importer resolves [LATEST](https://data.metabrainz.org/pub/musicbrainz/data/
 Set `HEYA_METADATA_METABRAINZ_TOKEN` from the account's secret store in the sync process only. The token is unnecessary for public snapshots, offline imports and reads. Choose one of these scheduling methods.
 
 - Run `heya-metadata cron resume musicbrainz_sync` with a [scheduler and worker](operations.md#schedules) after the first snapshot. Give the worker access to the keyring and feed token.
-- Run `heya-metadata musicbrainz sync` hourly from a timer. It attempts up to 24 consecutive sequences per run. Use `--max-packets 72` during catch-up. The upper limit is 168.
+- Run `heya-metadata musicbrainz sync` hourly from a timer. It reads every packet that the feed has. Use `--max-packets` to stop after a number of packets.
 - Run `heya-metadata musicbrainz sync --follow` under a supervisor. It releases the connection and lock between polls, waits an hour after each pass and exits on errors. Use a restart delay and alert on persistent failures.
 
 `replication-info` gives an upper bound. [MetaBrainz can omit a file](https://metabrainz.org/api/) when no entities of that type changed. If at least one type has a verified archive, Heya publishes the hour and records which types returned 404. At the start of each sync, Heya rechecks only the omitted types in the last two published hours. A late file fills its original hour without moving the checkpoint backwards. The next snapshot reconciles older omissions.

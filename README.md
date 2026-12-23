@@ -4,11 +4,10 @@ Heya Metadata combines movie, TV, anime and music data for multiple Heya servers
 
 [Catalogue](http://127.0.0.1:3071/catalog) · [API reference](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Status](http://127.0.0.1:3071/status)
 
-## Catalog storage
+## Storage
 
-Use the [ClickHouse catalog](docs/operations.md#clickhouse-catalog) for new installations.
-ClickHouse stores and indexes metadata. PostgreSQL coordinates identities, work, and change notifications.
-The [MusicBrainz importer](docs/musicbrainz.md) publishes verified batches directly to ClickHouse.
+One PostgreSQL 18 database holds the catalogue, the MusicBrainz mirror, queues and schedules. See the [schema notes](migrations/README.md).
+The [MusicBrainz importer](docs/musicbrainz.md) writes signed exports and hourly packets to the same tables.
 Open `/catalog?group=music` to browse all artists by their latest release through today.
 Opening an artist shows imported credits and links immediately. A worker adds missing provider details.
 
@@ -40,7 +39,7 @@ make setup
 make dev
 ```
 
-`make setup` starts PostgreSQL on loopback port 5471 and ClickHouse on 58124, applies the metadata migrations and enables the archive. Use empty databases for the first run. For an existing hybrid catalog, set `HEYA_METADATA_CATALOG_STORAGE=postgres` before using Make. Keep the generated `.env.clickhouse-password` private.
+`make setup` starts PostgreSQL on loopback port 5471 and applies the migrations.
 
 Open [the catalogue](http://127.0.0.1:3071/catalog). This development server runs the scheduler and reloads on code changes. Its unauthenticated catalogue permits local edits. Keep it on loopback and off reverse proxies.
 
@@ -57,7 +56,7 @@ make meta ARGS='movie ensure 603'
 make meta ARGS='movie explain 603'
 ```
 
-For a larger sample, `make seed` requests [these titles and sections](seeds/showcase.json) from live providers. Stop the processes with Ctrl-C and use `make down` to stop both stores while retaining their data.
+For a larger sample, `make seed` requests [these titles and sections](seeds/showcase.json) from live providers. Stop the processes with Ctrl-C and use `make down` to stop PostgreSQL while retaining its data.
 
 For development alongside another server on 3071, use `HEYA_METADATA_LISTEN=127.0.0.1:3072 make dev` and open the catalogue on port 3072.
 
@@ -91,7 +90,8 @@ Run `git hook run pre-commit` with Git 2.36 or later to check the staged files a
 | Guide | What it covers |
 | --- | --- |
 | [API and catalogue](docs/api.md) | Library lookups, both event feeds, languages, episodes, music and recommendations |
-| [Operations](docs/operations.md) | Service roles, cron, storage, imports, recovery and [tests](docs/operations.md#verification) |
+| [Operations](docs/operations.md) | Service roles, settings, cron, backups, commands and [tests](docs/operations.md#verification) |
 | [Providers](docs/providers.md) | Worker credentials, request spacing, quotas and throttling |
 | [MusicBrainz mirror](docs/musicbrainz.md) | Signed snapshots, hourly updates, reconciliation and storage requirements |
+| [Database schema](migrations/README.md) | Migrations and the rules for code that uses the tables |
 | [Documentation style](docs/STYLE.md) | Writing rules for guides, README files, and agent instructions |

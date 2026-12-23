@@ -31,7 +31,7 @@ pub enum Command {
     /// Import and query a private MusicBrainz mirror.
     #[command(subcommand)]
     Musicbrainz(crate::musicbrainz::Command),
-    /// Discover, inspect and rebuild shared metadata.
+    /// Discover, inspect and correct shared metadata.
     Catalog(crate::catalog::commands::Catalog),
     /// Serve the API, its documentation and the catalogue website.
     Serve {

@@ -7,7 +7,7 @@ A release moves them under its version.
 
 ### Added
 
-- MusicBrainz as searchable fields in our own copy, with hourly updates. Every name search is answered from it.
+- MusicBrainz as searchable fields in our own copy, with hourly updates.
 - Lyrics from LRCLIB, official music videos, band members and the credits of recordings and releases.
 - Songs and albums from Deezer and Apple that MusicBrainz does not have.
 - Absolute episode numbers and every TVDB season of an anime.
@@ -17,6 +17,10 @@ A release moves them under its version.
 
 ### Changed
 
+- Everything is kept in one PostgreSQL 18 database with typed tables. ClickHouse is no longer used.
+- Public IDs are new. A media server must convert its saved matches once.
+- Change events name all languages (`und`).
+- The `archive` and `catalog rebuild` commands are gone. `reparse` reads the kept answers again.
 - Records of music, movies and episodes are published side by side.
 - AniDB lookups send our user agent, keep a daily limit and respect bans.
 - Merged MusicBrainz records are followed, and empty provider answers count as missing.
