@@ -217,7 +217,6 @@ impl Refs {
 
 struct Found {
     id: i32,
-    title: String,
 }
 
 /// The items of these records. One that has none yet gets an item with the
@@ -276,13 +275,7 @@ async fn resolve(
             .bind(mbid.to_string())
             .fetch_one(&mut *conn)
             .await?;
-            found.insert(
-                (kind, mbid),
-                Found {
-                    id,
-                    title: name.clone(),
-                },
-            );
+            found.insert((kind, mbid), Found { id });
         }
     }
     // Only new items lack the row of their kind. Areas first: the others point
@@ -318,11 +311,11 @@ async fn look_up(
     mbids: &[Uuid],
     found: &mut HashMap<Key, Found>,
 ) -> Result<()> {
-    let rows: Vec<(String, Uuid, i32, String)> = sqlx::query_as(
-        "SELECT w.k,w.u,i.id,i.title FROM unnest($1::text[],$2::uuid[]) w(k,u)
+    let rows: Vec<(String, Uuid, i32)> = sqlx::query_as(
+        "SELECT w.k,w.u,i.id FROM unnest($1::text[],$2::uuid[]) w(k,u)
            JOIN items i ON i.uuid=w.u AND i.kind=w.k::item_kind
          UNION ALL
-         SELECT w.k,w.u,i.id,i.title FROM unnest($1::text[],$2::uuid[]) w(k,u)
+         SELECT w.k,w.u,i.id FROM unnest($1::text[],$2::uuid[]) w(k,u)
            JOIN external_ids e ON e.kind=w.k::item_kind AND e.provider='musicbrainz'
                 AND e.value=w.u::text
            JOIN items i ON i.id=e.item_id WHERE i.uuid<>w.u",
@@ -331,12 +324,12 @@ async fn look_up(
     .bind(mbids)
     .fetch_all(conn)
     .await?;
-    for (kind, mbid, id, title) in rows {
+    for (kind, mbid, id) in rows {
         // The kinds are those that were asked for.
         if let Some(kind) = kinds.iter().find(|k| **k == kind) {
             found
                 .entry((static_kind(kind)?, mbid))
-                .or_insert(Found { id, title });
+                .or_insert(Found { id });
         }
     }
     Ok(())
@@ -1291,7 +1284,6 @@ impl Writer {
                 .row("websites", &[&id, &ended, &PROVIDER, &kind, &url]);
         }
 
-        let artists = credited(&mut tx, &scope).await?;
         keep_tracks(&mut tx, self, &documents, &found, &releases).await?;
         let mut changed = HashSet::new();
         changed.extend(change(&mut tx, "items", "id", ITEM, "changed_at", &mut built.items).await?);

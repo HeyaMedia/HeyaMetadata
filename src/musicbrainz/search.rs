@@ -15,8 +15,6 @@ use std::{
 };
 use uuid::Uuid;
 
-mod rank;
-
 /// Kinds that also match by words.
 const WORDS: [&str; 3] = ["artist", "release-group", "work"];
 /// Partial matches read from each index. A common word matches far more, and
@@ -31,7 +29,6 @@ pub(crate) struct SearchHit {
     pub description: String,
     pub date: String,
     pub total: i64,
-    pub heya_id: Option<Uuid>,
 }
 
 /// What a search asks for.
@@ -59,22 +56,10 @@ pub(crate) struct Match {
     pub mbid: Uuid,
     pub title: String,
     pub date: String,
-    /// 0 title, 1 alias, 2 start of a name, 3 part of a name.
-    pub rank: i32,
     pub description: String,
-    /// Of an artist, the date of its latest release.
-    pub latest: String,
 }
 
-impl Match {
-    pub fn kind(&self) -> &'static str {
-        TYPES
-            .iter()
-            .copied()
-            .find(|k| *k == self.kind)
-            .unwrap_or_default()
-    }
-}
+impl Match {}
 
 fn like(value: &str) -> String {
     value
@@ -251,9 +236,8 @@ impl Mirror {
                  FROM found WHERE $6='' OR left(date,4)=$6
                  ORDER BY place LIMIT $8 OFFSET $9
              )
-             SELECT p.total,{kind} AS kind,p.uuid AS mbid,p.title,p.date,p.rank,
-                 {description} AS description,
-                 coalesce((SELECT a.latest_release FROM artists a WHERE a.item_id=p.id),'') AS latest
+             SELECT p.total,{kind} AS kind,p.uuid AS mbid,p.title,p.date,
+                 {description} AS description
              FROM page p ORDER BY p.place",
             hits.join(" UNION ALL ")
         );
@@ -310,7 +294,6 @@ impl Mirror {
                 title: m.title,
                 description: m.description,
                 date: m.date,
-                heya_id: Some(m.mbid),
             })
             .collect())
     }
@@ -351,7 +334,6 @@ impl Mirror {
                 description,
                 date,
                 total: 0,
-                heya_id: Some(id),
             })
             .collect())
     }

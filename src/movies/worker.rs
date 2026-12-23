@@ -339,7 +339,7 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
             mentions(&mut tx, &claim.address(), &choices).await?;
             Finish::Ready
         }
-        Outcome::Previews(_) => {
+        Outcome::Previews => {
             if let Some(body) = &raw {
                 sources::answer(&mut tx, claim.id, body).await?;
             }

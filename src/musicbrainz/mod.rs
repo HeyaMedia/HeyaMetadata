@@ -2,7 +2,6 @@
 mod archive;
 mod find;
 mod kinds;
-mod lookup;
 mod lookups;
 mod pg;
 mod record;
@@ -15,10 +14,8 @@ mod stream;
 mod update;
 mod videos;
 mod write;
-pub(crate) use find::{hydrate, results, searches};
-pub(crate) use lookup::facts;
 pub(crate) use pg::{Mirror, Relation};
-pub(crate) use search::{ArtistPreview, Find, SearchHit};
+pub(crate) use search::{ArtistPreview, SearchHit};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -248,12 +245,4 @@ async fn status(pool: &PgPool) -> Result<()> {
             .map(|(n, kind)| (i64::from(*n), kind.as_str())),
     );
     crate::cli::json(&report)
-}
-
-pub(crate) async fn initialized(pool: &PgPool) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM musicbrainz_updates)")
-            .fetch_one(pool)
-            .await?,
-    )
 }

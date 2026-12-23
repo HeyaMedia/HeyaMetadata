@@ -54,7 +54,7 @@ pub struct Payload {
 
 pub enum Outcome {
     Continue(Option<String>),
-    Previews(std::collections::BTreeMap<String, String>),
+    Previews,
     Video(super::video::Video),
     Results(Vec<crate::catalog::candidates::Choice>),
     Found(Box<Payload>),

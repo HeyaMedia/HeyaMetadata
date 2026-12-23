@@ -34,25 +34,10 @@ pub(super) fn parse(album: &str, data: &Value) -> Outcome {
     {
         return Outcome::invalid("album preview names another album");
     }
-    let Some(rows) = data["tracks"]["data"].as_array() else {
+    if !data["tracks"]["data"].is_array() {
         return Outcome::invalid("album preview has no track list");
-    };
-    let mut clips = std::collections::BTreeMap::new();
-    for row in rows.iter().take(100) {
-        if row["readable"] == false
-            || row["album"]["id"]
-                .as_u64()
-                .is_some_and(|id| id.to_string() != album)
-        {
-            continue;
-        }
-        if let Some(track) = row["id"].as_u64().filter(|id| *id > 0)
-            && let Some(url) = row["preview"].as_str().filter(|s| allowed(s))
-        {
-            clips.insert(track.to_string(), url.to_owned());
-        }
     }
-    Outcome::Previews(clips)
+    Outcome::Previews
 }
 
 #[cfg(test)]

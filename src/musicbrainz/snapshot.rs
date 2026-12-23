@@ -142,7 +142,6 @@ async fn compare(
 
 struct Document {
     mbid: Uuid,
-    bytes: usize,
     hash: i64,
     rows: Rows,
 }
@@ -160,12 +159,7 @@ async fn parse(kind: &str, mut lines: Vec<Vec<u8>>) -> Result<Vec<Document>> {
                 .map(|line| {
                     let mut rows = Rows::default();
                     let (mbid, hash) = archive::document(&kind, line, &mut rows)?;
-                    Ok(Document {
-                        mbid,
-                        bytes: line.len(),
-                        hash,
-                        rows,
-                    })
+                    Ok(Document { mbid, hash, rows })
                 })
                 .collect::<Result<Vec<_>>>()
         }));

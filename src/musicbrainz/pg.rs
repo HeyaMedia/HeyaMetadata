@@ -621,19 +621,6 @@ impl Mirror {
         super::TYPES.contains(&kind)
     }
 
-    /// The kind of the record that has this ID.
-    pub(crate) async fn kind(&self, id: Uuid) -> Result<Option<String>> {
-        let found: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT i.kind::text FROM items i WHERE i.uuid=$1 AND {RECORD}"
-        )))
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(found
-            .and_then(|kind| kinds::of_item(&kind))
-            .map(str::to_owned))
-    }
-
     async fn fetch(
         &self,
         kind: &str,
@@ -761,33 +748,6 @@ impl Mirror {
             .collect())
     }
 
-    /// Artist records, for joining their provider IDs.
-    pub(super) async fn artists(&self, ids: &[Uuid]) -> Result<Vec<Value>> {
-        // Only addresses join artists. A popular one has thousands of others.
-        let sql = format!(
-            "SELECT i.uuid,(SELECT json_agg(x.link)::text FROM ({ADDRESSES}) x) FROM items i
-             WHERE i.uuid=ANY($1) AND i.kind='artist' AND {RECORD}"
-        );
-        let (rows, links) = tokio::try_join!(self.items("artist", ids), async {
-            Ok(
-                sqlx::query_as::<_, (Uuid, Option<String>)>(AssertSqlSafe(sql))
-                    .bind(ids)
-                    .fetch_all(&self.pool)
-                    .await?,
-            )
-        })?;
-        let mut links: HashMap<Uuid, Option<String>> = links.into_iter().collect();
-        rows.into_iter()
-            .map(|(id, row)| {
-                let links = parse_links(links.remove(&id).flatten())?
-                    .into_iter()
-                    .map(record::relation)
-                    .collect();
-                Ok(record::assemble("artist", &row, links))
-            })
-            .collect()
-    }
-
     /// The release groups of an artist, or the releases of a group, newest
     /// first, with how many there are. No limit means all.
     pub(crate) async fn list(
@@ -883,59 +843,6 @@ impl Mirror {
                 .map(|doc| (total, record::summary("release-group", &doc)))
                 .collect(),
         ))
-    }
-
-    /// As `list` for many records at once, in one statement: at most `limit`
-    /// for each, newest first, with how many that record has.
-    pub(crate) async fn lists(
-        &self,
-        ids: &[Uuid],
-        relation: Relation,
-        limit: i64,
-    ) -> Result<HashMap<Uuid, Vec<(i64, Value)>>> {
-        let kind = relation.kind();
-        let from = match relation {
-            Relation::Groups => {
-                "SELECT a.uuid AS owner,x.id,x.uuid AS mbid,x.date FROM items a
-                 JOIN artist_credit_names c ON c.artist_id=a.id
-                 JOIN albums d ON d.artist_credit_id=c.artist_credit_id
-                 JOIN items x ON x.id=d.item_id
-                 JOIN musicbrainz_records m ON m.item_id=x.id
-                 WHERE a.uuid=ANY($1) AND a.kind='artist' GROUP BY a.uuid,x.id,x.uuid,x.date"
-            }
-            Relation::Releases => {
-                "SELECT g.uuid AS owner,x.id,x.uuid AS mbid,x.date FROM items g
-                 JOIN releases d ON d.album_id=g.id
-                 JOIN items x ON x.id=d.item_id
-                 JOIN musicbrainz_records m ON m.item_id=x.id
-                 WHERE g.uuid=ANY($1) AND g.kind='album'"
-            }
-        };
-        let rows = item_query(kind, "i.id=ANY(ARRAY(SELECT id FROM page))", false)?;
-        let sql = format!(
-            "WITH page AS MATERIALIZED (
-                 SELECT owner,id,mbid,total,place FROM (
-                     SELECT owner,id,mbid,count(*) OVER (PARTITION BY owner) AS total,
-                         row_number() OVER (PARTITION BY owner ORDER BY date DESC NULLS LAST,mbid)
-                             AS place
-                     FROM ({from}) found) ranked
-                 WHERE place<=$2)
-             SELECT page.owner,page.total,w.doc FROM page
-             JOIN ({rows}) w(mbid,doc,links) ON w.mbid=page.mbid ORDER BY page.owner,page.place"
-        );
-        let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(AssertSqlSafe(sql))
-            .bind(ids)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        let mut lists: HashMap<Uuid, Vec<(i64, Value)>> = HashMap::new();
-        for (owner, total, text) in rows {
-            lists
-                .entry(owner)
-                .or_default()
-                .push((total, record::summary(kind, &item_row(&text)?)));
-        }
-        Ok(lists)
     }
 
     async fn real_names(&self, docs: &mut HashMap<Uuid, Value>) -> Result<()> {

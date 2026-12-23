@@ -12,15 +12,12 @@ use anyhow::Result;
 use heya_metadata_api::StoreRecording;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
 use std::collections::BTreeSet;
 
 const KIND: &str = "search_recording";
 /// Stores list editions. MusicBrainz groups them.
 const GROUP_KIND: &str = "search_release_group";
 const ALBUM_KIND: &str = "search_release";
-/// Every search that can continue at another provider.
-pub(crate) const KINDS: [&str; 3] = [KIND, GROUP_KIND, ALBUM_KIND];
 const STORES: [&str; 2] = ["deezer", "apple"];
 const DURATION_MS: u64 = 3000;
 /// The part of a song's length by which the only agreeing entry may differ,
@@ -126,10 +123,6 @@ fn album(key: &SourceKey) -> Option<(Query, Wanted)> {
     Some((query, wanted))
 }
 
-pub(crate) fn requested(key: &SourceKey) -> Option<Wanted> {
-    wanted(key).map(|(_, wanted)| wanted)
-}
-
 /// True if MusicBrainz results for this search must agree with the request:
 /// a lookup with an artist and a duration, or the check of a recording code.
 /// Other searches keep every result for a person to browse.
@@ -142,13 +135,6 @@ pub(crate) fn judged(key: &SourceKey) -> bool {
 /// ID do not depend on this.
 fn deezer_search() -> bool {
     std::env::var("HEYA_METADATA_DEEZER_SEARCH").as_deref() != Ok("false")
-}
-
-/// True for a recording text search with an artist and a duration, which scans
-/// send. It waits behind lookups by ID, and its empty answer stays for 30 days.
-pub(crate) fn strict(key: &SourceKey) -> bool {
-    wanted(key).is_some_and(|(_, w)| w.isrc.is_none() && w.complete())
-        || (key.kind == ALBUM_KIND && album(key).is_some())
 }
 
 // Lucene reads these as operators, also in parts of a quoted phrase.
@@ -253,17 +239,6 @@ pub(crate) fn split_featured(value: &str) -> (String, String) {
             .to_owned(),
         names.trim().to_owned(),
     )
-}
-
-/// Every name in a credit, as search keys.
-pub(crate) fn artist_keys(credit: &str) -> Vec<String> {
-    let (head, featured) = split_featured(credit);
-    names(&head)
-        .into_iter()
-        .chain(names(&featured))
-        .map(|name| super::lookup::name_key(&name))
-        .filter(|name| !name.is_empty())
-        .collect()
 }
 
 fn names(credit: &str) -> Vec<String> {
