@@ -149,6 +149,8 @@ pub(crate) async fn identities(
 #[derive(Default)]
 pub(crate) struct Query<'a> {
     pub q: &'a str,
+    /// Of our MusicBrainz copy, only the records whose title is `q`.
+    pub titled: bool,
     pub kind: &'a str,
     pub kinds: &'a [&'a str],
     pub series: &'a [Uuid],
@@ -238,7 +240,20 @@ impl Query<'_> {
         // millions of rows, so keep those streaming.
         let reuse = q.chars().nth(2).is_some();
         let results = if let Some(mirror) = mirror.filter(|_| !q.is_empty() && mirror_matches) {
+            let own = predicate.clone();
             predicate.push_str(" OR (kind,mbid) IN (SELECT mirror_kind,musicbrainz FROM named)");
+            // That OR keeps the text index from narrowing anything, and every
+            // saved name was read. Say first which records can match at all,
+            // each half by itself: the condition above then reads only those.
+            // Only worth it when `named` is read from memory again.
+            if reuse {
+                predicate = format!(
+                    "({predicate}) AND entity_id IN (
+                        SELECT entity_id FROM heya_catalog_docs WHERE {own}
+                        UNION ALL SELECT entity_id FROM heya_catalog_docs
+                        WHERE mbid IN (SELECT musicbrainz FROM named))"
+                );
+            }
             let kinds = if self.browse {
                 "AND kind='artist'"
             } else {
@@ -254,7 +269,11 @@ impl Query<'_> {
                     {kinds}
                     AND ({{year:String}}='' OR left(date,4)={{year:String}})
                 ),",
-                mirror.matching_names(&q)
+                if self.titled {
+                    mirror.matching_titles(&q)
+                } else {
+                    mirror.matching_names(&q)
+                }
             )
         } else {
             String::new()
@@ -537,6 +556,26 @@ pub async fn all(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Hit>> {
+    find(pool, query, kind, language, year, limit, offset, false).await
+}
+
+/// As `all` for an artist, for a caller that takes only a hit titled with the
+/// name. The mirror then looks the name up and does not scan for it.
+pub(crate) async fn titled_artists(pool: &PgPool, name: &str, language: &str) -> Result<Vec<Hit>> {
+    find(pool, name, Some("artist"), language, None, 20, 0, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn find(
+    pool: &PgPool,
+    query: &str,
+    kind: Option<&str>,
+    language: &str,
+    year: Option<i32>,
+    limit: i64,
+    offset: i64,
+    titled: bool,
+) -> Result<Vec<Hit>> {
     if !archive::catalog_enabled()
         || kind.is_some_and(|k| {
             !matches!(
@@ -565,6 +604,7 @@ pub async fn all(
     };
     let mut hits = Query {
         q: query,
+        titled,
         series: &aliases,
         kind: kind.unwrap_or_default(),
         language,

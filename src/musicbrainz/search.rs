@@ -1,6 +1,7 @@
 //! Search only the published names. The snapshot contains one row per key.
 //! An hourly change invalidates that row even if its new name does not match.
 use super::{TYPES, columnar::Mirror};
+use crate::catalog::{lookup::name_key, store_search::split_featured};
 use crate::{archive, catalog::search};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
@@ -67,6 +68,30 @@ impl Mirror {
             return self.current("0");
         }
         self.current(&format!("kind IN ({kinds}) AND {predicate}"))
+    }
+
+    /// Of what `matching_names` finds, the records titled `q`. Their name key
+    /// is indexed. It leaves a featured guest out, so a name is asked for
+    /// without one too.
+    pub(crate) fn matching_titles(&self, q: &str) -> String {
+        let keys: Vec<String> = [q, &split_featured(q).0]
+            .into_iter()
+            .map(name_key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        let kinds = self.published_kinds();
+        if keys.is_empty() || kinds.is_empty() {
+            return self.matching_names(q);
+        }
+        // The text index only narrows what the text is then checked for.
+        let text = search::mirror_predicate(q)
+            .replace("hasAllTokens(search_text,{anchor:String}) AND ", "")
+            .replace("hasAllTokens(search_text,{q:String}) AND ", "");
+        // Name keys are letters and digits, so they can be written in.
+        self.current(&format!(
+            "kind IN ({kinds}) AND name_key IN ('{}') AND {text}",
+            keys.join("','")
+        ))
     }
 
     pub(crate) async fn search(

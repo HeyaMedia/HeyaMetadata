@@ -562,9 +562,20 @@ pub async fn publish(
         return Ok(true);
     }
     if crate::archive::catalog_enabled() {
-        crate::archive::evidence::publish(tx, generation, id, &normalized, movie.as_ref(), &digest)
-            .await?;
-        rebuild_locked(tx, id).await?;
+        let written = crate::archive::evidence::publish(
+            tx,
+            generation,
+            id,
+            &normalized,
+            movie.as_ref(),
+            &digest,
+        )
+        .await?;
+        // The archive takes the observation while the record is rebuilt. Both
+        // must succeed before the caller can commit.
+        let (written, rebuilt) = tokio::join!(written, rebuild_locked(tx, id));
+        written?;
+        rebuilt?;
         return Ok(true);
     }
     let written = sqlx::query(

@@ -32,7 +32,8 @@ pub(in crate::catalog) async fn local_hits(
     {
         let name = super::name_key(q);
         if !name.is_empty() {
-            let mut exact = catalog::search::all(pool, q, Some("artist"), lang, None, 20, 0)
+            // Only a hit titled with the name is taken, so ask for those.
+            let mut exact = catalog::search::titled_artists(pool, q, lang)
                 .await?
                 .into_iter()
                 .filter(|hit| super::name_key(&hit.title) == name);

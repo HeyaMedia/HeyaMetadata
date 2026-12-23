@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, types::Json};
+use std::future::Future;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -24,33 +25,38 @@ struct Observation {
 }
 
 impl Observation {
-    async fn write(&self, db: &ClickHouse) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    /// The checksums to point at, known before anything is sent. The text is
+    /// kept, for the rebuild that follows in this publication.
+    fn checksums(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         let hash = Sha256::digest(self.body.as_bytes()).to_vec();
-        db.execute(
-            "INSERT INTO heya_evidence (id,entity_id,provider,kind,external,language,revision,observed,body) FORMAT JSONEachRow",
-            serde_json::to_vec(self)?,
-        ).await?;
-        read(db, &[(self.id, hash.clone())]).await?;
-        // The rebuild that follows in this publication reads it at once.
         super::keep(
             "heya_evidence",
             self.id,
             hash.clone(),
             self.body.as_str().into(),
         );
-        let movie_sha = if let Some(movie) = &self.movie {
+        let movie = self.movie.as_ref();
+        (hash, movie.map(|m| Sha256::digest(m.as_bytes()).to_vec()))
+    }
+
+    /// Send the observation and read it back.
+    async fn write(&self, db: &ClickHouse) -> Result<()> {
+        let hash = Sha256::digest(self.body.as_bytes()).to_vec();
+        db.execute(
+            "INSERT INTO heya_evidence (id,entity_id,provider,kind,external,language,revision,observed,body) FORMAT JSONEachRow",
+            serde_json::to_vec(self)?,
+        ).await?;
+        read(db, &[(self.id, hash.clone())]).await?;
+        if let Some(movie) = &self.movie {
             let sha = Sha256::digest(movie.as_bytes()).to_vec();
             db.execute(
                 "INSERT INTO heya_movie FORMAT JSONCompactEachRow",
                 serde_json::to_vec(&(self.id, movie))?,
             )
             .await?;
-            read_table(db, &[(self.id, sha.clone())], "heya_movie").await?;
-            Some(sha)
-        } else {
-            None
-        };
-        Ok((hash, movie_sha))
+            read_table(db, &[(self.id, sha)], "heya_movie").await?;
+        }
+        Ok(())
     }
 }
 
@@ -63,6 +69,9 @@ pub(crate) async fn movie(id: Uuid, hash: Vec<u8>) -> Result<crate::movies::Movi
 
 // Keep the legacy revision tied to the API response. Changes to normalized
 // facts alone can change the catalog without invalidating the movie ETag.
+//
+// The pointer moves here, and what is returned sends and verifies what it points
+// at. The transaction must not commit until that has succeeded.
 pub(crate) async fn publish(
     conn: &mut PgConnection,
     generation: Uuid,
@@ -70,7 +79,7 @@ pub(crate) async fn publish(
     facts: &Value,
     movie: Option<&Value>,
     digest: &[u8],
-) -> Result<()> {
+) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let row:Observation=sqlx::query_as(
         "SELECT gen_random_uuid() AS id, $2 AS entity_id, provider,kind,external,language,
             revision + (CASE WHEN $4::jsonb IS NULL THEN digest IS DISTINCT FROM $5
@@ -80,7 +89,8 @@ pub(crate) async fn publish(
          FROM source_record WHERE generation=$1")
         .bind(generation).bind(entity).bind(Json(facts)).bind(movie.map(Json)).bind(digest)
         .fetch_one(&mut *conn).await?;
-    let (sha, movie_sha) = row.write(&ClickHouse::connect()?).await?;
+    let db = ClickHouse::connect()?;
+    let (sha, movie_sha) = row.checksums();
     let changed = sqlx::query(
         "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,checked_at=now(),
             fresh_until=now()+interval '24 hours',revision=$2,entity_id=$3,digest=$4,
@@ -100,7 +110,7 @@ pub(crate) async fn publish(
     .execute(&mut *conn)
     .await?;
     ensure!(changed.rows_affected() == 1, "lost generation");
-    Ok(())
+    Ok(async move { row.write(&db).await })
 }
 
 pub(crate) async fn import(
@@ -119,7 +129,8 @@ pub(crate) async fn import(
              IS DISTINCT FROM sha256(convert_to($4::jsonb::text,'UTF8'))")
         .bind(entity).bind(source).bind(external).bind(Json(facts)).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(()) };
-    let (sha, _) = row.write(&ClickHouse::connect()?).await?;
+    let (sha, _) = row.checksums();
+    row.write(&ClickHouse::connect()?).await?;
     sqlx::query(
         "INSERT INTO imported_source(entity_id,provider,external,facts,archive_id,archive_sha,revision)
          VALUES($1,$2,$3,import_marker($4,$2),$5,$6,$7)
