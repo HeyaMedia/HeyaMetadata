@@ -6,7 +6,7 @@ use anyhow::Result;
 use sqlx::{PgConnection, PgPool};
 
 pub(in crate::catalog) enum Plan {
-    Ready(Uuid),
+    Ready(Box<super::Item>),
     Select(Vec<Hit>),
     Fetch(SourceKey),
     NoMatch,
@@ -45,7 +45,7 @@ pub(in crate::catalog) async fn local_hits(
         vec![None]
     };
     for year in years {
-        let mut hits = super::search(pool, q, Some(&d.kind), lang, year, 20, 0).await?;
+        let mut hits = super::named(pool, q, &d.kind, year, 20).await?;
         if let Some(hints) = &d.hints {
             super::rank(hints, pool, &mut hits).await?;
         }
@@ -102,30 +102,13 @@ async fn known(conn: &mut PgConnection, d: &Discovery, ids: &Claims) -> Result<O
         .get("musicbrainz")
         .and_then(|id| Uuid::parse_str(id).ok())
         .filter(|_| catalog::music::endpoint(kind).is_some());
-    let owners: Vec<i32> = sqlx::query_scalar(
-        "SELECT e.item_id AS id FROM unnest($2::text[],$3::text[]) w(p,v)
-           JOIN external_ids e ON e.kind=$1::item_kind AND e.provider=w.p AND e.value=w.v
-         UNION SELECT id FROM items WHERE uuid=$4 AND kind=$1::item_kind ORDER BY id",
-    )
-    .bind(crate::items::kind(kind))
-    .bind(providers)
-    .bind(values)
-    .bind(mbid)
-    .fetch_all(&mut *conn)
-    .await?;
+    let owners = super::owners(conn, crate::items::kind(kind), &providers, &values, mbid).await?;
 
-    let mut hits = Vec::new();
+    let mut found = Vec::new();
     let mut exact = None;
     let mut verify_artist = false;
-    for id in owners {
-        let item = super::item(conn, id).await?;
-        if !item.published {
-            continue;
-        }
+    for item in owners.into_iter().filter(|item| item.published) {
         let agrees = |(k, v): (&String, &String)| item.ids.get(k) == Some(v);
-        if ids.iter().all(agrees) {
-            exact = Some(item.uuid)
-        }
         // A new artist MBID can be checked against the provider's storefront
         // links. Only the provider's response may attach a new identity.
         verify_artist = kind == "artist"
@@ -134,13 +117,16 @@ async fn known(conn: &mut PgConnection, d: &Discovery, ids: &Claims) -> Result<O
             && ids
                 .iter()
                 .all(|(k, v)| k == "musicbrainz" || agrees((k, v)));
-        hits.extend(super::hits(conn, &[id]).await?);
+        found.push(item.id);
+        if ids.iter().all(agrees) {
+            exact = Some(item)
+        }
     }
-    Ok(match (hits.len(), exact) {
+    Ok(match (found.len(), exact) {
         (0, _) => None,
-        (1, Some(id)) => Some(Plan::Ready(id)),
+        (1, Some(item)) => Some(Plan::Ready(Box::new(item))),
         (1, None) if verify_artist => None,
-        _ => Some(Plan::Select(hits)),
+        _ => Some(Plan::Select(super::hits(conn, &found).await?)),
     })
 }
 

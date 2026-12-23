@@ -191,14 +191,24 @@ async fn open(
         item,
         acoustic,
     } = question;
-    let previous: Option<(Vec<u8>, String)> =
-        sqlx::query_as("SELECT checksum,state FROM lookups WHERE id=$1 AND client_id=$2")
-            .bind(id)
-            .bind(actor)
-            .fetch_optional(pool)
-            .await?;
-    if let Some((old, state)) = previous {
-        if old != checksum {
+    // Whatever our own records can answer is found before anything is locked.
+    let (previous, answer) = tokio::join!(
+        sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT checksum,state FROM lookups WHERE id=$1 AND client_id=$2",
+        )
+        .bind(id)
+        .bind(actor)
+        .fetch_optional(pool),
+        async {
+            match &acoustic {
+                Some((source, _)) => Ok(Answer::Fetch(source.clone())),
+                None => answer(pool, &mut d, &language, item).await,
+            }
+        }
+    );
+    let previous = previous?;
+    if let Some((old, state)) = &previous {
+        if *old != checksum {
             return Ok(Submission::Conflict);
         }
         if !reopen || state == "pending" {
@@ -207,36 +217,11 @@ async fn open(
                 None => Submission::Expired,
             });
         }
+        sqlx::query("DELETE FROM lookups WHERE id=$1 AND state<>'pending'")
+            .bind(id)
+            .execute(pool)
+            .await?;
     }
-    // Searching and ranking finish before anything is locked.
-    let local = if item.is_none() && acoustic.is_none() {
-        lookup::local_hits(pool, &d, &language).await?
-    } else {
-        Vec::new()
-    };
-    let mut tx = pool.begin().await?;
-    let next = if let Some((source, _)) = &acoustic {
-        Plan::Fetch(source.clone())
-    } else if let Some(uuid) = item {
-        // A search result or candidate that the client picked.
-        let Some(found) = lookup::record(&mut tx, uuid).await? else {
-            return Ok(Submission::Expired);
-        };
-        if items::kind(&d.kind) != found.kind {
-            return Ok(Submission::Invalid);
-        }
-        if found.published {
-            Plan::Ready(found.uuid)
-        } else {
-            let Some(key) = lookup::primary(&d.kind, &found.ids, &language) else {
-                return Ok(Submission::Expired);
-            };
-            d.ids = found.ids;
-            Plan::Fetch(key)
-        }
-    } else {
-        lookup::plan(&mut tx, &d, &language, local).await?
-    };
     let kind = items::kind(&d.kind).to_owned();
     let asked: String = d.ids.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     let text = if asked.is_empty() {
@@ -244,12 +229,57 @@ async fn open(
     } else {
         Some(asked)
     };
-    let code = sources::language(&mut tx, &language).await?;
-    sqlx::query("DELETE FROM lookups WHERE id=$1 AND state<>'pending' AND $2")
-        .bind(id)
-        .bind(reopen)
-        .execute(&mut *tx)
-        .await?;
+    let code = sources::language(&mut *pool.acquire().await?, &language).await?;
+    let asked = Asked {
+        id,
+        actor,
+        code,
+        kind: &kind,
+        text: text.as_deref(),
+        checksum: &checksum,
+    };
+    let key = match answer? {
+        Answer::Expired => return Ok(Submission::Expired),
+        Answer::Invalid => return Ok(Submission::Invalid),
+        Answer::Fetch(key) => key,
+        Answer::Ready(item) => {
+            let result = LookupResult {
+                request_id: id,
+                state: State::Ready,
+                entity_id: Some(item.uuid),
+                candidates: Vec::new(),
+                error_code: None,
+            };
+            if asked.keep(pool, "ready", Some(item.id), &[], None).await? {
+                enrichment::on_read_item(pool, item.id);
+                return Ok(Submission::Result(result));
+            }
+            return repeated(pool, actor, id).await;
+        }
+        Answer::Offer(candidates, score) => {
+            let ids: Vec<Uuid> = candidates.iter().filter_map(|hit| hit.id).collect();
+            let state = if ids.is_empty() {
+                "no_match"
+            } else {
+                "needs_selection"
+            };
+            if asked.keep(pool, state, None, &ids, score).await? {
+                return Ok(Submission::Result(LookupResult {
+                    request_id: id,
+                    state: if ids.is_empty() {
+                        State::NoMatch
+                    } else {
+                        State::NeedsSelection
+                    },
+                    entity_id: None,
+                    candidates,
+                    error_code: None,
+                }));
+            }
+            return repeated(pool, actor, id).await;
+        }
+    };
+    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO lookups(id,client_id,language_id,kind,text,checksum,state)
          VALUES($1,$2,$3,$4::item_kind,$5,$6,'pending') ON CONFLICT DO NOTHING",
@@ -264,12 +294,8 @@ async fn open(
     .await?
     .rows_affected();
     if inserted == 0 {
-        // The same question arrived twice at once.
         tx.rollback().await?;
-        return Ok(match status(pool, actor, id).await? {
-            Some(result) => Submission::Result(result),
-            None => Submission::Conflict,
-        });
+        return repeated(pool, actor, id).await;
     }
     let asking = Asking {
         jobs: Some(jobs),
@@ -277,41 +303,198 @@ async fn open(
         queue,
         input: acoustic.as_ref().map(|(_, input)| input),
     };
-    let end = match next {
-        Plan::Ready(uuid) => {
-            let item = items::by_uuid(&mut tx, &[uuid])
-                .await?
-                .remove(&uuid)
-                .context("a matched item is gone")?;
-            Some(End::Item(item))
+    match step(&mut tx, &asking, key).await? {
+        Step::Wait(source) => {
+            wait(&mut tx, id, source).await?;
+            tx.commit().await?;
+            return Ok(Submission::Result(LookupResult {
+                request_id: id,
+                state: State::Pending,
+                entity_id: None,
+                candidates: Vec::new(),
+                error_code: None,
+            }));
         }
-        Plan::Select(hits) => Some(End::Local(hits)),
-        Plan::NoMatch => Some(End::NoMatch),
-        Plan::Invalid => return Ok(Submission::Invalid),
-        Plan::Fetch(key) => match step(&mut tx, &asking, key).await? {
-            Step::Wait(source) => {
+        Step::Full => return Ok(Submission::Full),
+        Step::Paused => return Ok(Submission::Paused),
+        Step::NeedsPlace => return Ok(Submission::NeedsPlace),
+        Step::End(end, source) => {
+            if let Some(source) = source {
                 wait(&mut tx, id, source).await?;
-                None
             }
-            Step::Full => return Ok(Submission::Full),
-            Step::Paused => return Ok(Submission::Paused),
-            Step::NeedsPlace => return Ok(Submission::NeedsPlace),
-            Step::End(end, source) => {
-                if let Some(source) = source {
-                    wait(&mut tx, id, source).await?;
-                }
-                Some(end)
-            }
-        },
-    };
-    if let Some(end) = end {
-        finish(&mut tx, id, actor, end, false).await?;
+            finish(&mut tx, id, actor, end, false).await?;
+        }
     }
     tx.commit().await?;
     Ok(match status(pool, actor, id).await? {
         Some(result) => Submission::Result(result),
         None => Submission::Expired,
     })
+}
+
+/// The same question arrived twice at once.
+async fn repeated(pool: &PgPool, actor: Uuid, id: Uuid) -> Result<Submission> {
+    Ok(match status(pool, actor, id).await? {
+        Some(result) => Submission::Result(result),
+        None => Submission::Conflict,
+    })
+}
+
+/// A lookup as it is stored.
+struct Asked<'a> {
+    id: Uuid,
+    actor: Uuid,
+    code: Option<i16>,
+    kind: &'a str,
+    text: Option<&'a str>,
+    checksum: &'a [u8],
+}
+
+impl Asked<'_> {
+    /// Record a lookup that is answered already. False when it exists.
+    async fn keep(
+        &self,
+        pool: &PgPool,
+        state: &str,
+        item: Option<i32>,
+        candidates: &[Uuid],
+        score: Option<f32>,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "WITH l AS (
+                INSERT INTO lookups(id,client_id,language_id,kind,text,checksum,state,item_id,finished_at)
+                VALUES($1,$2,$3,$4::item_kind,$5,$6,$7,$8,clock_timestamp())
+                ON CONFLICT DO NOTHING RETURNING id
+             ), c AS (
+                INSERT INTO lookup_candidates(lookup_id,position,item_id,score)
+                SELECT l.id,x.n-1,i.id,$10 FROM l,unnest($9::uuid[]) WITH ORDINALITY x(uuid,n)
+                JOIN items i ON i.uuid=x.uuid ON CONFLICT DO NOTHING
+             )
+             SELECT EXISTS(SELECT FROM l)",
+        )
+        .bind(self.id)
+        .bind(self.actor)
+        .bind(self.code)
+        .bind(self.kind)
+        .bind(self.text)
+        .bind(self.checksum)
+        .bind(state)
+        .bind(item)
+        .bind(candidates)
+        .bind(score)
+        .fetch_one(pool)
+        .await?)
+    }
+}
+
+/// What our own records say to a question.
+enum Answer {
+    Ready(Box<lookup::Item>),
+    /// Records to choose from, or none. A score marks what a search offered.
+    Offer(Vec<Hit>, Option<f32>),
+    /// Only a provider can tell.
+    Fetch(SourceKey),
+    Expired,
+    Invalid,
+}
+
+async fn answer(
+    pool: &PgPool,
+    d: &mut lookup::Discovery,
+    language: &str,
+    item: Option<Uuid>,
+) -> Result<Answer> {
+    let local = match item {
+        None => lookup::local_hits(pool, d, language).await?,
+        Some(_) => Vec::new(),
+    };
+    let mut conn = pool.acquire().await?;
+    let mut key = if let Some(uuid) = item {
+        // A search result or candidate that the client picked.
+        let Some(found) = lookup::record(&mut conn, uuid).await? else {
+            return Ok(Answer::Expired);
+        };
+        if items::kind(&d.kind) != found.kind {
+            return Ok(Answer::Invalid);
+        }
+        if found.published {
+            return Ok(Answer::Ready(Box::new(found)));
+        }
+        let Some(key) = lookup::primary(&d.kind, &found.ids, language) else {
+            return Ok(Answer::Expired);
+        };
+        d.ids = found.ids;
+        key
+    } else {
+        match lookup::plan(&mut conn, d, language, local).await? {
+            Plan::Ready(item) => return Ok(Answer::Ready(item)),
+            Plan::Select(mut hits) => {
+                for hit in &mut hits {
+                    hit.exact = false;
+                }
+                return Ok(Answer::Offer(hits, None));
+            }
+            Plan::NoMatch => return Ok(Answer::Offer(Vec::new(), None)),
+            Plan::Invalid => return Ok(Answer::Invalid),
+            Plan::Fetch(key) => key,
+        }
+    };
+    // MusicBrainz is our own copy. Nothing is sent to it.
+    for _ in 0..8 {
+        if key.provider != "musicbrainz" {
+            break;
+        }
+        if !key.kind.starts_with("search_") {
+            let Some(found) = mirror_item(&mut conn, &key).await? else {
+                return Ok(Answer::Offer(Vec::new(), None));
+            };
+            let found = lookup::item(&mut conn, found).await?;
+            return Ok(if d.ids.iter().all(|(k, v)| found.ids.get(k) == Some(v)) {
+                Answer::Ready(Box::new(found))
+            } else {
+                Answer::Fetch(key)
+            });
+        }
+        let choices = mirrored(&mut conn, &key).await?;
+        if let Some(next) = store_search::follow(&mut conn, &key, &choices).await? {
+            key = next;
+            continue;
+        }
+        let mut wanted: Vec<Uuid> = Vec::new();
+        for choice in &choices {
+            if let Some(id) = choice.ids.get("musicbrainz")
+                && let Ok(id) = Uuid::parse_str(id)
+                && !wanted.contains(&id)
+            {
+                wanted.push(id);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Answer::Offer(Vec::new(), None));
+        }
+        let ids = items::by_uuid(&mut conn, &wanted).await?;
+        let ids: Vec<i32> = wanted.iter().filter_map(|u| ids.get(u).copied()).collect();
+        let mut hits = lookup::hits(&mut conn, &ids).await?;
+        for hit in &mut hits {
+            hit.candidate = hit.id;
+        }
+        return Ok(Answer::Offer(hits, Some(0.0)));
+    }
+    Ok(Answer::Fetch(key))
+}
+
+/// The item that a MusicBrainz ID or a website of an artist names.
+async fn mirror_item(conn: &mut PgConnection, key: &SourceKey) -> Result<Option<i32>> {
+    if key.kind == "artist_url" {
+        return Ok(sqlx::query_scalar(
+            "SELECT w.item_id FROM websites w JOIN items i ON i.id=w.item_id
+             WHERE w.url=$1 AND i.kind='artist' LIMIT 1",
+        )
+        .bind(&key.external)
+        .fetch_optional(conn)
+        .await?);
+    }
+    items::find(conn, &key.kind, &[("musicbrainz", &key.external)]).await
 }
 
 async fn wait(tx: &mut Tx<'_>, lookup: Uuid, source: i32) -> Result<()> {
@@ -334,8 +517,6 @@ struct Asking<'a> {
 
 enum End {
     Item(i32),
-    /// Our own records that agree, for the client to choose from.
-    Local(Vec<Hit>),
     /// What a provider offers.
     Choices(Vec<Choice>),
     NoMatch,
@@ -357,17 +538,7 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
         // MusicBrainz is our own copy. Nothing is sent to it.
         if key.provider == "musicbrainz" {
             if !search {
-                let item = if key.kind == "artist_url" {
-                    sqlx::query_scalar(
-                        "SELECT w.item_id FROM websites w JOIN items i ON i.id=w.item_id
-                         WHERE w.url=$1 AND i.kind='artist' LIMIT 1",
-                    )
-                    .bind(&key.external)
-                    .fetch_optional(&mut **tx)
-                    .await?
-                } else {
-                    items::find(tx, &key.kind, &[("musicbrainz", &key.external)]).await?
-                };
+                let item = mirror_item(tx, &key).await?;
                 return Ok(Step::End(item.map_or(End::NoMatch, End::Item), None));
             }
             let choices = mirrored(tx, &key).await?;
@@ -513,44 +684,63 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
         credit: Option<String>,
     }
     const LIMIT: usize = 500;
-    let sql = |found: &str| {
+    // Only these have a credit.
+    let table = match items::kind(section) {
+        "song" => Some("songs"),
+        "album" => Some("albums"),
+        "release" => Some("releases"),
+        _ => None,
+    };
+    let found = match (code, table, artist) {
+        (Some(_), ..) => "SELECT i.* FROM songs s JOIN items i ON i.id=s.item_id
+             WHERE s.isrcs @> ARRAY[$1::text] AND $2::text IS NOT NULL LIMIT 1000"
+            .to_owned(),
+        // Thousands of songs are called Intro. Then the artist's own come first,
+        // and the others only when there are none.
+        (None, Some(table), Some(_)) => format!(
+            "WITH named AS MATERIALIZED (
+                SELECT * FROM items WHERE kind=$2::item_kind AND fold(title)=fold($1) LIMIT 5000),
+             theirs AS MATERIALIZED (
+                SELECT DISTINCT ON (i.id) i.* FROM items a JOIN artist_credit_names n ON n.artist_id=a.id
+                JOIN {table} s ON s.artist_credit_id=n.artist_credit_id
+                JOIN items i ON i.id=s.item_id
+                WHERE (SELECT count(*) FROM named)=5000 AND a.kind='artist'
+                  AND fold(a.title)=fold($3) AND fold(i.title)=fold($1))
+             SELECT * FROM theirs UNION ALL
+             SELECT * FROM named WHERE NOT EXISTS(SELECT FROM theirs)"
+        ),
+        _ => "SELECT * FROM items WHERE kind=$2::item_kind AND fold(title)=fold($1) LIMIT 5000"
+            .to_owned(),
+    };
+    let (length, video) = match table {
+        Some("songs") => ("s.length_ms", "coalesce(s.is_video,false)"),
+        _ => ("NULL::int", "false"),
+    };
+    let credit = table.map_or(String::new(), |table| {
         format!(
-            "SELECT i.uuid,i.title,i.disambiguation,i.date,s.length_ms AS length,
-                coalesce(s.is_video,false) AS video,c.credit
-             FROM ({found}) f
-             JOIN items i ON i.id=f.id
-             LEFT JOIN songs s ON s.item_id=i.id
-             LEFT JOIN albums al ON al.item_id=i.id
-             LEFT JOIN releases r ON r.item_id=i.id
+            "LEFT JOIN {table} s ON s.item_id=f.id
              LEFT JOIN LATERAL (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position) AS credit
-                 FROM artist_credit_names n WHERE n.artist_credit_id=
-                   coalesce(s.artist_credit_id,al.artist_credit_id,r.artist_credit_id)) c ON true
-             ORDER BY ($3::text IS NOT NULL AND strpos(fold(coalesce(c.credit,'')),fold($3))>0) DESC,
-                i.votes DESC NULLS LAST,i.id
-             LIMIT {LIMIT}"
+                 FROM artist_credit_names n WHERE n.artist_credit_id=s.artist_credit_id) c ON true"
         )
+    });
+    let name = if table.is_some() {
+        "c.credit"
+    } else {
+        "NULL::text"
     };
-    let rows: Vec<Row> = match code {
-        Some(code) => {
-            let found = "SELECT item_id AS id FROM songs WHERE isrcs @> ARRAY[$1::text] AND $2::text IS NOT NULL LIMIT 1000";
-            sqlx::query_as(sqlx::AssertSqlSafe(sql(found)))
-                .bind(code.to_uppercase())
-                .bind(items::kind(section))
-                .bind(artist)
-                .fetch_all(conn)
-                .await?
-        }
-        None => {
-            let found =
-                "SELECT id FROM items WHERE kind=$2::item_kind AND fold(title)=fold($1) LIMIT 5000";
-            sqlx::query_as(sqlx::AssertSqlSafe(sql(found)))
-                .bind(title)
-                .bind(items::kind(section))
-                .bind(artist)
-                .fetch_all(conn)
-                .await?
-        }
-    };
+    let sql = format!(
+        "SELECT f.uuid,f.title,f.disambiguation,f.date,{length} AS length,{video} AS video,{name} AS credit
+         FROM ({found}) f {credit}
+         ORDER BY ($3::text IS NOT NULL AND strpos(fold(coalesce({name},'')),fold($3))>0) DESC,
+            f.votes DESC NULLS LAST,f.id
+         LIMIT {LIMIT}"
+    );
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(code.map_or_else(|| title.to_owned(), str::to_uppercase))
+        .bind(items::kind(section))
+        .bind(artist)
+        .fetch_all(conn)
+        .await?;
     let complete = rows.len() < LIMIT;
     if section == "recording" && wanted.is_some() {
         let count = rows.len() + usize::from(!complete);
@@ -654,12 +844,6 @@ async fn finish(tx: &mut Tx<'_>, id: Uuid, client: Uuid, end: End, notify: bool)
                 error = Some("identity_conflict".to_owned());
                 "failed"
             }
-        }
-        End::Local(hits) => {
-            let uuids: Vec<Uuid> = hits.iter().filter_map(|h| h.id).collect();
-            let ids = items::by_uuid(tx, &uuids).await?;
-            candidates = uuids.iter().filter_map(|u| ids.get(u).copied()).collect();
-            "needs_selection"
         }
         End::Choices(choices) => {
             candidates = offer(tx, &choices).await?;

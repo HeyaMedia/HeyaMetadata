@@ -174,6 +174,31 @@ pub(crate) async fn item(conn: &mut PgConnection, id: i32) -> Result<Item> {
     Ok(found.into())
 }
 
+/// The items of a kind that hold one of these IDs.
+async fn owners(
+    conn: &mut PgConnection,
+    kind: &str,
+    providers: &[&str],
+    values: &[&str],
+    mbid: Option<Uuid>,
+) -> Result<Vec<Item>> {
+    let found: Vec<ItemRow> = sqlx::query_as(concat!(
+        item_columns!(),
+        " WHERE i.id IN (
+            SELECT e.item_id FROM unnest($2::text[],$3::text[]) w(p,v)
+              JOIN external_ids e ON e.kind=$1::item_kind AND e.provider=w.p AND e.value=w.v
+            UNION SELECT x.id FROM items x WHERE x.uuid=$4 AND x.kind=$1::item_kind)
+          ORDER BY i.id"
+    ))
+    .bind(kind)
+    .bind(providers)
+    .bind(values)
+    .bind(mbid)
+    .fetch_all(conn)
+    .await?;
+    Ok(found.into_iter().map(Item::from).collect())
+}
+
 /// The item with `$1` as its public ID, or the one that it became part of.
 const RECORD: &str = concat!(
     "WITH RECURSIVE moved(uuid,depth) AS (
@@ -262,6 +287,55 @@ pub async fn search(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Hit>> {
+    find_named(pool, query, kind, year, limit, offset, true).await
+}
+
+/// Only the items that have exactly this name, a title or an ID like it.
+pub(super) async fn named(
+    pool: &PgPool,
+    query: &str,
+    kind: &str,
+    year: Option<i32>,
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    find_named(pool, query, Some(kind), year, limit, 0, false).await
+}
+
+/// The search for the words of a name. An index holds one group of kinds, and
+/// only a condition that spells the kinds out can use it.
+fn by_words(kinds: &[&str]) -> String {
+    let (own, other): (Vec<&str>, Vec<&str>) = kinds
+        .iter()
+        .partition(|k| matches!(**k, "artist" | "album" | "song" | "release"));
+    let mut groups: Vec<Vec<&str>> = own.into_iter().map(|k| vec![k]).collect();
+    if !other.is_empty() {
+        groups.push(other);
+    }
+    groups
+        .iter()
+        .map(|group| {
+            format!(
+                " UNION ALL
+                 (SELECT i.id,2 FROM items i
+                  WHERE words(i.title) @@
+                      plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' '))
+                    AND i.kind IN ('{}')
+                    AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)",
+                group.join("','")
+            )
+        })
+        .collect()
+}
+
+async fn find_named(
+    pool: &PgPool,
+    query: &str,
+    kind: Option<&str>,
+    year: Option<i32>,
+    limit: i64,
+    offset: i64,
+    words: bool,
+) -> Result<Vec<Hit>> {
     let q = query.trim();
     if q.is_empty()
         || q.len() > 256
@@ -275,8 +349,13 @@ pub async fn search(
         Some(_) => return Ok(vec![]),
         None => GENERAL.to_vec(),
     };
+    let words = if words {
+        by_words(&kinds)
+    } else {
+        String::new()
+    };
     // Every branch stops early, so that a common word stays cheap.
-    let rows: Vec<(i32, i32)> = sqlx::query_as(concat!(
+    let sql = format!(
         "WITH found AS (
             (SELECT i.id,0 AS rank FROM items i
              WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=fold($1) AND fold($1)<>''
@@ -287,35 +366,32 @@ pub async fn search(
                AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
             UNION ALL
             (SELECT e.item_id,0 FROM external_ids e WHERE e.kind=ANY($2::text[]::item_kind[])
-             AND e.provider=ANY($7) AND e.value=$1 LIMIT 20)
-            UNION ALL
-            (SELECT i.id,2 FROM items i
-             WHERE words(i.title) @@
-                 plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' '))
-               AND i.kind=ANY($2::text[]::item_kind[])
-               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
+             AND e.provider=ANY($7) AND e.value=$1 LIMIT 20){words}
          )
          SELECT i.id,min(f.rank) FROM found f JOIN items i ON i.id=f.id
          WHERE ($3::text IS NULL OR left(i.date,4)=$3)
-           AND ($4::text IS NULL OR $4=(",
-        api_kind!(),
-        "))
+           AND ($4::text IS NULL OR $4=({}))
          GROUP BY i.id
          ORDER BY min(f.rank),i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,i.title,i.id
-         LIMIT $5 OFFSET $6"
-    ))
-    // Planned anew each time: a rare word and a common one need different plans.
-    .persistent(false)
-    .bind(q)
-    .bind(kinds)
-    .bind(year.map(|y| y.to_string()))
-    // TV and anime share a kind of item.
-    .bind(kind.filter(|k| matches!(*k, "tv" | "anime")))
-    .bind(limit)
-    .bind(offset)
-    .bind(SEARCHABLE.as_slice())
-    .fetch_all(pool)
-    .await?;
+         LIMIT $5 OFFSET $6",
+        api_kind!()
+    );
+    let rows: Vec<(i32, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        // Planned anew each time: a rare word and a common one need different plans.
+        .persistent(false)
+        .bind(q)
+        .bind(kinds)
+        .bind(year.map(|y| y.to_string()))
+        // TV and anime share a kind of item.
+        .bind(kind.filter(|k| matches!(*k, "tv" | "anime")))
+        .bind(limit)
+        .bind(offset)
+        .bind(SEARCHABLE.as_slice())
+        .fetch_all(pool)
+        .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut conn = pool.acquire().await?;
     let ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
     let mut found = hits(&mut conn, &ids).await?;
@@ -401,7 +477,7 @@ pub async fn discover(
         let local = local_hits(pool, d, lang).await?;
         return Ok(
             match plan(&mut *pool.acquire().await?, d, lang, local).await? {
-                Plan::Ready(id) => Decision::matched(id),
+                Plan::Ready(item) => Decision::matched(item.uuid),
                 Plan::Select(candidates) => Decision {
                     candidates,
                     ..Decision::state("needs_selection")
