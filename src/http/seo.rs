@@ -246,14 +246,19 @@ pub(super) async fn saved(pool: &PgPool) -> Result<Arc<Vec<(Uuid, String)>>, Api
     let pool = pool.clone();
     SAVED
         .get(async move {
-            let mut rows: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT i.uuid,i.kind::text
-                 FROM (SELECT DISTINCT item_id FROM sources
-                       WHERE state='ready' AND item_id IS NOT NULL) s
-                 JOIN items i ON i.id=s.item_id",
-            )
-            .fetch_all(&pool)
-            .await?;
+            let part = |part: i32| {
+                sqlx::query_as::<_, (Uuid, String)>(
+                    "SELECT i.uuid,i.kind::text
+                     FROM (SELECT DISTINCT item_id FROM sources
+                           WHERE state='ready' AND item_id%4=$1) s
+                     JOIN items i ON i.id=s.item_id",
+                )
+                .bind(part)
+                .fetch_all(&pool)
+            };
+            // Four parts side by side, as each row needs a look at its item.
+            let (a, b, c, d) = tokio::try_join!(part(0), part(1), part(2), part(3))?;
+            let mut rows = [a, b, c, d].concat();
             rows.sort_unstable();
             Ok::<_, sqlx::Error>(rows)
         })

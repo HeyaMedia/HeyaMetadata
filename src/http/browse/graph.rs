@@ -664,12 +664,17 @@ const SIMILAR: &str = "
 WITH found AS (
   SELECT item_id AS id,count(DISTINCT other_id) AS n FROM relations WHERE type='similar'
   GROUP BY item_id ORDER BY n DESC,item_id LIMIT $1)";
+/// Only among the artists that others are most often similar to: counting the
+/// members of all would read every link, and list choirs and orchestras.
 const BANDS: &str = "
-WITH member AS (SELECT id FROM link_types WHERE name='member of band'),
+WITH known AS (
+    SELECT other_id AS id FROM relations WHERE type='similar'
+    GROUP BY other_id ORDER BY count(*) DESC,other_id LIMIT 1000),
   found AS (
-    SELECT to_id AS id,count(DISTINCT from_id) AS n FROM links
-    WHERE type_id IN (SELECT id FROM member)
-    GROUP BY to_id ORDER BY n DESC,to_id LIMIT $1)";
+    SELECT k.id,m.n FROM known k CROSS JOIN LATERAL (
+      SELECT count(DISTINCT l.from_id) AS n FROM links l
+      WHERE l.to_id=k.id AND l.type_id=(SELECT id FROM link_types WHERE name='member of band')) m
+    WHERE m.n>0 ORDER BY m.n DESC,k.id LIMIT $1)";
 
 /// Ranking every artist reads whole tables, so it is kept.
 async fn ranked(pool: PgPool, found: &'static str, limit: i64) -> sqlx::Result<Ranked> {

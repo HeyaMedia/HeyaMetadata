@@ -3,7 +3,7 @@ use std::{env, time::Duration};
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
-    AssertSqlSafe, PgPool,
+    AssertSqlSafe, ConnectOptions, Connection, PgPool,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -90,17 +90,24 @@ pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
     )
     .fetch_all(pool)
     .await?;
+    if tables.is_empty() {
+        return Ok(());
+    }
+    // Reading a big table takes its time, so these are not slow statements.
+    let options = (*pool.connect_options()).clone();
+    let mut db = options.disable_statement_logging().connect().await?;
     for table in tables {
         // One that is busy, or gone, waits for the next time.
         if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "VACUUM (ANALYZE,SKIP_LOCKED) {table}"
         )))
-        .execute(pool)
+        .execute(&mut db)
         .await
         {
             tracing::warn!(%table,%error,"could not refresh a table's statistics");
         }
     }
+    db.close().await?;
     Ok(())
 }
 
