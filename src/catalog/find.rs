@@ -30,6 +30,24 @@ fn literal(kind: &str) -> Option<&'static str> {
     })
 }
 
+/// The table that has a row for every item of a kind, so that another kind can
+/// be told apart without reading the item.
+fn rows(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "movie" => "movies",
+        "show" => "shows",
+        "person" => "people",
+        "company" => "companies",
+        "artist" => "artists",
+        "album" => "albums",
+        "release" => "releases",
+        "song" => "songs",
+        "work" => "works",
+        "label" => "labels",
+        _ => return None,
+    })
+}
+
 pub(crate) struct Search<'a> {
     pub kind: &'a str,
     pub query: &'a str,
@@ -69,12 +87,24 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
                n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)))
              FROM artist_credit_names n WHERE n.artist_credit_id=own.artist_credit_id)>0))"
     );
+    // Other names are of every kind. Read the ones that match first, and then
+    // only the items of this kind: the planner would rather read every item of
+    // the kind, or every item that a name belongs to.
+    let others = match rows(kind) {
+        Some(table) => format!(
+            "titles t
+             CROSS JOIN LATERAL (SELECT FROM {table} k WHERE k.item_id=t.item_id OFFSET 0) k
+             CROSS JOIN LATERAL (SELECT * FROM items i WHERE i.id=t.item_id AND {strict}
+               OFFSET 0) i
+             WHERE"
+        ),
+        None => format!("titles t JOIN items i ON i.id=t.item_id WHERE {strict} AND"),
+    };
     let branch = |tier: &str, before: &str, item: &str, title: &str| {
         format!(
             "(SELECT i.id,{tier} AS tier FROM items i WHERE {before} {item} AND {strict} LIMIT $5)
              UNION ALL
-             (SELECT i.id,{tier} FROM titles t JOIN items i ON i.id=t.item_id
-                WHERE {before} {title} AND {strict} LIMIT $5)"
+             (SELECT i.id,{tier} FROM {others} {before} {title} LIMIT $5)"
         )
     };
     let exact = branch("0", "", "fold(i.title)=fold($1)", "fold(t.title)=fold($1)");

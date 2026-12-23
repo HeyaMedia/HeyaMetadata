@@ -332,13 +332,19 @@ fn ordering(kind: &str, sort: &str) -> (&'static str, &'static str, &'static str
         ("artist", "oldest") => (
             ARTISTS,
             " AND a.latest_release IS NOT NULL",
-            "a.latest_release,a.item_id DESC",
+            // Every date is set here, so NULLS FIRST changes no row. It lets the
+            // index be read backwards.
+            "a.latest_release NULLS FIRST,a.item_id DESC",
         ),
         ("artist", _) => (ARTISTS, "", "a.latest_release DESC NULLS LAST,a.item_id"),
         // People have no date.
         ("person", _) => votes,
         (_, "newest") => (ITEMS, "", "i.date DESC NULLS LAST,i.id"),
-        (_, "oldest") => (ITEMS, " AND i.date IS NOT NULL", "i.date,i.id DESC"),
+        (_, "oldest") => (
+            ITEMS,
+            " AND i.date IS NOT NULL",
+            "i.date NULLS FIRST,i.id DESC",
+        ),
         ("collection", _) => (ITEMS, "", "i.date DESC NULLS LAST,i.id"),
         _ => votes,
     }
