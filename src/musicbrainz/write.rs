@@ -128,12 +128,6 @@ async fn change(
 ) -> Result<Vec<i32>> {
     stage(conn, table, &format!("{key},{columns}"), out).await?;
     let (old, new) = (prefixed("o", columns), prefixed("n", columns));
-    // The import gave what nobody rated a rating without votes. It says nothing,
-    // so it is no change either.
-    let old = old.replace(
-        "o.rating",
-        "CASE WHEN o.votes IS NOT NULL THEN o.rating END",
-    );
     Ok(sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE {table} o SET ({columns}{also_name})=ROW({new}{also_value})
          FROM new_{table} n WHERE o.{key}=n.{key} AND ROW({old}) IS DISTINCT FROM ROW({new})
@@ -755,7 +749,7 @@ async fn relationships(
 // ---- The documents of one transaction -----------------------------------
 
 /// Columns of `items` that a record fills.
-const ITEM: &str = "title,sort_title,disambiguation,date,rating,votes";
+const ITEM: &str = "title,sort_title,disambiguation,date,votes";
 const TITLES: &str = "item_id,language_id,position,is_primary,provider,type,title,sort_title,\
                       begin_date,end_date";
 const TRACKS: &str = "release_id,disc_id,song_id,artist_credit_id,length_ms,position,part,uuid,\
@@ -803,13 +797,10 @@ impl Writer {
                 &filled(&r.sort_name),
                 &filled(&r.disambiguation),
                 &when,
-                &r.rating
-                    .filter(|_| votes.is_some())
-                    .map(|v| (v * 2.0).clamp(0.0, 10.0)),
                 &votes,
             ],
         );
-        if let Some(rating) = r.rating {
+        if let Some(rating) = r.rating.filter(|_| votes.is_some()) {
             out.ratings.row(
                 "ratings",
                 &[&id, &votes, &rating, &5_i32, &PROVIDER, &PROVIDER],
@@ -1771,7 +1762,7 @@ pub(super) async fn remove(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
         "DELETE FROM websites WHERE item_id=ANY($1) AND provider='musicbrainz'",
         "DELETE FROM musicbrainz_records WHERE item_id=ANY($1)",
         // An item that another provider knows keeps what it shows.
-        "UPDATE items i SET sort_title=NULL,disambiguation=NULL,date=NULL,rating=NULL,votes=NULL,
+        "UPDATE items i SET sort_title=NULL,disambiguation=NULL,date=NULL,votes=NULL,
              changed_at=now()
          WHERE id=ANY($1) AND NOT EXISTS (SELECT 1 FROM external_ids e WHERE e.item_id=i.id)",
     ] {

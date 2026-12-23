@@ -2387,7 +2387,7 @@ async fn chosen(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u6
     .rows_affected())
 }
 
-/// Pick the overview, picture and rating of items from their rows. A value that
+/// Pick the overview, picture and number of votes of items from their rows. A value that
 /// no row offers stays as it is.
 pub(crate) async fn choose(tx: &mut Tx<'_>, ids: &[i32]) -> Result<()> {
     sqlx::query(
@@ -2403,19 +2403,19 @@ pub(crate) async fn choose(tx: &mut Tx<'_>, ids: &[i32]) -> Result<()> {
                 coalesce(l.code='en' OR l.code LIKE 'en-%',true) DESC,a.likes DESC NULLS LAST,
                 coalesce(a.width,0)::bigint*coalesce(a.height,0) DESC,a.position,a.id
               LIMIT 1) AS image,
-             r.value,r.votes
+             r.votes
            FROM items i LEFT JOIN LATERAL (
-             SELECT least(greatest(value*10/scale,0),10)::real AS value,votes FROM ratings
+             SELECT votes FROM ratings
              WHERE item_id=i.id ORDER BY array_position($2,provider),votes DESC NULLS LAST,site
              LIMIT 1) r ON true
            WHERE i.id=ANY($1)
          )
          UPDATE items i SET overview_id=coalesce(p.overview,i.overview_id),
-           image_id=coalesce(p.image,i.image_id),rating=coalesce(p.value,i.rating),
+           image_id=coalesce(p.image,i.image_id),
            votes=coalesce(p.votes,i.votes)
-         FROM picked p WHERE i.id=p.id AND (i.overview_id,i.image_id,i.rating,i.votes)
+         FROM picked p WHERE i.id=p.id AND (i.overview_id,i.image_id,i.votes)
            IS DISTINCT FROM (coalesce(p.overview,i.overview_id),coalesce(p.image,i.image_id),
-             coalesce(p.value,i.rating),coalesce(p.votes,i.votes))",
+             coalesce(p.votes,i.votes))",
     )
     .bind(ids)
     .bind(TRUST)

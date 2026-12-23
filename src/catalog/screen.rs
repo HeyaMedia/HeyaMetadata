@@ -111,10 +111,8 @@ pub fn common(v: &Value, lang: &str, person: bool) -> Facts {
         .extend(list(&v["also_known_as"]).iter().filter_map(text));
     f.aliases.sort();
     f.aliases.dedup();
-    if let Some(value) = v["vote_average"]
-        .as_f64()
-        .filter(|v| (0.0..=10.0).contains(v))
-    {
+    // The lowest vote is half a point. TMDB says 0 where nobody voted.
+    if let Some(value) = v["vote_average"].as_f64().filter(|&v| v > 0.0 && v <= 10.0) {
         f.ratings.push(Rating {
             source: "tmdb".into(),
             system: "TMDB".into(),

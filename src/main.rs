@@ -26,8 +26,16 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // Unoptimised builds need far more stack for each nested step.
+        .thread_stack_size(8 << 20)
+        .build()?
+        .block_on(start())
+}
+
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     // The MetaBrainz API requires query-string credentials. Keep HTTP trace
     // subscribers off even if the caller enables verbose application logging.
