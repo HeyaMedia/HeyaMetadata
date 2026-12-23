@@ -417,6 +417,29 @@ async fn credits(
 }
 
 /// The record of a public ID in one language.
+/// The saved record of an item with its links.
+pub(super) async fn bundle(
+    pool: &PgPool,
+    item: &lookup::Item,
+    lang: &str,
+) -> Result<Option<heya_metadata_api::CatalogBundle>, ApiError> {
+    let found = catalog::read::recent(pool, item.id, item.revision, lang)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(found.map(|found| {
+        let edition = catalog::model::Edition {
+            revision: found.revision,
+            available_languages: found.languages.clone(),
+            record: found.record.clone(),
+        };
+        heya_metadata_api::CatalogBundle {
+            etag: catalog::bulk::tag(&edition, lang),
+            edition,
+            links: found.links.clone(),
+        }
+    }))
+}
+
 async fn stored(
     pool: &PgPool,
     id: Uuid,

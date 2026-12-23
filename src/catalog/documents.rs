@@ -271,7 +271,7 @@ pub(crate) async fn places(
             }
             anyhow::Ok((row.uuid, place))
         })
-        .buffer_unordered(6)
+        .buffer_unordered(12)
         .try_collect()
         .await
 }
@@ -300,7 +300,7 @@ fn file(address: &DocumentAddress) -> PathBuf {
 pub(crate) async fn open(pool: &PgPool, address: &DocumentAddress) -> Result<Option<Vec<u8>>> {
     type Locks = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
     static BUILDING: LazyLock<Locks> = LazyLock::new(Mutex::default);
-    static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
     let path = file(address);
     if let Ok(body) = tokio::fs::read(&path).await {
         return Ok(Some(body));

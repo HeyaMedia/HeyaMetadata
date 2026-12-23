@@ -96,6 +96,13 @@ async fn exchange(
         .map(|ask| ask.lookup.evidence.language.clone().unwrap_or_default())
         .collect();
     let queued = !input.lookups.is_empty();
+    let started = std::time::Instant::now();
+    let counts = [
+        input.lookups.len(),
+        input.receipts.len(),
+        input.searches.len(),
+        input.records.len(),
+    ];
     let (lookups, receipts, searches, records) = tokio::join!(
         stream::iter(input.lookups)
             .map(|ask| submit(&pool, &jobs, actor, ask))
@@ -153,6 +160,14 @@ async fn exchange(
             }
         }
     }
+    tracing::info!(
+        lookups = counts[0],
+        receipts = counts[1],
+        searches = counts[2],
+        records = counts[3],
+        duration_ms = started.elapsed().as_millis() as u64,
+        "exchange"
+    );
     if !queued {
         return Ok(Json(page).into_response());
     }
@@ -371,7 +386,18 @@ async fn single(
         let found = access::find(pool, ask.id, true)
             .await
             .map_err(ApiError::unavailable)?;
-        return Ok(match found {
+        let Some(item) = found else {
+            return Ok(answer(404, Some("not_cached"), None));
+        };
+        let read = catalog::bundle(pool, &item, lang).await?;
+        // A large one is read page by page.
+        return Ok(match read {
+            Some(bundle) if !item.published && bundle.links.len() <= 500 => RecordAnswer {
+                status: 200,
+                etag: Some(bundle.etag.clone()),
+                reference: Some(Box::new(bundle)),
+                ..Default::default()
+            },
             Some(_) => answer(413, Some("no_document"), None),
             None => answer(404, Some("not_cached"), None),
         });
