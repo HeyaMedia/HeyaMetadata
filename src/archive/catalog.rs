@@ -58,7 +58,7 @@ pub(crate) fn localized_text(variants: &Value, language: &str, field: &str) -> O
     Some(selected)
 }
 
-use crate::catalog::Tx;
+use crate::catalog::{Tx, served};
 use anyhow::{Context, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -77,7 +77,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    fn digest(&self) -> Vec<u8> {
+    pub(crate) fn digest(&self) -> Vec<u8> {
         let mut h = Sha256::new();
         for v in [&self.body, &self.links, &self.localized] {
             h.update(v.as_bytes());
@@ -86,7 +86,7 @@ impl Row {
         h.finalize().to_vec()
     }
 
-    fn with_translations(&self, mut names: Vec<String>) -> Result<Vec<String>> {
+    pub(crate) fn with_translations(&self, mut names: Vec<String>) -> Result<Vec<String>> {
         let localized: Value = serde_json::from_str(&self.localized)?;
         for entry in localized.as_object().into_iter().flat_map(|m| m.values()) {
             if let Some(title) = entry["title"]["value"].as_str() {
@@ -164,6 +164,9 @@ impl Row {
 }
 
 pub(crate) async fn reindex_names(pool: &PgPool) -> Result<u64> {
+    if served::ON {
+        return served::backfill(pool).await;
+    }
     let db = ClickHouse::connect()?;
     let mut after = (Uuid::nil(), String::new());
     let mut changed = 0;
@@ -219,6 +222,9 @@ async fn enqueue(conn: &mut PgConnection, id: Uuid, language: &str, token: Uuid)
 }
 
 pub(crate) async fn withdraw(conn: &mut PgConnection, id: Uuid, language: &str) -> Result<()> {
+    if served::ON {
+        return served::withdraw(conn, id, language).await;
+    }
     if super::catalog_enabled() {
         // A visibility token with no document is a tombstone.
         enqueue(conn, id, language, Uuid::new_v4()).await?;
@@ -232,6 +238,9 @@ pub(crate) async fn publish(
     links: &[crate::catalog::model::Link],
     names: Vec<String>,
 ) -> Result<Option<i64>> {
+    if served::ON {
+        return served::publish(tx, record, links).await;
+    }
     let id = record.id;
     let localized = super::evidence::translations(tx, id, &record.language).await?;
     let mut row = Row {
@@ -270,7 +279,7 @@ pub(crate) async fn drain_record(pool: &PgPool, id: Uuid) -> Result<()> {
 }
 
 async fn deliver(pool: &PgPool, only: Option<Uuid>) -> Result<()> {
-    if !super::catalog_enabled() {
+    if !super::catalog_enabled() || served::ON {
         return Ok(());
     }
     loop {
@@ -311,6 +320,14 @@ async fn deliver(pool: &PgPool, only: Option<Uuid>) -> Result<()> {
 }
 
 pub(crate) async fn documents(db: &ClickHouse, ids: &[Uuid]) -> Result<Vec<Row>> {
+    if served::ON {
+        return served::documents(ids).await;
+    }
+    stored(db, ids).await
+}
+
+/// The saved ClickHouse documents.
+pub(crate) async fn stored(db: &ClickHouse, ids: &[Uuid]) -> Result<Vec<Row>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -344,7 +361,7 @@ pub(crate) async fn edition(id: Uuid, lang: &str) -> Result<Option<Row>> {
     }))
 }
 
-async fn scoped(pool: &PgPool, rows: Vec<Row>) -> sqlx::Result<Tx<'static>> {
+pub(crate) async fn scoped(pool: &PgPool, rows: Vec<Row>) -> sqlx::Result<Tx<'static>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT length(set_config('heya.documents',$1,true)),set_config('search_path','heya_read,public',true)")
         .bind(serde_json::to_string(&rows).map_err(|e|sqlx::Error::Protocol(e.to_string()))?)
@@ -372,6 +389,9 @@ pub(crate) async fn linked_scope(
 ) -> Result<Tx<'static>> {
     if !super::catalog_enabled() {
         return Ok(pool.begin().await?);
+    }
+    if served::ON {
+        return served::linked_scope(pool, owners, targets).await;
     }
     let db = ClickHouse::connect()?;
     let wanted = targets
@@ -448,6 +468,9 @@ pub(crate) async fn transaction_links(
     id: Uuid,
     language: &str,
 ) -> Result<Option<Vec<crate::catalog::model::Link>>> {
+    if served::ON {
+        return served::links(conn, id, language).await;
+    }
     let pending:Option<Uuid>=sqlx::query_scalar("SELECT token FROM catalog_delivery WHERE entity_id=$1 AND language=$2 ORDER BY version DESC LIMIT 1")
         .bind(id).bind(language).fetch_optional(conn).await?;
     if let Some(token) = pending {

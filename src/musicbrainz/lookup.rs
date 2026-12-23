@@ -1,9 +1,6 @@
 //! Optional local evidence for the existing provider pipeline. A miss or
 //! unsupported source key falls back to the normal, rate-limited request.
-use super::{
-    columnar::Mirror,
-    store::{self, Relation},
-};
+use super::pg::{Mirror, Relation};
 use crate::{
     catalog::{
         model::{Claims, Facts},
@@ -26,13 +23,13 @@ use uuid::Uuid;
 pub(crate) async fn facts(pool: &PgPool, key: &SourceKey) -> Result<Option<Facts>> {
     let Some(id) = Uuid::parse_str(&key.external)
         .ok()
-        .filter(|_| key.kind == "artist" && super::clickhouse_enabled())
+        .filter(|_| key.kind == "artist")
     else {
         return Ok(local(pool, key)
             .await?
             .and_then(|doc| music::normalize(key, &doc)));
     };
-    let Some(mirror) = Mirror::published().await?.filter(|m| m.has("artist")) else {
+    let Some(mirror) = Mirror::published(pool).await?.filter(|m| m.has("artist")) else {
         return Ok(None);
     };
     let listed = mirror.has("release-group") && id != music::VARIOUS_ARTISTS;
@@ -77,40 +74,32 @@ async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
     let Ok(id) = Uuid::parse_str(page.as_ref().map_or(&key.external, |p| &p.0)) else {
         return Ok(None);
     };
-    let mut conn = pool.acquire().await?;
-    let Some(state) = store::checkpoint(&mut conn).await? else {
+    let Some(mirror) = Mirror::open(pool).await? else {
         return Ok(None);
     };
-    let has = |name: &str| state.kinds.iter().any(|k| k == name);
-    let mirror = Mirror::if_enabled().await?;
-    drop(conn);
+    let page_size = Some(music::PAGE_SIZE as i64);
 
     if let Some((_, offset)) = page {
-        if !has(Relation::Groups.kind()) {
+        if !mirror.has(Relation::Groups.kind()) {
             return Ok(None);
         }
-        let groups = Relation::Groups
-            .read(pool, mirror.as_ref(), id, Some(offset))
+        let groups = mirror
+            .list(id, Relation::Groups, page_size, i64::try_from(offset)?)
             .await?;
-        if groups.items.is_empty() {
+        let Some(&(total, _)) = groups.first() else {
             return Ok(None);
-        }
+        };
         return Ok(Some(json!({
-            "release-group-count": groups.total,
+            "release-group-count": total,
             "release-group-offset": offset,
-            "release-groups": groups.items,
+            "release-groups": groups.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
         })));
     }
 
-    let document = if has(kind) {
-        store::document(pool, mirror.as_ref(), kind, id).await?
-    } else {
-        None
-    };
-    let Some(mut doc) = document else {
-        if kind == "recording" && has("release") {
-            return embedded_recording(pool, mirror.as_ref(), id).await;
-        }
+    if !mirror.has(kind) {
+        return Ok(None);
+    }
+    let Some(mut doc) = mirror.get(kind, id).await? else {
         return Ok(None);
     };
     let (relation, field) = match kind {
@@ -118,66 +107,13 @@ async fn local(pool: &PgPool, key: &SourceKey) -> Result<Option<Value>> {
         "release-group" => (Relation::Releases, "releases"),
         _ => return Ok(Some(doc)),
     };
-    if has(relation.kind()) {
-        let linked = relation.read(pool, mirror.as_ref(), id, Some(0)).await?;
-        if !linked.items.is_empty() {
-            doc[field] = Value::Array(linked.items);
+    if mirror.has(relation.kind()) {
+        let linked = mirror.list(id, relation, page_size, 0).await?;
+        if !linked.is_empty() {
+            doc[field] = linked.into_iter().map(|(_, item)| item).collect();
         }
     }
     Ok(Some(doc))
-}
-
-/// Release dumps embed recordings that have no standalone snapshot row.
-/// A published link only narrows the search. Recheck the recording MBID in
-/// the current edition so stale links and reordered tracks cannot misbind.
-async fn embedded_recording(
-    pool: &PgPool,
-    mirror: Option<&Mirror>,
-    id: Uuid,
-) -> Result<Option<Value>> {
-    let external = id.to_string();
-    let releases: Vec<String> = sqlx::query_scalar(
-        "SELECT r.value FROM claim c
-         JOIN entity song ON song.id=c.entity_id AND NOT song.retired
-         JOIN dependency d ON d.target=song.id
-         JOIN entity edition ON edition.id=d.source AND NOT edition.retired
-         JOIN claim r ON r.entity_id=edition.id AND r.kind='release' AND r.scheme='musicbrainz'
-         WHERE c.kind='recording' AND c.scheme='musicbrainz' AND c.value=$1
-         ORDER BY r.value LIMIT 3",
-    )
-    .bind(&external)
-    .fetch_all(pool)
-    .await?;
-    for release in releases.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
-        let Some(mut doc) = store::document(pool, mirror, "release", release).await? else {
-            continue;
-        };
-        // Keep a compact back-reference for downstream album and lyrics
-        // lookups. Copying the full media array here would duplicate the album.
-        let parent = json!({"id":release, "title":doc["title"], "date":doc["date"]});
-        for medium in doc
-            .get_mut("media")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            for track in medium
-                .get_mut("tracks")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                if track["recording"]["id"].as_str() == Some(&external) {
-                    let mut recording = track["recording"].take();
-                    if recording["releases"].as_array().is_none_or(Vec::is_empty) {
-                        recording["releases"] = Value::Array(vec![parent]);
-                    }
-                    return Ok(Some(recording));
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Joins that were found and not yet made.
@@ -260,14 +196,10 @@ pub(crate) async fn link_artists(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Value> {
-    let mut conn = pool.acquire().await?;
-    let Some(state) = store::checkpoint(&mut conn).await? else {
+    let Some(mirror) = Mirror::open(pool).await? else {
         return Ok(json!({"checked":0,"reason":"no_mirror"}));
     };
-    anyhow::ensure!(
-        state.kinds.iter().any(|k| k == "artist"),
-        "import artists first"
-    );
+    anyhow::ensure!(mirror.has("artist"), "import artists first");
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT c.entity_id,c.value FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired
          WHERE c.kind='artist' AND c.scheme='musicbrainz' AND ($1::uuid IS NULL OR c.entity_id>$1)
@@ -277,27 +209,16 @@ pub(crate) async fn link_artists(
     .bind(after)
     .bind(artist)
     .bind(limit + 1)
-    .fetch_all(&mut *conn)
+    .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = rows
         .iter()
         .take(limit as usize)
         .filter_map(|(_, s)| Uuid::parse_str(s).ok())
         .collect();
-    let mirror = Mirror::if_enabled().await?;
-    drop(conn);
     let mut docs = Vec::new();
-    if let Some(mirror) = mirror {
-        for chunk in ids.chunks(32) {
-            docs.extend(mirror.artists(chunk).await?);
-        }
-    } else {
-        docs = sqlx::query_scalar(
-            "SELECT body FROM mb_index.document WHERE kind='artist' AND mbid=ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(pool)
-        .await?;
+    for chunk in ids.chunks(32) {
+        docs.extend(mirror.artists(chunk).await?);
     }
     let mut found = Vec::new();
     for doc in &docs {

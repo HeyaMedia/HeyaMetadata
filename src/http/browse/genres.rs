@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     archive::{self, ClickHouse},
-    catalog::search,
+    catalog::{search, served},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +85,9 @@ pub(in crate::http) async fn published(
     kinds: &[&str],
     page: Option<(i64, i64)>,
 ) -> anyhow::Result<Vec<PublishedGenre>> {
+    if served::ON {
+        return counted(served::pool()?, kinds, page).await;
+    }
     let order = match page {
         Some((limit, offset)) => format!("key LIMIT {limit} OFFSET {offset}"),
         None => "titles DESC,key".into(),
@@ -111,6 +114,43 @@ pub(in crate::http) async fn published(
         .lines()
         .map(|line| Ok(serde_json::from_str(line)?))
         .collect()
+}
+
+/// The same from the rows, in one grouped statement.
+async fn counted(
+    pool: &PgPool,
+    kinds: &[&str],
+    page: Option<(i64, i64)>,
+) -> anyhow::Result<Vec<PublishedGenre>> {
+    let order = match page {
+        Some(_) => "key",
+        None => "titles DESC,key",
+    };
+    let (limit, offset) = page.map_or((None, 0), |(limit, offset)| (Some(limit), offset));
+    let rows: Vec<(String, i64, Vec<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT coalesce((SELECT g.name FROM genre_name n JOIN genre g ON g.id=n.genre
+                    WHERE lower(n.name)=counted.key LIMIT 1),key) AS name,titles,covers FROM (
+            SELECT g AS key,count(*) AS titles,
+                coalesce((array_agg(p.entity_id ORDER BY p.votes DESC,p.entity_id)
+                    FILTER (WHERE p.has_cover))[1:3],'{{}}') AS covers
+            FROM projection p CROSS JOIN LATERAL unnest(p.genre_keys) g
+            WHERE p.main AND p.visible AND p.kind=ANY($1)
+            GROUP BY g
+         ) counted ORDER BY {order} LIMIT $2 OFFSET $3"
+    )))
+    .bind(kinds)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, titles, covers)| PublishedGenre {
+            name,
+            titles,
+            covers: covers.into_iter().map(|id| (id, String::new())).collect(),
+        })
+        .collect())
 }
 
 async fn published_cards(scope: Scope) -> anyhow::Result<Vec<Genre>> {

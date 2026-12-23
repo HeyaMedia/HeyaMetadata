@@ -17,6 +17,45 @@ pub struct Catalog {
 enum Action {
     /// Refresh normalized search keys without changing any record revisions.
     ReindexNames,
+    /// Count which fields the saved non-MusicBrainz documents fill, by relation and kind.
+    /// Reads only, and works before the fact tables exist.
+    LinkUsage {
+        /// Documents of each provider and kind, chosen at random.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
+    /// Save a sample of documents to the fact tables, read them back and report the
+    /// differences. Nothing is kept.
+    CheckFacts {
+        /// How many documents, spread over every provider and kind.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
+    /// Fill the fact tables from all saved documents. It can be stopped and run again.
+    FillFacts {
+        /// Documents in one transaction.
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        page: i64,
+        /// Continue after this source key, as printed in the progress lines.
+        #[arg(long, default_value_t = 0)]
+        after: i32,
+        /// Also read documents whose facts are saved, and write those that changed.
+        #[arg(long)]
+        refresh: bool,
+        /// Leave out a provider. Repeat for more than one.
+        #[arg(long)]
+        skip_provider: Vec<String>,
+    },
+    /// Build records from the fact tables and `mb`, and report how they differ from
+    /// the saved documents. Reads only.
+    CompareBuild {
+        /// Records of each kind, chosen at random.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(1..=10000))]
+        limit: i64,
+    },
+    /// Fill the typed columns of every record row from composed records, keeping
+    /// each revision. Run it once, after the pages have been switched.
+    FillEditions,
     /// Publish one reviewed book edition or audiobook recording from a local JSON extract.
     ImportBook { file: std::path::PathBuf },
     /// Fetch AniDB's daily title list once, or import a local XML or XML.gz file.
@@ -169,6 +208,14 @@ enum Action {
 }
 
 impl Catalog {
+    /// Whether this command runs on a database with migrations still pending.
+    pub fn before_migrations(&self) -> bool {
+        matches!(
+            self.command,
+            Action::LinkUsage { .. } | Action::CompareBuild { .. }
+        )
+    }
+
     pub async fn run(self, pool: &PgPool) -> Result<()> {
         let lang = match self.command {
             Action::Search { .. }
@@ -183,6 +230,24 @@ impl Catalog {
         let retry = matches!(self.command, Action::Retry { .. });
         match self.command {
             Action::ReindexNames => json(&super::reindex_names(pool).await?),
+            Action::LinkUsage { limit } => super::facts::usage::link_usage(pool, limit).await,
+            Action::CheckFacts { limit } => super::facts::check::check(pool, limit).await,
+            Action::FillFacts {
+                page,
+                after,
+                refresh,
+                skip_provider,
+            } => {
+                let options = super::facts::check::Fill {
+                    page,
+                    after,
+                    refresh,
+                    skip: skip_provider,
+                };
+                super::facts::check::fill(pool, options).await
+            }
+            Action::CompareBuild { limit } => super::compare::build(pool, limit).await,
+            Action::FillEditions => json(&super::served::backfill(pool).await?),
             Action::ImportBook { file } => json(&super::books::import(pool, &file).await?),
             Action::SyncAnimeTitles { file } => {
                 json(&super::anime::titles::sync(pool, file.as_deref()).await?)

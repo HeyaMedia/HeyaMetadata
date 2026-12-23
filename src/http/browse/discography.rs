@@ -136,18 +136,17 @@ fn provider(l: &Link) -> &str {
 pub(super) fn card(release: &DiscographyItem, art: Option<String>) -> String {
     let primary = &release.versions[0];
     let id = primary.entity_id.expect("discography identity");
-    let canonical =
-        if crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled() {
-            release
-                .versions
-                .iter()
-                .filter_map(|v| v.target.as_ref())
-                .find(|t| t.kind == "release_group" && t.scheme == "musicbrainz")
-                .and_then(|t| t.value.parse::<Uuid>().ok())
-                .unwrap_or(id)
-        } else {
-            id
-        };
+    let canonical = if crate::musicbrainz::read_enabled() {
+        release
+            .versions
+            .iter()
+            .filter_map(|v| v.target.as_ref())
+            .find(|t| t.kind == "release_group" && t.scheme == "musicbrainz")
+            .and_then(|t| t.value.parse::<Uuid>().ok())
+            .unwrap_or(id)
+    } else {
+        id
+    };
     let href = format!("/catalog/{canonical}");
     let photo = art
         .or_else(|| {

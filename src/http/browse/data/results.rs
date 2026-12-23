@@ -62,13 +62,20 @@ pub(super) async fn page(
     {
         return query.page(db, mirror).await;
     }
-    let catalog = db
-        .query(
+    // Any publication moves the head of the change feed.
+    let catalog = if crate::catalog::served::ON {
+        sqlx::query_scalar::<_, i64>("SELECT head FROM stream")
+            .fetch_one(crate::catalog::served::pool()?)
+            .await?
+            .to_string()
+    } else {
+        db.query(
             "SELECT max(version) FROM heya_visible FORMAT TabSeparated",
             &[],
             vec![],
         )
-        .await?;
+        .await?
+    };
     let cell = entry(Key {
         term: query.q.to_lowercase(),
         group: query.group.to_owned(),

@@ -318,6 +318,10 @@ async fn terminal(tx: &mut Tx<'_>, generation: Uuid) -> Result<Option<Source>> {
     .bind(generation)
     .fetch_optional(&mut **tx)
     .await?;
+    let mut source: Option<Source> = source;
+    if let Some(Json(choices)) = source.as_mut().and_then(|s| s.choices.as_mut()) {
+        crate::musicbrainz::hydrate(choices).await?;
+    }
     if let Some(choices) = source.as_ref().and_then(|s| s.choices.as_deref())
         && following(tx, generation, choices).await?.is_some()
     {
@@ -370,19 +374,21 @@ pub async fn advance(pool: &PgPool, jobs: &Client) -> Result<()> {
         else {
             continue;
         };
-        let Some((mut generation, Json(choices))) = sqlx::query_as::<_, (Uuid, Json<Vec<Choice>>)>(
-            "SELECT s.generation,
+        let Some((mut generation, Json(mut choices))) =
+            sqlx::query_as::<_, (Uuid, Json<Vec<Choice>>)>(
+                "SELECT s.generation,
                CASE WHEN s.state='ready' THEN s.document ELSE '[]'::jsonb END
              FROM lookup_request r JOIN source_record s ON s.generation=r.generation
              WHERE r.id=$1 AND (s.state='ready'
                OR s.state='failed' AND s.provider='deezer' AND s.error_code='invalid_response')",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
         else {
             continue;
         };
+        crate::musicbrainz::hydrate(&mut choices).await?;
         let mut outcome = None;
         if let Some(key) = following(&mut tx, generation, &choices).await? {
             match movies::reserve_lookup(&mut tx, jobs, request.client_id, &key, None).await? {
@@ -459,9 +465,14 @@ async fn resolve(
             let matched: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM projection p JOIN entity e ON p.entity_id=e.id
                 WHERE e.id=$1 AND NOT e.retired AND (
-                    p.body->'ids' @> $2::jsonb OR (
-                        e.kind='recording' AND p.body->'ids' ? 'musicbrainz'
-                        AND p.body->'ids' @> ($2::jsonb - 'musicbrainz')
+                    NOT EXISTS (SELECT FROM jsonb_each_text($2::jsonb) i WHERE NOT EXISTS (
+                        SELECT FROM claim c WHERE c.entity_id=e.id AND c.scheme=i.key AND c.value=i.value))
+                    OR (
+                        e.kind='recording'
+                        AND EXISTS (SELECT FROM claim c WHERE c.entity_id=e.id AND c.scheme='musicbrainz')
+                        AND NOT EXISTS (SELECT FROM jsonb_each_text($2::jsonb - 'musicbrainz') i
+                            WHERE NOT EXISTS (SELECT FROM claim c
+                                WHERE c.entity_id=e.id AND c.scheme=i.key AND c.value=i.value))
                         AND EXISTS (SELECT FROM source_record s WHERE s.generation=$3
                             AND s.entity_id=e.id AND s.provider='musicbrainz' AND s.kind=e.kind
                             AND s.state='ready' AND s.external=$2->>'musicbrainz')

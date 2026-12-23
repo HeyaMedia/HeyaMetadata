@@ -31,8 +31,8 @@ fn missing() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "musicbrainz_not_found")
 }
 
-async fn published() -> Result<Mirror, ApiError> {
-    Mirror::published()
+async fn published(pool: &PgPool) -> Result<Mirror, ApiError> {
+    Mirror::published(pool)
         .await
         .map_err(ApiError::unavailable)?
         .ok_or_else(missing)
@@ -128,7 +128,10 @@ pub(super) struct Directory {
     before: Option<Uuid>,
 }
 
-pub(super) async fn directory(Query(find): Query<Directory>) -> Result<Html<String>, ApiError> {
+pub(super) async fn directory(
+    State(pool): State<PgPool>,
+    Query(find): Query<Directory>,
+) -> Result<Html<String>, ApiError> {
     let q = find.q.trim();
     let kind = match find.kind.as_str() {
         "" => "artist",
@@ -145,7 +148,7 @@ pub(super) async fn directory(Query(find): Query<Directory>) -> Result<Html<Stri
     {
         return Err(invalid());
     }
-    let mirror = published().await?;
+    let mirror = published(&pool).await?;
     let mut out = crumbs("");
     write!(out, r#"<div class="title-row">{}<h1>MusicBrainz</h1></div>
         <form class="mb-search" role="search" aria-label="MusicBrainz" action="{ROOT}">
@@ -530,14 +533,18 @@ pub(super) async fn page(
     Ok(record::redirect(id, &uri).into_response())
 }
 
-pub(super) async fn unpublished_kind(id: Uuid) -> Result<Option<String>, ApiError> {
-    let Some(mirror) = Mirror::published().await.map_err(ApiError::unavailable)? else {
+pub(super) async fn unpublished_kind(pool: &PgPool, id: Uuid) -> Result<Option<String>, ApiError> {
+    let Some(mirror) = Mirror::published(pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    else {
         return Ok(None);
     };
     mirror.kind(id).await.map_err(ApiError::unavailable)
 }
 
 pub(super) async fn supplement(
+    pool: &PgPool,
     id: Uuid,
     kind: &str,
     offset: i64,
@@ -546,7 +553,7 @@ pub(super) async fn supplement(
     let name = kind_name(kind).ok_or_else(missing)?;
     super::noindex();
     let query = DetailQuery { offset, release };
-    let mirror = published().await?;
+    let mirror = published(pool).await?;
     let release = if let Some(release) = query.release {
         Some(
             mirror

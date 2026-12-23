@@ -217,6 +217,14 @@ fn browse_files(count: usize) -> Vec<String> {
 
 /// Saved, unretired records by kind, counted in one pass for the index.
 async fn saved(pool: &PgPool) -> Result<Vec<(String, i64)>, ApiError> {
+    if crate::catalog::served::ON {
+        return sqlx::query_as(
+            "SELECT kind,count(*) FROM projection WHERE main AND visible GROUP BY kind",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable);
+    }
     if archive::catalog_enabled() {
         let rows = ClickHouse::connect()
             .map_err(ApiError::unavailable)?
@@ -251,7 +259,23 @@ async fn records(
     let groups = crate::musicbrainz::read_enabled();
     // ClickHouse compares UUIDs by the trailing bytes first. The sitemap
     // partitions on the first hex digits, so compare canonical strings.
-    let rows: Vec<Uuid> = if archive::catalog_enabled() {
+    let rows: Vec<Uuid> = if crate::catalog::served::ON {
+        sqlx::query_scalar(
+            "SELECT CASE WHEN kind='artist' OR (kind='release_group' AND $5)
+                     THEN coalesce(mbid,entity_id) ELSE entity_id END
+             FROM projection WHERE main AND visible AND kind=ANY($1)
+                 AND entity_id BETWEEN $2 AND $3
+             ORDER BY entity_id LIMIT $4",
+        )
+        .bind(kinds)
+        .bind(first)
+        .bind(last)
+        .bind(MAX_URLS as i64)
+        .bind(groups)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?
+    } else if archive::catalog_enabled() {
         let result = ClickHouse::connect()
             .map_err(ApiError::unavailable)?
             .query(

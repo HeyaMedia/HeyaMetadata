@@ -72,12 +72,13 @@ async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiErr
         .map_err(ApiError::unavailable)?;
     Ok(tiles
         .into_iter()
-        .map(|t| Suggestion {
+        .map(|t| (t.summary(), t))
+        .map(|(context, t)| Suggestion {
             href: t.href(),
             title: t.title,
             kind: label(&t.kind),
             year: t.year,
-            context: t.detail.as_deref().and_then(summary),
+            context,
             image: cover(&t.art),
             shape: shape(&t.kind),
         })

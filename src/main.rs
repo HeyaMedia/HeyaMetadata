@@ -43,9 +43,16 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if matches!(&cli.command, Command::Catalog(args) if args.before_migrations())
+        && let Command::Catalog(args) = cli.command
+    {
+        return args.run(&pool).await;
+    }
+
     db::ready(&pool)
         .await
         .context("check the database and run `migrate`")?;
+    catalog::served::connect(&pool);
     archive::catalog::check_mode(&pool, &cli.command).await?;
     match cli.command {
         Command::Budget { source, limit } => {
@@ -158,10 +165,7 @@ async fn roles(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
-        if musicbrainz::read_enabled()
-            && musicbrainz::clickhouse_enabled()
-            && archive::catalog_enabled()
-        {
+        if musicbrainz::read_enabled() && archive::catalog_enabled() {
             tasks.spawn(musicbrainz::maintain_ranking(pool.clone(), stop.clone()));
         }
         if musicbrainz::clickhouse_enabled() {

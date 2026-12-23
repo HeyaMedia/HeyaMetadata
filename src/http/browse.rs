@@ -650,7 +650,7 @@ fn duration(ms: i64) -> String {
     let s = ms / 1000;
     format!("{}:{:02}", s / 60, s % 60)
 }
-fn summary(detail: &Detail) -> Option<String> {
+pub(crate) fn summary(detail: &Detail) -> Option<String> {
     match detail {
         Detail::Movie(f) => f.runtime.map(time),
         Detail::Tv(s) | Detail::Anime(s) => s.seasons.map(|n| plural(n, "season")),
@@ -858,12 +858,7 @@ fn spotlight(rows: &[data::Tile]) -> String {
         .filter(|r| matches!(r.kind.as_str(), "movie" | "anime" | "tv" | "artist"))
         .filter_map(|r| backdrop(&r.art).map(|img| (r, img)))
         .collect();
-    featured.sort_by_key(|(r, _)| {
-        std::cmp::Reverse(match r.detail.as_deref() {
-            Some(Detail::Movie(f)) => f.popularity.unwrap_or(0.0) as i64,
-            _ => 0,
-        })
-    });
+    featured.sort_by_key(|(r, _)| std::cmp::Reverse(r.popularity() as i64));
     let mut seen = std::collections::BTreeSet::new();
     let (mut picks, extra): (Vec<_>, Vec<_>) = featured
         .into_iter()
@@ -887,7 +882,7 @@ fn spotlight(rows: &[data::Tile]) -> String {
         if let Some(y) = &row.year {
             info.push(esc(y))
         }
-        if let Some(text) = row.detail.as_deref().and_then(summary) {
+        if let Some(text) = row.summary() {
             info.push(esc(&text))
         }
         if let Some(genres) = &row.genres {
@@ -937,10 +932,9 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
                 esc(row.sort_date.as_deref().unwrap_or_default())
             )
         }
-        Some(Detail::Artist(a)) => a
-            .area
-            .as_deref()
-            .map(|s| format!(" · {}", esc(s)))
+        _ if row.kind == "artist" && (row.detail.is_some() || row.summary.is_some()) => row
+            .summary()
+            .map(|s| format!(" · {}", esc(&s)))
             .unwrap_or_default(),
         None if row.kind == "artist" && row.providers == 0 => " · Credit only".to_owned(),
         _ => row
@@ -969,7 +963,7 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
     let extra = if row.kind == "artist" {
         row.year.clone().unwrap_or_default()
     } else {
-        row.detail.as_deref().and_then(summary).unwrap_or_default()
+        row.summary().unwrap_or_default()
     };
     format!(
         r#"<li><a class="tile" href="{}">{image}<span class="tile-text"><span class="caption">{}</span><span class="meta">{}{date}</span></span><span class="extra">{}</span><span class="score">{rating}</span><span class="source-count">{}{sources}</span></a></li>"#,
@@ -1268,7 +1262,7 @@ async fn index(
 async fn providers(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
     let rows:Vec<(String,i64,i64)>=sqlx::query_as(
         "SELECT provider,count(distinct entity_id),count(*) FROM (
-            SELECT provider,entity_id FROM source_record WHERE document IS NOT NULL AND entity_id IS NOT NULL
+            SELECT provider,entity_id FROM source_record WHERE revision>0 AND entity_id IS NOT NULL
             UNION ALL SELECT provider,entity_id FROM imported_source
          ) s JOIN entity e ON s.entity_id=e.id WHERE NOT retired GROUP BY provider ORDER BY provider")
          .fetch_all(&pool).await.map_err(ApiError::unavailable)?;

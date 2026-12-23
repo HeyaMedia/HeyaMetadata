@@ -106,13 +106,11 @@ fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
             .get("musicbrainz")
             .and_then(|v| catalog::music::mbid(v))
     {
-        return Some(
-            if crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled() {
-                format!("/catalog/{id}")
-            } else {
-                format!("https://musicbrainz.org/event/{id}")
-            },
-        );
+        return Some(if crate::musicbrainz::read_enabled() {
+            format!("/catalog/{id}")
+        } else {
+            format!("https://musicbrainz.org/event/{id}")
+        });
     }
     if let Some(target) = &link.target
         && target.kind == "artist"

@@ -2,7 +2,11 @@ use std::{env, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
-use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    migrate::Migrator,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
@@ -41,7 +45,11 @@ pub async fn connect() -> Result<PgPool> {
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect_with(
+            // Statements are short and have many parts. Compiling them takes
+            // longer than running them.
+            url.parse::<PgConnectOptions>()?.options([("jit", "off")]),
+        )
         .await
         .context("connect to PostgreSQL")
 }

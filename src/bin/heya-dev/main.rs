@@ -19,6 +19,9 @@ async fn main() -> anyhow::Result<()> {
         result = async {
             let launch = Launch::configure(args).await?;
             if let Some(fixed) = &launch.fixed {
+                if launch.service == Service::MetadataRun {
+                    return Err(launch.application(fixed).into_std().exec().into());
+                }
                 return supervisor::keep(&launch, &fixed.canonicalize()?, &mut child).await;
             }
             let binary = launch.binary().await?;

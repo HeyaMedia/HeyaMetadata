@@ -384,12 +384,16 @@ async fn bulk(
     Ok(Json(page))
 }
 
-async fn credits(_: Actor, Json(input): Json<CreditRequest>) -> Result<Json<CreditPage>, ApiError> {
+async fn credits(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Json(input): Json<CreditRequest>,
+) -> Result<Json<CreditPage>, ApiError> {
     let count = input.recordings.len() + input.releases.len();
     if count == 0 || input.recordings.len() > 500 || input.releases.len() > 16 {
         return Err(invalid());
     }
-    let mirror = crate::musicbrainz::Mirror::published()
+    let mirror = crate::musicbrainz::Mirror::published(&pool)
         .await
         .map_err(ApiError::unavailable)?
         .filter(|m| m.has("recording") && m.has("release") && m.has("work"))

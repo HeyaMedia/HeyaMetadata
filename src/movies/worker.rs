@@ -69,9 +69,11 @@ async fn mirror(
     {
         // Our copy is complete, so its answer is the answer. A failure here
         // retries the job. It never turns into a request to MusicBrainz.
-        let Some(items) =
-            tokio::time::timeout(Duration::from_secs(30), crate::musicbrainz::results(key))
-                .await??
+        let Some(items) = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::musicbrainz::results(pool, key),
+        )
+        .await??
         else {
             return Ok(None);
         };
@@ -126,8 +128,8 @@ fn backoff(provider: &str, bans: i32) -> i64 {
 async fn later(tx: &mut crate::catalog::Tx<'_>, generation: Uuid) -> Result<()> {
     sqlx::query(
         "UPDATE source_record SET lease_until=NULL,
-            state=CASE WHEN document IS NULL THEN 'failed' ELSE 'ready' END,
-            error_code=CASE WHEN document IS NULL THEN 'later' END
+            state=CASE WHEN revision=0 THEN 'failed' ELSE 'ready' END,
+            error_code=CASE WHEN revision=0 THEN 'later' END
          WHERE generation=$1",
     )
     .bind(generation)
@@ -549,7 +551,13 @@ async fn finish(
                 checked_at=now(),fresh_until=now()+interval '5 minutes',document='{}',revision=revision+1
                 WHERE generation=$1").bind(generation).execute(&mut *tx).await?;
         }
-        Outcome::Results(items) => {
+        Outcome::Results(mut items) => {
+            // Our copy of MusicBrainz says the rest again when it is read.
+            if crate::catalog::served::ON && key.provider == "musicbrainz" {
+                items
+                    .iter_mut()
+                    .for_each(crate::catalog::candidates::Choice::keep_identity);
+            }
             sqlx::query(
                 "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,
                 checked_at=now(),fresh_until=now()+CASE
@@ -675,7 +683,7 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
         let Some(generation)=sqlx::query_scalar(
             "UPDATE source_record SET state='failed',lease_until=NULL,
               error_code=CASE WHEN provider=ANY($1) AND state='queued' AND entity_id IS NOT NULL
-                  AND document IS NULL THEN 'later' ELSE 'expired' END
+                  AND revision=0 THEN 'later' ELSE 'expired' END
               WHERE generation=(SELECT generation FROM source_record WHERE state IN ('queued','running')
               AND (lease_until<=now() OR deadline<=now()) LIMIT 1 FOR UPDATE SKIP LOCKED)
               RETURNING generation")

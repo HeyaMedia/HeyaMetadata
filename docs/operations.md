@@ -129,7 +129,7 @@ The ClickHouse catalog rejects legacy backfill and restore commands.
 
 For a new observation the worker commits the published result and its full facts in PostgreSQL first. Delivery writes the observation to `heya_evidence`, reads it back and verifies the SHA-256 checksum. A conditional update then replaces the PostgreSQL facts with the verified pointer and a compact summary only if the generation, revision, owner and bytes still match. An interrupted or superseded delivery cannot publish stale evidence. An unchanged refresh preserves its existing pointer. A rebuild checks every referenced document and fails closed if any are missing or corrupt. The previous published revision stays readable.
 
-`archive evidence ENTITY_UUID` reads current normalized facts regardless of location. `archive get PROVIDER ENTITY_UUID` reads the most recent eligible upstream response. The optional `archive sample` command copies up to 1000 still-local normalized observations into a separate sample representation. Use `archive get PROVIDER ENTITY_UUID --normalized` for that sample only. The ClickHouse views `heya_relationships` and `heya_provider_metrics` include historical observations. Use the committed observation IDs in PostgreSQL for current membership.
+`archive evidence ENTITY_UUID` reads current normalized facts regardless of location. `archive get PROVIDER ENTITY_UUID` reads the most recent eligible upstream response. `archive get PROVIDER ENTITY_UUID --normalized` reads the latest observation. Provider answers are in PostgreSQL. The ClickHouse views `heya_relationships` and `heya_provider_metrics` include historical observations. Use the committed observation IDs in PostgreSQL for current membership.
 
 ### Restore normalized observations to PostgreSQL
 

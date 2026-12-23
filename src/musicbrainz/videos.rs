@@ -1,61 +1,49 @@
 //! The official videos of an artist: MusicBrainz video recordings that link
 //! to YouTube.
-use super::columnar::Mirror;
+use super::pg::Mirror;
 use anyhow::Result;
 use heya_metadata_api::MusicVideo;
-use serde::Deserialize;
 use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Video recordings read for one artist.
-const RECORDINGS: usize = 2000;
+const RECORDINGS: i64 = 2000;
 /// Videos returned for one artist.
 const VIDEOS: usize = 48;
 
 impl Mirror {
     pub(crate) async fn videos(&self, artist: Uuid) -> Result<Vec<MusicVideo>> {
-        #[derive(Deserialize)]
-        struct Found {
-            mbid: Uuid,
-        }
-        // Any version, so the newest one is checked again below.
-        let found: Vec<Found> = self
-            .rows(&format!(
-                "SELECT DISTINCT mbid FROM heya_mb_item
-                 WHERE kind='recording' AND has(credits,toUUID('{artist}')) AND video
-                   AND batch IN ({}) ORDER BY mbid LIMIT {RECORDINGS}",
-                self.batches
-            ))
-            .await?;
-        let found: Vec<Uuid> = found.into_iter().map(|row| row.mbid).collect();
-        let mut items = self.items("recording", &found).await?;
-        let artist = artist.to_string();
-        let credited = |row: &serde_json::Value| {
-            row["credits"]
-                .as_array()
-                .and_then(|all| all.iter().position(|id| id.as_str() == Some(&artist)))
-        };
-        items.retain(|_, row| row["video"].as_bool() == Some(true) && credited(row).is_some());
-        let links = self.relations("recording", &items).await?;
-        let mut videos: Vec<MusicVideo> = Vec::new();
-        for (recording, links) in links {
-            let Some(row) = items.get(&recording) else {
-                continue;
-            };
-            let title = row["title"].as_str().unwrap_or_default();
-            videos.extend(
-                links
-                    .iter()
-                    .filter(|link| link["ended"].as_bool() != Some(true))
-                    .filter_map(|link| youtube(link["url"]["resource"].as_str()?))
-                    .map(|youtube| MusicVideo {
-                        youtube,
-                        title: title.into(),
-                        recording,
-                        featured: credited(row) != Some(0),
-                    }),
-            );
-        }
+        // A recording lists its addresses as the first end of the link.
+        let rows: Vec<(Uuid, String, bool, String)> = sqlx::query_as(
+            "SELECT s.mbid,s.title,s.position>0,u.address FROM (
+                 SELECT s.id,s.mbid,s.title,min(c.position) AS position
+                 FROM mb.item a
+                 JOIN mb.credit_artist c ON c.artist=a.id
+                 JOIN mb.item s ON s.credit=c.credit AND s.kind=7 AND s.sequence IS NOT NULL
+                 JOIN mb.recording r ON r.id=s.id AND r.video
+                 WHERE a.mbid=$1 AND a.kind=2
+                 GROUP BY s.id,s.mbid,s.title ORDER BY s.mbid LIMIT $2) s
+             JOIN mb.link l ON l.a=s.id AND l.ord_a IS NOT NULL
+             JOIN mb.url u ON u.id=l.b
+             LEFT JOIN mb.link_detail d ON d.link=l.id
+             WHERE NOT coalesce(d.ended,false)
+             ORDER BY s.mbid,l.ord_a",
+        )
+        .bind(artist)
+        .bind(RECORDINGS)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut videos: Vec<MusicVideo> = rows
+            .into_iter()
+            .filter_map(|(recording, title, featured, address)| {
+                Some(MusicVideo {
+                    youtube: youtube(&address)?,
+                    title,
+                    recording,
+                    featured,
+                })
+            })
+            .collect();
         videos.sort_by_cached_key(|v| (v.featured, v.title.to_lowercase(), v.youtube.clone()));
         // One video per YouTube ID and per title.
         let (mut ids, mut titles) = (HashSet::new(), HashSet::new());

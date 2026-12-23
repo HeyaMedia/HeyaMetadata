@@ -209,9 +209,7 @@ pub fn page_with_card(
         ("/music/genres", "Genres", "tag"),
         ("/music/connections", "Connections", "graph"),
     ] {
-        if href.starts_with("/music/brainz")
-            && !(crate::musicbrainz::read_enabled() && crate::musicbrainz::clickhouse_enabled())
-        {
+        if href.starts_with("/music/brainz") && !(crate::musicbrainz::read_enabled()) {
             continue;
         }
         write!(nav, r#"<a href="{href}">{}{name}</a>"#, icon(glyph)).unwrap();

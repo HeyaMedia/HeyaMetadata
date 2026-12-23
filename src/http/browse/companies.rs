@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     archive::{self, ClickHouse},
-    catalog::search,
+    catalog::{search, served},
 };
 use serde_json::json;
 
@@ -108,6 +108,58 @@ pub(in crate::http) async fn find_page(
     .map_err(ApiError::unavailable)
 }
 
+/// The same from the links of the rows, in one grouped statement.
+async fn counted(
+    pool: &PgPool,
+    q: &str,
+    kind: &str,
+    value: &str,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<Company>> {
+    let escaped = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    // Each optional condition is left out, so that its index can be used.
+    let mut sql = sqlx::QueryBuilder::new(format!(
+        "SELECT min(c.name) AS name,k.name AS kind,r.value,count(DISTINCT s.entity_id) AS titles
+         FROM reference r
+         JOIN word t ON t.id=r.scheme AND t.name='tmdb'
+         JOIN word k ON k.id=r.kind
+         JOIN entity_company e ON e.target=r.id AND e.network=(k.name='network')
+         JOIN company c ON c.id=e.company
+         JOIN {} s ON s.source_key=e.source
+         JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible
+             AND p.kind IN ('movie','tv','anime','collection')
+         WHERE r.value ~ '^[0-9]{{1,12}}$' AND k.name=ANY(",
+        served::read::SOURCES
+    ));
+    let kinds: &[&str] = match kind {
+        "company" => &["company"],
+        "network" => &["network"],
+        _ => &["company", "network"],
+    };
+    sql.push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+        .push(")");
+    if !q.is_empty() {
+        sql.push(" AND lower(c.name) LIKE ")
+            .push_bind(format!("%{escaped}%"));
+    }
+    if !value.is_empty() {
+        sql.push(" AND r.value=").push_bind(value.to_owned());
+    }
+    sql.push(" GROUP BY k.name,r.value ORDER BY bool_or(lower(c.name)=")
+        .push_bind(q.to_owned())
+        .push(") DESC,bool_or(lower(c.name) LIKE ")
+        .push_bind(format!("{escaped}%"))
+        .push(") DESC,titles DESC,name,k.name,r.value LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    Ok(sql.build_query_as().fetch_all(pool).await?)
+}
+
 // Query only the typed studio and network columns. Season and episode
 // links duplicate their show's credits, so they do not count as titles.
 async fn published(
@@ -117,6 +169,9 @@ async fn published(
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<Vec<Company>> {
+    if served::ON {
+        return counted(served::pool()?, q, kind, value, limit, offset).await;
+    }
     let sql = "SELECT min(c.3) AS name,c.1 AS company_kind,c.2 AS value,uniqExact(entity_id) AS titles
          FROM heya_catalog ARRAY JOIN companies AS c
          WHERE deleted=0 AND kind IN ('movie','tv','anime','collection')

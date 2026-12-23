@@ -6,10 +6,10 @@ use super::super::{
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Mappings = BTreeMap<(String, String), Reference>;
+pub(in crate::catalog) type Mappings = BTreeMap<(String, String), Reference>;
 
 fn mappings(rows: &[Value]) -> Mappings {
     let mut candidates: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
@@ -113,8 +113,17 @@ pub(in crate::catalog) async fn combine(
     root: Option<&str>,
     links: &mut Vec<Link>,
 ) -> Result<()> {
+    let ids = load(tx, links.iter()).await?;
+    fold(links, &ids, root);
+    Ok(())
+}
+
+/// The mapped IDs of every recommendation among these links.
+pub(in crate::catalog) async fn load<'a>(
+    conn: &mut PgConnection,
+    links: impl Iterator<Item = &'a Link>,
+) -> Result<Mappings> {
     let entries: Vec<_> = links
-        .iter()
         .filter(|l| l.relation == "recommendation")
         .filter_map(|l| l.target.as_ref())
         .filter(|t| {
@@ -127,7 +136,7 @@ pub(in crate::catalog) async fn combine(
         && sqlx::query_scalar::<_, bool>(
             "SELECT to_regclass('anime_recommendation_ids') IS NOT NULL",
         )
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *conn)
         .await?
     {
         let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -135,7 +144,7 @@ pub(in crate::catalog) async fn combine(
              WHERE scheme IN ('anilist','mal','tmdb') AND entry=ANY($1)",
         )
         .bind(entries)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *conn)
         .await?;
         for (scheme, entry, kind, value) in rows {
             ids.insert(
@@ -148,11 +157,10 @@ pub(in crate::catalog) async fn combine(
             );
         }
     }
-    fold(links, &ids, root);
-    Ok(())
+    Ok(ids)
 }
 
-fn fold(links: &mut Vec<Link>, ids: &Mappings, root: Option<&str>) {
+pub(in crate::catalog) fn fold(links: &mut Vec<Link>, ids: &Mappings, root: Option<&str>) {
     let mut output: Vec<Link> = Vec::with_capacity(links.len());
     let mut positions = BTreeMap::new();
     let mut seen: BTreeMap<Reference, usize> = BTreeMap::new();

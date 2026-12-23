@@ -1,170 +1,146 @@
-//! A narrow, disposable index for release-date paging over the published mirror.
+//! `mb.artist_rank`: every artist with the date of its latest release, for
+//! release-date paging. Refreshed once a day.
 use super::Mirror;
-use crate::archive::ClickHouse;
-use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, OnceCell};
+use anyhow::Result;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-// Older servers insert by position. Keep their expiring builds independent.
-const CREATE: &str = "CREATE TABLE IF NOT EXISTS heya_mb_artist_rank_v2
-    (generation FixedString(64), marker UInt8, build UUID, mbid UUID,
-     title String, latest String, cover_group UUID, total UInt64, built DateTime,
-     PROJECTION by_artist (
-        SELECT generation,marker,build,mbid,latest,cover_group ORDER BY generation,marker,build,mbid))
-    ENGINE=MergeTree PARTITION BY generation
-    ORDER BY (generation,marker,build,latest,mbid)
-    TTL built + INTERVAL 6 HOUR DELETE SETTINGS ttl_only_drop_parts=1";
+/// A release edition counts for the credits of its group.
+const REFRESH: &str = "
+INSERT INTO mb.artist_rank AS r (artist,cover_group,mbid,latest,name)
+WITH editions AS (
+    SELECT album_group AS id,max(date COLLATE \"C\") AS date FROM mb.release
+    WHERE date ~ '^[0-9]{4}(-[0-9]{2}){0,2}$' AND date COLLATE \"C\" <= CURRENT_DATE::text
+    GROUP BY album_group
+), groups AS (
+    SELECT i.id,i.credit,greatest(
+        CASE WHEN d.date ~ '^[0-9]{4}(-[0-9]{2}){0,2}$' AND d.date COLLATE \"C\" <= CURRENT_DATE::text
+             THEN d.date COLLATE \"C\" END, e.date) AS date
+    FROM mb.item i
+    LEFT JOIN mb.release_group d ON d.id=i.id
+    LEFT JOIN editions e ON e.id=i.id
+    WHERE i.kind=9 AND i.sequence IS NOT NULL
+), dated AS (
+    SELECT DISTINCT ON (c.artist) c.artist,g.date,g.id
+    FROM groups g JOIN mb.credit_artist c ON c.credit=g.credit
+    WHERE g.date IS NOT NULL ORDER BY c.artist,g.date DESC,g.id DESC
+)
+SELECT a.id,d.id,a.mbid,coalesce(d.date,''),lower(a.title)
+FROM mb.item a LEFT JOIN dated d ON d.artist=a.id
+WHERE a.kind=2 AND a.sequence IS NOT NULL
+ON CONFLICT (artist) DO UPDATE SET cover_group=excluded.cover_group,mbid=excluded.mbid,
+    latest=excluded.latest,name=excluded.name
+WHERE (r.cover_group,r.mbid,r.latest,r.name)
+    IS DISTINCT FROM (excluded.cover_group,excluded.mbid,excluded.latest,excluded.name)";
 
-static READY: OnceCell<()> = OnceCell::const_new();
-static BUILD: Mutex<()> = Mutex::const_new(());
-
-pub(crate) struct Rank {
-    generation: String,
-    build: Uuid,
-    pub total: i64,
+/// Bring the ranking up to date, unless another server is doing so. With
+/// `stale_only`, only when it is from an earlier day.
+pub(in crate::musicbrainz) async fn refresh(pool: &PgPool, stale_only: bool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let leader: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(18293431,9)")
+        .fetch_one(&mut *tx)
+        .await?;
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mb.artist_rank_state WHERE built::date=CURRENT_DATE)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !leader || stale_only && fresh {
+        return Ok(());
+    }
+    sqlx::raw_sql("SET LOCAL work_mem='256MB'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(REFRESH).execute(&mut *tx).await?;
+    sqlx::query(
+        "DELETE FROM mb.artist_rank r WHERE NOT EXISTS
+         (SELECT 1 FROM mb.item i WHERE i.id=r.artist AND i.sequence IS NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM mb.artist_rank_state")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO mb.artist_rank_state(built,total) SELECT now(),count(*) FROM mb.artist_rank",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
-impl Rank {
-    pub fn rows(&self) -> String {
-        format!(
-            "FROM heya_mb_artist_rank_v2 WHERE generation='{}' AND marker=0 AND build='{}'",
-            self.generation, self.build
-        )
-    }
-
-    async fn read(db: &ClickHouse, generation: &str, max_age_minutes: u32) -> Result<Option<Self>> {
-        let response = db
-            .query(
-                &format!(
-                    "SELECT build,total FROM heya_mb_artist_rank_v2
-                     WHERE generation='{generation}' AND marker=1
-                       AND built>now()-INTERVAL {max_age_minutes} MINUTE
-                     ORDER BY built DESC,build DESC LIMIT 1 FORMAT TSV"
-                ),
-                &[],
-                vec![],
-            )
-            .await?;
-        let Some((build, total)) = response.trim_end().split_once('\t') else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            generation: generation.into(),
-            build: build.parse()?,
-            total: total.parse()?,
-        }))
-    }
+/// An artist that only MusicBrainz knows, for the catalogue's list.
+pub(crate) struct Ranked {
+    pub mbid: Uuid,
+    pub title: String,
+    pub latest: String,
 }
 
 impl Mirror {
-    fn generation(&self, today: u64) -> String {
-        hex::encode(Sha256::digest(format!("{today}:{}", self.batches)))
-    }
-
-    // Artwork alone must never start the expensive date join.
-    pub(super) async fn existing_rank(&self, today: u64) -> Result<Option<Rank>> {
-        READY
-            .get_or_try_init(|| self.db.execute(CREATE, vec![]))
-            .await?;
-        Rank::read(&self.db, &self.generation(today), 300).await
-    }
-
-    pub(crate) async fn rank(&self) -> Result<Rank> {
-        self.rank_with_age(300).await
-    }
-
-    async fn rank_with_age(&self, max_age_minutes: u32) -> Result<Rank> {
-        READY
-            .get_or_try_init(|| self.db.execute(CREATE, vec![]))
-            .await?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let today = now / 86_400;
-        let generation = self.generation(today);
-        if let Some(rank) = Rank::read(&self.db, &generation, max_age_minutes).await? {
-            return Ok(rank);
-        }
-
-        // The build outlives a cancelled HTTP request. Each build has its own
-        // key and a completion marker, so a failed insert or another server
-        // building concurrently cannot publish a partial page.
-        let cutoff = format!("toString(addDays(toDate('1970-01-01'),{today}))");
-        let groups = self.current_kind("1", "'release-group'");
-        let artists = self.current_kind("1", "'artist'");
-        let releases = self
-            .has("release")
-            .then(|| self.current_kind("1", "'release'"));
-        tokio::spawn(async move {
-            let _guard = BUILD.lock().await;
-            let db = ClickHouse::connect()?;
-            if let Some(rank) = Rank::read(&db, &generation, max_age_minutes).await? {
-                return Ok(rank);
-            }
-            let build = Uuid::new_v4();
-            let valid = format!("match(date,'^[0-9]{{4}}(-[0-9]{{2}}){{0,2}}$') AND date<={cutoff}");
-            // Release editions inherit the release group's credits. Take the
-            // latest eligible edition before joining to avoid multiplying credits.
-            let (edition_join, edition_date) = if let Some(releases) = releases {
-                (
-                    format!(
-                        "LEFT ANY JOIN (SELECT assumeNotNull(album_group) AS release_group,
-                         maxIf(date,{valid}) AS latest_edition {releases}
-                         AND album_group IS NOT NULL GROUP BY release_group) e ON g.mbid=e.release_group"
-                    ),
-                    ",e.latest_edition",
-                )
-            } else {
-                (String::new(), "")
-            };
-            let sql = format!(
-                "INSERT INTO heya_mb_artist_rank_v2
-                 WITH dates AS (
-                    SELECT arrayJoin(g.credits) AS artist, max(greatest(g.latest{edition_date})) AS latest,
-                           argMaxIf(g.mbid,(greatest(g.latest{edition_date}),g.mbid),
-                                    greatest(g.latest{edition_date})!='') AS cover_group
-                    FROM (SELECT mbid,credits,if({valid},date,'') AS latest {groups}) g
-                    {edition_join}
-                    GROUP BY artist
-                 )
-                 SELECT '{generation}',0,toUUID('{build}'),a.mbid,a.title,d.latest,d.cover_group,0,toDateTime({now})
-                 FROM (SELECT mbid,title {artists}) a
-                 LEFT ANY JOIN dates d ON a.mbid=d.artist
-                 SETTINGS max_threads=2,max_memory_usage=6000000000,
-                          max_bytes_before_external_group_by=1000000000"
-            );
-            db.execute(&sql, vec![]).await.context("build MusicBrainz artist rank")?;
-            db.execute(
-                &format!(
-                    "INSERT INTO heya_mb_artist_rank_v2
-                     SELECT '{generation}',1,toUUID('{build}'),toUUID('00000000-0000-0000-0000-000000000000'),
-                            '','',toUUID('00000000-0000-0000-0000-000000000000'),count(),toDateTime({now})
-                     FROM heya_mb_artist_rank_v2
-                     WHERE generation='{generation}' AND marker=0 AND build='{build}'
-                     SETTINGS max_threads=2"
-                ),
-                vec![],
-            )
-            .await?;
-            Rank::read(&db, &generation, max_age_minutes).await?.context("missing artist rank")
-        })
-        .await?
-    }
-
-    pub(crate) fn artist_identity_count(&self) -> String {
-        format!(
-            "SELECT uniqExact(mbid) FROM heya_mb_item WHERE kind='artist'
-             AND batch IN ({}) AND mbid IN (
-                 SELECT musicbrainz FROM catalog_rows WHERE kind='artist' AND musicbrainz IS NOT NULL)",
-            self.batches
+    /// The dates of chosen artists.
+    pub(crate) async fn latest(&self, artists: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT mbid,latest FROM mb.artist_rank WHERE mbid=ANY($1) AND latest<>''",
         )
+        .bind(artists)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// A page of the artists that are not among `saved`, in the order of the
+    /// catalogue, and how many of those there are.
+    pub(crate) async fn ranked(
+        &self,
+        sort: &str,
+        saved: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<Ranked>)> {
+        let order = match sort {
+            "newest" => "latest DESC,mbid DESC",
+            "oldest" => "(latest=''),latest,mbid",
+            _ => "name,mbid",
+        };
+        let sql = format!(
+            "SELECT a.mbid,i.title,a.latest FROM (
+                 SELECT artist,mbid,latest,name FROM mb.artist_rank
+                 WHERE NOT mbid=ANY($1) ORDER BY {order} LIMIT $2 OFFSET $3) a
+             JOIN mb.item i ON i.id=a.artist ORDER BY {order}"
+        );
+        let rows = async {
+            sqlx::query_as::<_, (Uuid, String, String)>(AssertSqlSafe(sql))
+                .bind(saved)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+        };
+        let total = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT coalesce((SELECT total FROM mb.artist_rank_state),0)
+                    - (SELECT count(*) FROM mb.artist_rank WHERE mbid=ANY($1))",
+            )
+            .bind(saved)
+            .fetch_one(&self.pool)
+            .await
+        };
+        let (rows, total) = tokio::try_join!(rows, total)?;
+        let rows = rows
+            .into_iter()
+            .map(|(mbid, title, latest)| Ranked {
+                mbid,
+                title,
+                latest,
+            })
+            .collect();
+        Ok((total, rows))
     }
 }
 
-// Give the worker a head start on the expensive date join. A usable rank
-// remains readable during renewal. The marker is written only on success.
+// The day's releases join the ranking here, and so do the day's updates.
 pub(crate) async fn maintain(
-    pool: sqlx::PgPool,
+    pool: PgPool,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let mut timer = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -174,22 +150,18 @@ pub(crate) async fn maintain(
             _=stop.cancelled()=>return Ok(()),
             _=timer.tick()=>{}
         }
-        let refresh = async {
-            let mut tx = pool.begin().await?;
-            let leader: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(18293431,9)")
-                .fetch_one(&mut *tx)
-                .await?;
-            if leader
-                && let Some(mirror) = Mirror::published().await?
-                && mirror.has("artist")
+        let run = async {
+            if Mirror::published(&pool)
+                .await?
+                .is_some_and(|m| m.has("artist"))
             {
-                mirror.rank_with_age(285).await?;
+                refresh(&pool, true).await?;
             }
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
             _=stop.cancelled()=>return Ok(()),
-            result=refresh=>if let Err(error)=result {
+            result=run=>if let Err(error)=result {
                 tracing::warn!(%error, "could not prepare the music catalogue");
             }
         }

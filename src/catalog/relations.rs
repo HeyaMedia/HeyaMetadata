@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 pub use heya_metadata_api::LinkPage;
 use schemars::JsonSchema;
-use sqlx::{PgPool, types::Json};
+use sqlx::{PgConnection, PgPool, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -68,6 +68,46 @@ pub async fn attach(tx: &mut Tx<'_>, id: Uuid, links: &mut [Link]) -> Result<()>
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The identities that these targets have now, without creating any. One
+/// statement, however many there are.
+pub(super) async fn find(
+    conn: &mut PgConnection,
+    refs: &BTreeSet<Reference>,
+) -> Result<BTreeMap<Reference, Uuid>> {
+    let refs: Vec<_> = refs.iter().filter(|r| names_identity(r)).collect();
+    let rows: Vec<(String, String, String, Uuid)> = sqlx::query_as(
+        "SELECT c.kind,c.scheme,c.value,c.entity_id
+         FROM unnest($1::text[],$2::text[],$3::text[]) r(kind,scheme,value)
+         JOIN claim c USING(kind,scheme,value) JOIN entity e ON c.entity_id=e.id
+         WHERE NOT e.retired",
+    )
+    .bind(refs.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>())
+    .bind(refs.iter().map(|r| r.scheme.as_str()).collect::<Vec<_>>())
+    .bind(refs.iter().map(|r| r.value.as_str()).collect::<Vec<_>>())
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, scheme, value, id)| {
+            (
+                Reference {
+                    kind,
+                    scheme,
+                    value,
+                },
+                id,
+            )
+        })
+        .collect())
+}
+
+/// Name the targets of links, as `attach` does.
+pub(super) fn assign(links: &mut [Link], ids: &BTreeMap<Reference, Uuid>) {
+    for link in links {
+        link.entity_id = link.target.as_ref().and_then(|r| ids.get(r).copied());
+    }
 }
 
 #[derive(Default, serde::Deserialize, JsonSchema, clap::Args)]

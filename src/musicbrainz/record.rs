@@ -1,14 +1,11 @@
 //! Put a record back together from its rows, in the shape of the MusicBrainz
 //! JSON API. Only the newest published version of a record counts.
-use super::{
-    cache,
-    columnar::{Mirror, ids},
-};
+use super::columnar::{Archived, ids};
 use anyhow::Result;
-use heya_metadata_api::{ArtistRole, CreditPage, PerformedWork, RecordingCredits};
+use heya_metadata_api::ArtistRole;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 /// Keep the ID list of one query below ClickHouse's 256 KiB default.
@@ -19,14 +16,14 @@ const LOOKUP: &str = "max_threads=2,output_format_json_quote_64bit_integers=0 FO
 type Texts = Vec<String>;
 
 #[derive(Deserialize)]
-struct Link {
-    source: Uuid,
-    r#type: String,
+pub(super) struct Link {
+    pub(super) source: Uuid,
+    pub(super) r#type: String,
     type_id: String,
     direction: String,
-    target_kind: String,
-    target: Uuid,
-    target_name: String,
+    pub(super) target_kind: String,
+    pub(super) target: Uuid,
+    pub(super) target_name: String,
     begin: String,
     end: String,
     ended: bool,
@@ -42,8 +39,8 @@ struct Link {
 }
 
 #[derive(Deserialize)]
-struct Track {
-    release: Uuid,
+pub(super) struct Track {
+    pub(super) release: Uuid,
     medium: u32,
     part: String,
     position: u32,
@@ -51,7 +48,7 @@ struct Track {
     number: String,
     title: String,
     length: Option<u32>,
-    recording: Uuid,
+    pub(super) recording: Uuid,
     credits: Vec<Uuid>,
     credit_names: Texts,
     credit_joins: Texts,
@@ -113,7 +110,7 @@ fn area(row: &Value, field: &str) -> Value {
 }
 
 /// The fields of one row, without its links and tracks.
-fn document(kind: &str, r: &Value) -> Value {
+pub(super) fn document(kind: &str, r: &Value) -> Value {
     let titled = matches!(kind, "release" | "release-group" | "recording" | "work");
     let mut doc = Map::new();
     let mut set = |name: &str, value: Value| {
@@ -342,7 +339,7 @@ fn document(kind: &str, r: &Value) -> Value {
     Value::Object(doc)
 }
 
-fn relation(link: Link) -> Value {
+pub(super) fn relation(link: Link) -> Value {
     let label = match link.target_kind.as_str() {
         "url" => "resource",
         "release" | "release-group" | "recording" | "work" => "title",
@@ -372,7 +369,7 @@ fn relation(link: Link) -> Value {
 }
 
 /// An artist relationship with the names as printed for it.
-fn role(link: Link) -> ArtistRole {
+pub(super) fn role(link: Link) -> ArtistRole {
     let credited: HashMap<_, _> = link
         .credit_attributes
         .into_iter()
@@ -397,10 +394,13 @@ fn role(link: Link) -> ArtistRole {
     }
 }
 
-impl Mirror {
+impl Archived {
     pub(super) async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let sql = format!("{sql} SETTINGS {LOOKUP}");
-        let text = self.answer(&sql, &[], 512 << 20).await?;
+        let text = self
+            .db
+            .query_with_limit(&sql, &[], vec![], 512 << 20)
+            .await?;
         text.lines()
             .map(|line| Ok(serde_json::from_str(line)?))
             .collect()
@@ -409,48 +409,19 @@ impl Mirror {
     /// The newest row of each record, by ID.
     pub(super) async fn items(&self, kind: &str, wanted: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
         let mut found = HashMap::new();
-        // Kept by record, since the same few are wanted in ever new company.
-        let key = |id: Uuid| cache::key(["item", &self.batches, kind, &id.to_string()]);
-        let mut missing = Vec::new();
-        for &id in wanted {
-            match cache::get(&key(id)).filter(|_| self.version > 0) {
-                Some(row) if row.is_empty() => {}
-                Some(row) => {
-                    found.insert(id, serde_json::from_str(&row)?);
-                }
-                None => missing.push(id),
-            }
-        }
-        for chunk in missing.chunks(CHUNK) {
-            let text = self
-                .db
-                .query_with_limit(
-                    &format!(
-                        "SELECT * EXCEPT(search_text,name_key,credit_key,batch) FROM heya_mb_item
-                         WHERE kind='{kind}' AND mbid IN ({}) AND batch IN ({})
-                         ORDER BY sequence DESC LIMIT 1 BY mbid SETTINGS {LOOKUP}",
-                        ids(chunk.iter().copied()),
-                        self.batches
-                    ),
-                    &[],
-                    vec![],
-                    512 << 20,
-                )
+        for chunk in wanted.chunks(CHUNK) {
+            let rows: Vec<Value> = self
+                .rows(&format!(
+                    "SELECT * EXCEPT(search_text,name_key,credit_key,batch) FROM heya_mb_item
+                     WHERE kind='{kind}' AND mbid IN ({}) AND batch IN ({})
+                     ORDER BY sequence DESC LIMIT 1 BY mbid",
+                    ids(chunk.iter().copied()),
+                    self.batches
+                ))
                 .await?;
-            let mut unknown: HashSet<Uuid> = chunk.iter().copied().collect();
-            for line in text.lines() {
-                let row: Value = serde_json::from_str(line)?;
+            for row in rows {
                 if let Some(id) = row["mbid"].as_str().and_then(|id| id.parse().ok()) {
-                    unknown.remove(&id);
-                    if self.version > 0 {
-                        cache::put(key(id), line);
-                    }
                     found.insert(id, row);
-                }
-            }
-            if self.version > 0 {
-                for id in unknown {
-                    cache::put(key(id), "");
                 }
             }
         }
@@ -491,73 +462,6 @@ impl Mirror {
         Ok(found)
     }
 
-    /// Artist and work links of the newest version of each record.
-    async fn credit_links(&self, kind: &str, wanted: &[Uuid]) -> Result<Vec<Link>> {
-        let mut found = Vec::new();
-        for chunk in wanted.chunks(CHUNK) {
-            let list = ids(chunk.iter().copied());
-            let batches = &self.batches;
-            found.extend(
-                self.rows::<Link>(&format!(
-                    "SELECT * EXCEPT(batch,sequence,source_kind,ord) FROM heya_mb_link
-                     WHERE source_kind='{kind}' AND source IN ({list}) AND batch IN ({batches})
-                       AND target_kind IN ('artist','work')
-                       AND (source,sequence) IN (
-                           SELECT mbid,max(sequence) FROM heya_mb_item
-                           WHERE kind='{kind}' AND mbid IN ({list}) AND batch IN ({batches})
-                           GROUP BY mbid)
-                     ORDER BY source,ord"
-                ))
-                .await?,
-            );
-        }
-        Ok(found)
-    }
-
-    /// Credits of many recordings and releases with a fixed number of reads.
-    pub(crate) async fn credits(
-        &self,
-        recordings: &[Uuid],
-        releases: &[Uuid],
-    ) -> Result<CreditPage> {
-        let mut page = CreditPage::default();
-        for link in self.credit_links("release", releases).await? {
-            if link.target_kind == "artist" {
-                let source = link.source;
-                page.releases.entry(source).or_default().push(role(link));
-            }
-        }
-        let mut performed: Vec<(Uuid, Uuid, String)> = Vec::new();
-        for link in self.credit_links("recording", recordings).await? {
-            let source = link.source;
-            if link.target_kind == "artist" {
-                let entry: &mut RecordingCredits = page.recordings.entry(source).or_default();
-                entry.credits.push(role(link));
-            } else if link.r#type == "performance" {
-                performed.push((source, link.target, link.target_name));
-            }
-        }
-        let works: BTreeSet<Uuid> = performed.iter().map(|(_, work, _)| *work).collect();
-        let works: Vec<Uuid> = works.into_iter().collect();
-        let mut writers: HashMap<Uuid, Vec<ArtistRole>> = HashMap::new();
-        for link in self.credit_links("work", &works).await? {
-            if link.target_kind == "artist" {
-                writers.entry(link.source).or_default().push(role(link));
-            }
-        }
-        for (recording, id, title) in performed {
-            let entry = page.recordings.entry(recording).or_default();
-            if !entry.works.iter().any(|work| work.id == id) {
-                entry.works.push(PerformedWork {
-                    id,
-                    title,
-                    credits: writers.get(&id).cloned().unwrap_or_default(),
-                });
-            }
-        }
-        Ok(page)
-    }
-
     /// Complete records with their links, without the tracks of a release.
     pub(super) async fn records(
         &self,
@@ -569,12 +473,8 @@ impl Mirror {
         Ok(items
             .into_iter()
             .map(|(id, row)| {
-                let mut doc = document(kind, &row);
-                doc["relations"] = links.remove(&id).unwrap_or_default().into();
-                if kind == "release" {
-                    doc["release-group"] = json!({"id": row["album_group"]});
-                }
-                (id, doc)
+                let links = links.remove(&id).unwrap_or_default();
+                (id, assemble(kind, &row, links))
             })
             .collect())
     }
@@ -597,25 +497,7 @@ impl Mirror {
                 if let Some(row) = group.values().next() {
                     doc["release-group"] = document("release-group", row);
                 }
-                for medium in doc["media"].as_array_mut().into_iter().flatten() {
-                    for (position, part, track) in &tracks {
-                        if medium["position"] != *position {
-                            continue;
-                        }
-                        match part.as_str() {
-                            "pregap" => medium["pregap"] = track.clone(),
-                            "data" => match medium["data-tracks"].as_array_mut() {
-                                Some(list) => list.push(track.clone()),
-                                None => medium["data-tracks"] = json!([track]),
-                            },
-                            _ => {
-                                if let Some(list) = medium["tracks"].as_array_mut() {
-                                    list.push(track.clone());
-                                }
-                            }
-                        }
-                    }
-                }
+                place_tracks(&mut doc, &tracks);
             }
             "recording" => {
                 let releases = self.song_releases(&[id], 25).await?;
@@ -629,35 +511,6 @@ impl Mirror {
 
     /// A credit can use another name. Add the one from the artist's record.
     async fn real_names(&self, doc: &mut Value) -> Result<()> {
-        fn credited(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
-            match value {
-                Value::Object(map) => {
-                    for (key, value) in map {
-                        if key == "artist-credit" {
-                            for credit in value.as_array_mut().into_iter().flatten() {
-                                visit(&mut credit["artist"]);
-                            }
-                        } else if matches!(
-                            key.as_str(),
-                            "media"
-                                | "tracks"
-                                | "data-tracks"
-                                | "pregap"
-                                | "recording"
-                                | "release-group"
-                        ) {
-                            credited(value, visit);
-                        }
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        credited(item, visit);
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut wanted = BTreeSet::new();
         credited(doc, &mut |artist| {
             wanted.extend(artist["id"].as_str().and_then(|id| id.parse::<Uuid>().ok()));
@@ -668,19 +521,7 @@ impl Mirror {
         let artists = self
             .items("artist", &wanted.into_iter().collect::<Vec<_>>())
             .await?;
-        credited(doc, &mut |artist| {
-            if let Some(row) = artist["id"]
-                .as_str()
-                .and_then(|id| id.parse().ok())
-                .and_then(|id: Uuid| artists.get(&id))
-            {
-                artist["name"] = row["title"].clone();
-                artist["sort-name"] = row["sort_name"].clone();
-                artist["disambiguation"] = row["disambiguation"].clone();
-                artist["type"] = nullable(&row["type"]);
-                artist["country"] = nullable(&row["country"]);
-            }
-        });
+        name_artists(doc, &artists);
         Ok(())
     }
 
@@ -703,16 +544,7 @@ impl Mirror {
             .into_iter()
             .map(|t| {
                 debug_assert_eq!(t.release, release);
-                let song = songs
-                    .get(&t.recording)
-                    .cloned()
-                    .unwrap_or_else(|| json!({"id": t.recording, "title": t.title}));
-                let track = json!({
-                    "id": t.id, "position": t.position, "number": t.number, "title": t.title,
-                    "length": t.length, "recording": song,
-                    "artist-credit": credit(&json!(t.credits), &json!(t.credit_names), &json!(t.credit_joins)),
-                });
-                (t.medium, t.part, track)
+                self::track(t, &songs)
             })
             .collect())
     }
@@ -760,14 +592,107 @@ impl Mirror {
             };
             let list = found.entry(on.recording).or_default();
             if list.len() < each {
-                list.push(
-                    json!({"id": on.release, "title": row["title"], "date": row["date"],
-                    "country": nullable(&row["country"]), "status": nullable(&row["status"])}),
-                );
+                list.push(on_release(on.release, row));
             }
         }
         Ok(found)
     }
+}
+
+/// A record with its links. A release names its group by ID.
+pub(super) fn assemble(kind: &str, row: &Value, links: Vec<Value>) -> Value {
+    let mut doc = document(kind, row);
+    doc["relations"] = links.into();
+    if kind == "release" {
+        doc["release-group"] = json!({"id": row["album_group"]});
+    }
+    doc
+}
+
+/// One track with its disc and part, around its recording.
+pub(super) fn track(t: Track, songs: &HashMap<Uuid, Value>) -> (u32, String, Value) {
+    let song = songs
+        .get(&t.recording)
+        .cloned()
+        .unwrap_or_else(|| json!({"id": t.recording, "title": t.title}));
+    let track = json!({
+        "id": t.id, "position": t.position, "number": t.number, "title": t.title,
+        "length": t.length, "recording": song,
+        "artist-credit": credit(&json!(t.credits), &json!(t.credit_names), &json!(t.credit_joins)),
+    });
+    (t.medium, t.part, track)
+}
+
+/// Put the tracks of a release on its discs.
+pub(super) fn place_tracks(doc: &mut Value, tracks: &[(u32, String, Value)]) {
+    for medium in doc["media"].as_array_mut().into_iter().flatten() {
+        for (position, part, track) in tracks {
+            if medium["position"] != *position {
+                continue;
+            }
+            match part.as_str() {
+                "pregap" => medium["pregap"] = track.clone(),
+                "data" => match medium["data-tracks"].as_array_mut() {
+                    Some(list) => list.push(track.clone()),
+                    None => medium["data-tracks"] = json!([track]),
+                },
+                _ => {
+                    if let Some(list) = medium["tracks"].as_array_mut() {
+                        list.push(track.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Visit every credited artist of a document.
+pub(super) fn credited(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "artist-credit" {
+                    for credit in value.as_array_mut().into_iter().flatten() {
+                        visit(&mut credit["artist"]);
+                    }
+                } else if matches!(
+                    key.as_str(),
+                    "media" | "tracks" | "data-tracks" | "pregap" | "recording" | "release-group"
+                ) {
+                    credited(value, visit);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                credited(item, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Add what each credited artist's own record says.
+pub(super) fn name_artists(doc: &mut Value, artists: &HashMap<Uuid, Value>) {
+    credited(doc, &mut |artist| {
+        if let Some(row) = artist["id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .and_then(|id: Uuid| artists.get(&id))
+        {
+            artist["name"] = row["title"].clone();
+            artist["sort-name"] = row["sort_name"].clone();
+            artist["disambiguation"] = row["disambiguation"].clone();
+            artist["type"] = nullable(&row["type"]);
+            artist["country"] = nullable(&row["country"]);
+        }
+    });
+}
+
+/// A release in the list of a recording.
+pub(super) fn on_release(id: Uuid, row: &Value) -> Value {
+    json!({"id": id, "title": row["title"], "date": row["date"],
+        "country": nullable(&row["country"]), "status": nullable(&row["status"])})
 }
 
 /// The short form in lists of albums and editions.

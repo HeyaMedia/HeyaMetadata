@@ -10,7 +10,7 @@ use sqlx::types::Json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const PART: &str = "/episodes/";
+pub(super) const PART: &str = "/episodes/";
 // TVDB returns this many episodes on a full page.
 const PAGE: usize = 500;
 const LANGUAGES: [(&str, &str); 14] = [
@@ -254,7 +254,7 @@ pub(super) async fn apply(tx: &mut Tx<'_>, pages: &[(String, Facts)]) -> Result<
     Ok(())
 }
 
-fn variant(mut record: Record, language: &str, link: &Link) -> Record {
+pub(super) fn variant(mut record: Record, language: &str, link: &Link) -> Record {
     record.language = language.to_owned();
     let original = std::mem::replace(&mut record.title, link.title.clone());
     if !record.aliases.contains(&original) {

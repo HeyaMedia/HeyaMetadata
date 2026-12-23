@@ -1,19 +1,18 @@
 //! Answer name searches from our own copy of MusicBrainz. It holds every
 //! record and takes in the hourly changes, so a search never goes out.
-use super::columnar::Mirror;
+use super::{pg::Mirror, search::Find};
 use crate::{
     catalog::{
         candidates::{self, Choice, Query},
         lookup::name_key,
-        music, search, store_search,
+        music, store_search,
     },
     movies::SourceKey,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use uuid::Uuid;
-
-const LIMIT: usize = 16 << 20;
 
 /// Whether our copy answers this search, now or once its song index is built.
 pub(crate) fn searches(key: &SourceKey) -> bool {
@@ -26,7 +25,7 @@ pub(crate) fn searches(key: &SourceKey) -> bool {
 }
 
 /// None when this is not a name search, or the copy is not available.
-pub(crate) async fn results(key: &SourceKey) -> Result<Option<Vec<Choice>>> {
+pub(crate) async fn results(pool: &PgPool, key: &SourceKey) -> Result<Option<Vec<Choice>>> {
     let Some(kind) = key.kind.strip_prefix("search_") else {
         return Ok(None);
     };
@@ -36,7 +35,7 @@ pub(crate) async fn results(key: &SourceKey) -> Result<Option<Vec<Choice>>> {
     let Ok(query) = serde_json::from_str::<Query>(&key.external) else {
         return Ok(None);
     };
-    let Some(mirror) = Mirror::published().await?.filter(|m| m.has(path)) else {
+    let Some(mirror) = Mirror::published(pool).await?.filter(|m| m.has(path)) else {
         return Ok(None);
     };
     if kind == "recording" {
@@ -79,49 +78,50 @@ pub(crate) async fn results(key: &SourceKey) -> Result<Option<Vec<Choice>>> {
     Ok(candidates::music(kind, &found))
 }
 
+/// Fill saved answers that hold only identities, with one statement for each
+/// kind. A record that has since gone keeps its place with no title.
+pub(crate) async fn hydrate(choices: &mut [Choice]) -> Result<()> {
+    let mbid = |c: &Choice| {
+        c.ids
+            .get("musicbrainz")
+            .and_then(|v| Uuid::parse_str(v).ok())
+    };
+    let mut wanted = std::collections::BTreeMap::<String, Vec<Uuid>>::new();
+    for choice in choices.iter().filter(|c| c.title.is_empty()) {
+        if let Some(id) = mbid(choice) {
+            wanted.entry(choice.kind.clone()).or_default().push(id);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let Some(mirror) = Mirror::published(crate::catalog::served::pool()?).await? else {
+        return Ok(());
+    };
+    for (kind, ids) in wanted {
+        let Some((path, _)) = music::endpoint(&kind) else {
+            continue;
+        };
+        let mut found = json!({});
+        found[format!("{path}s")] = Value::Array(mirror.hits(path, &ids).await?);
+        let found = candidates::music(&kind, &found).unwrap_or_default();
+        for choice in choices.iter_mut().filter(|c| c.kind == kind) {
+            if let Some(full) = found.iter().find(|f| f.ids == choice.ids) {
+                choice.title.clone_from(&full.title);
+                choice.date.clone_from(&full.date);
+                choice.artist.clone_from(&full.artist);
+                choice.duration_ms = full.duration_ms;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Mirror {
-    /// Records by title or alias. An album also needs its artist, when given.
-    async fn named(&self, path: &str, query: &Query) -> Result<Vec<Value>> {
+    /// Records as a search names them, in the order asked for.
+    async fn hits(&self, path: &str, wanted: &[Uuid]) -> Result<Vec<Value>> {
+        let items = self.items(path, wanted).await?;
         let album = matches!(path, "release-group" | "release");
-        let q = query.query.trim().to_lowercase();
-        // MusicBrainz names a guest in the credit and not in the title.
-        let q = if album {
-            store_search::split_featured(&q).0
-        } else {
-            q
-        };
-        let artist = query.artist.as_deref().map(name_key).unwrap_or_default();
-        let credited = if album && !artist.is_empty() {
-            "AND position(credit_key,{artist:String})>0".to_owned()
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT mbid {} {credited}
-             ORDER BY {},{{year:String}}!='' AND left(date,4)!={{year:String}},lowerUTF8(title),mbid
-             LIMIT 20 FORMAT TSV",
-            self.matching_names(&q),
-            search::relevance(&q),
-        );
-        let text = self
-            .answer(
-                &sql,
-                &[
-                    ("mb_kind", path),
-                    ("q", &search::param(&q)),
-                    ("anchor", search::anchor(&q)),
-                    ("key", &name_key(&q)),
-                    ("artist", &artist),
-                    (
-                        "year",
-                        &query.year.map(|y| y.to_string()).unwrap_or_default(),
-                    ),
-                ],
-                LIMIT,
-            )
-            .await?;
-        let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();
-        let items = self.items(path, &wanted).await?;
         Ok(wanted
             .iter()
             .filter_map(|id| items.get(id))
@@ -135,43 +135,71 @@ impl Mirror {
             .collect())
     }
 
+    /// Records by title or alias. An album also needs its artist, when given.
+    async fn named(&self, path: &str, query: &Query) -> Result<Vec<Value>> {
+        let album = matches!(path, "release-group" | "release");
+        let q = query.query.trim().to_lowercase();
+        // MusicBrainz names a guest in the credit and not in the title.
+        let q = if album {
+            store_search::split_featured(&q).0
+        } else {
+            q
+        };
+        let artist = query.artist.as_deref().map(name_key).unwrap_or_default();
+        let kinds = [path];
+        let found = self
+            .find(&Find {
+                q: &q,
+                kinds: &kinds,
+                prefer_year: query.year,
+                credited: if album { &artist } else { "" },
+                limit: 20,
+                ..Default::default()
+            })
+            .await?;
+        let wanted: Vec<Uuid> = found.iter().map(|m| m.mbid).collect();
+        self.hits(path, &wanted).await
+    }
+
     /// Recordings by exact title and any of the artists, or by ISRC.
     async fn songs(
         &self,
         title: &str,
         artist: Option<&str>,
         isrc: Option<&str>,
-        limit: usize,
+        limit: i64,
     ) -> Result<Vec<Value>> {
         let artists = artist.map(store_search::artist_keys).unwrap_or_default();
         let (clean, _) = store_search::split_featured(&title.to_lowercase());
         let key = name_key(&clean);
-        let filter = if isrc.is_some() {
-            "has(isrcs,{isrc:String})"
+        let wanted: Vec<Uuid> = if let Some(isrc) = isrc {
+            sqlx::query_scalar(
+                "SELECT i.mbid FROM mb.recording r JOIN mb.item i ON i.id=r.id
+                 WHERE r.isrcs @> ARRAY[$1] AND i.sequence IS NOT NULL ORDER BY i.mbid LIMIT $2",
+            )
+            .bind(isrc)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
         } else if key.is_empty() {
             return Ok(Vec::new());
-        } else if artists.is_empty() {
-            "name_key={key:String}"
         } else {
-            "name_key={key:String}
-             AND arrayExists(a->position(credit_key,a)>0,{artists:Array(String)})"
-        };
-        let list: Vec<_> = artists.iter().map(|name| format!("'{name}'")).collect();
-        let text = self
-            .answer(
-                &format!(
-                    "SELECT mbid {} ORDER BY empty(isrcs),mbid LIMIT {limit} FORMAT TSV",
-                    self.current_kind(filter, "'recording'")
-                ),
-                &[
-                    ("key", &key),
-                    ("isrc", isrc.unwrap_or_default()),
-                    ("artists", &format!("[{}]", list.join(","))),
-                ],
-                LIMIT,
+            sqlx::query_scalar(
+                "SELECT i.mbid FROM mb.item i
+                 WHERE i.kind=7 AND i.name_key=$1 AND i.sequence IS NOT NULL
+                   AND (cardinality($3::text[])=0 OR EXISTS (SELECT 1 FROM (
+                        SELECT mb.fold(string_agg(c.name||coalesce(c.join_phrase,''),'' ORDER BY c.position)) AS credit
+                        FROM mb.credit_artist c WHERE c.credit=i.credit) n, unnest($3::text[]) a
+                        WHERE strpos(n.credit,a)>0))
+                 ORDER BY NOT EXISTS (SELECT 1 FROM mb.recording r WHERE r.id=i.id AND r.isrcs IS NOT NULL),i.mbid
+                 LIMIT $2",
             )
-            .await?;
-        let wanted: Vec<Uuid> = text.lines().filter_map(|id| id.parse().ok()).collect();
+            .bind(&key)
+            .bind(limit)
+            .bind(&artists)
+            .fetch_all(&self.pool)
+            .await?
+        };
         let (items, mut releases) = tokio::try_join!(
             self.records("recording", &wanted),
             self.song_releases(&wanted, 20)

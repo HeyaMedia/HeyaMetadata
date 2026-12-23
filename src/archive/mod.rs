@@ -1,5 +1,6 @@
 //! Hybrid provider storage. PostgreSQL owns publication and the pointer to
 //! each verified observation. ClickHouse owns full historical evidence.
+pub(crate) mod answers;
 pub(crate) mod catalog;
 pub(crate) fn catalog_enabled() -> bool {
     std::env::var("HEYA_METADATA_CATALOG_STORAGE").as_deref() == Ok("clickhouse")
@@ -60,14 +61,20 @@ pub enum Command {
         #[arg(long,default_value_t=20,value_parser=clap::value_parser!(i64).range(1..=10000))]
         batches: i64,
     },
-    /// Queue a bounded sample of existing, normalized observations.
-    Sample {
-        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(i64).range(1..=1000))]
-        limit: i64,
-    },
-    /// Deliver up to 1000 queued documents.
+    /// Deliver deferred observations.
     Flush,
-    /// Report pending documents and compressed storage.
+    /// Copy saved answers, movie responses and AniDB titles from ClickHouse.
+    CopyPostgres {
+        /// Read the old answers again from the start.
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Compare random copied answers with ClickHouse by checksum.
+    CheckPostgres {
+        #[arg(long,default_value_t=500,value_parser=clap::value_parser!(u32).range(1..=2000))]
+        sample: u32,
+    },
+    /// Report storage.
     Status,
     /// Read the newest archived response for a provider and Heya entity.
     Get {
@@ -78,18 +85,11 @@ pub enum Command {
     },
 }
 
-const CREATE:&str="CREATE TABLE IF NOT EXISTS heya_provider
-    (seq UInt64,provider LowCardinality(String),kind LowCardinality(String),external String,
-    language LowCardinality(String),entity_id UUID,observed String,representation LowCardinality(String),
-    body String CODEC(ZSTD(5))) ENGINE=ReplacingMergeTree(seq)
-    ORDER BY (provider,entity_id,kind,external,language,representation)";
-
 impl Command {
     pub async fn run(self, pool: &PgPool) -> Result<()> {
         match self {
             Self::Init | Self::Enable => {
                 let db = ClickHouse::connect()?;
-                db.execute(CREATE, vec![]).await?;
                 crate::musicbrainz::init(&db).await?;
                 evidence::init(&db).await?;
                 if catalog_enabled() {
@@ -160,33 +160,17 @@ impl Command {
                 }
                 crate::cli::json(&out)?;
             }
-            Self::Sample { limit } => {
-                let mut tx = pool.begin().await?;
-                lock(&mut tx).await?;
-                let count=sqlx::query("WITH ranked AS (
-                    SELECT provider,kind,external,language,entity_id,checked_at,document,
-                      row_number() OVER (PARTITION BY provider ORDER BY checked_at DESC,generation) n
-                    FROM source_record WHERE state='ready' AND entity_id IS NOT NULL AND document IS NOT NULL AND archive_id IS NULL)
-                    INSERT INTO archive_pending(provider,kind,external,language,entity_id,observed,representation,body)
-                    SELECT provider,kind,external,language,entity_id,coalesce(checked_at,now()),'normalized',document::text
-                    FROM ranked ORDER BY n,provider LIMIT $1")
-                    .bind(limit).execute(&mut *tx).await?.rows_affected();
-                ensure!(capacity(&mut tx, 0, 0).await?, "archive buffer full");
-                tx.commit().await?;
-                println!("Queued {count} normalized documents");
-            }
+            Self::CopyPostgres { restart } => answers::copy(pool, restart).await?,
+            Self::CheckPostgres { sample } => answers::check(pool, sample).await?,
             Self::Flush => println!("Delivered {} documents", flush(pool).await?),
             Self::Status => {
-                let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM archive_pending")
-                    .fetch_one(pool)
-                    .await?;
                 let info=ClickHouse::connect()?.query(
                     "SELECT table,sum(rows) AS physical_rows,sum(bytes_on_disk) AS bytes FROM system.parts WHERE active AND database=currentDatabase()
                      AND table IN ('heya_provider','heya_mb_item','heya_mb_track','heya_mb_link','heya_evidence','heya_movie','heya_anidb_title','heya_catalog_docs','heya_visible','heya_mb_head') GROUP BY table FORMAT JSON", &[],vec![]).await?;
                 let (archived,hot):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE archive_id IS NOT NULL),count(*) FILTER(WHERE archive_id IS NULL AND state='ready') FROM source_record WHERE entity_id IS NOT NULL AND digest IS NOT NULL")
                     .fetch_one(pool).await?;
                 crate::cli::json(
-                    &serde_json::json!({"hybrid":evidence::enabled(pool).await?,"archived":archived,"hot":hot,"pending":pending,"parts":serde_json::from_str::<Value>(&info)?["data"]}),
+                    &serde_json::json!({"hybrid":evidence::enabled(pool).await?,"archived":archived,"hot":hot,"parts":serde_json::from_str::<Value>(&info)?["data"]}),
                 )?;
             }
             Self::Get {
@@ -194,32 +178,18 @@ impl Command {
                 entity,
                 normalized,
             } => {
-                if normalized && catalog_enabled() {
-                    print!("{}", evidence::latest(pool, &provider, entity).await?);
-                    return Ok(());
-                }
-                let representation = if normalized { "normalized" } else { "upstream" };
-                let data=ClickHouse::connect()?.query(
-                    "SELECT body FROM heya_provider FINAL WHERE entity_id={id:UUID} AND provider={provider:String}
-                     AND representation={format:String} ORDER BY seq DESC LIMIT 1 FORMAT RawBLOB",
-                    &[("id",&entity.to_string()),("provider",&provider),("format",representation)],vec![]).await?;
-                ensure!(!data.is_empty(), "no archived response");
+                let data = if normalized {
+                    evidence::latest(pool, &provider, entity).await?
+                } else {
+                    answers::about(pool, &provider, entity)
+                        .await?
+                        .context("no archived response")?
+                };
                 print!("{data}");
             }
         }
         Ok(())
     }
-}
-
-async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(18293431,2)")
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-async fn capacity(tx: &mut Transaction<'_, Postgres>, rows: i64, bytes: i64) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT count(*)+$1<=10000 AND coalesce(sum(octet_length(body)),0)+$2<=268435456 FROM archive_pending")
-        .bind(rows).bind(bytes).fetch_one(&mut **tx).await?)
 }
 
 pub fn capture_enabled() -> bool {
@@ -264,107 +234,40 @@ fn eligible(value: &Value) -> bool {
     }
 }
 
+/// An answer that carries no token, key or short-lived link.
+fn safe(body: &str) -> bool {
+    if body.contains('\0') {
+        return false;
+    }
+    if body.trim_start().starts_with('<') {
+        let lower = body.to_ascii_lowercase();
+        return ![
+            "token",
+            "apikey",
+            "api_key",
+            "password",
+            "secret",
+            "preview",
+            "signature=",
+        ]
+        .iter()
+        .any(|key| lower.contains(key));
+    }
+    serde_json::from_str::<Value>(body).is_ok_and(|v| eligible(&v))
+}
+
 pub async fn capture(
     tx: &mut Transaction<'_, Postgres>,
     generation: Uuid,
     raw: &[u8],
 ) -> Result<()> {
-    let Some(body) = std::str::from_utf8(raw).ok() else {
+    let Some(body) = std::str::from_utf8(raw).ok().filter(|body| safe(body)) else {
         return Ok(());
     };
-    let xml = body.trim_start().starts_with('<');
-    if body.contains('\0')
-        || if xml {
-            let lower = body.to_ascii_lowercase();
-            [
-                "token",
-                "apikey",
-                "api_key",
-                "password",
-                "secret",
-                "preview",
-                "signature=",
-            ]
-            .iter()
-            .any(|key| lower.contains(key))
-        } else {
-            !serde_json::from_slice::<Value>(raw).is_ok_and(|v| eligible(&v))
-        }
-    {
-        return Ok(());
-    }
-    if catalog_enabled() {
-        // The raw response goes straight to the archive. Only its sequence
-        // is allocated in PostgreSQL, alongside the provider receipt.
-        let row:Option<Value>=sqlx::query_scalar(
-            "SELECT jsonb_build_object('seq',nextval(pg_get_serial_sequence('archive_pending','seq')),
-                    'provider',provider,'kind',kind,'external',external,'language',language,
-                    'entity_id',entity_id,'observed',checked_at,'representation','upstream')
-             FROM source_record WHERE generation=$1 AND entity_id IS NOT NULL AND state='ready'
-             AND provider NOT IN ('acoustid','youtube','lrclib') AND kind NOT IN ('album_preview','track_video')")
-            .bind(generation).fetch_optional(&mut **tx).await?;
-        if let Some(mut item) = row {
-            item["body"] = Value::String(body.to_owned());
-            ClickHouse::connect()?
-                .execute(
-                    "INSERT INTO heya_provider FORMAT JSONEachRow",
-                    serde_json::to_vec(&item)?,
-                )
-                .await?;
-        }
-        return Ok(());
-    }
-    lock(tx).await?;
-    if !capacity(tx, 1, raw.len() as i64).await? {
-        tracing::warn!("archive buffer full, skipping raw capture");
-        return Ok(());
-    }
-    sqlx::query("INSERT INTO archive_pending(provider,kind,external,language,entity_id,representation,body)
-        SELECT provider,kind,external,language,entity_id,'upstream',$2 FROM source_record
-        WHERE generation=$1 AND entity_id IS NOT NULL AND state='ready' AND provider NOT IN ('acoustid','youtube','lrclib')
-        AND kind NOT IN ('album_preview','track_video')")
-        .bind(generation).bind(body).execute(&mut **tx).await?;
-    Ok(())
+    answers::capture(tx, generation, body).await
 }
 
+/// Send deferred observations. Saved answers need no delivery.
 pub async fn flush(pool: &PgPool) -> Result<i64> {
-    let db = ClickHouse::connect()?;
-    let mut conn = pool.acquire().await?.detach();
-    ensure!(
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(18293431,3)")
-            .fetch_one(&mut conn)
-            .await?,
-        "another delivery is active"
-    );
-    let mut count = 0;
-    for _ in 0..10 {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "WITH batch AS (SELECT seq,sum(octet_length(body)) OVER(ORDER BY seq) bytes
-             FROM (SELECT seq,body FROM archive_pending ORDER BY seq LIMIT 100) q)
-             SELECT a.seq,row_to_json(a)::text FROM archive_pending a JOIN batch b USING(seq)
-             WHERE b.bytes<=16777216 OR b.seq=(SELECT min(seq) FROM batch) ORDER BY a.seq",
-        )
-        .fetch_all(&mut conn)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-        let mut data = Vec::new();
-        let mut ids = Vec::new();
-        for (id, line) in rows {
-            ids.push(id);
-            data.extend_from_slice(line.as_bytes());
-            data.push(b'\n');
-        }
-        db.execute("INSERT INTO heya_provider FORMAT JSONEachRow", data)
-            .await
-            .context("write provider batch")?;
-        sqlx::query("DELETE FROM archive_pending WHERE seq=ANY($1)")
-            .bind(&ids)
-            .execute(&mut conn)
-            .await?;
-        count += ids.len() as i64;
-    }
-    drop(conn);
-    Ok(count + evidence::transfer(pool, 10).await?)
+    evidence::transfer(pool, 10).await
 }

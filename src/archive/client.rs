@@ -66,6 +66,9 @@ fn transport_client(ca: Option<String>) -> Result<Client> {
     Ok(client)
 }
 
+/// Marks a long query. Not a name that a parameter can have.
+const LONG: &str = "";
+
 pub(crate) struct ClickHouse {
     client: Client,
     endpoint: Url,
@@ -167,6 +170,22 @@ impl ClickHouse {
         self.send(Location::caller(), sql, params, data.into(), limit)
     }
 
+    /// A query whose own text is large, such as one that carries rows with it.
+    #[track_caller]
+    pub(crate) fn query_long<'a>(
+        &'a self,
+        sql: &'a str,
+        params: &'a [(&'a str, &'a str)],
+    ) -> impl Future<Output = Result<String>> + 'a {
+        let caller = Location::caller();
+        async move {
+            let mut params = params.to_vec();
+            params.push((LONG, ""));
+            self.send(caller, sql, &params, Bytes::new(), 128 << 20)
+                .await
+        }
+    }
+
     async fn send(
         &self,
         caller: &'static Location<'static>,
@@ -185,7 +204,11 @@ impl ClickHouse {
                 ("wait_end_of_query", "1"),
             ]);
         for (name, value) in params {
-            request = request.query(&[(format!("param_{name}"), value)]);
+            request = if *name == LONG {
+                request.query(&[("max_query_size", "67108864")])
+            } else {
+                request.query(&[(format!("param_{name}"), value)])
+            };
         }
         let sent = data.len() as u64;
         let request = if data.is_empty() {
@@ -202,8 +225,13 @@ impl ClickHouse {
                 && !response
                     .headers()
                     .contains_key("X-ClickHouse-Exception-Code"),
-            "ClickHouse rejected request (HTTP {})",
-            response.status().as_u16()
+            "ClickHouse rejected request (HTTP {}, code {})",
+            response.status().as_u16(),
+            response
+                .headers()
+                .get("X-ClickHouse-Exception-Code")
+                .and_then(|code| code.to_str().ok())
+                .unwrap_or("unknown")
         );
         let body = response_body::read(response, limit)
             .await

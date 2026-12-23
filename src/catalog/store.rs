@@ -539,6 +539,9 @@ pub async fn publish(
     let normalized = serde_json::to_value(facts)?;
     let digest = Sha256::digest(serde_json::to_vec(&normalized)?).to_vec();
     let movie = legacy.map(serde_json::to_value).transpose()?;
+    // A MusicBrainz record is read from `mb`. Its source row only says that it
+    // was answered, so it holds no document and the digest tells a change.
+    let mirrored = super::served::ON && key.provider == "musicbrainz";
     let document = movie.as_ref().unwrap_or(&normalized);
     // An identical refresh renews freshness without duplicating history or
     // rewriting the compact PostgreSQL representation.
@@ -561,7 +564,7 @@ pub async fn publish(
         rebuild_locked(tx, id).await?;
         return Ok(true);
     }
-    if crate::archive::catalog_enabled() {
+    if crate::archive::catalog_enabled() && !mirrored {
         let written = crate::archive::evidence::publish(
             tx,
             generation,
@@ -571,6 +574,7 @@ pub async fn publish(
             &digest,
         )
         .await?;
+        save_facts(tx, key, generation, facts).await?;
         // The archive takes the observation while the record is rebuilt. Both
         // must succeed before the caller can commit.
         let (written, rebuilt) = tokio::join!(written, rebuild_locked(tx, id));
@@ -581,21 +585,85 @@ pub async fn publish(
     let written = sqlx::query(
         "UPDATE source_record SET state='ready',lease_until=NULL,error_code=NULL,checked_at=now(),
             fresh_until=now()+interval '24 hours',revision=revision+
-             (CASE WHEN archive_id IS NOT NULL AND facts IS NULL THEN digest IS DISTINCT FROM $5
+             (CASE WHEN $6 OR archive_id IS NOT NULL AND facts IS NULL THEN digest IS DISTINCT FROM $5
                    ELSE document IS DISTINCT FROM $2 END)::integer,
             document=$2, facts=$3, entity_id=$4,digest=$5,archive_id=NULL,archive_sha=NULL
          WHERE generation=$1",
     )
     .bind(generation)
-    .bind(Json(document))
+    .bind((!mirrored).then(|| Json(document)))
     .bind(legacy.map(|_| Json(&normalized)))
     .bind(id)
     .bind(digest)
+    .bind(mirrored)
     .execute(&mut **tx)
     .await?;
     ensure!(written.rows_affected() == 1, "lost generation");
+    save_facts(tx, key, generation, facts).await?;
     rebuild_locked(tx, id).await?;
     Ok(true)
+}
+
+/// The typed copy of what a source says. MusicBrainz is read from `mb`.
+async fn save_facts(
+    tx: &mut Tx<'_>,
+    key: &SourceKey,
+    generation: Uuid,
+    facts: &Facts,
+) -> Result<()> {
+    if key.provider == "musicbrainz" {
+        return Ok(());
+    }
+    let source: i32 =
+        sqlx::query_scalar("SELECT source_key FROM source_record WHERE generation=$1")
+            .bind(generation)
+            .fetch_one(&mut **tx)
+            .await?;
+    super::facts::save(tx, source, facts).await?;
+    Ok(())
+}
+
+/// Give a record that only our MusicBrainz copy describes its identity, the
+/// identities that it links to and its row. Nothing of the record is copied.
+pub(super) async fn open_mirrored(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Option<Uuid>> {
+    let external = mbid.to_string();
+    let known: Option<Uuid> = sqlx::query_scalar(
+        "SELECT c.entity_id FROM claim c JOIN entity e ON e.id=c.entity_id AND NOT e.retired
+         WHERE c.kind=$1 AND c.scheme='musicbrainz' AND c.value=$2
+           AND EXISTS (SELECT FROM projection p WHERE p.entity_id=c.entity_id)",
+    )
+    .bind(kind)
+    .bind(&external)
+    .fetch_optional(pool)
+    .await?;
+    if known.is_some() {
+        return Ok(known);
+    }
+    let key = SourceKey::new("musicbrainz", kind, &external, "und");
+    let Some(facts) = crate::musicbrainz::facts(pool, &key)
+        .await?
+        .filter(|f| f.links.len() <= 10_000)
+    else {
+        return Ok(None);
+    };
+    let mut tx = pool.begin().await?;
+    let shared = narrow(&key) && lock_narrow(&mut tx, &key, &facts).await?;
+    if !shared {
+        lock(&mut tx).await?;
+    }
+    let mut claims = facts.ids;
+    if claims.get("musicbrainz") == Some(&external) {
+        music_claims(&mut tx, kind, &mut claims).await?;
+    }
+    if !shared {
+        join_references(&mut tx, &key, &claims).await?;
+    }
+    let Some(id) = identify(&mut tx, kind, &claims).await? else {
+        return Ok(None);
+    };
+    rebuild_locked(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Some(id))
 }
 
 pub async fn change(
@@ -643,56 +711,42 @@ pub async fn rebuild_locked(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
-    ensure!(
-        sqlx::query_scalar::<_, bool>("SELECT NOT retired FROM entity WHERE id=$1")
-            .bind(id)
-            .fetch_one(&mut **tx)
-            .await?,
-        "retired entity"
-    );
-    super::crosswalk::withdraw(tx, id).await?;
-    let ids: Claims =
-        sqlx::query_as::<_, (String, String)>("SELECT scheme,value FROM claim WHERE entity_id=$1")
-            .bind(id)
-            .fetch_all(&mut **tx)
-            .await?
-            .into_iter()
-            .collect();
-    type Observation = (
-        String,
-        String,
-        String,
-        Option<Json<Facts>>,
-        Option<i64>,
-        Option<Uuid>,
-        Option<Vec<u8>>,
-    );
-    let rows: Vec<Observation> = sqlx::query_as(
-        "SELECT provider, language, external, CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,
-                (extract(epoch from checked_at)*1000000)::bigint,archive_id,archive_sha FROM source_record
-         WHERE entity_id=$1 AND document IS NOT NULL
-         UNION ALL SELECT provider,'und',external,CASE WHEN archive_id IS NULL THEN facts END,NULL::bigint,archive_id,archive_sha FROM imported_source WHERE entity_id=$1 ORDER BY 1,2,3",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
+/// One saved source answer about a record.
+pub(super) struct Observed {
+    pub provider: String,
+    pub language: String,
+    pub external: String,
+    /// Microseconds, to choose the newest watch directory.
+    pub checked: Option<i64>,
+    pub facts: Facts,
+}
+
+/// The sources of one record, as its editions are merged from them.
+pub(super) struct Gathered {
+    pub sources: Vec<Input>,
+    /// TVDB pages of episode names, which describe other records.
+    pub translations: Vec<(String, Facts)>,
+    /// The editions to build.
+    pub languages: BTreeSet<String>,
+    pub watch: Option<WatchAvailability>,
+}
+
+/// `observed` comes in the order of provider, language and external ID.
+pub(super) fn gather(observed: Vec<Observed>, ids: &Claims) -> Gathered {
     let mut sources = Vec::new();
     let mut translations = Vec::new();
     let mut languages = BTreeSet::new();
     // Watch availability is independent of the requested text language.
     // A standalone refresh must not replace the primary TMDb detail.
     let mut watch: Option<(Option<i64>, WatchAvailability)> = None;
-    let refs: Vec<_> = rows
-        .iter()
-        .filter_map(|row| row.5.zip(row.6.clone()))
-        .collect();
-    let mut remote = crate::archive::evidence::documents::<Facts>(&refs).await?;
-    for (provider, language, external, local, checked, archive_id, _) in rows {
-        let mut facts = match archive_id {
-            Some(key) => remote.remove(&key).context("missing source evidence")?,
-            None => local.context("missing local source")?.0,
-        };
+    for Observed {
+        provider,
+        language,
+        external,
+        checked,
+        mut facts,
+    } in observed
+    {
         if provider == "tmdb" {
             if let Some(data) = facts.watch.take()
                 && watch.as_ref().is_none_or(|(time, _)| checked > *time)
@@ -731,32 +785,148 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     if languages.is_empty() {
         languages.insert("und".to_owned());
     }
+    Gathered {
+        sources,
+        translations,
+        languages,
+        watch: watch.map(|(_, data)| data),
+    }
+}
+
+/// The edition of a record in one language, before anything that needs other
+/// records.
+pub(super) fn merged(
+    id: Uuid,
+    ids: Claims,
+    language: &str,
+    sources: &[Input],
+    watch: Option<&WatchAvailability>,
+) -> Option<(Record, Vec<Link>)> {
+    let (mut record, mut links) = merge::combine(id, ids, language, sources)?;
+    if let Some(data) = watch {
+        let mut data = data.clone();
+        super::watch::apply_title_links(&mut data, &record.detail);
+        record.watch = Some(data);
+        record.evidence.insert(
+            "watch".into(),
+            Evidence {
+                source: "tmdb".into(),
+                language: None,
+                rule: "justwatch_regions".into(),
+            },
+        );
+    }
+    super::anime::order::apply(&mut record, &mut links);
+    super::anime::partition(&mut links);
+    Some((record, links))
+}
+
+/// Only a verified ID can collapse duplicate credits. Preserve distinct roles,
+/// disc positions, and numbering assertions even if names or dates coincide.
+pub(super) fn dedupe_credits(links: &mut Vec<Link>) {
+    let mut seen = BTreeSet::new();
+    links.retain(|l| {
+        let Some(target) = l.entity_id else {
+            return true;
+        };
+        !matches!(
+            l.relation.as_str(),
+            "cast" | "crew" | "guest_stars" | "studio" | "network" | "creator" | "filmography"
+        ) || seen.insert((
+            target,
+            l.relation.clone(),
+            l.role.clone(),
+            l.character.clone(),
+        ))
+    });
+}
+
+pub(super) fn count(record: &mut Record, links: &[Link]) {
+    record.counts.clear();
+    for link in links {
+        *record.counts.entry(link.relation.clone()).or_default() += 1;
+    }
+}
+
+async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    ensure!(
+        sqlx::query_scalar::<_, bool>("SELECT NOT retired FROM entity WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?,
+        "retired entity"
+    );
+    super::crosswalk::withdraw(tx, id).await?;
+    let ids: Claims =
+        sqlx::query_as::<_, (String, String)>("SELECT scheme,value FROM claim WHERE entity_id=$1")
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .collect();
+    type Observation = (
+        String,
+        String,
+        String,
+        Option<Json<Facts>>,
+        Option<i64>,
+        Option<Uuid>,
+        Option<Vec<u8>>,
+    );
+    let observed = if super::served::ON {
+        let (_, mut all) = super::compose::observed(super::served::pool()?, tx, &[id]).await?;
+        all.remove(&id).unwrap_or_default()
+    } else {
+        let rows: Vec<Observation> = sqlx::query_as(
+        "SELECT provider, language, external, CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,
+                (extract(epoch from checked_at)*1000000)::bigint,archive_id,archive_sha FROM source_record
+         WHERE entity_id=$1 AND document IS NOT NULL
+         UNION ALL SELECT provider,'und',external,CASE WHEN archive_id IS NULL THEN facts END,NULL::bigint,archive_id,archive_sha FROM imported_source WHERE entity_id=$1 ORDER BY 1,2,3",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+        let refs: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.5.zip(row.6.clone()))
+            .collect();
+        let mut remote = crate::archive::evidence::documents::<Facts>(&refs).await?;
+        let mut observed = Vec::with_capacity(rows.len());
+        for (provider, language, external, local, checked, archive_id, _) in rows {
+            let facts = match archive_id {
+                Some(key) => remote.remove(&key).context("missing source evidence")?,
+                None => local.context("missing local source")?.0,
+            };
+            observed.push(Observed {
+                provider,
+                language,
+                external,
+                checked,
+                facts,
+            });
+        }
+        observed
+    };
+    let Gathered {
+        sources,
+        translations,
+        languages,
+        watch,
+    } = gather(observed, &ids);
     sqlx::query("DELETE FROM dependency WHERE source=$1")
         .bind(id)
         .execute(&mut **tx)
         .await?;
     let mut mapped = BTreeSet::new();
     let mut anime = false;
+    let localized = !languages.contains("und");
+    let mut saved = false;
     for language in languages {
-        let Some((mut record, mut links)) = merge::combine(id, ids.clone(), &language, &sources)
+        let Some((mut record, mut links)) =
+            merged(id, ids.clone(), &language, &sources, watch.as_ref())
         else {
             continue;
         };
-        if let Some((_, data)) = &watch {
-            let mut data = data.clone();
-            super::watch::apply_title_links(&mut data, &record.detail);
-            record.watch = Some(data);
-            record.evidence.insert(
-                "watch".into(),
-                Evidence {
-                    source: "tmdb".into(),
-                    language: None,
-                    rule: "justwatch_regions".into(),
-                },
-            );
-        }
-        super::anime::order::apply(&mut record, &mut links);
-        super::anime::partition(&mut links);
         if matches!(record.detail, Detail::Anime(_)) {
             anime = true;
             super::anime::recommendations::combine(
@@ -773,24 +943,12 @@ async fn project(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
         }
         super::tvdb::fill_seasons(tx, &mut record, &mut links).await?;
         super::anime::publish_absolute(&record, &mut links);
-        // Only a verified ID can collapse duplicate credits. Preserve distinct roles,
-        // disc positions, and numbering assertions even if names or dates coincide.
-        let mut seen = BTreeSet::new();
-        links.retain(|l| {
-            let Some(target) = l.entity_id else {
-                return true;
-            };
-            !matches!(
-                l.relation.as_str(),
-                "cast" | "crew" | "guest_stars" | "studio" | "network" | "creator" | "filmography"
-            ) || seen.insert((
-                target,
-                l.relation.clone(),
-                l.role.clone(),
-                l.character.clone(),
-            ))
-        });
+        dedupe_credits(&mut links);
         save(tx, record, &links).await?;
+        saved = true;
+    }
+    if super::served::ON && localized && saved {
+        super::served::retire_und(tx, id).await?;
     }
     super::translations::apply(tx, &translations).await?;
     if anime && let Some(root) = ids.get("tmdb") {
@@ -839,11 +997,8 @@ pub async fn reindex_names(pool: &PgPool) -> Result<u64> {
 
 pub(super) async fn save(tx: &mut Tx<'_>, mut record: Record, links: &[Link]) -> Result<()> {
     let id = record.id;
+    count(&mut record, links);
     let language = &record.language;
-    record.counts.clear();
-    for link in links {
-        *record.counts.entry(link.relation.clone()).or_default() += 1;
-    }
     let names = search_names(&record.title, &record.aliases);
     let revised: Option<i64> = if crate::archive::catalog_enabled() {
         crate::archive::catalog::publish(tx, &record, links, names).await?

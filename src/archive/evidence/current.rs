@@ -1,6 +1,6 @@
 //! Verified provider snapshots. Only a committed PostgreSQL pointer makes an
 //! observation current. Each write gets a new ID, even on a job retry.
-use super::{ClickHouse, documents, read, read_table};
+use super::{ClickHouse, documents, read};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -47,24 +47,8 @@ impl Observation {
             serde_json::to_vec(self)?,
         ).await?;
         read(db, &[(self.id, hash.clone())]).await?;
-        if let Some(movie) = &self.movie {
-            let sha = Sha256::digest(movie.as_bytes()).to_vec();
-            db.execute(
-                "INSERT INTO heya_movie FORMAT JSONCompactEachRow",
-                serde_json::to_vec(&(self.id, movie))?,
-            )
-            .await?;
-            read_table(db, &[(self.id, sha)], "heya_movie").await?;
-        }
         Ok(())
     }
-}
-
-pub(crate) async fn movie(id: Uuid, hash: Vec<u8>) -> Result<crate::movies::Movie> {
-    super::decode(&[(id, hash)], "heya_movie")
-        .await?
-        .remove(&id)
-        .context("missing movie response")
 }
 
 // Keep the legacy revision tied to the API response. Changes to normalized
@@ -110,6 +94,9 @@ pub(crate) async fn publish(
     .execute(&mut *conn)
     .await?;
     ensure!(changed.rows_affected() == 1, "lost generation");
+    if let Some(movie) = &row.movie {
+        crate::archive::answers::save_movie(conn, row.id, movie).await?;
+    }
     Ok(async move { row.write(&db).await })
 }
 
@@ -131,14 +118,16 @@ pub(crate) async fn import(
     let Some(row) = row else { return Ok(()) };
     let (sha, _) = row.checksums();
     row.write(&ClickHouse::connect()?).await?;
-    sqlx::query(
+    let key: i32 = sqlx::query_scalar(
         "INSERT INTO imported_source(entity_id,provider,external,facts,archive_id,archive_sha,revision)
          VALUES($1,$2,$3,import_marker($4,$2),$5,$6,$7)
          ON CONFLICT(entity_id,provider,external) DO UPDATE SET facts=excluded.facts,
            archive_id=excluded.archive_id,archive_sha=excluded.archive_sha,
-           revision=excluded.revision,imported_at=now()")
+           revision=excluded.revision,imported_at=now()
+         RETURNING source_key")
         .bind(entity).bind(source).bind(external).bind(Json(facts)).bind(row.id).bind(sha)
-        .bind(row.revision).execute(conn).await?;
+        .bind(row.revision).fetch_one(&mut *conn).await?;
+    crate::catalog::facts::save(conn, key, facts).await?;
     Ok(())
 }
 

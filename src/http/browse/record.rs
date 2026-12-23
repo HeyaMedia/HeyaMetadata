@@ -907,7 +907,8 @@ pub(super) async fn detail(
     }
     if let Some(release) = view.release {
         noindex();
-        return musicbrainz::supplement(requested, "recording", view.offset, Some(release)).await;
+        return musicbrainz::supplement(&pool, requested, "recording", view.offset, Some(release))
+            .await;
     }
     let agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -963,9 +964,9 @@ pub(super) async fn detail(
         // Records not saved yet stay out of search results until they are.
         noindex();
         if requested == id
-            && let Some(kind) = musicbrainz::unpublished_kind(requested).await?
+            && let Some(kind) = musicbrainz::unpublished_kind(&pool, requested).await?
         {
-            return musicbrainz::supplement(id, &kind, view.offset, None).await;
+            return musicbrainz::supplement(&pool, id, &kind, view.offset, None).await;
         }
         return open::preview(&pool, id, &view)
             .await
@@ -1139,7 +1140,7 @@ pub(super) async fn detail(
                     || r.metrics
                         .get("musicbrainz.release_groups.total")
                         .is_some_and(|&n| n > catalog::music::MAX_GROUPS))
-                && let Some(mirror) = crate::musicbrainz::Mirror::published()
+                && let Some(mirror) = crate::musicbrainz::Mirror::published(&pool)
                     .await
                     .map_err(ApiError::unavailable)?
             {

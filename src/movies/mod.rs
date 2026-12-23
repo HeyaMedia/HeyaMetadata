@@ -60,7 +60,7 @@ pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
         crate::catalog::enrichment::on_read(pool, owner).await;
     }
     let movie = match id.zip(sha) {
-        Some((id, sha)) => crate::archive::evidence::movie(id, sha).await?,
+        Some((id, sha)) => crate::archive::answers::movie(pool, id, &sha).await?,
         None => local.context("missing movie response")?.0,
     };
     Ok(Some((

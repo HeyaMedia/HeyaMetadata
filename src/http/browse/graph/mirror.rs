@@ -15,8 +15,8 @@ pub(super) fn target_id(link: &Link) -> Option<Uuid> {
     parse_id(&target.value)
 }
 
-pub(super) async fn raw(mbid: Uuid) -> anyhow::Result<Option<Value>> {
-    let Some(mirror) = Mirror::published().await?.filter(|m| m.has("artist")) else {
+pub(super) async fn raw(pool: &PgPool, mbid: Uuid) -> anyhow::Result<Option<Value>> {
+    let Some(mirror) = Mirror::published(pool).await?.filter(|m| m.has("artist")) else {
         return Ok(None);
     };
     mirror.get("artist", mbid).await
@@ -26,7 +26,7 @@ pub(super) async fn relationships(pool: &PgPool, center: &mut Saved) -> Result<(
     let Some(mbid) = center.mbid else {
         return Ok(());
     };
-    match raw(mbid).await {
+    match raw(pool, mbid).await {
         Ok(Some(doc)) => {
             let links: Vec<_> = music::relationship_links(&doc)
                 .into_iter()

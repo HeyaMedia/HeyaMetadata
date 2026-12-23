@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use heya_metadata_api::AnimeTitle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, types::Json};
+use sqlx::{PgConnection, PgPool};
 use std::{io::Read, path::Path, time::Duration};
 use uuid::Uuid;
 
@@ -140,23 +140,33 @@ pub async fn sync(pool: &PgPool, file: Option<&Path>) -> Result<Imported> {
         file.is_some() || (titles >= 1000 && titles >= previous * 9 / 10),
         "incomplete AniDB index"
     );
-    if catalog_enabled() {
-        store(&mut tx, &ClickHouse::connect()?, &data).await?;
-    } else {
-        local(&mut tx, &data).await?;
+    let sha = digest(&data)?;
+    let changed: bool = sqlx::query_scalar(
+        "SELECT checksum IS DISTINCT FROM $1 OR archive_id IS NOT NULL FROM anidb_title_sync",
+    )
+    .bind(&sha)
+    .fetch_one(&mut *tx)
+    .await?;
+    if changed {
+        replace(&mut tx, &data, &sha).await?;
     }
     sqlx::query("UPDATE anidb_title_sync SET updated_at=now(),titles=$1")
         .bind(titles)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Imported {
-        changed: true,
-        titles,
-    })
+    Ok(Imported { changed, titles })
 }
 
-async fn local(conn: &mut PgConnection, data: &[Row]) -> Result<()> {
+fn digest(data: &[Row]) -> Result<Vec<u8>> {
+    let mut hash = Sha256::new();
+    for row in data {
+        hash.update(serde_json::to_vec(row)?);
+    }
+    Ok(hash.finalize().to_vec())
+}
+
+async fn replace(conn: &mut PgConnection, data: &[Row], sha: &[u8]) -> Result<()> {
     sqlx::query("DELETE FROM anidb_title")
         .execute(&mut *conn)
         .await?;
@@ -173,158 +183,85 @@ async fn local(conn: &mut PgConnection, data: &[Row]) -> Result<()> {
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
-}
-
-pub(crate) async fn init(db: &ClickHouse) -> Result<()> {
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS heya_anidb_title (
-            batch UUID, aid Int64, title String CODEC(ZSTD(5)),language LowCardinality(String),
-            category LowCardinality(String),normalized String CODEC(ZSTD(5)))
-         ENGINE=MergeTree ORDER BY (batch,normalized,aid)",
-        vec![],
-    )
-    .await
-}
-
-async fn verify_batch(db: &ClickHouse, batch: Uuid, count: usize, hash: &[u8]) -> Result<()> {
-    // Hash the sorted rows one page at a time. Verification does not need
-    // to materialize another complete XML index.
-    let mut sha = Sha256::new();
-    let mut offset = 0;
-    loop {
-        let response=db.query(
-            "SELECT aid,title,language,category,normalized FROM heya_anidb_title WHERE batch={batch:UUID}
-             ORDER BY aid,title,language,category,normalized LIMIT 16000 OFFSET {offset:UInt64}
-             SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow",
-            &[("batch",&batch.to_string()),("offset",&offset.to_string())],vec![]).await?;
-        let start = offset;
-        for line in response.lines() {
-            let row = serde_json::from_str::<Row>(line)?;
-            sha.update(serde_json::to_vec(&row)?);
-            offset += 1;
-        }
-        ensure!(offset <= count, "unexpected AniDB title rows");
-        if offset - start < 16000 {
-            break;
-        }
-    }
-    ensure!(
-        offset == count && sha.finalize().as_slice() == hash,
-        "AniDB title index checksum mismatch"
-    );
-    Ok(())
-}
-
-// A completed, verified batch becomes visible with the sync row. Readers can
-// finish a lookup against the previous snapshot while a refresh is in flight.
-async fn store(conn: &mut PgConnection, db: &ClickHouse, data: &[Row]) -> Result<()> {
-    let mut hash = Sha256::new();
-    for row in data {
-        hash.update(serde_json::to_vec(row)?);
-    }
-    let sha = hash.finalize().to_vec();
-    let old: Option<Uuid> =
-        sqlx::query_scalar("SELECT archive_id FROM anidb_title_sync WHERE archive_sha=$1")
-            .bind(&sha)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some(batch) = old {
-        return verify_batch(db, batch, data.len(), &sha).await;
-    }
-    let batch = Uuid::new_v4();
-    for chunk in data.chunks(16000) {
-        let mut bytes = Vec::new();
-        for (aid, title, lang, category, key) in chunk {
-            serde_json::to_writer(&mut bytes, &(batch, aid, title, lang, category, key))?;
-            bytes.push(b'\n');
-        }
-        db.execute(
-            "INSERT INTO heya_anidb_title FORMAT JSONCompactEachRow",
-            bytes,
-        )
-        .await?;
-    }
-    verify_batch(db, batch, data.len(), &sha).await?;
-    sqlx::query("UPDATE anidb_title_sync SET archive_id=$1,archive_sha=$2")
-        .bind(batch)
+    sqlx::query("UPDATE anidb_title_sync SET checksum=$1,archive_id=NULL,archive_sha=NULL")
         .bind(sha)
         .execute(&mut *conn)
         .await?;
     Ok(())
 }
 
-pub(crate) async fn verify(conn: &mut PgConnection, db: &ClickHouse) -> Result<()> {
+/// Move the published ClickHouse batch into `anidb_title`. Once moved, the
+/// pointer is cleared and this does nothing.
+pub(crate) async fn copy(pool: &PgPool, db: &ClickHouse) -> Result<usize> {
+    let mut tx = pool.begin().await?;
     let row: Option<(i32, Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT titles,archive_id,archive_sha FROM anidb_title_sync WHERE archive_id IS NOT NULL",
+        "SELECT titles,archive_id,archive_sha FROM anidb_title_sync
+         WHERE archive_id IS NOT NULL FOR UPDATE",
     )
-    .fetch_optional(conn)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some((count, batch, sha)) = row {
-        verify_batch(db, batch, usize::try_from(count)?, &sha).await?;
+    let Some((count, batch, sha)) = row else {
+        return Ok(0);
+    };
+    let count = usize::try_from(count)?;
+    let mut data = Vec::with_capacity(count);
+    loop {
+        let response = db
+            .query(
+                "SELECT aid,title,language,category,normalized FROM heya_anidb_title
+                 WHERE batch={batch:UUID} ORDER BY aid,title,language,category,normalized
+                 LIMIT 16000 OFFSET {offset:UInt64}
+                 SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow",
+                &[
+                    ("batch", &batch.to_string()),
+                    ("offset", &data.len().to_string()),
+                ],
+                vec![],
+            )
+            .await?;
+        let start = data.len();
+        for line in response.lines() {
+            data.push(serde_json::from_str::<Row>(line)?);
+        }
+        ensure!(data.len() <= count, "unexpected AniDB title rows");
+        if data.len() - start < 16000 {
+            break;
+        }
     }
-    Ok(())
-}
-
-async fn matches(batch: Uuid, key: &str) -> Result<Vec<serde_json::Value>> {
-    let text = ClickHouse::connect()?
-        .query(
-            "WITH hits AS (
-            SELECT aid, argMin(tuple(title,language),tuple(category!='main',language,title)) AS hit
-            FROM heya_anidb_title WHERE batch={batch:UUID} AND normalized={q:String}
-            GROUP BY aid ORDER BY aid LIMIT 25)
-         SELECT h.aid AS aid,h.hit.1 AS title,h.hit.2 AS language,m.main AS original
-         FROM hits h LEFT JOIN (
-            SELECT aid,min(title) AS main FROM heya_anidb_title
-            WHERE batch={batch:UUID} AND category='main' AND aid IN (SELECT aid FROM hits)
-            GROUP BY aid) m ON h.aid=m.aid FORMAT JSONEachRow",
-            &[("batch", &batch.to_string()), ("q", key)],
-            vec![],
-        )
-        .await?;
-    text.lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
+    ensure!(
+        data.len() == count && digest(&data)? == sha,
+        "AniDB title index checksum mismatch"
+    );
+    replace(&mut tx, &data, &sha).await?;
+    tx.commit().await?;
+    Ok(count)
 }
 
 pub async fn find(pool: &PgPool, q: &str) -> sqlx::Result<Vec<AnimeTitle>> {
     let key = name_key(q);
-    let (remote, ids) = if catalog_enabled() {
-        let batch: Option<Uuid> = sqlx::query_scalar("SELECT archive_id FROM anidb_title_sync")
-            .fetch_one(pool)
-            .await?;
-        let Some(batch) = batch else {
-            return Ok(Vec::new());
-        };
-        let hits = matches(batch, &key)
-            .await
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-        if hits.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = if catalog_enabled() {
+        sqlx::query_scalar(
             "SELECT DISTINCT d.source FROM claim c JOIN dependency d ON d.target=c.entity_id
              JOIN entity e ON e.id=d.source AND e.kind='anime' AND NOT e.retired
-             WHERE c.kind='anime_entry' AND c.scheme='anidb'
-               AND c.value IN (SELECT h->>'aid' FROM jsonb_array_elements($1::jsonb) h)",
+             WHERE c.kind='anime_entry' AND c.scheme='anidb' AND c.value IN (
+               SELECT aid::text FROM (SELECT DISTINCT aid FROM anidb_title
+                 WHERE normalized=$1 ORDER BY aid LIMIT 25) h)",
         )
-        .bind(Json(&hits))
+        .bind(&key)
         .fetch_all(pool)
-        .await?;
-        (Some(Json(hits)), ids)
+        .await?
     } else {
-        (None, Vec::new())
+        Vec::new()
     };
     let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
     sqlx::query_as(
         "WITH hits AS (
-          (SELECT DISTINCT ON (aid) aid,title,language,NULL::text AS original FROM anidb_title
-            WHERE $2::jsonb IS NULL AND normalized=$1
-            ORDER BY aid,(category='main') DESC,language,title LIMIT 25)
-          UNION ALL SELECT * FROM jsonb_to_recordset($2) r(aid bigint,title text,language text,original text)
+          SELECT DISTINCT ON (aid) aid,title,language FROM anidb_title
+            WHERE normalized=$1
+            ORDER BY aid,(category='main') DESC,language,title LIMIT 25
         )
         SELECT h.aid::text AS anidb,h.title AS matched,h.language,
-          coalesce(nullif(h.original,''),(SELECT title FROM anidb_title t WHERE t.aid=h.aid AND category='main'
+          coalesce((SELECT title FROM anidb_title t WHERE t.aid=h.aid AND category='main'
                     ORDER BY title LIMIT 1),h.title) AS title,
           ARRAY(SELECT DISTINCT d.source FROM claim c JOIN dependency d ON d.target=c.entity_id
                 JOIN entity e ON e.id=d.source AND e.kind='anime' AND NOT e.retired
@@ -333,5 +270,5 @@ pub async fn find(pool: &PgPool, q: &str) -> sqlx::Result<Vec<AnimeTitle>> {
                 AND p.links @> jsonb_build_array(jsonb_build_object('relation','cour','entity_id',c.entity_id))
                 ORDER BY d.source) AS series
         FROM hits h ORDER BY h.aid"
-    ).bind(key).bind(remote).fetch_all(&mut *tx).await
+    ).bind(key).fetch_all(&mut *tx).await
 }

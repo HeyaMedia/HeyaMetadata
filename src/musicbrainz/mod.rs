@@ -1,28 +1,32 @@
 //! Optional MusicBrainz source mirror. No worker jobs or catalogue writes.
 mod archive;
-mod cache;
-mod check;
 mod columnar;
+mod compare;
 mod direct;
+mod load;
+mod pg;
 mod stream;
-pub(crate) use columnar::Mirror;
 pub(crate) use direct::{enabled as clickhouse_enabled, init};
-pub(crate) use store::Relation;
+pub(crate) use pg::{Mirror, Relation};
 mod find;
 mod lookup;
-pub(crate) use find::{results, searches};
+pub(crate) use find::{hydrate, results, searches};
 pub(crate) use lookup::{facts, link_artists};
 mod search;
-pub(crate) use search::{ArtistPreview, SearchHit, maintain_ranking};
+mod snapshot;
+pub(crate) use search::{ArtistPreview, Find, SearchHit, maintain_ranking};
 mod record;
 mod source;
 mod store;
+mod update;
 mod videos;
+#[allow(unused_imports)] // For the change feed.
+pub(crate) use update::take_changed;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use source::Source;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use std::{path::PathBuf, time::Duration};
 use store::Checkpoint;
 use uuid::Uuid;
@@ -53,30 +57,31 @@ pub struct Verification {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Import or reconcile a complete signed inventory. Downloads LATEST by default.
+    /// Reconcile the PostgreSQL tables with a complete signed inventory,
+    /// writing only what differs. Downloads LATEST by default.
     Snapshot {
         #[command(flatten)]
         verification: Verification,
-        /// Comma-separated types or all. Defaults to the existing selection, initially artist,release-group.
+        /// Comma-separated types or all. Defaults to the existing selection.
         #[arg(long)]
         types: Option<String>,
-        /// Publish each verified type independently when seeding an empty or matching ClickHouse snapshot.
+        /// Remove records even when more than one percent of a type is gone.
         #[arg(long)]
-        progressive: bool,
+        allow_removals: bool,
         /// Read SHA256SUMS, its signature and archives from a local snapshot.
         #[arg(long)]
         directory: Option<PathBuf>,
     },
-    /// Catch up from the authenticated hourly feed. Set HEYA_METADATA_METABRAINZ_TOKEN.
+    /// Catch the PostgreSQL tables up from the authenticated hourly feed. Set HEYA_METADATA_METABRAINZ_TOKEN.
     Sync {
         #[command(flatten)]
         verification: Verification,
         /// Read replication-info and json-dumps/json-dump-N/ from a local spool.
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Maximum number of consecutive packets per run.
-        #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u32).range(1..=168))]
-        max_packets: u32,
+        /// Stop after this many packets. All that the feed has when absent.
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+        max_packets: Option<u32>,
         /// Repeat hourly, stopping on error.
         #[arg(long)]
         follow: bool,
@@ -100,17 +105,26 @@ pub enum Command {
         #[arg(long,default_value_t=100,value_parser=clap::value_parser!(i64).range(1..=500))]
         limit: i64,
     },
-    /// Remove superseded ClickHouse batches after a 24-hour grace period.
-    Prune,
-    /// Show the checkpoint, storage size and per-type feed omissions.
-    Status,
-    /// Write a sample from an archive, rebuild it and compare every field.
-    Check {
-        kind: String,
-        archive: PathBuf,
-        #[arg(long, default_value_t = 500)]
+    /// Copy the published ClickHouse mirror into the PostgreSQL `mb` tables.
+    /// A rerun continues where the last one stopped.
+    LoadPostgres {
+        /// Empty the `mb` schema and load from the start.
+        #[arg(long)]
+        restart: bool,
+        /// Records per query and transaction. Releases use a quarter, tracks and links four times it.
+        #[arg(long,default_value_t=20_000,value_parser=clap::value_parser!(u32).range(100..=100_000))]
+        page: u32,
+    },
+    /// Compare record counts and random records between ClickHouse and the `mb` tables.
+    ComparePostgres {
+        /// Records compared per kind.
+        #[arg(long, default_value_t = 200)]
         records: usize,
     },
+    /// Show the checkpoint, storage size and per-type feed omissions.
+    Status,
+    /// Recompute the artists' latest release dates.
+    Rank,
     /// Read one source document by type and MusicBrainz UUID.
     Get { kind: String, id: Uuid },
     /// List release groups credited to an artist MBID.
@@ -153,106 +167,11 @@ impl Command {
             Self::Snapshot {
                 verification,
                 types,
-                progressive,
+                allow_removals,
                 directory,
             } => {
                 let src = Source::new(verification.keyring, directory, false)?;
-                store::lock(&mut conn).await?;
-                if direct::enabled() {
-                    direct::init(&crate::archive::ClickHouse::connect()?).await?;
-                }
-                let old = store::checkpoint(&mut conn).await?;
-                let kinds = selection(types.as_deref(), old.as_ref())?;
-                let inventory = src.inventory().await?;
-                let mut upload = if direct::enabled() {
-                    Some(direct::Upload::start().await?)
-                } else {
-                    None
-                };
-                ensure!(
-                    !progressive || upload.is_some(),
-                    "progressive import requires ClickHouse"
-                );
-                let mut sequence = None;
-                let mut ordered = kinds.clone();
-                let mut published = Vec::new();
-                if let Some(u) = &mut upload {
-                    let same = !inventory.date.is_empty() && inventory.date == u.manifest.inventory;
-                    if same && old.as_ref().is_some_and(|c| c.kinds == kinds) {
-                        eprintln!("Snapshot {} already published", inventory.date);
-                        return Ok(());
-                    }
-                    if progressive {
-                        if let Some(c) = &old {
-                            ensure!(
-                                c.snapshot == c.sequence,
-                                "pause hourly sync before extending the baseline"
-                            );
-                            if same {
-                                published.clone_from(&c.kinds);
-                                sequence = Some(c.snapshot);
-                            }
-                        }
-                        ordered.sort_by_key(|k| match k.as_str() {
-                            "artist" => 0,
-                            "release-group" => 1,
-                            "release" => 3,
-                            _ => 2,
-                        });
-                    }
-                }
-                let mut pending = Vec::new();
-                for kind in &ordered {
-                    if published.contains(kind) {
-                        continue;
-                    }
-                    eprintln!("Verifying {kind} archive");
-                    let path = src.snapshot(&inventory, kind).await?;
-                    let n = match &mut upload {
-                        Some(u) => u.add(&path, kind).await,
-                        None => archive::stage(&mut conn, &path, kind).await,
-                    }
-                    .with_context(|| format!("import {kind}"))?;
-                    tokio::fs::remove_file(path).await?;
-                    ensure!(
-                        sequence.replace(n).is_none_or(|s| s == n),
-                        "mixed snapshot sequences"
-                    );
-                    if let Some(old) = &old {
-                        ensure!(n >= old.snapshot, "older than the last inventory");
-                        ensure!(
-                            kinds == old.kinds || n >= old.sequence,
-                            "pause sync until a snapshot covers the checkpoint before adding types"
-                        );
-                    }
-                    if progressive {
-                        pending.push(kind.clone());
-                        // A newer inventory must replace every previously
-                        // published type before it can extend the subscription.
-                        if published.is_empty()
-                            && old
-                                .as_ref()
-                                .is_some_and(|c| !c.kinds.iter().all(|k| pending.contains(k)))
-                        {
-                            continue;
-                        }
-                        let extend = !published.is_empty();
-                        published.append(&mut pending);
-                        published.sort();
-                        let u = upload.as_mut().context("missing upload")?;
-                        u.manifest.inventory = inventory.date.clone();
-                        u.finish(n, Some(&published), &[], extend).await?;
-                    }
-                }
-                let n = sequence.context("empty snapshot")?;
-                match upload {
-                    Some(_) if progressive => Ok(()),
-                    Some(mut u) => {
-                        u.manifest.inventory = inventory.date;
-                        u.finish(n, Some(&kinds), &[], false).await
-                    }
-                    None => store::publish(&mut conn, old.as_ref(), n, Some(&kinds), &[]).await,
-                }
+                snapshot::run(&mut conn, pool, &src, types.as_deref(), allow_removals).await
             }
             Self::Sync {
                 verification,
@@ -263,24 +182,35 @@ impl Command {
                 let src = Source::new(verification.keyring, directory, true)?;
                 loop {
                     store::lock(&mut conn).await?;
-                    let mut state = store::required(&mut conn).await?;
+                    let mut state = update::state(&mut conn).await?;
+                    let mut known = update::prepare(&mut conn).await?;
                     let head = src.latest().await?;
                     eprintln!("Replication head {head} · local {}", state.sequence);
                     // A late file can fill an already published hour. Only read
                     // its omitted types, even when the head has not advanced.
+                    let first = state.sequence;
                     let start = state.snapshot.max(state.sequence - RECHECK_PACKETS);
                     for n in start + 1..=state.sequence {
-                        packet(&mut conn, &src, &state, n, Some(head)).await?;
+                        update::packet(&mut conn, &src, &mut known, &state, n, Some(head)).await?;
                     }
-                    for _ in 0..max_packets {
-                        if state.sequence >= head {
-                            break;
-                        }
+                    let mut applied = 0;
+                    while state.sequence < head && max_packets.is_none_or(|max| applied < max) {
                         let next = state.sequence + 1;
-                        if !packet(&mut conn, &src, &state, next, Some(head)).await? {
+                        if !update::packet(&mut conn, &src, &mut known, &state, next, Some(head))
+                            .await?
+                        {
                             break;
                         }
                         state.sequence = next;
+                        applied += 1;
+                    }
+                    // Records with a Heya entity follow what was just applied.
+                    if crate::catalog::served::ON {
+                        crate::catalog::changed(pool).await?;
+                    }
+                    if state.sequence > first {
+                        // While following, once a day is enough.
+                        search::refresh_ranking(pool, follow).await?;
                     }
                     if !follow {
                         return Ok(());
@@ -298,8 +228,9 @@ impl Command {
             } => {
                 let src = Source::new(verification.keyring, Some(directory), false)?;
                 store::lock(&mut conn).await?;
-                let state = store::required(&mut conn).await?;
-                packet(&mut conn, &src, &state, sequence, None)
+                let state = update::state(&mut conn).await?;
+                let mut known = update::prepare(&mut conn).await?;
+                update::packet(&mut conn, &src, &mut known, &state, sequence, None)
                     .await
                     .map(|_| ())
             }
@@ -311,101 +242,65 @@ impl Command {
                 drop(conn);
                 crate::cli::json(&lookup::link_artists(pool, artist, after, limit).await?)
             }
-            Self::Prune => {
-                store::lock(&mut conn).await?;
-                direct::prune().await
+            Self::LoadPostgres { restart, page } => {
+                load::run(&mut conn, restart, page as usize).await
             }
-            Self::Status => store::status(&mut conn).await,
-            Self::Check {
-                kind,
-                archive,
-                records,
-            } => check::run(&archive, &kind, records).await,
-            Self::Get { kind, id } => store::get(&mut conn, &kind, id).await,
-            Self::Groups { artist } => {
-                store::list(&mut conn, artist, store::Relation::Groups).await
+            Self::ComparePostgres { records } => compare::run(pool, records).await,
+            Self::Status => status(pool).await,
+            Self::Rank => search::refresh_ranking(pool, false).await,
+            Self::Get { kind, id } => {
+                let doc = loaded(pool).await?.get(&kind, id).await?;
+                crate::cli::json(&doc.context("document not found in mirror")?)
             }
-            Self::Releases { group } => {
-                store::list(&mut conn, group, store::Relation::Releases).await
-            }
+            Self::Groups { artist } => list(pool, artist, Relation::Groups).await,
+            Self::Releases { group } => list(pool, group, Relation::Releases).await,
         }
     }
 }
 
-async fn packet(
-    conn: &mut PgConnection,
-    src: &Source,
-    state: &Checkpoint,
-    n: i64,
-    head: Option<i64>,
-) -> Result<bool> {
-    ensure!(
-        n <= state.sequence + 1,
-        "expected packet {}",
-        state.sequence + 1
-    );
-    let kinds = if n <= state.sequence {
-        let gaps = if direct::enabled() {
-            direct::Manifest::load(&crate::archive::ClickHouse::connect()?)
-                .await?
-                .gaps
-                .remove(&n)
-                .unwrap_or_default()
-        } else {
-            store::gaps(conn, n).await?
-        };
-        if gaps.is_empty() {
-            if head.is_none() {
-                eprintln!("Packet {n} already covered");
-            }
-            return Ok(true);
-        }
-        gaps
-    } else {
-        state.kinds.clone()
+async fn loaded(pool: &PgPool) -> Result<Mirror> {
+    Mirror::open(pool)
+        .await?
+        .context("load MusicBrainz with `musicbrainz load-postgres` first")
+}
+
+async fn list(pool: &PgPool, id: Uuid, relation: Relation) -> Result<()> {
+    let mirror = loaded(pool).await?;
+    let kind = relation.kind();
+    ensure!(mirror.has(kind), "import {kind} first");
+    let items: Vec<_> = mirror
+        .list(id, relation, None, 0)
+        .await?
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect();
+    crate::cli::json(&items)
+}
+
+/// The sequences in `mb.update`, and the files that they omitted.
+async fn status(pool: &PgPool) -> Result<()> {
+    let Some(mirror) = Mirror::open(pool).await? else {
+        return crate::cli::json(&serde_json::json!({"checkpoint":null}));
     };
-    let mut upload = None;
-    let mut missing = Vec::new();
-    for kind in &kinds {
-        let Some(path) = src
-            .packet(n, kind)
-            .await
-            .with_context(|| format!("packet {n} {kind}"))?
-        else {
-            // MetaBrainz omits unchanged types. Missing signatures, network
-            // errors and other HTTP statuses have already failed above.
-            missing.push(kind.clone());
-            continue;
-        };
-        if upload.is_none() && direct::enabled() {
-            upload = Some(direct::Upload::start().await?);
-        }
-        let observed = match &mut upload {
-            Some(u) => u.add(&path, kind).await?,
-            None => archive::stage(conn, &path, kind).await?,
-        };
-        tokio::fs::remove_file(path).await?;
-        ensure!(observed == n, "{kind} expected packet {n}, got {observed}");
-    }
-    if missing.len() == kinds.len() {
-        if n <= state.sequence {
-            // No late arrivals. Leave the existing publication intact.
-            return Ok(true);
-        }
-        if head.is_some_and(|last| last - n < RECHECK_PACKETS) {
-            eprintln!("Waiting for signed data for packet {n} · checkpoint unchanged");
-            return Ok(false);
-        }
-        anyhow::bail!("no signed data for packet {n}, retry or reconcile with a snapshot");
-    }
-    if !missing.is_empty() {
-        eprintln!("Packet {n} has no file for {}", missing.join(", "));
-    }
-    match upload {
-        Some(mut u) => u.finish(n, None, &missing, false).await?,
-        None => store::publish(conn, Some(state), n, None, &missing).await?,
-    }
-    Ok(true)
+    let mut report = mirror.stats().await?;
+    let (snapshot, sequence): (Option<i32>, i32) =
+        sqlx::query_as("SELECT max(sequence) FILTER (WHERE snapshot),max(sequence) FROM mb.update")
+            .fetch_one(pool)
+            .await?;
+    report["checkpoint"] = serde_json::json!({"snapshot": snapshot, "sequence": sequence});
+    let omissions: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT sequence,unnest(missing) FROM mb.update WHERE missing IS NOT NULL ORDER BY 1,2",
+    )
+    .fetch_all(pool)
+    .await?;
+    store::report_omissions(
+        &mut report,
+        sequence.into(),
+        omissions
+            .iter()
+            .map(|(n, kind)| (i64::from(*n), kind.as_str())),
+    );
+    crate::cli::json(&report)
 }
 
 pub(crate) fn read_enabled() -> bool {
@@ -413,6 +308,9 @@ pub(crate) fn read_enabled() -> bool {
 }
 
 pub(crate) async fn initialized(pool: &PgPool) -> Result<bool> {
-    let mut conn = pool.acquire().await?;
-    Ok(store::checkpoint(&mut conn).await?.is_some())
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mb.update)")
+            .fetch_one(pool)
+            .await?,
+    )
 }

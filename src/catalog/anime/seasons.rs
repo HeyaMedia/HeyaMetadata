@@ -76,13 +76,13 @@ pub async fn write(
     links: &[Link],
     active: &mut BTreeSet<Uuid>,
 ) -> Result<()> {
-    let Detail::Anime(series) = &mut root.detail else {
+    let Detail::Anime(series) = &root.detail else {
         return Ok(());
     };
     if series.season_order.is_empty() {
         return Ok(());
     }
-    let tmdb = &root.ids["tmdb"];
+    let tmdb = root.ids["tmdb"].clone();
     let native: Option<Json<Vec<Link>>> = if crate::archive::catalog_enabled() {
         let native_id:Option<Uuid>=sqlx::query_scalar("SELECT c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id AND NOT e.retired WHERE c.kind='anime_season' AND c.scheme='tmdb_order' AND c.value=$1").bind(format!("{tmdb}/1")).fetch_optional(&mut **tx).await?;
         if let Some(id) = native_id {
@@ -104,9 +104,38 @@ pub async fn write(
         .fetch_optional(&mut **tx)
         .await?
     };
+    let native = native.map(|x| x.0).unwrap_or_default();
+    for (record, mut episodes) in records(root, links, native) {
+        let id = record.id;
+        if active.insert(id) {
+            sqlx::query("DELETE FROM dependency WHERE source=$1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        relations::attach(tx, id, &mut episodes).await?;
+        store::save(tx, record, &episodes).await?;
+    }
+    Ok(())
+}
+
+/// The season records of a mapped series, made from its links and those of the
+/// provider's first season. The episodes' targets are not yet named.
+pub(in crate::catalog) fn records(
+    root: &mut Record,
+    links: &[Link],
+    native: Vec<Link>,
+) -> Vec<(Record, Vec<Link>)> {
+    let Detail::Anime(series) = &mut root.detail else {
+        return Vec::new();
+    };
+    if series.season_order.is_empty() {
+        return Vec::new();
+    }
+    let tmdb = &root.ids["tmdb"];
+    let mut seasons = Vec::new();
     let mut originals: BTreeMap<_, _> = native
         .into_iter()
-        .flat_map(|x| x.0)
         .filter(|l| l.relation == "episode")
         .filter_map(|l| Some((l.position?, l)))
         .collect();
@@ -128,12 +157,6 @@ pub async fn write(
             continue;
         };
         part.entity_id = Some(id);
-        if active.insert(id) {
-            sqlx::query("DELETE FROM dependency WHERE source=$1")
-                .bind(id)
-                .execute(&mut **tx)
-                .await?;
-        }
         let mut episodes = Vec::new();
         for n in part.first_episode..=part.last_episode {
             let Some(address) = mapped.remove(&n) else {
@@ -154,7 +177,6 @@ pub async fn write(
             });
             episodes.push(item);
         }
-        relations::attach(tx, id, &mut episodes).await?;
         if part.date.is_none() {
             part.date = episodes.first().and_then(|l| l.date.clone());
         }
@@ -204,7 +226,7 @@ pub async fn write(
             counts: BTreeMap::new(),
             policy: root.policy,
         };
-        store::save(tx, record, &episodes).await?;
+        seasons.push((record, episodes));
     }
-    Ok(())
+    seasons
 }

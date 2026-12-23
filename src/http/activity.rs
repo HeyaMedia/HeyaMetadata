@@ -63,6 +63,17 @@ async fn published_titles(jobs: &mut [Job]) -> anyhow::Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
+    if crate::catalog::served::ON {
+        let ids: Vec<Uuid> = jobs.iter().filter_map(|job| job.entity_id).collect();
+        let rows = sqlx::query_as(
+            "SELECT entity_id,language,title FROM projection WHERE entity_id=ANY($1) AND visible",
+        )
+        .bind(ids)
+        .fetch_all(crate::catalog::served::pool()?)
+        .await?;
+        name(jobs, rows);
+        return Ok(());
+    }
     let data = ClickHouse::connect()?
         .query(
             &format!(
@@ -77,6 +88,12 @@ async fn published_titles(jobs: &mut [Job]) -> anyhow::Result<()> {
         .lines()
         .map(serde_json::from_str::<(Uuid, String, String)>)
         .collect::<Result<Vec<_>, _>>()?;
+    name(jobs, rows);
+    Ok(())
+}
+
+/// Give each job the title of its record, in its own language when there is one.
+fn name(jobs: &mut [Job], rows: Vec<(Uuid, String, String)>) {
     for job in jobs {
         job.title = rows
             .iter()
@@ -91,5 +108,4 @@ async fn published_titles(jobs: &mut [Job]) -> anyhow::Result<()> {
             })
             .map(|(_, _, title)| title.clone());
     }
-    Ok(())
 }

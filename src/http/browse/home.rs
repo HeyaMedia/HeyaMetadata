@@ -42,6 +42,18 @@ const FEATURES: [(&str, &str, &str); 6] = [
 
 async fn published_posters() -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>>> {
     let db = ClickHouse::connect()?;
+    if crate::catalog::served::ON {
+        let ids: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT entity_id,language FROM (
+                SELECT entity_id,language FROM projection
+                WHERE main AND visible AND has_cover AND kind IN ('movie','tv','anime')
+                ORDER BY votes DESC LIMIT 500
+             ) known ORDER BY random() LIMIT 60",
+        )
+        .fetch_all(crate::catalog::served::pool()?)
+        .await?;
+        return posters(&db, ids).await;
+    }
     let rows = db
         .query(
             "SELECT entity_id,language FROM heya_catalog
@@ -55,7 +67,14 @@ async fn published_posters() -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut art = data::artwork(&db, &ids).await?;
+    posters(&db, ids).await
+}
+
+async fn posters(
+    db: &ClickHouse,
+    ids: Vec<(Uuid, String)>,
+) -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>>> {
+    let mut art = data::artwork(db, &ids).await?;
     Ok(ids
         .into_iter()
         .filter_map(|(id, _)| {

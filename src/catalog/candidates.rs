@@ -16,7 +16,9 @@ use uuid::Uuid;
 pub struct Choice {
     pub kind: String,
     pub ids: Claims,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default)]
     pub date: Option<String>,
     /// Fingerprint evidence, saved with the choice so receipts can replay it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,6 +34,16 @@ pub struct Choice {
     /// The only song that agrees with the request. It needs no selection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bind: bool,
+}
+
+impl Choice {
+    /// Drop everything that can be read again by the identity.
+    pub(crate) fn keep_identity(&mut self) {
+        self.title.clear();
+        self.date = None;
+        self.artist = None;
+        self.duration_ms = None;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -167,6 +179,12 @@ pub(super) async fn choice<'a>(
         .bind(actor).bind(token).fetch_optional(db).await?;
     // A fingerprint search has no locale. Use the catalogue default for
     // selection. The recording adapter still uses its neutral source key.
+    let mut row = row;
+    if let Some((Json(choice), _)) = &mut row
+        && choice.title.is_empty()
+    {
+        crate::musicbrainz::hydrate(std::slice::from_mut(choice)).await?;
+    }
     Ok(row.map(|(Json(choice), lang)| {
         let language = if lang == "und" {
             "en-US".to_owned()

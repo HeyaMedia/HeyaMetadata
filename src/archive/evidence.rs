@@ -1,10 +1,9 @@
 //! PostgreSQL publishes a source pointer only after ClickHouse returns
 //! the original bytes. Hybrid mode also supports deferred transfers.
 mod current;
-pub(crate) use current::{biography, import, movie, publish, translations};
+pub(crate) use current::{biography, import, publish, translations};
 
 use super::{ClickHouse, catalog_enabled};
-use crate::catalog::anime::titles;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
@@ -23,15 +22,6 @@ const RELATIONS: &str = "CREATE VIEW IF NOT EXISTS heya_relationships AS
 pub(super) async fn init(db: &ClickHouse) -> Result<()> {
     db.execute(include_str!("evidence.sql"), vec![]).await?;
     db.execute(RELATIONS, vec![]).await?;
-    if catalog_enabled() {
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS heya_movie (id UUID,body String CODEC(ZSTD(5)))
-             ENGINE=ReplacingMergeTree ORDER BY id",
-            vec![],
-        )
-        .await?;
-        titles::init(db).await?;
-    }
     db.execute(
         "CREATE VIEW IF NOT EXISTS heya_provider_metrics AS
         SELECT provider,kind,count() AS observations,uniqExact(entity_id) AS entities,
@@ -353,9 +343,6 @@ pub(super) async fn verify(pool: &PgPool, restore: bool) -> Result<i64> {
 }
 
 async fn scan(conn: &mut PgConnection, db: &ClickHouse, restore: bool) -> Result<i64> {
-    if catalog_enabled() {
-        titles::verify(conn, db).await?;
-    }
     let mut after = None::<Uuid>;
     let mut count = 0;
     loop {
@@ -380,7 +367,7 @@ async fn scan(conn: &mut PgConnection, db: &ClickHouse, restore: bool) -> Result
             .iter()
             .filter_map(|(id, _, hash)| hash.clone().map(|sha| (*id, sha)))
             .collect();
-        read_table(db, &movies, "heya_movie").await?;
+        crate::archive::answers::check_movies(conn, &movies).await?;
         let refs: Vec<_> = pointers
             .into_iter()
             .map(|(id, hash, _)| (id, hash))

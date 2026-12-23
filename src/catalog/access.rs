@@ -87,7 +87,7 @@ pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> 
         None if !enrich => return Ok(requested),
         Some((id, kind, false, value)) => (Some(id), kind, value.and_then(|s| s.parse().ok())),
         None => {
-            let Some(mirror) = musicbrainz::Mirror::published().await? else {
+            let Some(mirror) = musicbrainz::Mirror::published(pool).await? else {
                 return Ok(requested);
             };
             let Some(kind) = mirror.kind(requested).await? else {
@@ -101,7 +101,12 @@ pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> 
         && musicbrainz::read_enabled()
         && super::music::endpoint(&kind).is_some()
     {
-        match publish_snapshot(pool, &kind, mbid).await {
+        let opened = if super::served::ON {
+            super::store::open_mirrored(pool, &kind, mbid).await
+        } else {
+            publish_snapshot(pool, &kind, mbid).await
+        };
+        match opened {
             Ok(Some(owner)) => resolved = Some(owner),
             Ok(None) => {}
             Err(error) if id.is_some() => {
@@ -127,10 +132,7 @@ pub(super) async fn prepare_music(
     kind: &str,
     external: &str,
 ) -> Result<()> {
-    if !musicbrainz::read_enabled()
-        || !musicbrainz::clickhouse_enabled()
-        || super::music::endpoint(kind).is_none()
-    {
+    if !musicbrainz::read_enabled() || super::music::endpoint(kind).is_none() {
         return Ok(());
     }
     let Ok(mbid) = Uuid::parse_str(external) else {
@@ -176,14 +178,14 @@ async fn publish_snapshot(pool: &PgPool, kind: &str, mbid: Uuid) -> Result<Optio
     .fetch_optional(pool)
     .await?;
     if let Some((owner, upgrade)) = existing
-        && !(upgrade && musicbrainz::clickhouse_enabled())
+        && !upgrade
     {
         return Ok(owner);
     }
     // The progressive import publishes groups before editions. Re-read
     // those early groups once, when their edition list becomes available.
     if kind == "release_group"
-        && !musicbrainz::Mirror::published()
+        && !musicbrainz::Mirror::published(pool)
             .await?
             .is_some_and(|m| m.has("release"))
     {

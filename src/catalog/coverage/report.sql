@@ -11,8 +11,8 @@
     FROM screen_refs r JOIN members m USING(owner,id)
     GROUP BY m.domain,r.relation,r.kind,r.scheme,r.parent_scheme
 ), source_totals AS (
-    SELECT m.domain,s.provider,count(DISTINCT m.id) FILTER (WHERE s.document IS NOT NULL) AS saved_entities,
-        count(*) FILTER (WHERE s.document IS NOT NULL) AS saved_sources,
+    SELECT m.domain,s.provider,count(DISTINCT m.id) FILTER (WHERE s.revision>0) AS saved_entities,
+        count(*) FILTER (WHERE s.revision>0) AS saved_sources,
         count(*) FILTER (WHERE s.state IN ('queued','running')) AS pending,
         count(*) FILTER (WHERE s.state='missing') AS missing,
         count(*) FILTER (WHERE s.state='failed') AS failed

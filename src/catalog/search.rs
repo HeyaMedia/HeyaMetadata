@@ -4,13 +4,16 @@
 use super::lookup::{self, Hit};
 use crate::{
     archive::{self, ClickHouse},
-    musicbrainz::Mirror,
+    musicbrainz::{Find, Mirror},
 };
 use anyhow::Result;
 use serde::Deserialize;
+use serde_json::json;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
+
+mod served_page;
 
 #[derive(Deserialize)]
 pub(crate) struct Page<T> {
@@ -47,26 +50,6 @@ pub(crate) fn anchor(q: &str) -> &str {
 
 pub(crate) fn fold(column: &str) -> String {
     format!(r"replaceRegexpAll(lowerUTF8({column}),'[^\\p{{L}}\\p{{N}}\\n]','')")
-}
-
-pub(crate) fn mirror_predicate(q: &str) -> String {
-    if Uuid::parse_str(q).is_ok() {
-        return "mbid=toUUIDOrNull({q:String})".into();
-    }
-    let key = lookup::name_key(q);
-    let word = anchor(q);
-    if key.is_empty() || key == q || word.is_empty() {
-        return substring(q).into();
-    }
-    let indexed = if word.chars().nth(1).is_some() {
-        "hasAllTokens(search_text,{anchor:String}) AND "
-    } else {
-        ""
-    };
-    format!(
-        "{indexed}position(search_text,{{anchor:String}})>0 AND position({},{{key:String}})>0",
-        fold("search_text")
-    )
 }
 
 fn names_predicate(q: &str, key: &str) -> String {
@@ -127,6 +110,18 @@ pub(crate) async fn identities(
     db: &ClickHouse,
     ids: impl Iterator<Item = Uuid>,
 ) -> Result<HashMap<(String, Uuid), Uuid>> {
+    if super::served::ON {
+        let found: Vec<(String, Uuid, Uuid)> = sqlx::query_as(
+            "SELECT kind,mbid,entity_id FROM projection WHERE visible AND main AND mbid=ANY($1)",
+        )
+        .bind(ids.collect::<Vec<_>>())
+        .fetch_all(super::served::pool()?)
+        .await?;
+        return Ok(found
+            .into_iter()
+            .map(|(kind, mbid, id)| ((kind, mbid), id))
+            .collect());
+    }
     let keys = ids
         .map(|id| format!("'{id}'"))
         .collect::<Vec<_>>()
@@ -144,6 +139,60 @@ pub(crate) async fn identities(
         }
     }
     Ok(result)
+}
+
+/// The kinds of our MusicBrainz copy that the catalogue lists.
+const MIRRORED: [&str; 5] = ["artist", "release-group", "release", "recording", "work"];
+/// Matches of our MusicBrainz copy that join the catalogue's own.
+const MATCHES: i64 = 1000;
+
+/// Rows from PostgreSQL, written into a ClickHouse query as a table.
+fn rows(columns: &str, rows: impl Iterator<Item = serde_json::Value>) -> String {
+    let names: Vec<_> = columns
+        .split(',')
+        .filter_map(|column| column.split(' ').next())
+        .collect();
+    let mut data = String::new();
+    for row in rows {
+        let row: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| name.to_string())
+            .zip(row.as_array().cloned().unwrap_or_default())
+            .collect();
+        data.push_str(&serde_json::Value::Object(row).to_string());
+        data.push('\n');
+    }
+    // ClickHouse cannot tell the columns of no rows from the data.
+    if data.is_empty() {
+        let empty: Vec<_> = columns
+            .split(',')
+            .filter_map(|column| column.split_once(' '))
+            .map(|(name, kind)| format!("defaultValueOfTypeName('{kind}') AS {name}"))
+            .collect();
+        return format!("(SELECT {} LIMIT 0)", empty.join(","));
+    }
+    let data = data.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("format(JSONEachRow,'{columns}','{data}')")
+}
+
+/// How many artists the catalogue has, and their MusicBrainz IDs.
+async fn saved_artists(db: &ClickHouse) -> Result<(i64, Vec<Uuid>)> {
+    let text = db
+        .query(
+            "SELECT any(mbid) FROM heya_catalog WHERE deleted=0 AND kind='artist'
+             GROUP BY entity_id FORMAT JSONCompactEachRow",
+            &[],
+            vec![],
+        )
+        .await?;
+    let mut count = 0;
+    let mut mbids = Vec::new();
+    for line in text.lines() {
+        let (mbid,): (Option<Uuid>,) = serde_json::from_str(line)?;
+        count += 1;
+        mbids.extend(mbid);
+    }
+    Ok((count, mbids))
 }
 
 #[derive(Default)]
@@ -186,6 +235,9 @@ pub(crate) struct Row {
 
 impl Query<'_> {
     pub(crate) async fn page(&self, db: &ClickHouse, mirror: Option<&Mirror>) -> Result<Page<Row>> {
+        if super::served::ON {
+            return self.served_page(super::served::pool()?, mirror).await;
+        }
         let q = self.q.trim().to_lowercase();
         let key = lookup::name_key(self.q);
         let relevance = relevance(&q);
@@ -204,17 +256,10 @@ impl Query<'_> {
                 .join(",");
             predicate.push_str(&format!(" OR entity_id IN ({ids})"));
         }
-        let rank = if self.group == "music" {
-            match mirror.filter(|mirror| mirror.has("artist")) {
-                Some(mirror) => Some(mirror.rank().await?),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let dates = rank.as_ref().map(|rank| rank.rows());
         let mirror_matches = self.genre.is_empty() && matches!(self.provider, "" | "musicbrainz");
-        let music_browse = q.is_empty() && rank.is_some() && mirror_matches;
+        // Dates of artists come from the ranking of our MusicBrainz copy.
+        let ranked = mirror.filter(|m| self.group == "music" && m.has("artist"));
+        let music_browse = q.is_empty() && ranked.is_some() && mirror_matches;
         let music_order = music_browse && matches!(self.sort, "newest" | "oldest");
         let order = match self.sort {
             "newest" if music_order => "sort_date DESC,",
@@ -227,19 +272,52 @@ impl Query<'_> {
             }
             _ => "",
         };
+        // As text, IDs sort as they do in PostgreSQL, which pages the ranking.
         let tie = match (music_order, self.sort) {
-            (true, "newest") => "coalesce(musicbrainz,id) DESC,kind,id",
-            (true, "oldest") => "coalesce(musicbrainz,id),kind,id",
+            (true, "newest") => "toString(coalesce(musicbrainz,id)) DESC,kind,id",
+            (true, "oldest") => "toString(coalesce(musicbrainz,id)),kind,id",
             _ if !q.is_empty() => {
-                "lowerUTF8(title),kind,provider_count DESC,coalesce(musicbrainz,id),id"
+                "lowerUTF8(title),kind,provider_count DESC,toString(coalesce(musicbrainz,id)),id"
             }
-            _ => "lowerUTF8(title),kind,coalesce(musicbrainz,id),id",
+            _ => "lowerUTF8(title),kind,toString(coalesce(musicbrainz,id)),id",
         };
         // Alias resolution, date ranking and deduplication all read the same
         // matches. Evaluate them once per query. Very short terms can match
         // millions of rows, so keep those streaming.
         let reuse = q.chars().nth(2).is_some();
-        let results = if let Some(mirror) = mirror.filter(|_| !q.is_empty() && mirror_matches) {
+        let found = match mirror.filter(|_| !q.is_empty() && mirror_matches) {
+            Some(mirror) => {
+                let one = [mirror_kind.as_str()];
+                let kinds: &[&str] = if self.browse {
+                    &["artist"]
+                } else {
+                    match mirror_kind.as_str() {
+                        "" => &MIRRORED,
+                        kind if MIRRORED.contains(&kind) => &one,
+                        _ => &[],
+                    }
+                };
+                Some(
+                    mirror
+                        .find(&Find {
+                            q: &q,
+                            kinds,
+                            exact: self.titled,
+                            year: self.year,
+                            limit: MATCHES,
+                            ..Default::default()
+                        })
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        // The artists that the catalogue has, for their dates.
+        let saved = match ranked {
+            Some(_) => saved_artists(db).await?,
+            None => (0, Vec::new()),
+        };
+        let results = if let Some(found) = found {
             let own = predicate.clone();
             predicate.push_str(" OR (kind,mbid) IN (SELECT mirror_kind,musicbrainz FROM named)");
             // That OR keeps the text index from narrowing anything, and every
@@ -254,27 +332,21 @@ impl Query<'_> {
                         WHERE mbid IN (SELECT musicbrainz FROM named))"
                 );
             }
-            let kinds = if self.browse {
-                "AND kind='artist'"
-            } else {
-                "AND kind IN ('artist','release-group','release','recording','work')"
-            };
             let materialize = if reuse { "MATERIALIZED" } else { "" };
-            format!(
-                "named AS {materialize} (
-                    SELECT replaceAll(kind,'-','_') AS mirror_kind,mbid AS musicbrainz,
-                           title,date,
-                           {relevance} AS relevance
-                    {}
-                    {kinds}
-                    AND ({{year:String}}='' OR left(date,4)={{year:String}})
-                ),",
-                if self.titled {
-                    mirror.matching_titles(&q)
-                } else {
-                    mirror.matching_names(&q)
-                }
-            )
+            let rows = rows(
+                "mirror_kind String,musicbrainz UUID,title String,date String,relevance Int64,latest String",
+                found.iter().map(|m| {
+                    json!([
+                        m.kind().replace('-', "_"),
+                        m.mbid,
+                        m.title,
+                        m.date,
+                        m.rank,
+                        m.latest
+                    ])
+                }),
+            );
+            format!("named AS {materialize} (SELECT * FROM {rows}),")
         } else {
             String::new()
         };
@@ -303,10 +375,14 @@ impl Query<'_> {
         if self.group == "music" {
             joins.push_str(" LEFT ANY JOIN local_dates l ON c.id=l.artist");
             sort_date = "if(c.kind='artist',l.latest,c.date)".to_owned();
-            if let Some(dates) = &dates {
+            if let Some(mirror) = ranked {
+                let dates = mirror.latest(&saved.1).await?;
+                let dates = rows(
+                    "mbid UUID,latest String",
+                    dates.iter().map(|(mbid, latest)| json!([mbid, latest])),
+                );
                 joins.push_str(&format!(
-                    " LEFT ANY JOIN (SELECT mbid,latest {dates}
-                        AND mbid IN (SELECT musicbrainz FROM catalog_rows WHERE kind='artist')) m
+                    " LEFT ANY JOIN (SELECT mbid,latest FROM {dates}) m
                       ON c.kind='artist' AND c.musicbrainz=m.mbid"
                 ));
                 sort_date = "if(c.kind='artist',greatest(l.latest,m.latest),c.date)".to_owned();
@@ -315,50 +391,48 @@ impl Query<'_> {
 
         let mut sources = "SELECT *,'' AS photo FROM saved".to_owned();
         let mut total = None;
-        let mut paging = String::new();
-        let mut page_offset = "{offset:UInt64}";
-        if let (Some(mirror), Some(rank), true) = (mirror, &rank, music_browse) {
-            let dated = dates.as_deref().unwrap_or_default();
-            let mirror_order = match self.sort {
-                "newest" => "latest DESC,mbid DESC",
-                "oldest" => "if(latest='','9999-99-99',latest),mbid",
-                _ => "lowerUTF8(title),mbid",
+        let mut page_offset = "{offset:UInt64}".to_owned();
+        if let (Some(mirror), true) = (ranked, music_browse) {
+            // At most this many saved rows can precede the requested page.
+            // The ranking skips the rest of the offset before the two merge.
+            // With these filters, saved rows are not only artists.
+            let before = if self.provider.is_empty() && self.kinds.is_empty() {
+                self.offset.min(saved.0)
+            } else {
+                self.offset
             };
+            let (unsaved, artists) = mirror
+                .ranked(
+                    self.sort,
+                    &saved.1,
+                    self.limit + before,
+                    self.offset - before,
+                )
+                .await?;
+            let artists = rows(
+                "mbid UUID,title String,latest String",
+                artists.iter().map(|a| json!([a.mbid, a.title, a.latest])),
+            );
             sources.push_str(&format!(
                 " UNION ALL SELECT NULL AS id,'artist' AS kind,mbid AS musicbrainz,
                        title,'' AS language,'' AS date,latest AS sort_date,1 AS provider_count,
                        0 AS votes,0 AS relevance, '' AS photo
-                  FROM (SELECT mbid,title,latest {dated}
-                  AND mbid NOT IN (SELECT musicbrainz FROM catalog_rows WHERE kind='artist' AND musicbrainz IS NOT NULL)
-                  ORDER BY {mirror_order}
-                  LIMIT ({{limit:UInt64}}+page_offset) OFFSET ({{offset:UInt64}}-page_offset))"
+                  FROM {artists}"
             ));
-            // At most local_count saved rows can precede the requested page.
-            // Skip the earlier mirror rows in primary-key order before merging.
-            paging = ", (SELECT count() FROM catalog_rows) AS local_count,
-                      least(local_count,{offset:UInt64}) AS page_offset"
-                .to_owned();
-            page_offset = "page_offset";
+            page_offset = before.to_string();
             total = Some(format!(
-                "{} + toInt64(local_count) - toInt64(({})) AS full_total",
-                rank.total,
-                mirror.artist_identity_count()
+                "{unsaved} + toInt64((SELECT count() FROM catalog_rows)) AS full_total"
             ));
         } else if !results.is_empty() {
-            let (date_select, date_join) = if let Some(dates) = &dates {
-                (
-                    "if(n.mirror_kind='artist',m.latest,n.date)",
-                    format!(" LEFT ANY JOIN (SELECT mbid,latest {dates}
-                              AND mbid IN (SELECT musicbrainz FROM named WHERE mirror_kind='artist')) m
-                              ON n.mirror_kind='artist' AND n.musicbrainz=m.mbid"),
-                )
+            let date_select = if ranked.is_some() {
+                "if(n.mirror_kind='artist',n.latest,n.date)"
             } else {
-                ("n.date", String::new())
+                "n.date"
             };
             sources.push_str(&format!(
                 " UNION ALL SELECT NULL AS id,n.mirror_kind AS kind,n.musicbrainz,n.title,
                     '' AS language,n.date,{date_select} AS sort_date,1 AS provider_count,0 AS votes,n.relevance, '' AS photo
-                  FROM named n {date_join}
+                  FROM named n
                   WHERE (n.mirror_kind,n.musicbrainz) NOT IN (
                      SELECT kind,musicbrainz FROM catalog_rows WHERE musicbrainz IS NOT NULL)"
             ));
@@ -408,7 +482,7 @@ impl Query<'_> {
                     c.language AS language,c.date AS date,{sort_date} AS sort_date,
                     c.provider_count AS provider_count,c.votes AS votes,c.relevance AS relevance
                 FROM catalog_rows c {joins}
-             ) {paging}
+             )
              SELECT id,kind,musicbrainz,title,language,date,sort_date,provider_count AS providers,photo,relevance{count}
              FROM ({sources})
              ORDER BY relevance,{order} {tie}
@@ -416,7 +490,7 @@ impl Query<'_> {
              SETTINGS {settings},output_format_json_quote_64bit_integers=0 FORMAT JSON"
         );
         let data = db
-            .query(
+            .query_long(
                 &sql,
                 &[
                     ("q", &param(&q)),
@@ -426,7 +500,6 @@ impl Query<'_> {
                     ("kinds", &self.kinds.join(",")),
                     ("company_kind", self.company.unwrap_or_default().0),
                     ("company_id", self.company.unwrap_or_default().1),
-                    ("mb_kind", &param(&mirror_kind)),
                     ("lang", self.language),
                     (
                         "year",
@@ -438,7 +511,6 @@ impl Query<'_> {
                     ("limit", &self.limit.to_string()),
                     ("offset", &self.offset.to_string()),
                 ],
-                vec![],
             )
             .await?;
         let mut page: Page<Row> = serde_json::from_str(&data)?;
@@ -451,41 +523,45 @@ impl Query<'_> {
     pub(super) async fn hits(&self, mirror: Option<&Mirror>) -> Result<Vec<Hit>> {
         let db = ClickHouse::connect()?;
         let mut results = self.page(&db, mirror).await?.data;
-        let ids = editions(
-            results
-                .iter()
-                .filter(|h| h.language != self.language)
-                .filter_map(Row::edition),
-        );
-        if !ids.is_empty() {
-            let response = db
-                .query(
-                    &format!(
-                        "SELECT entity_id,language,localized FROM heya_catalog
-                    WHERE deleted=0 AND {ids} FORMAT JSONCompactEachRow"
-                    ),
-                    &[],
-                    vec![],
-                )
-                .await?;
-            for line in response.lines() {
-                let (id, lang, raw): (Uuid, String, String) = serde_json::from_str(line)?;
-                if let Some(title) = archive::catalog::localized_text(
-                    &serde_json::from_str(&raw)?,
-                    self.language,
-                    "title",
-                ) && let Some(text) = title["value"].as_str()
-                    && let Some(hit) = results
-                        .iter_mut()
-                        .find(|h| h.id == Some(id) && h.language == lang)
-                    && !super::store::keeps_name(
-                        &hit.kind,
-                        self.language,
-                        &hit.title,
-                        title["source"].as_str().unwrap_or_default(),
+        if super::served::ON {
+            self.translate(&mut results).await?;
+        } else {
+            let ids = editions(
+                results
+                    .iter()
+                    .filter(|h| h.language != self.language)
+                    .filter_map(Row::edition),
+            );
+            if !ids.is_empty() {
+                let response = db
+                    .query(
+                        &format!(
+                            "SELECT entity_id,language,localized FROM heya_catalog
+                        WHERE deleted=0 AND {ids} FORMAT JSONCompactEachRow"
+                        ),
+                        &[],
+                        vec![],
                     )
-                {
-                    hit.title = text.into();
+                    .await?;
+                for line in response.lines() {
+                    let (id, lang, raw): (Uuid, String, String) = serde_json::from_str(line)?;
+                    if let Some(title) = archive::catalog::localized_text(
+                        &serde_json::from_str(&raw)?,
+                        self.language,
+                        "title",
+                    ) && let Some(text) = title["value"].as_str()
+                        && let Some(hit) = results
+                            .iter_mut()
+                            .find(|h| h.id == Some(id) && h.language == lang)
+                        && !super::store::keeps_name(
+                            &hit.kind,
+                            self.language,
+                            &hit.title,
+                            title["source"].as_str().unwrap_or_default(),
+                        )
+                    {
+                        hit.title = text.into();
+                    }
                 }
             }
         }
@@ -512,6 +588,50 @@ impl Query<'_> {
                 ..Default::default()
             })
             .collect())
+    }
+}
+
+impl Query<'_> {
+    /// The titles of the hits in the language asked for, in one statement.
+    async fn translate(&self, results: &mut [Row]) -> Result<()> {
+        let editions: Vec<(Uuid, String)> = results
+            .iter()
+            .filter(|h| h.language != self.language)
+            .filter_map(Row::edition)
+            .map(|(id, language)| (id, language.to_owned()))
+            .collect();
+        if editions.is_empty() {
+            return Ok(());
+        }
+        let rows = super::served::read::titles(&editions).await?;
+        for hit in results {
+            if hit.language == self.language {
+                continue;
+            }
+            let variants: serde_json::Map<_, _> = rows
+                .iter()
+                .filter(|r| Some(r.entity_id) == hit.id && r.language == hit.language)
+                .map(|r| {
+                    let value = json!({"title": {"value": r.title, "source": r.source}});
+                    (r.tag.clone(), value)
+                })
+                .collect();
+            if let Some(title) = archive::catalog::localized_text(
+                &serde_json::Value::Object(variants),
+                self.language,
+                "title",
+            ) && let Some(text) = title["value"].as_str()
+                && !super::store::keeps_name(
+                    &hit.kind,
+                    self.language,
+                    &hit.title,
+                    title["source"].as_str().unwrap_or_default(),
+                )
+            {
+                hit.title = text.into();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -613,7 +733,7 @@ pub(crate) async fn find(
         offset,
         ..Default::default()
     }
-    .hits(Mirror::published().await?.as_ref())
+    .hits(Mirror::published(pool).await?.as_ref())
     .await?;
     if offset == 0 {
         super::found::extend(pool, &mut hits, query, kind, year, limit).await?;

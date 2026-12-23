@@ -13,7 +13,9 @@ pub(in crate::http) async fn read(
     };
     let mut videos = Vec::new();
     if let Some(artist) = center.mbid {
-        let mirror = Mirror::published().await.map_err(ApiError::unavailable)?;
+        let mirror = Mirror::published(pool)
+            .await
+            .map_err(ApiError::unavailable)?;
         if let Some(mirror) = mirror.filter(|m| m.has("recording")) {
             videos = mirror.videos(artist).await.map_err(ApiError::unavailable)?;
         }

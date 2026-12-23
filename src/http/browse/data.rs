@@ -12,6 +12,7 @@ use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 mod results;
+mod served;
 
 const INDEX: &str = concat!(
     include_str!("saved.sql"),
@@ -52,6 +53,11 @@ pub struct Tile {
     pub year: Option<String>,
     pub sort_date: Option<String>,
     pub detail: Option<Json<Detail>>,
+    /// Read from the row instead of `detail` when records are not copied.
+    #[sqlx(default)]
+    pub summary: Option<String>,
+    #[sqlx(default)]
+    pub popularity: Option<f64>,
     pub overview: Option<String>,
     pub genres: Option<Json<Vec<String>>>,
     pub ratings: Option<Json<Vec<Rating>>>,
@@ -61,6 +67,19 @@ pub struct Tile {
 }
 
 impl Tile {
+    /// The short line that the kind of record adds, such as a running time.
+    pub(super) fn summary(&self) -> Option<String> {
+        self.summary
+            .clone()
+            .or_else(|| self.detail.as_deref().and_then(super::summary))
+    }
+    pub(super) fn popularity(&self) -> f64 {
+        match self.detail.as_deref() {
+            Some(Detail::Movie(f)) => f.popularity,
+            _ => self.popularity,
+        }
+        .unwrap_or_default()
+    }
     pub(super) fn href(&self) -> String {
         if self.kind == "artist"
             || self.kind == "release_group" && crate::musicbrainz::read_enabled()
@@ -88,7 +107,7 @@ pub async fn tiles(pool: &PgPool, f: &super::Filters, artist_images: bool) -> Re
                     && f.genre.is_empty()
                     && matches!(f.provider.as_str(), "" | "musicbrainz")
             {
-                Mirror::published().await.unwrap_or_else(|error| {
+                Mirror::published(pool).await.unwrap_or_else(|error| {
                     tracing::warn!(%error, "MusicBrainz catalogue unavailable");
                     None
                 })
@@ -170,6 +189,9 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
     if page.data.is_empty() {
         return Ok(Vec::new());
     }
+    if crate::catalog::served::ON {
+        return served::tiles(page).await;
+    }
     let ids = search::editions(page.data.iter().filter_map(search::Row::edition));
     let mut details = std::collections::HashMap::new();
     if !ids.is_empty() {
@@ -230,6 +252,8 @@ async fn query_tiles(mut query: search::Query<'_>, mirror: Option<&Mirror>) -> R
             year: row.date.get(..4).map(str::to_owned),
             sort_date: (!row.sort_date.is_empty()).then_some(row.sort_date),
             detail: display.detail.map(Json),
+            summary: None,
+            popularity: None,
             overview: display.overview,
             genres: display.genres.map(Json),
             ratings: display.ratings.map(Json),
@@ -273,6 +297,9 @@ pub(super) async fn artwork(
     let mut art = std::collections::HashMap::new();
     if ids.is_empty() {
         return Ok(art);
+    }
+    if crate::catalog::served::ON {
+        return served::art(&ids.iter().map(|i| i.0).collect::<Vec<_>>()).await;
     }
     let keys = search::editions(ids.iter().map(|(id, lang)| (*id, lang.as_str())));
     let response = db

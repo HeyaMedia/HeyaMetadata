@@ -18,7 +18,9 @@ pub(in crate::http) async fn read(
     };
     let document = match center.mbid {
         // An unreadable mirror is an error, not an artist without members.
-        Some(mbid) => mirror::raw(mbid).await.map_err(ApiError::unavailable)?,
+        Some(mbid) => mirror::raw(pool, mbid)
+            .await
+            .map_err(ApiError::unavailable)?,
         None => None,
     };
     let mut out = ArtistMemberships {

@@ -1,5 +1,5 @@
 mod activity;
-mod browse;
+pub(crate) mod browse;
 mod catalog;
 mod contract;
 mod directory;

@@ -10,6 +10,7 @@ mod mirror;
 pub(in crate::http) mod videos;
 
 use super::*;
+use crate::catalog::served;
 use crate::{
     archive::{self, ClickHouse},
     catalog::{model::Link, music},
@@ -624,6 +625,11 @@ async fn records(
     count: &'static str,
     limit: i64,
 ) -> Result<Vec<RecordRow>, ApiError> {
+    if served::ON {
+        return connected(count.contains("member"), limit)
+            .await
+            .map_err(ApiError::unavailable);
+    }
     if archive::catalog_enabled() {
         let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
         let rows = db
@@ -673,6 +679,71 @@ async fn records(
         .fetch_all(pool)
         .await
         .map_err(ApiError::unavailable)
+}
+
+/// The artists with the most similar artists, or with the most members and
+/// bands, from the links of the rows.
+async fn connected(members: bool, limit: i64) -> anyhow::Result<Vec<RecordRow>> {
+    let db = ClickHouse::connect()?;
+    let linked = if members {
+        // From providers, with a musician named as MusicBrainz knows them, and
+        // from the band relations of `mb`, read from both ends.
+        format!(
+            "SELECT p.entity_id,coalesce(CASE WHEN t.name='musicbrainz' THEN r.value END,x.value,
+                     r.value,m.name) AS who
+             FROM member m
+             JOIN {sources} s ON s.source_key=m.source
+             JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible AND p.kind='artist'
+             LEFT JOIN reference r ON r.id=m.member
+             LEFT JOIN word t ON t.id=r.scheme
+             LEFT JOIN claim c ON c.kind='artist' AND c.scheme=t.name AND c.value=r.value
+             LEFT JOIN claim x ON x.entity_id=c.entity_id AND x.scheme='musicbrainz'
+             UNION
+             SELECT p.entity_id,o.mbid::text
+             FROM mb.link_type y
+             JOIN mb.link l ON l.type=y.id
+             CROSS JOIN LATERAL (VALUES (l.a,l.b),(l.b,l.a)) e(own,other)
+             JOIN mb.item a ON a.id=e.own AND a.kind=2
+             JOIN projection p ON p.mbid=a.mbid AND p.main AND p.visible AND p.kind='artist'
+             JOIN mb.item o ON o.id=e.other AND o.kind=2
+             WHERE y.name='member of band'",
+            sources = served::read::SOURCES
+        )
+    } else {
+        format!(
+            "SELECT DISTINCT p.entity_id,coalesce(m.title::text,m.name) AS who
+             FROM similar_title m
+             JOIN {sources} s ON s.source_key=m.source
+             JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible AND p.kind='artist'
+             WHERE NOT m.recommended",
+            sources = served::read::SOURCES
+        )
+    };
+    let rows: Vec<(Uuid, String, String, i64, Option<Uuid>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT p.entity_id,p.kind,p.title,f.n,p.mbid
+             FROM (SELECT entity_id,count(*) AS n FROM ({linked}) found GROUP BY entity_id) f
+             JOIN projection p ON p.entity_id=f.entity_id AND p.main
+             ORDER BY f.n DESC,p.title,p.entity_id LIMIT $1"
+        )))
+        .bind(limit)
+        .fetch_all(served::pool()?)
+        .await?;
+    let ids: Vec<_> = rows.iter().map(|r| (r.0, "und".to_owned())).collect();
+    let mut art = data::artwork(&db, &ids).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, title, n, mbid)| {
+            (
+                id,
+                kind,
+                Some(title),
+                sqlx::types::Json(art.remove(&id).unwrap_or_default()),
+                n,
+                mbid.map(|id| id.to_string()),
+            )
+        })
+        .collect())
 }
 
 /// Where to start: a search, the artists with the most similar artists, and

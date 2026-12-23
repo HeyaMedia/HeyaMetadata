@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::Result;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -17,6 +17,77 @@ use uuid::Uuid;
 pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
     if ids.is_empty() || !crate::archive::catalog_enabled() {
         return Ok(0);
+    }
+    let unpublished: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM unnest($1::uuid[]) id
+         WHERE NOT EXISTS (SELECT FROM projection WHERE entity_id=id)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let found = described(pool, &mut *pool.acquire().await?, &unpublished).await?;
+    let mut pages = BTreeMap::new();
+    let mut count = 0;
+    for Described {
+        record,
+        links,
+        root,
+        external,
+        generation,
+        value,
+    } in found
+    {
+        if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(root) {
+            entry.insert(super::translations::pages(pool, root).await?);
+        }
+        let mut tx = pool.begin().await?;
+        store::lock(&mut tx).await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM claim c JOIN dependency d ON d.target=c.entity_id
+             JOIN entity e ON e.id=c.entity_id AND NOT e.retired AND e.redirect IS NULL
+             JOIN entity p ON p.id=d.source AND NOT p.retired AND p.redirect IS NULL
+             JOIN source_record s ON s.entity_id=p.id AND s.generation=$4 AND s.document IS NOT NULL
+               AND s.provider='tvdb' AND s.external=$5
+             WHERE c.entity_id=$1 AND c.scheme='tvdb' AND c.value=$2 AND p.id=$3
+               AND NOT EXISTS (SELECT FROM projection WHERE entity_id=$1))",
+        )
+        .bind(record.id)
+        .bind(&value)
+        .bind(root)
+        .bind(generation)
+        .bind(&external)
+        .fetch_one(&mut *tx)
+        .await?;
+        if valid {
+            store::save(&mut tx, record.clone(), &links).await?;
+            super::translations::publish(&mut tx, &record, &value, &pages[&root]).await?;
+            count += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(count)
+}
+
+/// An episode that only the saved answer for its series describes.
+pub(super) struct Described {
+    pub record: Record,
+    pub links: Vec<Link>,
+    root: Uuid,
+    external: String,
+    generation: Uuid,
+    /// The TVDB ID of the episode.
+    value: String,
+}
+
+/// The episodes among `ids` as the TVDB answer for their series has them.
+pub(super) async fn described(
+    pool: &PgPool,
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<Vec<Described>> {
+    let mut found = Vec::new();
+    if ids.is_empty() {
+        return Ok(found);
     }
     let rows: Vec<(Uuid, String, String, Uuid, String, Uuid)> = sqlx::query_as(
         "SELECT c.entity_id,c.kind,c.value,s.entity_id,s.external,s.generation
@@ -28,21 +99,21 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
             AND s.kind=CASE c.kind WHEN 'anime_episode' THEN 'anime' ELSE 'tv' END
          WHERE c.entity_id=ANY($1) AND c.kind IN ('episode','anime_episode') AND c.scheme='tvdb'
            AND child.redirect IS NULL AND NOT child.retired
-           AND NOT EXISTS (SELECT FROM projection p WHERE p.entity_id=c.entity_id)
          ORDER BY s.entity_id,c.entity_id",
-    ).bind(ids).fetch_all(pool).await?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let archive = crate::archive::ClickHouse::connect()?;
-    let mut count = 0;
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
     for group in rows.chunk_by(|a, b| a.3 == b.3) {
         let (_, _, _, root, external, generation) = &group[0];
-        let raw = archive.query(
-            "SELECT body FROM heya_provider FINAL WHERE entity_id={id:UUID} AND provider='tvdb'
-             AND external={tvdb:String} AND representation='upstream' ORDER BY seq DESC LIMIT 1 FORMAT RawBLOB",
-            &[("id", &root.to_string()), ("tvdb", external)], vec![],
-        ).await?;
+        let kind = if group[0].1 == "anime_episode" {
+            "anime"
+        } else {
+            "tv"
+        };
+        let Some(raw) = crate::archive::answers::newest(pool, "tvdb", kind, external).await? else {
+            continue;
+        };
         let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -61,7 +132,6 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
                     .or_insert(Some(ep));
             }
         }
-        let pages = super::translations::pages(pool, *root).await?;
         for (target, kind, value, _, _, _) in group {
             if rows.iter().filter(|x| x.0 == *target).count() != 1 {
                 continue;
@@ -82,26 +152,26 @@ pub(super) async fn materialize(pool: &PgPool, ids: &[Uuid]) -> Result<usize> {
             let Some((record, links)) = merge::combine(*target, claims, "und", &[input]) else {
                 continue;
             };
-            let mut tx = pool.begin().await?;
-            store::lock(&mut tx).await?;
-            let valid: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM claim c JOIN dependency d ON d.target=c.entity_id
-                 JOIN entity e ON e.id=c.entity_id AND NOT e.retired AND e.redirect IS NULL
-                 JOIN entity p ON p.id=d.source AND NOT p.retired AND p.redirect IS NULL
-                 JOIN source_record s ON s.entity_id=p.id AND s.generation=$4 AND s.document IS NOT NULL
-                   AND s.provider='tvdb' AND s.external=$5
-                 WHERE c.entity_id=$1 AND c.scheme='tvdb' AND c.value=$2 AND p.id=$3
-                   AND NOT EXISTS (SELECT FROM projection WHERE entity_id=$1))",
-            ).bind(target).bind(value).bind(root).bind(generation).bind(external).fetch_one(&mut *tx).await?;
-            if valid {
-                store::save(&mut tx, record.clone(), &links).await?;
-                super::translations::publish(&mut tx, &record, value, &pages).await?;
-                count += 1;
-            }
-            tx.commit().await?;
+            found.push(Described {
+                record,
+                links,
+                root: *root,
+                external: external.clone(),
+                generation: *generation,
+                value: value.clone(),
+            });
         }
     }
-    Ok(count)
+    Ok(found)
+}
+
+/// The seasons that TVDB's aired order adds to a series.
+pub(super) struct Plan {
+    tvdb: String,
+    anime: bool,
+    groups: BTreeMap<i32, BTreeMap<i32, Link>>,
+    /// The new links to seasons. Name their targets before `seasons`.
+    pub additions: Vec<Link>,
 }
 
 /// Fill gaps in the series hierarchy from TVDB aired positions. A published
@@ -111,16 +181,33 @@ pub(super) async fn fill_seasons(
     root: &mut Record,
     links: &mut Vec<Link>,
 ) -> Result<()> {
-    let (series, anime) = match &mut root.detail {
+    let Some(mut plan) = plan(root, links) else {
+        return Ok(());
+    };
+    super::relations::attach(tx, root.id, &mut plan.additions).await?;
+    for (record, mut episodes) in seasons(root, links, plan) {
+        let id = record.id;
+        sqlx::query("DELETE FROM dependency WHERE source=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        super::relations::attach(tx, id, &mut episodes).await?;
+        store::save(tx, record, &episodes).await?;
+    }
+    Ok(())
+}
+
+pub(super) fn plan(root: &Record, links: &[Link]) -> Option<Plan> {
+    let (series, anime) = match &root.detail {
         Detail::Tv(s) => (s, false),
         Detail::Anime(s) => (s, true),
-        _ => return Ok(()),
+        _ => return None,
     };
     let Some(tvdb) = root.ids.get("tvdb").filter(|s| super::lookup::positive(s)) else {
-        return Ok(());
+        return None;
     };
     if !series.season_order.is_empty() {
-        return Ok(());
+        return None;
     }
     let existing: BTreeSet<_> = links
         .iter()
@@ -130,7 +217,7 @@ pub(super) async fn fill_seasons(
     let mut groups = BTreeMap::<i32, BTreeMap<i32, Link>>::new();
     let mut ambiguous = BTreeSet::new();
     let mut seen = BTreeMap::new();
-    for link in links.iter() {
+    for link in links {
         if link.relation != "placement" || link.source.as_deref() != Some("tvdb") {
             continue;
         }
@@ -171,9 +258,9 @@ pub(super) async fn fill_seasons(
     }
     groups.retain(|number, _| !ambiguous.contains(number));
     if groups.is_empty() || groups.len() > 128 {
-        return Ok(());
+        return None;
     }
-    let mut additions: Vec<Link> = groups
+    let additions: Vec<Link> = groups
         .iter()
         .map(|(&number, eps)| Link {
             source: Some("tvdb".into()),
@@ -193,7 +280,27 @@ pub(super) async fn fill_seasons(
             ..Default::default()
         })
         .collect();
-    super::relations::attach(tx, root.id, &mut additions).await?;
+    Some(Plan {
+        tvdb: tvdb.clone(),
+        anime,
+        groups,
+        additions,
+    })
+}
+
+/// Add the planned links to the series and make a record for each new season.
+pub(super) fn seasons(
+    root: &mut Record,
+    links: &mut Vec<Link>,
+    plan: Plan,
+) -> Vec<(Record, Vec<Link>)> {
+    let Plan {
+        tvdb,
+        anime,
+        mut groups,
+        additions,
+    } = plan;
+    let mut records = Vec::new();
     for link in additions {
         let (Some(id), Some(number)) = (link.entity_id, link.position) else {
             continue;
@@ -201,12 +308,7 @@ pub(super) async fn fill_seasons(
         let Some(group) = groups.remove(&number) else {
             continue;
         };
-        let mut episodes: Vec<_> = group.into_values().collect();
-        sqlx::query("DELETE FROM dependency WHERE source=$1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-        super::relations::attach(tx, id, &mut episodes).await?;
+        let episodes: Vec<_> = group.into_values().collect();
         let data = Season {
             series_id: tvdb.clone(),
             number,
@@ -245,17 +347,19 @@ pub(super) async fn fill_seasons(
             counts: BTreeMap::new(),
             policy: root.policy,
         };
-        store::save(tx, record, &episodes).await?;
+        records.push((record, episodes));
         links.push(link);
     }
     let count = links
         .iter()
         .filter(|l| l.relation == "season" && l.position.is_some_and(|n| n > 0))
         .count() as i32;
-    if count > 0 {
+    if count > 0
+        && let Detail::Tv(series) | Detail::Anime(series) = &mut root.detail
+    {
         series.seasons = Some(series.seasons.unwrap_or_default().max(count));
     }
-    Ok(())
+    records
 }
 
 fn id(v: &Value) -> Option<String> {

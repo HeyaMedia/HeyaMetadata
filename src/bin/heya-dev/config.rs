@@ -75,8 +75,12 @@ impl Launch {
             "metadata-once only serves HTTP"
         );
         ensure!(
-            args.binary.is_none() || matches!(args.service, Service::Backend | Service::Metadata),
-            "--binary only runs backend or metadata"
+            args.binary.is_none()
+                || matches!(
+                    args.service,
+                    Service::Backend | Service::Metadata | Service::MetadataRun
+                ),
+            "--binary does not run metadata-once"
         );
         let root = match args.workspace {
             Some(path) => path.canonicalize()?,
