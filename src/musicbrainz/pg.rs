@@ -563,6 +563,11 @@ pub(crate) enum Relation {
     Releases,
 }
 
+/// From this many release groups on, an artist's page of them is read by date.
+const MANY: i64 = 20_000;
+/// How far into such a list the walk by date is still the shorter way.
+const NEAR: i64 = 2_000;
+
 impl Relation {
     pub(super) fn kind(self) -> &'static str {
         match self {
@@ -793,6 +798,11 @@ impl Mirror {
         offset: i64,
     ) -> Result<Vec<(i64, Value)>> {
         let kind = relation.kind();
+        if let (Relation::Groups, Some(limit), true) = (relation, limit, offset < NEAR)
+            && let Some(rows) = self.newest_of_many(id, limit, offset).await?
+        {
+            return Ok(rows);
+        }
         let from = match relation {
             Relation::Groups => {
                 "SELECT x.id,x.uuid AS mbid,x.date FROM items a
@@ -828,6 +838,51 @@ impl Mirror {
         rows.into_iter()
             .map(|(total, text)| Ok((total, record::summary(kind, &item_row(&text)?))))
             .collect()
+    }
+
+    /// The newest release groups of an artist who has a great many, such as
+    /// "Various Artists": every tenth one is theirs, so walking all of them by
+    /// date finds a page long before theirs could be sorted. None for others.
+    async fn newest_of_many(
+        &self,
+        id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Option<Vec<(i64, Value)>>> {
+        let (artist, total): (Option<i32>, i64) = sqlx::query_as(
+            "SELECT min(a.id),count(d.item_id) FROM items a
+             JOIN artist_credit_names c ON c.artist_id=a.id
+             JOIN albums d ON d.artist_credit_id=c.artist_credit_id
+             WHERE a.uuid=$1 AND a.kind='artist'",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(artist) = artist.filter(|_| total >= MANY) else {
+            return Ok(None);
+        };
+        // The inner query is one value per album, so the planner keeps to the
+        // order of the index and stops at the end of the page.
+        let page: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT x.uuid FROM items x WHERE x.kind='album' AND (
+                 SELECT true FROM albums d
+                 JOIN artist_credit_names c ON c.artist_credit_id=d.artist_credit_id
+                 JOIN musicbrainz_records m ON m.item_id=d.item_id
+                 WHERE d.item_id=x.id AND c.artist_id=$1 LIMIT 1)
+             ORDER BY x.date DESC NULLS LAST,x.uuid LIMIT $2 OFFSET $3",
+        )
+        .bind(artist)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut docs = self.items("release-group", &page).await?;
+        Ok(Some(
+            page.iter()
+                .filter_map(|id| docs.remove(id))
+                .map(|doc| (total, record::summary("release-group", &doc)))
+                .collect(),
+        ))
     }
 
     /// As `list` for many records at once, in one statement: at most `limit`
