@@ -68,6 +68,70 @@ struct Seen {
 }
 
 impl Plan {
+    /// Kept beside the documents, so that a restart does not have to look up
+    /// every revision again.
+    fn file(root: Uuid) -> PathBuf {
+        let id = root.simple().to_string();
+        crate::storage::dir("documents")
+            .join(&id[30..])
+            .join(format!("{id}.plan"))
+    }
+
+    async fn save(&self) -> Result<()> {
+        // A few are read as quickly from the database.
+        if self.items.len() < 50 {
+            return Ok(());
+        }
+        let mut out = Vec::with_capacity(24 + self.items.len() * 28);
+        for number in [
+            self.seen.change,
+            self.seen.oldest,
+            self.seen.packet.unwrap_or(-1),
+        ] {
+            out.extend(number.to_le_bytes());
+        }
+        for (item, id, revision) in &self.items {
+            out.extend(item.to_le_bytes());
+            out.extend(id.as_bytes());
+            out.extend(revision.to_le_bytes());
+        }
+        let path = Self::file(self.root);
+        tokio::fs::create_dir_all(path.parent().context("document folder")?).await?;
+        let part = path.with_extension(format!("{}.part", Uuid::new_v4().simple()));
+        tokio::fs::write(&part, out).await?;
+        tokio::fs::rename(&part, path).await?;
+        Ok(())
+    }
+
+    /// What was kept. Only good as the start of a new plan.
+    async fn load(root: Uuid) -> Option<Self> {
+        let body = tokio::fs::read(Self::file(root)).await.ok()?;
+        let (head, rows) = body.split_at_checked(24)?;
+        let number = |bytes: &[u8]| Some(i64::from_le_bytes(bytes.try_into().ok()?));
+        let items = rows
+            .chunks_exact(28)
+            .map(|row| {
+                Some((
+                    i32::from_le_bytes(row[..4].try_into().ok()?),
+                    Uuid::from_slice(&row[4..20]).ok()?,
+                    number(&row[20..])?,
+                ))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            root,
+            version: String::new(),
+            items,
+            split: false,
+            made: Instant::now(),
+            seen: Seen {
+                change: number(&head[..8])?,
+                oldest: number(&head[8..16])?,
+                packet: Some(number(&head[16..])?).filter(|n| *n >= 0),
+            },
+        })
+    }
+
     fn revision(&self, item: i32) -> Option<i64> {
         let at = self.items.binary_search_by_key(&item, |i| i.0).ok()?;
         Some(self.items[at].2)
@@ -188,7 +252,11 @@ async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> 
     .fetch_one(pool)
     .await?;
     // Most of what an earlier plan holds is as it was. The feed says what not.
-    let before = plans().get(&root).cloned();
+    let known = plans().get(&root).cloned();
+    let before = match known {
+        Some(plan) => Some(plan),
+        None => Plan::load(uuid).await.map(Arc::new),
+    };
     let changed = match &before {
         Some(old) if old.seen.packet == seen.packet && old.seen.change >= seen.oldest => {
             changed_since(pool, old.seen.change).await?
@@ -230,6 +298,9 @@ async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> 
         made: Instant::now(),
         seen,
     });
+    if let Err(error) = plan.save().await {
+        tracing::warn!(root=%uuid, %error, "could not keep what a document holds");
+    }
     let mut plans = plans();
     if plans.len() >= KNOWN {
         // An old one still saves most of the work of its next version.
