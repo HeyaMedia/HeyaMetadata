@@ -31,7 +31,9 @@ pub async fn connect() -> Result<PgPool> {
     let url = env::var("HEYA_METADATA_DATABASE_URL")
         .context("set HEYA_METADATA_DATABASE_URL to a dedicated PostgreSQL database")?;
     PgPoolOptions::new()
-        .max_connections(24)
+        // Sixteen workers can each hold one while waiting for a lock, beside
+        // two dozen requests of one client.
+        .max_connections(40)
         .acquire_timeout(Duration::from_secs(5))
         .after_connect(|conn, _| {
             Box::pin(async move {

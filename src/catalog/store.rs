@@ -48,15 +48,25 @@ const ENTITY_SEED: i64 = 27090345;
 const MOST_CLAIM_LOCKS: usize = 256;
 
 /// Exclude every other publication until this transaction ends.
-pub async fn lock(tx: &mut Tx<'_>) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(IDENTITY_GATE)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("SELECT head FROM stream FOR UPDATE")
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
+#[track_caller]
+pub fn lock(tx: &mut Tx<'_>) -> impl Future<Output = Result<()>> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let started = std::time::Instant::now();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(IDENTITY_GATE)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("SELECT head FROM stream FOR UPDATE")
+            .execute(&mut **tx)
+            .await?;
+        tracing::info!(
+            %caller,
+            waited_ms = started.elapsed().as_millis() as u64,
+            "took the whole gate"
+        );
+        Ok(())
+    }
 }
 
 // KEY SHARE still excludes a FOR UPDATE, but lets a commit advance the head.
@@ -121,10 +131,20 @@ fn narrow(key: &SourceKey) -> bool {
 
 /// Lock what one such publication can create: its own claims and the stubs
 /// that `relations::attach` adds for links nobody has named before.
-async fn lock_narrow(tx: &mut Tx<'_>, kind: &str, facts: &Facts) -> Result<bool> {
+async fn lock_narrow(tx: &mut Tx<'_>, key: &SourceKey, facts: &Facts) -> Result<bool> {
     // Two records under these claims may be joined, which moves claims and
-    // rebuilds other records. That needs the whole gate.
-    if resolve(&mut **tx, kind, &facts.ids).await?.len() > 1 {
+    // rebuilds other records. That needs the whole gate. Count them as `publish`
+    // will: without the store claims that another record keeps.
+    let kind = key.kind.as_str();
+    let mut owned = facts.ids.clone();
+    let verified = key.provider == "musicbrainz"
+        && (owned.get("musicbrainz") == Some(&key.external)
+            || super::music::mergeable(kind) && super::music::mbid(&key.external).is_some());
+    if verified {
+        music_claims(tx, kind, &mut owned).await?;
+    }
+    if resolve(&mut **tx, kind, &owned).await?.len() > 1 {
+        tracing::info!(kind, "publication takes the whole gate to join records");
         return Ok(false);
     }
     let links: BTreeSet<_> = facts
@@ -151,11 +171,16 @@ async fn lock_narrow(tx: &mut Tx<'_>, kind: &str, facts: &Facts) -> Result<bool>
     // A savepoint, so that the locks can be given back.
     let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
     if !lock_claims(&mut attempt, &keys).await? {
+        tracing::info!(
+            kind,
+            new = new.len(),
+            "publication takes the whole gate for new links"
+        );
         return Ok(false);
     }
     // Nobody else can add these claims now. A second record may have appeared
     // while we waited, and joining it needs the whole gate.
-    if resolve(&mut *attempt, kind, &facts.ids).await?.len() > 1 {
+    if resolve(&mut *attempt, kind, &owned).await?.len() > 1 {
         attempt.rollback().await?;
         return Ok(false);
     }
@@ -411,9 +436,16 @@ pub async fn publish(
     .fetch_one(&mut **tx)
     .await?;
     let previous = source_facts(saved, archived, sha).await?;
-    let shared = narrow(key) && lock_narrow(tx, &key.kind, facts).await?;
+    let shared = narrow(key) && lock_narrow(tx, key, facts).await?;
     if !shared {
+        let started = std::time::Instant::now();
         lock(tx).await?;
+        tracing::info!(
+            provider = key.provider,
+            kind = key.kind,
+            waited_ms = started.elapsed().as_millis() as u64,
+            "publication holds the whole gate"
+        );
     }
     let valid: bool = sqlx::query_scalar(
         "SELECT lease_until>clock_timestamp() AND deadline>clock_timestamp()
@@ -476,7 +508,11 @@ pub async fn publish(
     if identity.provider == "musicbrainz" && claims.get("musicbrainz") == Some(&identity.external) {
         music_claims(tx, &identity.kind, &mut claims).await?;
     }
-    join_references(tx, identity, &claims).await?;
+    // A narrow publication found at most one record under its claims, so it has
+    // nothing to join, and a join is not safe beside other publications.
+    if !shared {
+        join_references(tx, identity, &claims).await?;
+    }
     let Some(id) = identify(tx, &key.kind, &claims).await? else {
         return Ok(false);
     };
