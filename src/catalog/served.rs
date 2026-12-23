@@ -221,22 +221,48 @@ pub(crate) async fn backfill(pool: &PgPool) -> Result<u64> {
     let mut conn = pool.acquire().await?;
     while rows::credit(&mut conn).await? > 0 {}
     drop(conn);
-    let mut after = Uuid::nil();
+    // Four parts of the ID range at once, each in short transactions.
+    let part = u128::MAX / 4;
+    let (a, b, c, d) = tokio::try_join!(
+        fill(pool, 0, part),
+        fill(pool, part, part * 2),
+        fill(pool, part * 2, part * 3),
+        fill(pool, part * 3, u128::MAX),
+    )?;
+    let sum = |n: usize| a[n] + b[n] + c[n] + d[n];
+    println!(
+        "{} und editions from before a localized source are withdrawn",
+        sum(2)
+    );
+    println!("{} rows have no composed record and are unchanged", sum(1));
+    Ok(sum(0))
+}
+
+/// Records after one ID, up to and including another. Returns how many rows
+/// were filled, have no composed record, and were withdrawn.
+async fn fill(pool: &PgPool, from: u128, to: u128) -> Result<[u64; 3]> {
+    let mut after = Uuid::from_u128(from);
+    let end = Uuid::from_u128(to);
+    let mut pages = 0u32;
     let (mut filled, mut missing, mut retired) = (0u64, 0u64, 0u64);
     loop {
         let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT entity_id FROM projection WHERE entity_id>$1
+            "SELECT DISTINCT entity_id FROM projection WHERE entity_id>$1 AND entity_id<=$2
              ORDER BY entity_id LIMIT 64",
         )
         .bind(after)
+        .bind(end)
         .fetch_all(pool)
         .await?;
         let Some(&last) = ids.last() else {
-            println!("{retired} und editions from before a localized source are withdrawn");
-            println!("{missing} rows have no composed record and are unchanged");
-            return Ok(filled);
+            return Ok([filled, missing, retired]);
         };
         after = last;
+        pages += 1;
+        if pages % 50 == 0 {
+            let done = (after.as_u128() - from) / ((to - from) / 100);
+            println!("part {} · {done}%", from / (u128::MAX / 4) + 1);
+        }
         let mut tx = pool.begin().await?;
         let mut rows = saved(&mut tx, &ids).await?;
         let items: Vec<Composed> = compose(pool, &mut tx, &ids, None)
