@@ -69,6 +69,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
             )
             .execute(pool)
             .await?;
+            crate::catalog::documents::cleanup().await?;
             crate::db::tidy(pool).await?;
             Ok(Some(result.rows_affected() as i64))
         }

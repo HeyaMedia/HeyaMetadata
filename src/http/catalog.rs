@@ -190,7 +190,7 @@ impl CatalogLanguage {
     }
 }
 
-fn invalid() -> ApiError {
+pub(super) fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")
 }
 fn absent() -> ApiError {
@@ -268,6 +268,17 @@ async fn search(
     Extension(jobs): Extension<Client>,
     Query(q): Query<Search>,
 ) -> Result<Response, ApiError> {
+    let (state, hits) = find(&pool, &jobs, actor, &q).await?;
+    Ok(([("x-heya-search", state)], Json(hits)).into_response())
+}
+
+/// The hits of a search, and how far the providers got.
+pub(super) async fn find(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    q: &Search,
+) -> Result<(&'static str, Vec<Hit>), ApiError> {
     let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
     let limit = q.limit.unwrap_or(20);
     let offset = q.offset.unwrap_or_default();
@@ -283,7 +294,7 @@ async fn search(
     let kind = q.kind.as_deref();
     let exact = q.exact == Some(true);
     let local = async || {
-        lookup::search(&pool, &q.q, kind, lang, q.year, limit, offset)
+        lookup::search(pool, &q.q, kind, lang, q.year, limit, offset)
             .await
             .map_err(ApiError::unavailable)
     };
@@ -301,7 +312,7 @@ async fn search(
             year: q.year,
             language: lookup::locale(Some(lang)).unwrap_or("en-US"),
         };
-        let progress = found::outside(&pool, &jobs, actor, &ask, Duration::from_secs(3))
+        let progress = found::outside(pool, jobs, actor, &ask, Duration::from_secs(3))
             .await
             .map_err(ApiError::unavailable)?;
         state = match progress {
@@ -311,7 +322,7 @@ async fn search(
         };
         hits = local().await?;
     }
-    Ok(([("x-heya-search", state)], Json(hits)).into_response())
+    Ok((state, hits))
 }
 async fn detail(
     Actor(actor): Actor,
@@ -491,15 +502,6 @@ async fn select(
 }
 
 /// True if a link has a placement that agrees with every given filter.
-fn placed(link: &Link, q: &LinkQuery) -> bool {
-    (q.order.is_none() && q.season.is_none() && q.number.is_none())
-        || link.placements.iter().any(|p| {
-            q.order.as_ref().is_none_or(|order| &p.scheme == order)
-                && q.season.is_none_or(|season| p.season == season)
-                && q.number.as_ref().is_none_or(|number| &p.episode == number)
-        })
-}
-
 async fn links(
     _: Actor,
     State(pool): State<PgPool>,
@@ -522,7 +524,7 @@ async fn links(
     let mut links: Vec<Link> = found
         .links
         .iter()
-        .filter(|l| q.relation.as_ref().is_none_or(|r| &l.relation == r) && placed(l, &q))
+        .filter(|l| q.matches(l))
         .skip(offset as usize)
         .take(limit as usize + 1)
         .cloned()

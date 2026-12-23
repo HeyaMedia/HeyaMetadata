@@ -54,6 +54,21 @@ sequenceDiagram
     end
 ```
 
+## Many questions at once, whole documents
+
+A media server that matches a library uses two calls. It asks in batches, and it reads complete documents.
+
+1. `POST /v1/exchange` takes up to 64 `lookups`, 64 `receipts`, 32 `searches` of saved records and 64 `records`. The answers come in the same order, each with the `status` it would have had by itself. A pending lookup gives a request ID. Watch `GET /v1/completions` for it.
+2. Every record that was found comes with a `document` address: `id`, `language` and `version`. Read it with one `GET /v1/documents/{language}/{id}/{version}`.
+
+A document holds everything below its record, with all links: an artist with all albums, editions and songs, or a series with all seasons and episodes. An album of another artist, and every album of a very large artist such as Various Artists, has its own document. So has a song that is in none of these.
+
+The version changes when anything in the document changes, and that address never holds other bytes. Its answer is the same for every media server, needs no token and says `Cache-Control: public, max-age=31536000, immutable`, so any cache can keep it. A version that is gone leads to the current one with `307`. `GET /v1/documents/{language}/{id}` is the fixed address of any public ID and always leads to the current version. For music, the public ID is the MusicBrainz ID.
+
+After `GET /v1/changes` names a record, send its ETag in `records`. The answer is `304`, or the address of the new document, which can be read at that moment.
+
+`heya-metadata-client` does this by itself for a client in `background` mode.
+
 ## Book and audiobook lookups
 
 Use the existing private lookup endpoint for one edition. The Rust client accepts a [BookLookup](../crates/api/src/books.rs) through `Client::lookup_book`.
@@ -138,7 +153,7 @@ The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` an
 
 | Feed | Scope | When Heya reads it | Recovery after `409 reset_cursor` |
 | --- | --- | --- | --- |
-| `GET /v1/completions` | One installation. One event per asynchronous terminal result, including misses, choices and failures. Synchronous results return directly. | While requests are pending, normally every two seconds in bulk | Capture a new head, check outstanding request IDs via `GET /v1/lookups/{request_id}`, resume after that head. A missing receipt is parked as `request_expired`. |
+| `GET /v1/completions` | One installation. One event per asynchronous terminal result, including misses, choices and failures. Synchronous results return directly. | While requests are pending, every 30 seconds, or every 5 while many are | Capture a new head, check outstanding request IDs via `GET /v1/lookups/{request_id}`, resume after that head. A missing receipt is parked as `request_expired`. |
 | `GET /v1/changes` | All authenticated installations. Published entity revisions, redirects and deletions. | At startup, then every 10–15 minutes with jitter | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
 
 Both feeds accept `?stream_id=…&after=…&limit=…` and return `stream_id`, `head` and `next`. Start without a cursor. Save the stream ID and `next` only after committing that page's effects or refresh tasks. Use `next` as `after` until it reaches `head`. Each feed has its own cursor. Page sizes range from 1 to 500.
@@ -287,7 +302,7 @@ The command `heya-metadata catalog get ID` returns the pending request ID or the
 Repeat the command after the worker finishes.
 If admission is full, the API returns `429`. A paused provider returns `503`.
 
-Each installation has two limits. The queue limit counts the provider requests that its open lookups wait for: 100. Lookups answered from stored data or from a request already waiting need no place. Follow-up work that its lookups and reads cause, such as optional sections, has its own share of 40 and takes no lookup places. All installations together may have 500 provider requests outstanding. The request limit is 24 requests in progress at once. `GET /v1/limits` reports both with what is open. Every lookup answer repeats them in `Heya-Queue-Open`, `Heya-Queue-Limit`, `Heya-Request-Limit` and `Heya-Requests-Remaining`. A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`. With the queue full, send a lookup with `Heya-Queue: none`. It is answered from what the service holds or already asks for, or gets `204` and records nothing. The Rust client paces itself by these values.
+Each installation has two limits. The queue limit counts the provider requests that its open lookups wait for: 100. Lookups answered from stored data or from a request already waiting need no place. Follow-up work that its lookups and reads cause, such as optional sections, has its own share of 40 and takes no lookup places. All installations together may have 500 provider requests outstanding. The request limit is 24 requests in progress at once. One installation may start 1,200 requests a minute. `GET /v1/limits` reports the first two with what is open. Every lookup answer repeats them in `Heya-Queue-Open`, `Heya-Queue-Limit`, `Heya-Request-Limit` and `Heya-Requests-Remaining`. A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`. With the queue full, send a lookup with `Heya-Queue: none`. It is answered from what the service holds or already asks for, or gets `204` and records nothing. The Rust client paces itself by these values.
 A parked failure returns `409` and requires an operator retry.
 An unknown or unavailable link returns `404`.
 

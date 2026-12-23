@@ -11,21 +11,6 @@ use uuid::Uuid;
 const MAX_RECORDS: usize = 96;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
-fn follows(item: &CatalogBundle, relation: &str) -> bool {
-    use heya_metadata_api::Detail;
-    match &item.edition.record.detail {
-        Detail::Tv(_) | Detail::Anime(_) => {
-            relation == "season"
-                || (relation == "episode" && !item.edition.record.counts.contains_key("season"))
-        }
-        Detail::Season(_) | Detail::AnimeSeason(_) => relation == "episode",
-        Detail::Artist(_) => matches!(relation, "release_group" | "release" | "store_release"),
-        Detail::ReleaseGroup(_) => matches!(relation, "release" | "store_release"),
-        Detail::Release(_) => matches!(relation, "track" | "store_track"),
-        _ => false,
-    }
-}
-
 pub(crate) fn tag(item: &Edition, language: &str) -> String {
     format!(
         "\"{}-{}-{}-{}\"",
@@ -33,6 +18,7 @@ pub(crate) fn tag(item: &Edition, language: &str) -> String {
     )
 }
 
+/// The saved records of these public IDs.
 async fn records(pool: &PgPool, keys: &[Uuid], lang: &str) -> Result<HashMap<Uuid, read::Stored>> {
     let ids: Vec<i32> = db::first(|| {
         sqlx::query_scalar("SELECT id FROM items WHERE uuid=ANY($1)")
@@ -95,7 +81,7 @@ pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Resul
             bytes += size;
             if level < input.depth {
                 for link in &item.links {
-                    if follows(&item, &link.relation)
+                    if item.follows(&link.relation)
                         && let Some(child) = link.entity_id
                         && !child.is_nil()
                         && seen.insert(child)

@@ -4,6 +4,7 @@ mod catalog;
 mod contract;
 mod directory;
 mod error;
+mod exchange;
 mod flows;
 mod health;
 mod lyrics;
@@ -82,6 +83,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(directory::routes())
         .merge(recommendations::routes())
         .merge(flows::routes())
+        .merge(exchange::routes())
         .merge(subtitles::routes())
         .merge(lyrics::routes())
         .finish_api_with(&mut spec, |api| {
@@ -223,7 +225,12 @@ async fn access_log(request: Request, next: Next) -> Response {
             response = problem.into_response();
         }
     }
-    if no_cache {
+    // Only documents say for themselves how long everybody may keep them.
+    let public = path
+        .as_ref()
+        .is_some_and(|p| p.as_str().starts_with("/v1/documents/"))
+        && (response.status() == StatusCode::OK || response.status().is_redirection());
+    if no_cache && !public {
         response.headers_mut().insert(
             "cache-control",
             axum::http::HeaderValue::from_static("private, no-store"),

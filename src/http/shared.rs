@@ -40,11 +40,14 @@ impl FromRequestParts<PgPool> for Actor {
         if !scheme.eq_ignore_ascii_case("bearer") {
             return Err(unauthorized());
         }
-        clients::identify(pool, token)
+        let client = clients::identify(pool, token)
             .await
             .map_err(ApiError::unavailable)?
-            .map(Self)
-            .ok_or_else(unauthorized)
+            .ok_or_else(unauthorized)?;
+        if let Some(route) = parts.extensions.get::<axum::extract::MatchedPath>() {
+            crate::limits::count(client, route.as_str());
+        }
+        Ok(Self(client))
     }
 }
 

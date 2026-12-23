@@ -943,6 +943,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "flate2",
+ "futures-util",
  "hex",
  "heya-metadata-api",
  "httpdate",
@@ -989,6 +990,7 @@ name = "heya-metadata-client"
 version = "0.1.15"
 dependencies = [
  "axum",
+ "flate2",
  "heya-metadata-api",
  "reqwest",
  "serde",

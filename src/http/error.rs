@@ -12,6 +12,11 @@ impl ApiError {
         Self(status, Problem { code: code.into() })
     }
 
+    /// The status and code, for an answer that holds several.
+    pub fn parts(&self) -> (StatusCode, &str) {
+        (self.0, &self.1.code)
+    }
+
     pub fn unavailable(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "service unavailable");
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")

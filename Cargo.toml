@@ -64,6 +64,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 base64 = "0.22"

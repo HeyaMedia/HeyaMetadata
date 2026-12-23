@@ -81,7 +81,10 @@ async fn fingerprint(
 }
 
 /// Every lookup answer, refusals included, says how full the queue is.
-fn with_queue(room: anyhow::Result<(u32, u32)>, answer: Result<Response, ApiError>) -> Response {
+pub(super) fn with_queue(
+    room: anyhow::Result<(u32, u32)>,
+    answer: Result<Response, ApiError>,
+) -> Response {
     let mut response = answer.unwrap_or_else(IntoResponse::into_response);
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
         response
