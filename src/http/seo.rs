@@ -241,7 +241,7 @@ fn stored(kinds: &[&str]) -> Vec<&'static str> {
 /// Records that a provider answered for, with their stored kind, in the order
 /// of their IDs. What is only mentioned or only in MusicBrainz stays unlisted.
 /// They are few beside the catalogue, so one list an hour serves every file.
-pub(super) async fn saved(pool: &PgPool) -> Result<Arc<Vec<(Uuid, String)>>, ApiError> {
+async fn saved(pool: &PgPool) -> Result<Arc<Vec<(Uuid, String)>>, ApiError> {
     static SAVED: Kept<Vec<(Uuid, String)>> = Kept::new();
     let pool = pool.clone();
     SAVED

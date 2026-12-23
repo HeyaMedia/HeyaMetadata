@@ -151,9 +151,6 @@ pub async fn warm(pool: PgPool) {
     if companies::ranking(&pool).await.is_err() {
         tracing::warn!("could not prepare the studios");
     }
-    if super::seo::saved(&pool).await.is_err() {
-        tracing::warn!("could not prepare the sitemap");
-    }
 }
 
 pub fn routes() -> Router<PgPool> {

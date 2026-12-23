@@ -126,6 +126,12 @@ async fn change(
 ) -> Result<Vec<i32>> {
     stage(conn, table, &format!("{key},{columns}"), out).await?;
     let (old, new) = (prefixed("o", columns), prefixed("n", columns));
+    // The import gave what nobody rated a rating without votes. It says nothing,
+    // so it is no change either.
+    let old = old.replace(
+        "o.rating",
+        "CASE WHEN o.votes IS NOT NULL THEN o.rating END",
+    );
     Ok(sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE {table} o SET ({columns}{also_name})=ROW({new}{also_value})
          FROM new_{table} n WHERE o.{key}=n.{key} AND ROW({old}) IS DISTINCT FROM ROW({new})
@@ -311,26 +317,43 @@ async fn look_up(
     mbids: &[Uuid],
     found: &mut HashMap<Key, Found>,
 ) -> Result<()> {
-    let rows: Vec<(String, Uuid, i32)> = sqlx::query_as(
-        "SELECT w.k,w.u,i.id FROM unnest($1::text[],$2::uuid[]) w(k,u)
-           JOIN items i ON i.uuid=w.u AND i.kind=w.k::item_kind
-         UNION ALL
-         SELECT w.k,w.u,i.id FROM unnest($1::text[],$2::uuid[]) w(k,u)
-           JOIN external_ids e ON e.kind=w.k::item_kind AND e.provider='musicbrainz'
-                AND e.value=w.u::text
-           JOIN items i ON i.id=e.item_id WHERE i.uuid<>w.u",
-    )
-    .bind(kinds)
-    .bind(mbids)
-    .fetch_all(conn)
-    .await?;
-    for (kind, mbid, id) in rows {
-        // The kinds are those that were asked for.
-        if let Some(kind) = kinds.iter().find(|k| **k == kind) {
+    let rows: Vec<(String, Uuid, i32)> =
+        sqlx::query_as("SELECT kind::text,uuid,id FROM items WHERE uuid=ANY($1)")
+            .bind(mbids)
+            .fetch_all(&mut *conn)
+            .await?;
+    let ids: HashMap<(&str, Uuid), i32> = rows
+        .iter()
+        .map(|(kind, uuid, id)| ((kind.as_str(), *uuid), *id))
+        .collect();
+    let (mut other_kinds, mut others) = (Vec::new(), Vec::new());
+    for (&kind, &mbid) in kinds.iter().zip(mbids) {
+        if let Some(&id) = ids.get(&(kind, mbid)) {
             found
                 .entry((static_kind(kind)?, mbid))
                 .or_insert(Found { id });
+        } else {
+            other_kinds.push(kind);
+            others.push(mbid.to_string());
         }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    // The few that have an ID of their own.
+    let rows: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT e.kind::text,e.value,e.item_id FROM unnest($1::text[],$2::text[]) w(k,v)
+         CROSS JOIN LATERAL (SELECT kind,value,item_id FROM external_ids
+             WHERE kind=w.k::item_kind AND provider='musicbrainz' AND value=w.v OFFSET 0) e",
+    )
+    .bind(&other_kinds)
+    .bind(&others)
+    .fetch_all(conn)
+    .await?;
+    for (kind, mbid, id) in rows {
+        found
+            .entry((static_kind(&kind)?, Uuid::parse_str(&mbid)?))
+            .or_insert(Found { id });
     }
     Ok(())
 }
@@ -442,7 +465,7 @@ impl Writer {
              SELECT f.n,min(c.artist_credit_id) FROM want f
              JOIN size s ON s.n=f.n
              JOIN artist_credit_names c ON c.artist_id=f.artist_id AND c.position=0
-                  AND c.name=f.name AND c.join_phrase IS NOT DISTINCT FROM f.join_phrase
+                  AND c.name=f.name AND coalesce(c.join_phrase,'')=coalesce(f.join_phrase,'')
              WHERE f.position=0
                AND s.parts=(SELECT count(*) FROM artist_credit_names a
                             WHERE a.artist_credit_id=c.artist_credit_id)
@@ -539,40 +562,24 @@ struct End {
     position: i32,
 }
 
-/// Replace what the records of `scope` list. A relationship is one row for
-/// both ends, so it stays while the other end lists it. Returns the records of
-/// which the list changed.
-async fn relationships(
-    conn: &mut PgConnection,
-    scope: &HashSet<i32>,
-    mut ends: Vec<End>,
-) -> Result<Vec<i32>> {
-    let ids: Vec<i32> = scope.iter().copied().collect();
+/// What these links say besides their two ends.
+async fn details(conn: &mut PgConnection, links: &[i32]) -> Result<HashMap<i32, Detail>> {
     let rows = sqlx::query(
-        "SELECT l.id,l.from_id,l.to_id,l.type_id,l.from_position,l.to_position,d.ordering,
-             coalesce(d.ended,false) AS ended,d.begin_date,d.end_date,d.attribute_ids,d.value_ids,
-             d.attribute_values,d.credited_ids,d.credited_names,d.from_name,d.to_name
-         FROM links l LEFT JOIN link_details d ON d.link_id=l.id
-         WHERE l.id IN (SELECT id FROM links WHERE from_id=ANY($1)
-                        UNION SELECT id FROM links WHERE to_id=ANY($1))
-         ORDER BY l.id",
+        "SELECT link_id,ordering,ended,begin_date,end_date,attribute_ids,value_ids,
+             attribute_values,credited_ids,credited_names,from_name,to_name
+         FROM link_details WHERE link_id=ANY($1)",
     )
-    .bind(&ids)
-    .fetch_all(&mut *conn)
+    .bind(links)
+    .fetch_all(conn)
     .await?;
-    let mut held = Vec::with_capacity(rows.len());
-    let mut same: HashMap<Relationship, Vec<usize>> = HashMap::new();
-    for row in rows {
-        let list = |name: &str| -> Result<Vec<Option<i16>>> {
-            Ok(row
-                .try_get::<Option<Vec<Option<i16>>>, _>(name)?
-                .unwrap_or_default())
-        };
-        let relationship = Relationship {
-            from: row.try_get("from_id")?,
-            to: row.try_get("to_id")?,
-            kind: row.try_get("type_id")?,
-            detail: Detail {
+    rows.iter()
+        .map(|row| {
+            let list = |name: &str| -> Result<Vec<Option<i16>>> {
+                Ok(row
+                    .try_get::<Option<Vec<Option<i16>>>, _>(name)?
+                    .unwrap_or_default())
+            };
+            let detail = Detail {
                 ordering: row.try_get("ordering")?,
                 ended: row.try_get("ended")?,
                 begin: row.try_get("begin_date")?,
@@ -588,9 +595,42 @@ async fn relationships(
                     .unwrap_or_default(),
                 from_name: row.try_get("from_name")?,
                 to_name: row.try_get("to_name")?,
-            },
+            };
+            Ok((row.try_get("link_id")?, detail))
+        })
+        .collect()
+}
+
+/// Replace what the records of `scope` list. A relationship is one row for
+/// both ends, so it stays while the other end lists it. Returns the records of
+/// which the list changed.
+async fn relationships(
+    conn: &mut PgConnection,
+    scope: &HashSet<i32>,
+    mut ends: Vec<End>,
+) -> Result<Vec<i32>> {
+    let ids: Vec<i32> = scope.iter().copied().collect();
+    // Links and their details in two reads. Joined, PostgreSQL goes through all
+    // 43 million of them once a packet names an artist with thousands.
+    let mut rows: Vec<(i32, i32, i32, i16, Option<i32>, Option<i32>)> = sqlx::query_as(
+        "SELECT id,from_id,to_id,type_id,from_position,to_position FROM links
+         WHERE from_id=ANY($1) OR to_id=ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.sort_unstable_by_key(|r| r.0);
+    let mut details = details(conn, &rows.iter().map(|r| r.0).collect::<Vec<_>>()).await?;
+    let mut held = Vec::with_capacity(rows.len());
+    let mut same: HashMap<Relationship, Vec<usize>> = HashMap::new();
+    for (id, from, to, kind, from_position, to_position) in rows {
+        let relationship = Relationship {
+            from,
+            to,
+            kind,
+            detail: details.remove(&id).unwrap_or_default(),
         };
-        let was: [Option<i32>; 2] = [row.try_get("from_position")?, row.try_get("to_position")?];
+        let was = [from_position, to_position];
         let now = [
             was[0].filter(|_| !scope.contains(&relationship.from)),
             was[1].filter(|_| !scope.contains(&relationship.to)),
@@ -599,7 +639,7 @@ async fn relationships(
             .or_default()
             .push(held.len());
         held.push(Held {
-            id: Some(row.try_get("id")?),
+            id: Some(id),
             relationship,
             was,
             now,
@@ -625,7 +665,9 @@ async fn relationships(
             });
             held.len() - 1
         });
-        held[slot].now[end.side] = Some(end.position);
+        // One more link moves all that follow it in the list. Nothing reads the
+        // order, so a link keeps the place it was first given.
+        held[slot].now[end.side] = held[slot].was[end.side].or(Some(end.position));
     }
 
     let mut changed = Vec::new();
@@ -759,7 +801,9 @@ impl Writer {
                 &filled(&r.sort_name),
                 &filled(&r.disambiguation),
                 &when,
-                &r.rating.map(|v| (v * 2.0).clamp(0.0, 10.0)),
+                &r.rating
+                    .filter(|_| votes.is_some())
+                    .map(|v| (v * 2.0).clamp(0.0, 10.0)),
                 &votes,
             ],
         );

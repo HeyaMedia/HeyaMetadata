@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use riverqueue::jiff::Timestamp;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
@@ -139,6 +139,18 @@ async fn ready(launch: &Launch, binary: &Path) -> bool {
     matches!(timeout(Duration::from_secs(10), command.status()).await, Ok(Ok(status)) if status.success())
 }
 
+/// Bring the database of the service up to date.
+async fn migrate(launch: &Launch, binary: &Path) -> Result<()> {
+    println!("[dev] Applying pending migrations of {}", launch.name);
+    let mut command = launch.command(binary);
+    let done = ManagedChild::spawn(command.arg("migrate"))
+        .context("start migrations")?
+        .wait()
+        .await?;
+    ensure!(done.success(), "migrations of {} failed", launch.name);
+    Ok(())
+}
+
 pub async fn build(launch: &Launch) -> Result<bool> {
     println!("[dev] Building {}", launch.name);
     let mut cargo = launch.cargo("build");
@@ -192,6 +204,9 @@ pub async fn keep(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>
 pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>) -> Result<()> {
     let mut seen = None;
     let mut readiness = None;
+    // Only the start applies migrations. One that is still being written must
+    // not reach the database with the next save.
+    let mut fresh = true;
     loop {
         let current = snapshot(launch)?;
         if seen.as_ref() != Some(&current) {
@@ -203,6 +218,12 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
         if let Some((check_at, first_check)) = readiness
             && Instant::now() >= check_at
         {
+            if std::mem::take(&mut fresh)
+                && !ready(launch, binary).await
+                && let Err(error) = migrate(launch, binary).await
+            {
+                println!("[dev] {error:#}");
+            }
             if ready(launch, binary).await {
                 readiness = None;
                 if let Some(previous) = app {
@@ -215,7 +236,7 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
             } else {
                 if first_check {
                     println!(
-                        "[dev] Waiting for {} database readiness. Check PostgreSQL and pending migrations.",
+                        "[dev] The database is not ready for this build of {}. The previous one keeps running. Restart this command to apply new migrations.",
                         launch.name
                     );
                 }
