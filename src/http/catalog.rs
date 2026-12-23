@@ -416,7 +416,6 @@ async fn credits(
         .map_err(ApiError::unavailable)
 }
 
-/// The record of a public ID in one language.
 /// The saved record of an item with its links.
 pub(super) async fn bundle(
     pool: &PgPool,
@@ -440,6 +439,7 @@ pub(super) async fn bundle(
     }))
 }
 
+/// The record of a public ID in one language.
 async fn stored(
     pool: &PgPool,
     id: Uuid,
