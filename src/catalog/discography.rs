@@ -3,7 +3,7 @@
 use super::model::Link;
 use heya_metadata_api::GroupingEvidence as Basis;
 pub use heya_metadata_api::{Discography, DiscographyItem};
-use sqlx::{PgPool, types::Json};
+use sqlx::{FromRow, PgConnection, PgPool, types::Json};
 use std::collections::BTreeSet;
 mod matching;
 #[cfg(test)]
@@ -15,7 +15,6 @@ pub use titles::eastern;
 pub(crate) use titles::{key as title_key, variant};
 use uuid::Uuid;
 
-#[derive(sqlx::FromRow)]
 struct Row {
     link: Json<Link>,
     aliases: Option<Json<Vec<String>>>,
@@ -28,41 +27,124 @@ struct Row {
 
 type Track = (String, Option<i64>);
 
+/// Releases and release groups of one artist. A store's releases belong to no
+/// group until the titles and tracks say so.
+const ENTRIES: &str = "
+WITH entries AS (
+  SELECT al.item_id AS id,'release_group' AS relation,NULL::int AS album_id
+  FROM artist_credit_names n JOIN albums al USING(artist_credit_id) WHERE n.artist_id=$1
+  UNION
+  SELECT r.item_id,CASE WHEN r.album_id IS NULL THEN 'store_release' ELSE 'editions' END,
+    r.album_id
+  FROM artist_credit_names n JOIN releases r USING(artist_credit_id) WHERE n.artist_id=$1
+  LIMIT 5000
+)
+SELECT i.uuid,i.title,i.date,e.relation,p.uuid AS parent,r.barcode,
+  primary_type.name AS primary_type,secondary.name AS secondary_type,picture.url AS image,
+  CASE WHEN mr.item_id IS NOT NULL THEN 'musicbrainz' ELSE (SELECT x.provider
+    FROM external_ids x WHERE x.item_id=i.id ORDER BY x.provider LIMIT 1) END AS source,
+  ARRAY(SELECT DISTINCT t.title FROM titles t WHERE t.item_id=i.id AND t.title<>i.title
+    ORDER BY 1 LIMIT 16) AS aliases,
+  coalesce(track.total>0,false) AS tracks,track.sequence,
+  CASE decision.action WHEN 'join' THEN decision.bucket WHEN 'separate' THEN i.uuid END
+    AS reviewed
+FROM entries e
+JOIN items i ON i.id=e.id
+LEFT JOIN items p ON p.id=e.album_id
+LEFT JOIN musicbrainz_records mr ON mr.item_id=i.id
+LEFT JOIN releases r ON r.item_id=i.id
+LEFT JOIN albums al ON al.item_id=coalesce(e.album_id,i.id)
+LEFT JOIN terms primary_type ON primary_type.id=al.type_id
+LEFT JOIN terms secondary ON secondary.id=al.other_type_ids[1]
+LEFT JOIN artwork picture ON picture.id=i.image_id
+LEFT JOIN LATERAL (
+  SELECT count(*) AS total,
+    jsonb_agg(jsonb_build_array(s.title,s.length_ms) ORDER BY s.disc,s.position) AS sequence
+  FROM (SELECT coalesce(t.title,song.title) AS title,t.length_ms,d.position AS disc,t.position
+    FROM tracks t JOIN discs d ON d.id=t.disc_id JOIN items song ON song.id=t.song_id
+    WHERE t.release_id=i.id ORDER BY d.position,t.position LIMIT 32) s
+) track ON true
+LEFT JOIN LATERAL (
+  SELECT d.action,album.uuid AS bucket FROM album_decisions d
+  LEFT JOIN items album ON album.id=d.album_id
+  WHERE d.artist_id=$1 AND d.release_id=i.id ORDER BY d.id DESC LIMIT 1
+) decision ON true
+ORDER BY i.uuid";
+
+#[derive(FromRow)]
+struct Entry {
+    uuid: Uuid,
+    title: String,
+    date: Option<String>,
+    relation: String,
+    parent: Option<Uuid>,
+    barcode: Option<String>,
+    primary_type: Option<String>,
+    secondary_type: Option<String>,
+    image: Option<String>,
+    source: Option<String>,
+    aliases: Vec<String>,
+    tracks: bool,
+    sequence: Option<Json<Vec<Track>>>,
+    reviewed: Option<Uuid>,
+}
+
+async fn entries(conn: &mut PgConnection, artist: i32) -> sqlx::Result<Vec<Row>> {
+    let found: Vec<Entry> = sqlx::query_as(ENTRIES).bind(artist).fetch_all(conn).await?;
+    Ok(found
+        .into_iter()
+        .map(|e| Row {
+            link: Json(Link {
+                entity_id: Some(e.uuid),
+                relation: e.relation,
+                title: e.title,
+                date: e.date,
+                source: e.source,
+                role: e.secondary_type.or_else(|| e.primary_type.clone()),
+                release_type: e.primary_type,
+                image: e.image,
+                ..Default::default()
+            }),
+            aliases: (!e.aliases.is_empty()).then_some(Json(e.aliases)),
+            parent: e.parent,
+            barcode: e.barcode,
+            reviewed: e.reviewed,
+            tracks: e.tracks,
+            sequence: e.sequence,
+        })
+        .collect())
+}
+
+async fn artist(conn: &mut PgConnection, uuid: Uuid) -> sqlx::Result<Option<i32>> {
+    sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1 AND kind='artist'")
+        .bind(uuid)
+        .fetch_optional(conn)
+        .await
+}
+
 pub async fn read(pool: &PgPool, artist_id: Uuid) -> sqlx::Result<Option<Discography>> {
-    let artist: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM entity e WHERE id=$1 AND kind='artist'
-        AND NOT retired AND (EXISTS(SELECT FROM projection WHERE entity_id=e.id)
-        OR EXISTS(SELECT FROM dependency WHERE target=e.id)))",
-    )
-    .bind(artist_id)
-    .fetch_one(pool)
-    .await?;
-    if !artist {
+    let mut conn = pool.acquire().await?;
+    let Some(id) = artist(&mut conn, artist_id).await? else {
         return Ok(None);
-    }
-    let mut snapshot = crate::archive::catalog::direct_scope(pool, artist_id).await?;
-    let rows = sqlx::query_as::<_, Row>(include_str!("discography.sql"))
-        .bind(artist_id)
-        .fetch_all(&mut *snapshot)
-        .await?;
+    };
     Ok(Some(Discography {
         artist_id,
-        items: group(rows),
+        items: group(entries(&mut conn, id).await?),
     }))
 }
 
-/// A manual bucket never moves a claim or schedules a provider request.
-/// Serialize reviews for this artist. Validate the entire selection before
-/// appending any rows so a stale ID cannot silently change only half a group.
+/// A manual bucket never moves an ID or schedules a provider request. Validate
+/// the entire selection before appending any rows so a stale ID cannot silently
+/// change only half a group.
 pub async fn review(
     pool: &PgPool,
-    artist: Uuid,
+    artist_id: Uuid,
     members: &[Uuid],
     action: &str,
     actor: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
-    use anyhow::ensure;
+    use anyhow::{Context, ensure};
     ensure!(
         matches!(action, "join" | "separate" | "reset"),
         "invalid review action"
@@ -78,26 +160,37 @@ pub async fn review(
             && (1..=500).contains(&reason.trim().chars().count()),
         "provide actor and reason"
     );
-    let mut tx = crate::archive::catalog::direct_scope(pool, artist).await?;
-    sqlx::query("SELECT id FROM entity WHERE id=$1 AND kind='artist' AND NOT retired FOR UPDATE")
-        .bind(artist)
-        .fetch_one(&mut *tx)
-        .await?;
-    let allowed: BTreeSet<_> = sqlx::query_as::<_, Row>(include_str!("discography.sql"))
-        .bind(artist)
-        .fetch_all(&mut *tx)
+    let mut tx = pool.begin().await?;
+    let id = artist(&mut tx, artist_id)
         .await?
-        .into_iter()
-        .filter_map(|r| r.link.entity_id)
-        .collect();
+        .context("unknown artist")?;
+    let listed = entries(&mut tx, id).await?;
+    let allowed: BTreeSet<_> = listed.iter().filter_map(|r| r.link.entity_id).collect();
     ensure!(
         members.iter().all(|id| allowed.contains(id)),
         "all releases must belong to this artist"
     );
-    sqlx::query("INSERT INTO discography_decision(artist,member,bucket,action,actor,reason)
-          SELECT $1,id,CASE $3::text WHEN 'join' THEN $4::uuid WHEN 'separate' THEN gen_random_uuid() END,$3,$5,$6 FROM unnest($2::uuid[]) AS v(id)")
-        .bind(artist).bind(members).bind(action).bind(Uuid::new_v4()).bind(actor.trim()).bind(reason.trim())
-        .execute(&mut *tx).await?;
+    // A joined group is named after its release group, or its first member.
+    let anchor = (action == "join").then(|| {
+        listed
+            .iter()
+            .filter(|r| r.link.relation == "release_group")
+            .filter_map(|r| r.link.entity_id)
+            .find(|id| members.contains(id))
+            .unwrap_or(members[0])
+    });
+    sqlx::query(
+        "INSERT INTO album_decisions(artist_id,release_id,album_id,action,reason)
+         SELECT $1,m.id,(SELECT id FROM items WHERE uuid=$3),$4,$5
+         FROM items m WHERE m.uuid=ANY($2)",
+    )
+    .bind(id)
+    .bind(members)
+    .bind(anchor)
+    .bind(action)
+    .bind(format!("{}: {}", actor.trim(), reason.trim()))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

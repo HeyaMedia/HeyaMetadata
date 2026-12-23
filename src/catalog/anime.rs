@@ -1,17 +1,17 @@
 //! Translate numbering evidence without merging series and cour identities.
-mod absolute;
-pub mod order;
-pub(super) mod recommendations;
-pub mod seasons;
+pub(super) mod absolute;
+pub(super) mod order;
+pub(super) mod seasons;
 pub mod titles;
 use super::{
     model::*,
     screen::{list, number, text},
 };
+use crate::sources;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 fn decimal(v: &Value) -> Option<String> {
@@ -288,103 +288,56 @@ pub(super) fn mappings_from_rows(tvdb: &str, rows: &[Value]) -> Result<Facts> {
     Ok(f)
 }
 
-pub fn partition(links: &mut [Link]) {
-    let mut index = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-    for l in links.iter().filter(|l| l.relation == "placement") {
-        if let Some(tv) = l.placements.iter().find(|p| p.scheme == "tvdb") {
-            for alt in l
-                .placements
-                .iter()
-                .filter(|p| !matches!(p.scheme.as_str(), "tvdb" | "thexem"))
-            {
-                index
-                    .entry((tv.season, tv.episode.clone()))
-                    .or_default()
-                    .insert(alt.clone());
-            }
-        }
-    }
-    for link in links
-        .iter_mut()
-        .filter(|l| matches!(l.relation.as_str(), "cour" | "placement"))
-    {
-        if let Some(tv) = link.placements.iter().find(|p| p.scheme == "tvdb")
-            && let Some(alts) = index.get(&(tv.season, tv.episode.clone()))
-        {
-            link.placements.extend(alts.iter().cloned());
-            link.placements.sort();
-            link.placements.dedup();
-        }
-    }
-}
-
-pub(super) use absolute::publish as publish_absolute;
-
 // Offline imports are privileged CLI operations. Only rows for the selected entity
 // enter storage. Untrusted API users cannot inject mappings or arbitrary source URLs.
 pub async fn import(pool: &PgPool, id: Uuid, source: &str, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= 16 * 1024 * 1024, "use a bounded extract");
     let mut tx = pool.begin().await?;
-    super::lock(&mut tx).await?;
-    let kind: String = sqlx::query_scalar(
-        "SELECT kind FROM entity WHERE id=$1 AND NOT retired AND kind IN ('tv','anime')",
+    let show: Option<(i32, bool)> = sqlx::query_as(
+        "SELECT s.item_id,s.anime FROM items i JOIN shows s ON s.item_id=i.id WHERE i.uuid=$1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
-    .await?
-    .context("expected an active series")?;
+    .await?;
+    let (show, anime) = show.context("expected a series")?;
     ensure!(
-        kind == "anime" || source == "orders",
+        anime || source == "orders",
         "only anime accepts AniDB and Anime Lists"
     );
     let ids: Claims = sqlx::query_as::<_, (String, String)>(
-        "SELECT scheme,value FROM claim c JOIN entity e
-        ON e.id=c.entity_id WHERE c.entity_id=$1 AND NOT e.retired",
+        "SELECT provider,value FROM external_ids WHERE item_id=$1",
     )
-    .bind(id)
+    .bind(show)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()
     .collect();
     ensure!(!ids.is_empty(), "unknown series");
-    let facts = match source {
-        "orders" => super::orders::parse(&kind, &ids, bytes)?,
-        "anime_lists" => mappings(
-            ids.get("tvdb").context("need a TVDB series ID")?,
-            &serde_json::from_slice(bytes)?,
-        )?,
-        "anidb" => anidb(bytes)?,
+    let kind = if anime { "anime" } else { "tv" };
+    let (facts, key) = match source {
+        "orders" => (super::orders::parse(kind, &ids, bytes)?, "extract".into()),
+        "anime_lists" => {
+            let tvdb = ids.get("tvdb").context("need a TVDB series ID")?;
+            (
+                mappings(tvdb, &serde_json::from_slice(bytes)?)?,
+                tvdb.clone(),
+            )
+        }
+        "anidb" => {
+            let entry = anidb(bytes)?;
+            let aid = entry.ids["anidb"].clone();
+            (scoped_entry(&aid, entry), aid)
+        }
         _ => anyhow::bail!("expected anidb, anime_lists or orders"),
     };
-    let external = facts.ids.get("anidb").map_or("extract", String::as_str);
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM imported_source
-        WHERE entity_id=$1 AND provider=$2 AND external<>$3",
-    )
-    .bind(id)
-    .bind(source)
-    .bind(external)
-    .fetch_one(&mut *tx)
-    .await?;
-    ensure!(count < 64, "too many entries for one series");
-    if crate::archive::catalog_enabled() {
-        crate::archive::evidence::import(&mut tx, id, source, external, &facts).await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO imported_source(entity_id,provider,external,facts) VALUES($1,$2,$3,$4)
-             ON CONFLICT(entity_id,provider,external) DO UPDATE SET facts=excluded.facts,
-             revision=imported_source.revision+1,imported_at=now() WHERE imported_source.facts<>excluded.facts",
-        )
-        .bind(id)
-        .bind(source)
-        .bind(external)
-        .bind(Json(&facts))
-        .execute(&mut *tx)
-        .await?;
+    let entry = sources::request(&mut tx, Some(show), source, "import", &key, "und").await?;
+    let new = sources::answer(&mut tx, entry, bytes).await?;
+    sources::finish(&mut tx, entry, sources::Finish::Ready).await?;
+    if new {
+        super::save::save(&mut tx, entry, show, source, "und", &facts).await?;
     }
-    super::rebuild_locked(&mut tx, id).await?;
     if source == "anime_lists" {
-        super::enrichment::mapped(&mut tx, id, &ids["tvdb"], &facts).await?;
+        super::enrichment::plan(&mut tx, show).await?;
     }
     tx.commit().await?;
     Ok(())

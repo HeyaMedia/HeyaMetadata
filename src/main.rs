@@ -1,18 +1,20 @@
-mod archive;
 mod budget;
 mod catalog;
 mod cli;
 mod clients;
 mod db;
 mod http;
+mod items;
 mod jobs;
 mod limits;
 mod movies;
 mod musicbrainz;
 mod response_body;
 mod scheduler;
+mod sources;
 mod stats;
 mod storage;
+mod terms;
 
 use std::time::Duration;
 
@@ -55,8 +57,6 @@ async fn main() -> Result<()> {
     db::ready(&pool)
         .await
         .context("check the database and run `migrate`")?;
-    catalog::served::connect(&pool);
-    archive::catalog::check_mode(&pool, &cli.command).await?;
     match cli.command {
         Command::Budget { source, limit } => {
             budget::set(&pool, &source, limit).await?;
@@ -66,16 +66,9 @@ async fn main() -> Result<()> {
         Command::Musicbrainz(command) => command.run(&pool).await?,
         Command::Serve {
             listen,
-            local_catalog,
-            public_catalog,
             worker,
             cron,
         } => {
-            if local_catalog || public_catalog {
-                tracing::warn!(
-                    "--local-catalog and --public-catalog are retired; the catalogue is always served"
-                );
-            }
             // The local dev watcher owns the scheduler unless explicitly split out.
             let dev_cron = std::env::var("HEYA_METADATA_DEV_ASSETS").as_deref() == Ok("1")
                 && std::env::var_os("HEYA_METADATA_CRON").is_none();
@@ -86,7 +79,9 @@ async fn main() -> Result<()> {
         Command::Cron {
             action: Some(action),
         } => scheduler::command(&pool, action).await?,
-        Command::Archive(command) => command.run(&pool).await?,
+        Command::Reparse { provider, limit } => {
+            movies::reparse(&pool, provider.as_deref(), limit).await?;
+        }
         Command::QueuePing => {
             let id = jobs::ping(pool.clone()).await?;
             println!("Queued probe {id}");
@@ -102,7 +97,7 @@ async fn main() -> Result<()> {
         } => cli::movie(&pool, action, id, &language).await?,
         Command::Provider { action, source } => {
             let paused = matches!(action, cli::ProviderAction::Pause);
-            let update = sqlx::query("UPDATE provider_gate SET paused=$1 WHERE provider=$2")
+            let update = sqlx::query("UPDATE providers SET paused=$1 WHERE provider=$2")
                 .bind(paused)
                 .bind(&source)
                 .execute(&pool)
@@ -120,7 +115,6 @@ async fn main() -> Result<()> {
         }
         Command::Migrate | Command::Sql { .. } | Command::Openapi => unreachable!(),
     }
-    archive::catalog::drain(&pool).await?;
     tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;
     Ok(())
 }
@@ -168,23 +162,6 @@ async fn roles(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
-        if musicbrainz::read_enabled() && archive::catalog_enabled() {
-            tasks.spawn(musicbrainz::maintain_ranking(pool.clone(), stop.clone()));
-        }
-        if musicbrainz::clickhouse_enabled() {
-            // Without ClickHouse the service still answers from PostgreSQL.
-            // The next start applies what is missing.
-            tasks.spawn(async {
-                let applied = async { musicbrainz::init(&archive::ClickHouse::connect()?).await };
-                if let Err(error) = applied.await {
-                    tracing::warn!(%error, "could not apply the ClickHouse migrations");
-                }
-                if let Err(error) = archive::log_sizes().await {
-                    tracing::warn!(%error, "could not read the ClickHouse table sizes");
-                }
-                std::future::pending().await
-            });
-        }
     }
     if cron {
         tasks.spawn(scheduler::run(pool.clone(), stop.clone()));

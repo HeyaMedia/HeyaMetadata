@@ -1,34 +1,30 @@
-//! Optional MusicBrainz source mirror. No worker jobs or catalogue writes.
+//! MusicBrainz records in the music tables: reading, searching and updating.
 mod archive;
-mod columnar;
-mod compare;
-mod direct;
-mod load;
-mod pg;
-mod stream;
-pub(crate) use direct::{enabled as clickhouse_enabled, init};
-pub(crate) use pg::{Mirror, Relation};
 mod find;
+mod kinds;
 mod lookup;
-pub(crate) use find::{hydrate, results, searches};
-pub(crate) use lookup::{facts, link_artists};
+mod lookups;
+mod pg;
+mod record;
+mod rows;
 mod search;
 mod snapshot;
-pub(crate) use search::{ArtistPreview, Find, SearchHit, maintain_ranking};
-mod record;
 mod source;
 mod store;
+mod stream;
 mod update;
 mod videos;
-#[allow(unused_imports)] // For the change feed.
-pub(crate) use update::take_changed;
+mod write;
+pub(crate) use find::{hydrate, results, searches};
+pub(crate) use lookup::facts;
+pub(crate) use pg::{Mirror, Relation};
+pub(crate) use search::{ArtistPreview, Find, SearchHit};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use source::Source;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{path::PathBuf, time::Duration};
-use store::Checkpoint;
 use uuid::Uuid;
 
 // Revisit recent 404s without holding back unrelated signed updates.
@@ -62,7 +58,7 @@ pub enum Command {
     Snapshot {
         #[command(flatten)]
         verification: Verification,
-        /// Comma-separated types or all. Defaults to the existing selection.
+        /// Comma-separated types or all, which is the default.
         #[arg(long)]
         types: Option<String>,
         /// Remove records even when more than one percent of a type is gone.
@@ -95,36 +91,8 @@ pub enum Command {
         /// Directory containing the .tar.xz and .tar.xz.asc pairs for this hour.
         directory: PathBuf,
     },
-    /// Resolve artist placeholders using only MusicBrainz URL relationships in the mirror.
-    LinkArtists {
-        /// Check only neighbours of this Heya artist.
-        #[arg(long)]
-        artist: Option<Uuid>,
-        #[arg(long)]
-        after: Option<Uuid>,
-        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(i64).range(1..=500))]
-        limit: i64,
-    },
-    /// Copy the published ClickHouse mirror into the PostgreSQL `mb` tables.
-    /// A rerun continues where the last one stopped.
-    LoadPostgres {
-        /// Empty the `mb` schema and load from the start.
-        #[arg(long)]
-        restart: bool,
-        /// Records per query and transaction. Releases use a quarter, tracks and links four times it.
-        #[arg(long,default_value_t=20_000,value_parser=clap::value_parser!(u32).range(100..=100_000))]
-        page: u32,
-    },
-    /// Compare record counts and random records between ClickHouse and the `mb` tables.
-    ComparePostgres {
-        /// Records compared per kind.
-        #[arg(long, default_value_t = 200)]
-        records: usize,
-    },
     /// Show the checkpoint, storage size and per-type feed omissions.
     Status,
-    /// Recompute the artists' latest release dates.
-    Rank,
     /// Read one source document by type and MusicBrainz UUID.
     Get { kind: String, id: Uuid },
     /// List release groups credited to an artist MBID.
@@ -133,30 +101,23 @@ pub enum Command {
     Releases { group: Uuid },
 }
 
-fn selection(spec: Option<&str>, existing: Option<&Checkpoint>) -> Result<Vec<String>> {
-    let mut kinds: Vec<String> = match (spec, existing) {
-        (None, Some(old)) => return Ok(old.kinds.clone()),
-        (Some("all"), _) => TYPES.iter().map(|k| k.to_string()).collect(),
-        _ => spec
-            .unwrap_or("artist,release-group")
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .collect(),
+/// The named types, in the order of `TYPES`: recordings before releases,
+/// which carry shorter copies of them.
+fn selection(spec: Option<&str>) -> Result<Vec<&'static str>> {
+    let Some(spec) = spec.filter(|s| *s != "all") else {
+        return Ok(TYPES.to_vec());
     };
-    kinds.sort();
-    kinds.dedup();
+    let wanted: Vec<&str> = spec.split(',').map(str::trim).collect();
     ensure!(
-        kinds.iter().all(|s| TYPES.contains(&s.as_str())),
+        wanted.iter().all(|k| TYPES.contains(k)),
         "unknown type, choose from {}",
         TYPES.join(",")
     );
-    if let Some(old) = existing {
-        ensure!(
-            old.kinds.iter().all(|k| kinds.contains(k)),
-            "include all previously imported types"
-        );
-    }
-    Ok(kinds)
+    Ok(TYPES
+        .iter()
+        .copied()
+        .filter(|k| wanted.contains(k))
+        .collect())
 }
 
 impl Command {
@@ -171,7 +132,7 @@ impl Command {
                 directory,
             } => {
                 let src = Source::new(verification.keyring, directory, false)?;
-                snapshot::run(&mut conn, pool, &src, types.as_deref(), allow_removals).await
+                snapshot::run(&mut conn, &src, types.as_deref(), allow_removals).await
             }
             Self::Sync {
                 verification,
@@ -182,35 +143,26 @@ impl Command {
                 let src = Source::new(verification.keyring, directory, true)?;
                 loop {
                     store::lock(&mut conn).await?;
-                    let mut state = update::state(&mut conn).await?;
-                    let mut known = update::prepare(&mut conn).await?;
+                    let mut state = loaded_state(&mut conn).await?;
+                    let mut writer = write::Writer::load(&mut conn).await?;
                     let head = src.latest().await?;
                     eprintln!("Replication head {head} · local {}", state.sequence);
                     // A late file can fill an already published hour. Only read
                     // its omitted types, even when the head has not advanced.
-                    let first = state.sequence;
                     let start = state.snapshot.max(state.sequence - RECHECK_PACKETS);
                     for n in start + 1..=state.sequence {
-                        update::packet(&mut conn, &src, &mut known, &state, n, Some(head)).await?;
+                        update::packet(&mut conn, &src, &mut writer, &state, n, Some(head)).await?;
                     }
                     let mut applied = 0;
                     while state.sequence < head && max_packets.is_none_or(|max| applied < max) {
                         let next = state.sequence + 1;
-                        if !update::packet(&mut conn, &src, &mut known, &state, next, Some(head))
+                        if !update::packet(&mut conn, &src, &mut writer, &state, next, Some(head))
                             .await?
                         {
                             break;
                         }
                         state.sequence = next;
                         applied += 1;
-                    }
-                    // Records with a Heya entity follow what was just applied.
-                    if crate::catalog::served::ON {
-                        crate::catalog::changed(pool).await?;
-                    }
-                    if state.sequence > first {
-                        // While following, once a day is enough.
-                        search::refresh_ranking(pool, follow).await?;
                     }
                     if !follow {
                         return Ok(());
@@ -228,26 +180,13 @@ impl Command {
             } => {
                 let src = Source::new(verification.keyring, Some(directory), false)?;
                 store::lock(&mut conn).await?;
-                let state = update::state(&mut conn).await?;
-                let mut known = update::prepare(&mut conn).await?;
-                update::packet(&mut conn, &src, &mut known, &state, sequence, None)
+                let state = loaded_state(&mut conn).await?;
+                let mut writer = write::Writer::load(&mut conn).await?;
+                update::packet(&mut conn, &src, &mut writer, &state, sequence, None)
                     .await
                     .map(|_| ())
             }
-            Self::LinkArtists {
-                artist,
-                after,
-                limit,
-            } => {
-                drop(conn);
-                crate::cli::json(&lookup::link_artists(pool, artist, after, limit).await?)
-            }
-            Self::LoadPostgres { restart, page } => {
-                load::run(&mut conn, restart, page as usize).await
-            }
-            Self::ComparePostgres { records } => compare::run(pool, records).await,
             Self::Status => status(pool).await,
-            Self::Rank => search::refresh_ranking(pool, false).await,
             Self::Get { kind, id } => {
                 let doc = loaded(pool).await?.get(&kind, id).await?;
                 crate::cli::json(&doc.context("document not found in mirror")?)
@@ -258,10 +197,16 @@ impl Command {
     }
 }
 
-async fn loaded(pool: &PgPool) -> Result<Mirror> {
-    Mirror::open(pool)
+async fn loaded_state(conn: &mut PgConnection) -> Result<update::State> {
+    update::state(conn)
         .await?
-        .context("load MusicBrainz with `musicbrainz load-postgres` first")
+        .context("load MusicBrainz with `musicbrainz snapshot` first")
+}
+
+async fn loaded(pool: &PgPool) -> Result<Mirror> {
+    Mirror::published(pool)
+        .await?
+        .context("load MusicBrainz with `musicbrainz snapshot` first")
 }
 
 async fn list(pool: &PgPool, id: Uuid, relation: Relation) -> Result<()> {
@@ -277,19 +222,21 @@ async fn list(pool: &PgPool, id: Uuid, relation: Relation) -> Result<()> {
     crate::cli::json(&items)
 }
 
-/// The sequences in `mb.update`, and the files that they omitted.
+/// The applied sequences, and the files that they omitted.
 async fn status(pool: &PgPool) -> Result<()> {
-    let Some(mirror) = Mirror::open(pool).await? else {
+    let Some(mirror) = Mirror::published(pool).await? else {
         return crate::cli::json(&serde_json::json!({"checkpoint":null}));
     };
     let mut report = mirror.stats().await?;
-    let (snapshot, sequence): (Option<i32>, i32) =
-        sqlx::query_as("SELECT max(sequence) FILTER (WHERE snapshot),max(sequence) FROM mb.update")
-            .fetch_one(pool)
-            .await?;
+    let (snapshot, sequence): (Option<i32>, i32) = sqlx::query_as(
+        "SELECT max(sequence) FILTER (WHERE snapshot),max(sequence) FROM musicbrainz_updates",
+    )
+    .fetch_one(pool)
+    .await?;
     report["checkpoint"] = serde_json::json!({"snapshot": snapshot, "sequence": sequence});
     let omissions: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT sequence,unnest(missing) FROM mb.update WHERE missing IS NOT NULL ORDER BY 1,2",
+        "SELECT sequence,unnest(missing_kinds) FROM musicbrainz_updates
+         WHERE missing_kinds IS NOT NULL ORDER BY 1,2",
     )
     .fetch_all(pool)
     .await?;
@@ -303,13 +250,9 @@ async fn status(pool: &PgPool) -> Result<()> {
     crate::cli::json(&report)
 }
 
-pub(crate) fn read_enabled() -> bool {
-    std::env::var("HEYA_METADATA_MUSICBRAINZ_READ").as_deref() == Ok("true")
-}
-
 pub(crate) async fn initialized(pool: &PgPool) -> Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mb.update)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM musicbrainz_updates)")
             .fetch_one(pool)
             .await?,
     )

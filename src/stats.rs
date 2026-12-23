@@ -72,42 +72,62 @@ pub struct Provider {
 }
 pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
     let queue = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE state IN ('available','scheduled','pending','retryable')) AS waiting,
-                count(*) FILTER (WHERE state = 'running') AS running,
-                count(*) FILTER (WHERE state = 'discarded') AS discarded
-         FROM river_job WHERE state NOT IN ('completed','cancelled')"
-    ).fetch_one(pool).await?;
-    let movies = sqlx::query_as(
-        "SELECT count(document) AS cached,
-                count(*) FILTER (WHERE state='ready' AND fresh_until>now()) AS fresh,
-                count(*) FILTER (WHERE state='missing' AND fresh_until>now()) AS missing,
-                count(*) FILTER (WHERE state='failed') AS failed
-         FROM source_record WHERE provider='tmdb' AND kind='movie' AND language<>'und'",
+        "SELECT (SELECT count(*) FROM sources WHERE state='waiting') AS waiting,
+            (SELECT count(*) FROM sources WHERE state='running') AS running,
+            (SELECT count(*) FROM river_job WHERE state='discarded') AS discarded",
     )
     .fetch_one(pool)
     .await?;
-    let (provider_paused,cooldown_seconds)=sqlx::query_as(
-        "SELECT paused, greatest(floor(extract(epoch FROM next_start-now())),0)::bigint FROM provider_gate WHERE provider='tmdb'")
-        .fetch_one(pool).await?;
-    let catalog=sqlx::query_as(
-        "SELECT count(*) FILTER(WHERE kind='movie') AS movies,count(*) FILTER(WHERE kind='tv') AS tv,
-                count(*) FILTER(WHERE kind='anime') AS anime,
-                count(*) FILTER(WHERE kind IN ('artist','release_group','recording','release','work')) AS music,count(*) AS total
-         FROM entity e WHERE NOT retired AND EXISTS(SELECT 1 FROM projection p WHERE p.entity_id=e.id)")
-         .fetch_one(pool).await?;
-    let providers=sqlx::query_as(
-        "SELECT g.provider,g.paused,g.interval_ms,g.slots,
-           greatest(ceil(extract(epoch FROM g.next_start-now())),0)::bigint AS cooldown_seconds,
-           q.period AS quota_period,q.allowance AS quota_limit,q.used AS quota_used,q.remaining AS quota_remaining,
-           ceil(extract(epoch FROM q.next_credit-now()))::bigint AS next_credit_seconds,
+    let movies = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE changed_at IS NOT NULL) AS cached,
+                count(*) FILTER (WHERE state='ready' AND checked_at>now()-interval '24 hours') AS fresh,
+                count(*) FILTER (WHERE state='missing' AND checked_at>now()-interval '24 hours') AS missing,
+                count(*) FILTER (WHERE state='failed') AS failed
+         FROM sources WHERE provider='tmdb' AND section='movie'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let (provider_paused, cooldown_seconds) = sqlx::query_as(
+        "SELECT paused,greatest(floor(extract(epoch FROM next_start_at-now())),0)::bigint
+         FROM providers WHERE provider='tmdb'",
+    )
+    .fetch_one(pool)
+    .await?;
+    // The planner's row counts. Counting millions of rows for a status page
+    // would cost more than the numbers are worth.
+    let catalog = sqlx::query_as(
+        "WITH size AS (SELECT c.relname,greatest(c.reltuples,0)::bigint AS n FROM pg_class c
+            WHERE c.relnamespace='heya'::regnamespace AND c.relkind='r'),
+         shows AS (SELECT count(*) FILTER (WHERE NOT anime) AS tv,
+            count(*) FILTER (WHERE anime) AS anime FROM shows),
+         sums AS (SELECT
+            coalesce(sum(n) FILTER (WHERE relname='movies'),0)::bigint AS movies,
+            coalesce(sum(n) FILTER (WHERE relname IN
+                ('artists','albums','releases','songs','works')),0)::bigint AS music
+            FROM size)
+         SELECT movies,tv,anime,music,movies+tv+anime+music AS total FROM sums,shows",
+    )
+    .fetch_one(pool)
+    .await?;
+    let providers = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.provider,p.paused,p.interval_ms,p.slots,
+           coalesce(greatest(ceil(extract(epoch FROM greatest(p.next_start_at,
+             nullif(p.blocked_until,'infinity'))-now())),0),0)::bigint AS cooldown_seconds,
+           q.period AS quota_period,q.allowance AS quota_limit,q.used::bigint AS quota_used,
+           q.remaining::bigint AS quota_remaining,
+           ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
            s.pending,s.deferred,s.failed
-         FROM provider_gate g LEFT JOIN provider_usage q ON q.provider=g.provider
+         FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
          CROSS JOIN LATERAL (
-           SELECT count(*) FILTER(WHERE state IN ('queued','running')) AS pending,
-           count(*) FILTER(WHERE deferred AND state='queued') AS deferred,
-           count(*) FILTER(WHERE state='failed') AS failed
-           FROM source_record WHERE provider=g.provider AND state IN ('queued','failed','running')
-         ) s ORDER BY g.provider").fetch_all(pool).await?;
+           SELECT count(*) FILTER(WHERE state IN ('waiting','running')) AS pending,
+             count(*) FILTER(WHERE state='waiting' AND retry_at>now()) AS deferred,
+             count(*) FILTER(WHERE state='failed') AS failed
+           FROM sources WHERE provider=p.provider AND state IN ('waiting','running','failed')
+         ) s ORDER BY p.provider",
+        crate::budget::USAGE
+    )))
+    .fetch_all(pool)
+    .await?;
     Ok(Stats {
         image_cache: None,
         schedules: crate::scheduler::schedules(pool).await?,

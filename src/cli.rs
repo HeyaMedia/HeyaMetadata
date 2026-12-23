@@ -38,12 +38,6 @@ pub enum Command {
         /// HTTP socket address.
         #[arg(long, env = "HEYA_METADATA_LISTEN", default_value = "127.0.0.1:3071")]
         listen: SocketAddr,
-        /// Retired. The catalogue is always served, so this does nothing.
-        #[arg(long, hide = true)]
-        local_catalog: bool,
-        /// Retired. The catalogue is always served, so this does nothing.
-        #[arg(long, hide = true)]
-        public_catalog: bool,
         /// Run the scheduler alongside HTTP.
         #[arg(long, env = "HEYA_METADATA_CRON")]
         cron: bool,
@@ -63,9 +57,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::scheduler::Command>,
     },
-    /// Manage the ClickHouse evidence store and delivery queue.
-    #[command(subcommand)]
-    Archive(crate::archive::Command),
+    /// Parse the kept provider answers again and save them.
+    Reparse {
+        /// Only the answers of this provider.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Stop after this many answers.
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
+        limit: Option<i64>,
+    },
     /// Apply embedded database and River migrations.
     Migrate,
     /// Run a file of SQL steps against the database of the service.

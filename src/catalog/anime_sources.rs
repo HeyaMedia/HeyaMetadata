@@ -6,49 +6,32 @@ use super::{
     model::*,
     screen::{image, text},
 };
-use crate::{movies::SourceKey, response_body};
+use crate::{movies::SourceKey, response_body, sources};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub(super) async fn saved<'a>(
-    db: impl sqlx::PgExecutor<'a>,
-    id: Uuid,
-) -> Result<Option<(String, Facts)>> {
-    let mapping = sqlx::query_as(
-        "SELECT c.value, CASE WHEN m.archive_id IS NULL THEN m.facts END, m.archive_id,m.archive_sha
-         FROM claim c CROSS JOIN LATERAL (
-            SELECT facts,archive_id,archive_sha FROM imported_source
-              WHERE entity_id=c.entity_id AND provider='anime_lists'
-            UNION ALL
-            SELECT coalesce(facts,document),archive_id,archive_sha FROM source_record
-              WHERE entity_id=c.entity_id AND provider='anime_lists' AND external=c.value AND document IS NOT NULL
-            LIMIT 1
-         ) m WHERE c.entity_id=$1 AND c.kind='anime' AND c.scheme='tvdb'",
-    ).bind(id).fetch_optional(db).await?;
-    let Some((tvdb, local, key, sha)) = mapping else {
+/// What Anime Lists says about a show, with its TVDB ID.
+pub(super) async fn saved(conn: &mut PgConnection, show: i32) -> Result<Option<(String, Facts)>> {
+    let source: Option<(i32, String)> = sqlx::query_as(
+        "SELECT id,key FROM sources WHERE item_id=$1 AND provider='anime_lists' AND state='ready'
+         ORDER BY section='import',id LIMIT 1",
+    )
+    .bind(show)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((source, tvdb)) = source else {
         return Ok(None);
     };
-    Ok(super::store::source_facts(local, key, sha)
-        .await?
+    let Some(body) = sources::body(conn, source).await? else {
+        return Ok(None);
+    };
+    let rows: Vec<Value> = serde_json::from_slice(&body)?;
+    Ok(anime::mappings_from_rows(&tvdb, &rows)
+        .ok()
         .map(|facts| (tvdb, facts)))
-}
-
-pub async fn key<'a>(
-    db: impl sqlx::PgExecutor<'a>,
-    id: Uuid,
-    ids: &Claims,
-    section: &str,
-) -> Result<Option<SourceKey>> {
-    let Some((tvdb, facts)) = saved(db, id).await? else {
-        return Ok(None);
-    };
-    if ids.get("tvdb") != Some(&tvdb) {
-        return Ok(None);
-    }
-    Ok(scoped(&facts, &tvdb, section))
 }
 
 pub(super) fn scoped(facts: &Facts, tvdb: &str, section: &str) -> Option<SourceKey> {
@@ -324,8 +307,9 @@ pub async fn fetch_lists(
     let mut selected = Vec::new();
     for &id in ids {
         let tvdb: String = sqlx::query_scalar(
-            "SELECT value FROM claim c JOIN entity e ON c.entity_id=e.id
-            WHERE c.entity_id=$1 AND c.kind='anime' AND scheme='tvdb' AND NOT e.retired",
+            "SELECT x.value FROM items i JOIN shows s ON s.item_id=i.id AND s.anime
+             JOIN external_ids x ON x.item_id=i.id AND x.kind='show' AND x.provider='tvdb'
+             WHERE i.uuid=$1",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -346,9 +330,7 @@ pub async fn fetch_lists(
     } else {
         download(LISTS_URL).await?
     };
-    let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
-    anime::recommendations::index(pool, &rows).await?;
-    let by_tvdb = index_lists(rows);
+    let by_tvdb = index_lists(serde_json::from_slice(&bytes)?);
     for (id, tvdb) in selected {
         let number = tvdb.parse::<u64>()?;
         let Some(rows) = by_tvdb.get(&number) else {

@@ -396,8 +396,6 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
     const DATABASE: &str = "heya_catalog";
     let password = secret("heya-secrets", "APP_PASSWORD").await?;
     let pg = utf8_percent_encode(&password, NON_ALPHANUMERIC);
-    let ch = secret("heya-secrets", "HEYA_METADATA_CLICKHOUSE_PASSWORD").await?;
-    let ca = secret("clickhouse-server", "ca.crt").await?;
     config.retain(|key, _| {
         !key.to_string_lossy().starts_with("HEYA_METADATA_") || key == "HEYA_METADATA_DATA_DIR"
     });
@@ -408,17 +406,6 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
                 "HEYA_METADATA_DATABASE_URL",
                 format!("postgres://heya:{pg}@kmininas-heya-postgres.{DOMAIN}:5432/{DATABASE}"),
             ),
-            (
-                "HEYA_METADATA_CLICKHOUSE_URL",
-                format!("https://kmininas-heya-clickhouse.{DOMAIN}:8443"),
-            ),
-            ("HEYA_METADATA_CLICKHOUSE_CA_PEM", ca),
-            ("HEYA_METADATA_CLICKHOUSE_USER", "heya".into()),
-            ("HEYA_METADATA_CLICKHOUSE_PASSWORD", ch),
-            ("HEYA_METADATA_CLICKHOUSE_DATABASE", DATABASE.into()),
-            ("HEYA_METADATA_CATALOG_STORAGE", "clickhouse".into()),
-            ("HEYA_METADATA_MUSICBRAINZ_STORAGE", "clickhouse".into()),
-            ("HEYA_METADATA_MUSICBRAINZ_READ", "true".into()),
             ("HEYA_METADATA_CRON", run_jobs.to_string()),
             ("HEYA_METADATA_WORKER", run_jobs.to_string()),
         ]

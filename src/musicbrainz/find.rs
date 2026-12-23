@@ -14,10 +14,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Whether our copy answers this search, now or once its song index is built.
+/// Whether our copy answers this search.
 pub(crate) fn searches(key: &SourceKey) -> bool {
-    super::read_enabled()
-        && key.provider == "musicbrainz"
+    key.provider == "musicbrainz"
         && key
             .kind
             .strip_prefix("search_")
@@ -46,6 +45,7 @@ pub(crate) async fn results(pool: &PgPool, key: &SourceKey) -> Result<Option<Vec
                 wanted.as_ref().map_or(&query.query, |w| &w.title),
                 wanted.as_ref().and_then(|w| w.artist.as_deref()),
                 wanted.as_ref().and_then(|w| w.isrc.as_deref()),
+                wanted.as_ref().and_then(|w| w.duration_ms),
                 if judged { 500 } else { 20 },
             )
             .await?;
@@ -80,7 +80,7 @@ pub(crate) async fn results(pool: &PgPool, key: &SourceKey) -> Result<Option<Vec
 
 /// Fill saved answers that hold only identities, with one statement for each
 /// kind. A record that has since gone keeps its place with no title.
-pub(crate) async fn hydrate(choices: &mut [Choice]) -> Result<()> {
+pub(crate) async fn hydrate(pool: &PgPool, choices: &mut [Choice]) -> Result<()> {
     let mbid = |c: &Choice| {
         c.ids
             .get("musicbrainz")
@@ -95,7 +95,7 @@ pub(crate) async fn hydrate(choices: &mut [Choice]) -> Result<()> {
     if wanted.is_empty() {
         return Ok(());
     }
-    let Some(mirror) = Mirror::published(crate::catalog::served::pool()?).await? else {
+    let Some(mirror) = Mirror::published(pool).await? else {
         return Ok(());
     };
     for (kind, ids) in wanted {
@@ -145,7 +145,12 @@ impl Mirror {
         } else {
             q
         };
-        let artist = query.artist.as_deref().map(name_key).unwrap_or_default();
+        let artist = query
+            .artist
+            .as_deref()
+            .filter(|name| !name_key(name).is_empty())
+            .map(str::to_lowercase)
+            .unwrap_or_default();
         let kinds = [path];
         let found = self
             .find(&Find {
@@ -161,42 +166,47 @@ impl Mirror {
         self.hits(path, &wanted).await
     }
 
-    /// Recordings by exact title and any of the artists, or by ISRC.
+    /// Recordings by exact title and any of the artists, or by ISRC. Those
+    /// closest in length come first, so a limit keeps the likely ones.
     async fn songs(
         &self,
         title: &str,
         artist: Option<&str>,
         isrc: Option<&str>,
+        length: Option<i64>,
         limit: i64,
     ) -> Result<Vec<Value>> {
         let artists = artist.map(store_search::artist_keys).unwrap_or_default();
         let (clean, _) = store_search::split_featured(&title.to_lowercase());
-        let key = name_key(&clean);
         let wanted: Vec<Uuid> = if let Some(isrc) = isrc {
             sqlx::query_scalar(
-                "SELECT i.mbid FROM mb.recording r JOIN mb.item i ON i.id=r.id
-                 WHERE r.isrcs @> ARRAY[$1] AND i.sequence IS NOT NULL ORDER BY i.mbid LIMIT $2",
+                "SELECT i.uuid FROM songs s JOIN items i ON i.id=s.item_id
+                 WHERE s.isrcs @> ARRAY[$1]
+                   AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+                 ORDER BY i.uuid LIMIT $2",
             )
             .bind(isrc)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?
-        } else if key.is_empty() {
+        } else if name_key(&clean).is_empty() {
             return Ok(Vec::new());
         } else {
             sqlx::query_scalar(
-                "SELECT i.mbid FROM mb.item i
-                 WHERE i.kind=7 AND i.name_key=$1 AND i.sequence IS NOT NULL
+                "SELECT i.uuid FROM items i JOIN songs s ON s.item_id=i.id
+                 WHERE i.kind='song' AND fold(i.title)=fold($1)
+                   AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
                    AND (cardinality($3::text[])=0 OR EXISTS (SELECT 1 FROM (
-                        SELECT mb.fold(string_agg(c.name||coalesce(c.join_phrase,''),'' ORDER BY c.position)) AS credit
-                        FROM mb.credit_artist c WHERE c.credit=i.credit) n, unnest($3::text[]) a
-                        WHERE strpos(n.credit,a)>0))
-                 ORDER BY NOT EXISTS (SELECT 1 FROM mb.recording r WHERE r.id=i.id AND r.isrcs IS NOT NULL),i.mbid
+                        SELECT fold(string_agg(c.name||coalesce(c.join_phrase,''),'' ORDER BY c.position)) AS credit
+                        FROM artist_credit_names c WHERE c.artist_credit_id=s.artist_credit_id) n,
+                        unnest($3::text[]) a WHERE strpos(n.credit,fold(a))>0))
+                 ORDER BY s.isrcs IS NULL,abs(s.length_ms-$4) NULLS LAST,i.uuid
                  LIMIT $2",
             )
-            .bind(&key)
+            .bind(&clean)
             .bind(limit)
             .bind(&artists)
+            .bind(length)
             .fetch_all(&self.pool)
             .await?
         };
@@ -212,5 +222,36 @@ impl Mirror {
                 Some(song)
             })
             .collect())
+    }
+
+    /// The releases with a barcode.
+    #[allow(dead_code)] // For the matcher.
+    pub(crate) async fn by_barcode(&self, barcode: &str) -> Result<Vec<Value>> {
+        let wanted: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT i.uuid FROM releases r JOIN items i ON i.id=r.item_id
+             WHERE r.barcode=$1
+               AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+             ORDER BY i.uuid LIMIT 100",
+        )
+        .bind(barcode)
+        .fetch_all(&self.pool)
+        .await?;
+        self.hits("release", &wanted).await
+    }
+
+    /// The releases with a disc of this ID.
+    #[allow(dead_code)] // For the matcher.
+    pub(crate) async fn by_disc_id(&self, code: &str) -> Result<Vec<Value>> {
+        let wanted: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT i.uuid FROM disc_ids d JOIN discs m ON m.id=d.disc_id
+             JOIN items i ON i.id=m.release_id
+             WHERE d.code=$1
+               AND EXISTS (SELECT 1 FROM musicbrainz_records r WHERE r.item_id=i.id)
+             ORDER BY i.uuid LIMIT 100",
+        )
+        .bind(code)
+        .fetch_all(&self.pool)
+        .await?;
+        self.hits("release", &wanted).await
     }
 }

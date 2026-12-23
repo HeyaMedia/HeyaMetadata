@@ -5,7 +5,7 @@ use super::{
 use crate::catalog::{
     self,
     lookup::{self, Decision, Discovery, Hit},
-    model::{Edition, Explanation},
+    model::{Edition, Explanation, Link, SourceState},
     sync,
 };
 use aide::{
@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::{
-    AnimeTitle, CreditPage, CreditRequest, LinkQuery, RecordingMatch, Search, Selection,
+    AnimeTitle, CreditPage, CreditRequest, LinkPage, LinkQuery, RecordingMatch, Search, Selection,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
@@ -112,7 +112,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             get_with(links, |op| {
                 auth(op).id("catalogLinks").summary("Browse related records")
                     .description("Filter by relation such as `cast`, `season`, `episode`, `cour`, `track` or `store_track`. Use a link's entity_id for a saved record. If it has no snapshot, send target.kind and the target's scheme and value in discovery ids. order, season and number match a single placement. Follow next as the offset with the same filters and language.")
-                    .response::<200, Json<catalog::relations::LinkPage>>()
+                    .response::<200, Json<LinkPage>>()
             }),
         )
         .api_route(
@@ -283,7 +283,7 @@ async fn search(
     let kind = q.kind.as_deref();
     let exact = q.exact == Some(true);
     let local = async || {
-        catalog::search::find(&pool, &q.q, kind, lang, q.year, limit, offset, exact)
+        lookup::search(&pool, &q.q, kind, lang, q.year, limit, offset)
             .await
             .map_err(ApiError::unavailable)
     };
@@ -342,17 +342,17 @@ async fn detail(
         Detail::Lookup(d) => return reply(d),
         Detail::Unknown => return Err(absent()),
     };
-    let id = item.record.id;
+    // What only MusicBrainz knows is as fresh as our copy.
     let fresh: bool = sqlx::query_scalar(
-        "SELECT coalesce(bool_and(state='ready' AND fresh_until>now()),false)
-        FROM source_record WHERE (entity_id=$1 OR ($3::text IS NOT NULL AND (
-          (provider='thexem' AND entity_id=(SELECT entity_id FROM claim WHERE kind='anime' AND scheme='tmdb' AND value=split_part($3,'/',1)))
-          OR (provider='tmdb' AND kind='anime_season' AND external=split_part($3,'/',1)||'/1'))))
-          AND language IN ($2,'und')",
+        "SELECT coalesce(
+            (SELECT bool_and(s.state='ready' AND s.checked_at>now()-interval '24 hours')
+             FROM sources s WHERE s.item_id=i.id AND (s.language_id IS NULL OR s.language_id=
+                (SELECT id FROM terms WHERE family='language' AND code=$2))),
+            EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id))
+         FROM items i WHERE i.uuid=$1",
     )
-    .bind(id)
+    .bind(item.record.id)
     .bind(&item.record.language)
-    .bind(item.record.ids.get("thexem_order"))
     .fetch_one(&pool)
     .await
     .map_err(ApiError::unavailable)?;
@@ -377,7 +377,7 @@ async fn bulk(
         .await
         .map_err(ApiError::unavailable)?;
     if let Some(roots) = roots {
-        lookup::linked::enqueue_missing(&pool, &jobs, actor, &roots, &mut page)
+        lookup::enqueue_missing(&pool, &jobs, actor, &roots, &mut page)
             .await
             .map_err(ApiError::unavailable)?;
     }
@@ -405,21 +405,56 @@ async fn credits(
         .map_err(ApiError::unavailable)
 }
 
+/// The record of a public ID in one language.
+async fn stored(pool: &PgPool, id: Uuid, lang: &str) -> Result<catalog::read::Stored, ApiError> {
+    let id = catalog::access::open_id(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let item: Option<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+    catalog::read::records(pool, item.as_slice(), lang)
+        .await
+        .map_err(ApiError::unavailable)?
+        .pop()
+        .ok_or_else(absent)
+}
+
 async fn sources(
     _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
     Query(opts): Query<CatalogLanguage>,
 ) -> Result<Json<Explanation>, ApiError> {
-    let lang = opts.lang()?;
-    let id = catalog::access::open_id(&pool, p.id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    catalog::explain(&pool, id, lang)
-        .await
-        .map_err(ApiError::unavailable)?
-        .map(Json)
-        .ok_or_else(absent)
+    let found = stored(&pool, p.id, opts.lang()?).await?;
+    let sources: Vec<SourceState> = sqlx::query_as(
+        "SELECT s.provider,s.key AS external,coalesce(t.code,'und') AS language,
+            CASE s.state WHEN 'waiting' THEN 'queued' ELSE s.state END AS state,
+            s.attempts::int AS attempts,s.error AS error_code,
+            coalesce(s.checked_at>now()-interval '24 hours',false) AS fresh,
+            coalesce((extract(epoch FROM s.changed_at)*1000000)::bigint,0) AS revision,
+            1 AS adapter,extract(epoch FROM s.checked_at)::bigint AS checked_at,
+            NULL::text AS observed_title,NULL::text AS observed_date,
+            coalesce(s.state='waiting' AND s.retry_at>now(),false) AS deferred,
+            NULL::bigint AS deadline,encode(a.checksum,'hex') AS digest
+         FROM sources s LEFT JOIN terms t ON t.id=s.language_id
+         LEFT JOIN answers a ON a.source_id=s.id
+         WHERE s.item_id=$1 ORDER BY s.provider,s.section,s.key,t.code",
+    )
+    .bind(found.item_id)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    Ok(Json(Explanation {
+        result: Edition {
+            revision: found.revision,
+            available_languages: found.languages,
+            record: found.record,
+        },
+        sources,
+    }))
 }
 async fn ensure(
     Actor(actor): Actor,
@@ -450,10 +485,20 @@ async fn select(
     Json(input): Json<Selection>,
 ) -> Result<Response, ApiError> {
     reply(
-        catalog::candidates::select(&pool, &jobs, actor, input.candidate)
+        lookup::select(&pool, &jobs, actor, input.candidate)
             .await
             .map_err(ApiError::unavailable)?,
     )
+}
+
+/// True if a link has a placement that agrees with every given filter.
+fn placed(link: &Link, q: &LinkQuery) -> bool {
+    (q.order.is_none() && q.season.is_none() && q.number.is_none())
+        || link.placements.iter().any(|p| {
+            q.order.as_ref().is_none_or(|order| &p.scheme == order)
+                && q.season.is_none_or(|season| p.season == season)
+                && q.number.as_ref().is_none_or(|number| &p.episode == number)
+        })
 }
 
 async fn links(
@@ -461,7 +506,7 @@ async fn links(
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
     Query(q): Query<LinkQuery>,
-) -> Result<Json<catalog::relations::LinkPage>, ApiError> {
+) -> Result<Json<LinkPage>, ApiError> {
     let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
     let limit = q.limit.unwrap_or(25);
     let offset = q.offset.unwrap_or_default();
@@ -474,20 +519,21 @@ async fn links(
     {
         return Err(invalid());
     }
-    let filter = catalog::relations::Filter {
-        relation: q.relation,
-        order: q.order,
-        season: q.season,
-        number: q.number,
-    };
-    let id = catalog::access::open_id(&pool, p.id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    catalog::relations::page(&pool, id, lang, &filter, offset, limit)
-        .await
-        .map_err(ApiError::unavailable)?
-        .map(Json)
-        .ok_or_else(absent)
+    let found = stored(&pool, p.id, lang).await?;
+    let mut links: Vec<Link> = found
+        .links
+        .into_iter()
+        .filter(|l| q.relation.as_ref().is_none_or(|r| &l.relation == r) && placed(l, &q))
+        .skip(offset as usize)
+        .take(limit as usize + 1)
+        .collect();
+    let next = (links.len() > limit as usize).then_some(offset + limit);
+    links.truncate(limit as usize);
+    Ok(Json(LinkPage {
+        revision: found.revision,
+        links,
+        next,
+    }))
 }
 
 async fn discography(

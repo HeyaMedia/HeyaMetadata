@@ -1,13 +1,11 @@
 //! TVDB names the episodes of a series in its original language. One request
 //! per page adds another language. Each page is its own source, so the shared
-//! provider limits apply. Episode records get it as a language variant.
-use super::{Tx, enrichment::ENRICHMENT, model::*, store};
-use crate::{archive, movies::SourceKey};
+//! provider limits apply. The names are stored with the episodes.
+use super::model::*;
+use crate::{movies::SourceKey, sources};
 use anyhow::Result;
 use serde_json::Value;
-use sqlx::PgPool;
-use sqlx::types::Json;
-use std::collections::BTreeMap;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 pub(super) const PART: &str = "/episodes/";
@@ -85,191 +83,66 @@ pub(super) fn parse(key: &SourceKey, data: &Value) -> Option<Facts> {
     Some(facts)
 }
 
-// The worker dispatches deferred sources within the provider budget.
-async fn queue<'e>(
-    db: impl sqlx::PgExecutor<'e>,
-    series: Uuid,
-    kind: &str,
-    external: &str,
-    lang: &str,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO source_record AS s(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,deferred)
-         VALUES('tvdb',$1,$2,$3,$4,$5,'queued',now()+interval '15 minutes',$6,true)
-         ON CONFLICT(provider,kind,external,language) DO UPDATE SET generation=excluded.generation,
-             state='queued',deferred=true,attempts=0,continuation=NULL,error_code=NULL,
-             lease_until=NULL,deadline=excluded.deadline
-         WHERE (s.state='failed' AND s.deadline<now()-interval '1 hour')
-             OR (s.state IN ('ready','missing') AND s.fresh_until<now())",
-    )
-    .bind(kind)
-    .bind(external)
-    .bind(lang)
-    .bind(Uuid::new_v4())
-    .bind(ENRICHMENT)
-    .bind(series)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Ask for the translated names of the series behind these TVDB episodes.
-pub(super) async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
+/// Ask for the translated names of the series behind these episodes and
+/// seasons. Episodes that have an answer of their own are left out.
+pub(crate) async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
     let Some(code) = code(language) else {
         return Ok(());
     };
-    let series: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT DISTINCT s.entity_id,s.kind,s.external FROM claim c
-         JOIN dependency d ON d.target=c.entity_id
-         JOIN source_record s ON s.entity_id=d.source AND s.provider='tvdb'
-           AND s.kind IN ('tv','anime') AND s.external !~ '/' AND s.document IS NOT NULL
-         WHERE c.entity_id=ANY($1) AND c.kind IN ('episode','anime_episode') AND c.scheme='tvdb'
-           AND NOT EXISTS (SELECT FROM source_record own WHERE own.entity_id=c.entity_id)",
+    let series: Vec<(i32, bool, String)> = sqlx::query_as(
+        "WITH wanted AS (SELECT id FROM items WHERE uuid=ANY($1) AND kind IN ('episode','season')),
+         shows_of AS (
+           SELECT s.show_id FROM wanted w JOIN episodes e ON e.item_id=w.id
+             JOIN seasons s ON s.item_id=e.season_id
+             WHERE NOT EXISTS (SELECT FROM sources o WHERE o.item_id=w.id)
+           UNION SELECT s.show_id FROM wanted w JOIN seasons s ON s.item_id=w.id)
+         SELECT sh.item_id,sh.anime,x.value FROM shows_of o JOIN shows sh ON sh.item_id=o.show_id
+           JOIN external_ids x ON x.item_id=sh.item_id AND x.kind='show' AND x.provider='tvdb'
+         WHERE EXISTS (SELECT FROM sources t WHERE t.item_id=sh.item_id AND t.provider='tvdb'
+           AND t.state='ready')",
     )
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    for (id, kind, external) in series {
-        let page = format!("{external}{PART}{code}/0");
-        queue(pool, id, &kind, &page, language).await?;
+    if series.is_empty() {
+        return Ok(());
     }
+    let mut tx = pool.begin().await?;
+    for (show, anime, tvdb) in series {
+        let section = if anime { "anime" } else { "tv" };
+        let page = format!("{tvdb}{PART}{code}/0");
+        sources::request(&mut tx, Some(show), "tvdb", section, &page, language).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
 /// A full page means that the series has another one.
-pub(super) async fn following(tx: &mut Tx<'_>, key: &SourceKey, facts: &Facts) -> Result<()> {
-    let Some((series, code, page)) = address(&key.external) else {
-        return Ok(());
-    };
-    if facts.links.len() < PAGE || page >= 20 {
+pub(super) async fn following(
+    tx: &mut Transaction<'_, Postgres>,
+    source_id: i32,
+    show: i32,
+    facts: &Facts,
+) -> Result<()> {
+    if facts.links.len() < PAGE {
         return Ok(());
     }
-    let owner: Option<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM source_record WHERE provider='tvdb' AND kind=$1 AND external=$2
-           AND entity_id IS NOT NULL LIMIT 1",
+    let address_of: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.section,s.key,t.code FROM sources s LEFT JOIN terms t ON t.id=s.language_id
+         WHERE s.id=$1",
     )
-    .bind(&key.kind)
-    .bind(series)
+    .bind(source_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some(owner) = owner {
-        let next = format!("{series}{PART}{code}/{}", page + 1);
-        queue(&mut **tx, owner, &key.kind, &next, &key.language).await?;
-    }
-    Ok(())
-}
-
-/// The saved pages of one series, by language.
-pub(super) async fn pages(pool: &PgPool, series: Uuid) -> Result<Vec<(String, Facts)>> {
-    type Page = (String, Option<Json<Facts>>, Option<Uuid>, Option<Vec<u8>>);
-    let rows: Vec<Page> = sqlx::query_as(
-        "SELECT language,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha
-         FROM source_record WHERE entity_id=$1 AND provider='tvdb' AND external LIKE '%/episodes/%'
-           AND document IS NOT NULL",
-    )
-    .bind(series)
-    .fetch_all(pool)
-    .await?;
-    let mut pages = Vec::new();
-    for (language, local, id, sha) in rows {
-        if let Some(facts) = store::source_facts(local, id, sha).await? {
-            pages.push((language, facts));
-        }
-    }
-    Ok(pages)
-}
-
-/// Save the translations of an episode that has just been published.
-pub(super) async fn publish(
-    tx: &mut Tx<'_>,
-    record: &Record,
-    tvdb: &str,
-    pages: &[(String, Facts)],
-) -> Result<()> {
-    for (language, facts) in pages {
-        let link = facts.links.iter().find(|link| {
-            !link.title.is_empty() && link.target.as_ref().is_some_and(|t| t.value == tvdb)
-        });
-        if let Some(link) = link {
-            store::save(tx, variant(record.clone(), language, link), &[]).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Give each episode that only TVDB describes a variant in that language. The
-/// original stays for other languages and for names without a translation.
-pub(super) async fn apply(tx: &mut Tx<'_>, pages: &[(String, Facts)]) -> Result<()> {
-    let mut wanted = BTreeMap::<(&str, &str), &Link>::new();
-    for (language, facts) in pages {
-        for link in &facts.links {
-            if let Some(target) = &link.target
-                && !link.title.is_empty()
-            {
-                wanted.insert((language, &target.value), link);
-            }
-        }
-    }
-    if wanted.is_empty() {
+    let Some((section, key, language)) = address_of else {
         return Ok(());
-    }
-    let values: Vec<&str> = wanted.keys().map(|k| k.1).collect();
-    let owners: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT c.entity_id,c.value FROM claim c JOIN entity e ON e.id=c.entity_id
-           AND NOT e.retired AND e.redirect IS NULL
-         WHERE c.kind IN ('episode','anime_episode') AND c.scheme='tvdb' AND c.value=ANY($1)
-           AND NOT EXISTS (SELECT FROM source_record own WHERE own.entity_id=c.entity_id)",
-    )
-    .bind(&values)
-    .fetch_all(&mut **tx)
-    .await?;
-    let ids: Vec<Uuid> = owners.iter().map(|o| o.0).collect();
-    let rows = if archive::catalog_enabled() {
-        archive::catalog::documents(&archive::ClickHouse::connect()?, &ids).await?
-    } else {
-        sqlx::query_as::<_, archive::catalog::Row>(
-            "SELECT entity_id,language,revision,body::text,links::text,localized::text,names
-             FROM projection WHERE entity_id=ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut **tx)
-        .await?
     };
-    let owners: BTreeMap<Uuid, String> = owners.into_iter().collect();
-    let languages: std::collections::BTreeSet<&str> = wanted.keys().map(|k| k.0).collect();
-    for row in rows {
-        if row.language != "und" {
-            continue;
-        }
-        let Some(value) = owners.get(&row.entity_id) else {
-            continue;
-        };
-        for language in &languages {
-            if let Some(link) = wanted.get(&(*language, value.as_str())) {
-                let record = serde_json::from_str::<Record>(&row.body)?;
-                store::save(tx, variant(record, language, link), &[]).await?;
-            }
-        }
+    if let Some((series, code, page)) = address(&key)
+        && page < 20
+    {
+        let next = format!("{series}{PART}{code}/{}", page + 1);
+        let language = language.as_deref().unwrap_or("und");
+        sources::request(tx, Some(show), "tvdb", &section, &next, language).await?;
     }
     Ok(())
-}
-
-pub(super) fn variant(mut record: Record, language: &str, link: &Link) -> Record {
-    record.language = language.to_owned();
-    let original = std::mem::replace(&mut record.title, link.title.clone());
-    if !record.aliases.contains(&original) {
-        record.aliases.push(original);
-    }
-    if link.overview.is_some() {
-        record.overview.clone_from(&link.overview);
-    }
-    record.evidence.insert(
-        "title".into(),
-        Evidence {
-            source: "tvdb".into(),
-            language: Some(language.to_owned()),
-            rule: "translation".into(),
-        },
-    );
-    record
 }

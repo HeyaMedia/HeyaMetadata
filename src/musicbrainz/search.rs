@@ -1,14 +1,9 @@
-//! Name searches over the `mb` tables. A name matches exactly by its folded
-//! form or an alias. Artists, release groups and works also match by part of
-//! a name, through the trigram indexes. Each search is one statement.
-use super::{
-    TYPES,
-    pg::{KINDS, Mirror, kind_id},
-};
-use crate::{
-    archive::{self, ClickHouse},
-    catalog::{lookup::name_key, model::Link, music, search, store_search},
-};
+//! Name searches over the music tables. A name matches exactly by its folded
+//! form or an alias. Albums, artists and works also match by whole words in
+//! their order, and artists by part of a word, through the trigram indexes.
+//! Each search is one statement.
+use super::{TYPES, kinds, pg::Mirror};
+use crate::catalog::{lookup::name_key, model::Link, music, store_search};
 use anyhow::{Result, ensure};
 use lru::LruCache;
 use sqlx::AssertSqlSafe;
@@ -21,11 +16,9 @@ use std::{
 use uuid::Uuid;
 
 mod rank;
-pub(crate) use rank::maintain as maintain_ranking;
-pub(super) use rank::refresh as refresh_ranking;
 
-/// Kinds with a trigram index.
-const PARTIAL: [i16; 3] = [2, 9, 11];
+/// Kinds that also match by words.
+const WORDS: [&str; 3] = ["artist", "release-group", "work"];
 /// Partial matches read from each index. A common word matches far more, and
 /// ranking all of them would read them all.
 const CAP: i64 = 1000;
@@ -61,7 +54,8 @@ pub(crate) struct Find<'a> {
 #[derive(sqlx::FromRow)]
 pub(crate) struct Match {
     pub total: i64,
-    pub kind: i16,
+    /// The MusicBrainz name of the kind.
+    pub kind: String,
     pub mbid: Uuid,
     pub title: String,
     pub date: String,
@@ -74,10 +68,10 @@ pub(crate) struct Match {
 
 impl Match {
     pub fn kind(&self) -> &'static str {
-        usize::try_from(self.kind)
-            .ok()
-            .and_then(|k| KINDS.get(k))
+        TYPES
+            .iter()
             .copied()
+            .find(|k| *k == self.kind)
             .unwrap_or_default()
     }
 }
@@ -89,100 +83,163 @@ fn like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// The date of record `i`.
-const DATE: &str = "coalesce(CASE i.kind
-    WHEN 9 THEN (SELECT d.date FROM mb.release_group d WHERE d.id=i.id)
-    WHEN 8 THEN (SELECT d.date FROM mb.release d WHERE d.id=i.id)
-    WHEN 7 THEN (SELECT d.date FROM mb.recording d WHERE d.id=i.id) END,'')";
+/// The longest word of a search, which the trigram index needs.
+fn anchor(q: &str) -> &str {
+    q.split(|c: char| !c.is_alphanumeric())
+        .max_by_key(|s| s.chars().count())
+        .unwrap_or_default()
+}
+
+/// The date that a search shows for item `i`: of the things that are released.
+const DATE: &str = "coalesce(CASE WHEN i.kind IN ('album','release','song') THEN i.date END,'')";
+
+/// What tells item `item` apart when it has no disambiguation: its type, the
+/// primary type of an album, or the country.
+fn description(item: &str) -> String {
+    let kinds: Vec<String> = [
+        ("artist", "artists", true),
+        ("label", "labels", true),
+        ("album", "albums", false),
+        ("area", "areas", false),
+        ("place", "places", false),
+        ("event", "events", false),
+        ("instrument", "instruments", false),
+        ("work", "works", false),
+    ]
+    .iter()
+    .map(|&(kind, table, country)| {
+        let value = if country {
+            "coalesce(t.name,(SELECT c.name FROM terms c WHERE c.id=d.country_id))"
+        } else {
+            "t.name"
+        };
+        format!(
+            "WHEN '{kind}' THEN (SELECT {value} FROM {table} d
+             LEFT JOIN terms t ON t.id=d.type_id WHERE d.item_id={item}.id)"
+        )
+    })
+    .collect();
+    format!(
+        "coalesce({item}.disambiguation,CASE {item}.kind {}
+         WHEN 'release' THEN (SELECT c.name FROM releases d JOIN terms c ON c.id=d.country_id
+             WHERE d.item_id={item}.id) END,'')",
+        kinds.join(" ")
+    )
+}
+
+/// The words of `$2` as `words()` splits a name.
+const PHRASE: &str = "phraseto_tsquery('pg_catalog.simple'::regconfig,regexp_replace(lower(
+    normalize(regexp_replace(normalize($2,NFKD),'[\\u0300-\\u036f]+','','g'),NFKC)
+    COLLATE \"pg_c_utf8\"),'[^[:alnum:]]+',' ','g'))";
 
 impl Mirror {
     pub(crate) async fn find(&self, find: &Find<'_>) -> Result<Vec<Match>> {
         let q = find.q.trim().to_lowercase();
-        let kinds: Vec<i16> = find
-            .kinds
-            .iter()
-            .filter(|k| self.has(k))
-            .map(|k| kind_id(k))
-            .collect::<Result<_>>()?;
-        if q.is_empty() || kinds.is_empty() {
+        let wanted: Vec<&str> = find.kinds.iter().copied().filter(|k| self.has(k)).collect();
+        if q.is_empty() || wanted.is_empty() {
             return Ok(Vec::new());
         }
-        let mut keys: Vec<String> = [q.as_str(), &store_search::split_featured(&q).0]
+        // Names without the guests that a title can carry. One of punctuation
+        // alone has no folded form.
+        let mut keys: Vec<String> = [q.clone(), store_search::split_featured(&q).0]
             .into_iter()
-            .map(name_key)
-            .filter(|key| !key.is_empty())
+            .filter(|name| !name_key(name).is_empty())
             .collect();
         keys.dedup();
-        // Numbers of our own, so they can be written into the statement and
-        // the planner can match them to the partial indexes.
-        let list: Vec<String> = kinds.iter().map(i16::to_string).collect();
-        let list = list.join(",");
+        // Names of our own, so they can be written into the statement and the
+        // planner can match them to the partial indexes.
+        let list = |kinds: &[&str]| {
+            kinds
+                .iter()
+                .map(|k| format!("'{}'", kinds::item_kind(k)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let all = list(&wanted);
 
         let mut hits = Vec::new();
         if let Ok(id) = Uuid::parse_str(&q) {
             hits.push(format!(
-                "SELECT i.id,0 AS rank FROM mb.item i
-                 WHERE i.mbid='{id}' AND i.kind IN ({list}) AND i.sequence IS NOT NULL"
+                "SELECT i.id,0 AS rank FROM items i WHERE i.uuid='{id}' AND i.kind IN ({all})"
+            ));
+        } else if keys.is_empty() {
+            // Few names are like that.
+            hits.push(format!(
+                "SELECT i.id,0 AS rank FROM items i
+                 WHERE i.kind IN ({all}) AND fold(i.title)='' AND lower(i.title) LIKE $3"
             ));
         } else {
+            const KEYS: &str = "ANY(ARRAY(SELECT fold(k) FROM unnest($1::text[]) k))";
             hits.push(format!(
-                "SELECT i.id,0 AS rank FROM mb.item i
-                 WHERE i.kind IN ({list}) AND i.name_key=ANY($1) AND i.sequence IS NOT NULL"
+                "SELECT i.id,0 AS rank FROM items i WHERE i.kind IN ({all}) AND fold(i.title)={KEYS}"
             ));
             hits.push(format!(
-                "SELECT a.item,1 FROM mb.alias a WHERE a.kind IN ({list}) AND mb.fold(a.name)=ANY($1)"
+                "SELECT a.item_id,1 FROM titles a JOIN items i ON i.id=a.item_id
+                 WHERE fold(a.title)={KEYS} AND a.provider='musicbrainz' AND i.kind IN ({all})"
             ));
-            if kinds.contains(&2) {
-                hits.push(
-                    "SELECT i.id,1 FROM mb.item i WHERE i.kind=2 AND i.sort_name IS NOT NULL
-                     AND mb.fold(i.sort_name)=ANY($1) AND i.sequence IS NOT NULL"
-                        .into(),
-                );
-            }
-            // A name of punctuation alone has no folded form, and few names
-            // are like that.
-            if keys.is_empty() {
+            if wanted.contains(&"artist") {
                 hits.push(format!(
-                    "SELECT i.id,0 FROM mb.item i WHERE i.kind IN ({list}) AND i.name_key IS NULL
-                     AND i.sequence IS NOT NULL AND lower(i.title) LIKE $2"
+                    "SELECT i.id,1 FROM items i WHERE i.kind='artist' AND i.sort_title IS NOT NULL
+                     AND fold(i.sort_title)={KEYS}"
                 ));
             }
-            // Trigrams come from words of three characters and more. Without
-            // one, the whole index would be read.
-            let words = !find.exact && search::anchor(&q).chars().nth(2).is_some();
-            for kind in PARTIAL.into_iter().filter(|k| words && kinds.contains(k)) {
+            // Short words match nearly everything.
+            let partial = !find.exact && anchor(&q).chars().nth(2).is_some();
+            let worded: Vec<&str> = WORDS
+                .into_iter()
+                .filter(|k| partial && wanted.contains(k))
+                .collect();
+            if !worded.is_empty() {
+                let of = list(&worded);
+                let rank = "CASE WHEN lower(x.name) LIKE $4 THEN 2 ELSE 3 END";
                 hits.push(format!(
-                    "(SELECT i.id,CASE WHEN lower(i.title) LIKE $4 THEN 2 ELSE 3 END FROM mb.item i
-                      WHERE i.kind={kind} AND i.sequence IS NOT NULL AND lower(i.title) LIKE $3 LIMIT {CAP})"
+                    "SELECT x.id,{rank} FROM (SELECT i.id,i.title AS name FROM items i
+                     WHERE words(i.title) @@ {PHRASE} AND i.kind IN ({of}) LIMIT {CAP}) x"
                 ));
                 hits.push(format!(
-                    "(SELECT a.item,CASE WHEN lower(a.name) LIKE $4 THEN 2 ELSE 3 END FROM mb.alias a
-                      WHERE a.kind={kind} AND lower(a.name) LIKE $3 LIMIT {CAP})"
+                    "SELECT x.id,{rank} FROM (SELECT a.item_id AS id,a.title AS name FROM titles a
+                     JOIN items i ON i.id=a.item_id WHERE words(a.title) @@ {PHRASE}
+                       AND a.provider='musicbrainz' AND i.kind IN ({of}) LIMIT {CAP}) x"
+                ));
+            }
+            if partial && wanted.contains(&"artist") {
+                let rank = "CASE WHEN lower(x.name) LIKE $4 THEN 2 ELSE 3 END";
+                hits.push(format!(
+                    "SELECT x.id,{rank} FROM (SELECT i.id,i.title AS name FROM items i
+                     WHERE i.kind='artist' AND lower(i.title) LIKE $3 LIMIT {CAP}) x"
+                ));
+                hits.push(format!(
+                    "SELECT x.id,{rank} FROM (SELECT a.item_id AS id,a.title AS name FROM titles a
+                     JOIN items i ON i.id=a.item_id WHERE lower(a.title) LIKE $3
+                       AND a.provider='musicbrainz' AND i.kind='artist' LIMIT {CAP}) x"
                 ));
             }
         }
+        let description = description("p");
+        let kind = kinds::sql_name("p.kind");
         let sql = format!(
             "WITH hit AS (SELECT id,min(rank)::int4 AS rank FROM ({}) h GROUP BY id),
              found AS (
-                 SELECT i.id,i.kind,i.mbid,i.title,i.disambiguation,i.type,i.country,hit.rank,
-                        {DATE} AS date
-                 FROM hit JOIN mb.item i ON i.id=hit.id
-                 WHERE i.sequence IS NOT NULL
-                   AND ($5='' OR strpos(mb.fold((SELECT string_agg(c.name||coalesce(c.join_phrase,''),''
-                        ORDER BY c.position) FROM mb.credit_artist c WHERE c.credit=i.credit)),$5)>0)
+                 SELECT i.id,i.kind,i.uuid,i.title,i.disambiguation,hit.rank,{DATE} AS date
+                 FROM hit JOIN items i ON i.id=hit.id
+                 WHERE EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+                   AND ($5='' OR strpos(fold((SELECT string_agg(c.name||coalesce(c.join_phrase,''),''
+                        ORDER BY c.position) FROM artist_credit_names c WHERE c.artist_credit_id=
+                        CASE i.kind
+                          WHEN 'song' THEN (SELECT artist_credit_id FROM songs WHERE item_id=i.id)
+                          WHEN 'album' THEN (SELECT artist_credit_id FROM albums WHERE item_id=i.id)
+                          WHEN 'release' THEN (SELECT artist_credit_id FROM releases WHERE item_id=i.id)
+                        END)),fold($5))>0)
              ),
              page AS (
                  SELECT *,count(*) OVER () AS total,row_number() OVER (ORDER BY rank,
-                        $7<>'' AND left(date,4)<>$7,kind<>2,lower(title),kind,mbid) AS place
+                        $7<>'' AND left(date,4)<>$7,kind<>'artist',lower(title),kind::text,uuid) AS place
                  FROM found WHERE $6='' OR left(date,4)=$6
                  ORDER BY place LIMIT $8 OFFSET $9
              )
-             SELECT p.total,p.kind,p.mbid,p.title,p.date,p.rank,
-                 coalesce(p.disambiguation,
-                     (SELECT t.name FROM mb.term t WHERE t.id=p.type),
-                     (SELECT t.name FROM mb.release_group d JOIN mb.term t ON t.id=d.primary_type WHERE d.id=p.id),
-                     (SELECT t.name FROM mb.term t WHERE t.id=p.country),'') AS description,
-                 coalesce((SELECT r.latest FROM mb.artist_rank r WHERE r.artist=p.id),'') AS latest
+             SELECT p.total,{kind} AS kind,p.uuid AS mbid,p.title,p.date,p.rank,
+                 {description} AS description,
+                 coalesce((SELECT a.latest_release FROM artists a WHERE a.item_id=p.id),'') AS latest
              FROM page p ORDER BY p.place",
             hits.join(" UNION ALL ")
         );
@@ -192,7 +249,7 @@ impl Mirror {
         // bound with their types, so an unused one is allowed.
         Ok(sqlx::query_as(AssertSqlSafe(sql))
             .bind(&keys)
-            .bind(&escaped)
+            .bind(&q)
             .bind(format!("%{escaped}%"))
             .bind(format!("{escaped}%"))
             .bind(find.credited)
@@ -230,21 +287,18 @@ impl Mirror {
                 ..Default::default()
             })
             .await?;
-        self.linked(
-            found
-                .into_iter()
-                .map(|m| SearchHit {
-                    id: m.mbid,
-                    kind: m.kind().into(),
-                    total: m.total,
-                    title: m.title,
-                    description: m.description,
-                    date: m.date,
-                    heya_id: None,
-                })
-                .collect(),
-        )
-        .await
+        Ok(found
+            .into_iter()
+            .map(|m| SearchHit {
+                id: m.mbid,
+                kind: m.kind,
+                total: m.total,
+                title: m.title,
+                description: m.description,
+                date: m.date,
+                heya_id: Some(m.mbid),
+            })
+            .collect())
     }
 
     /// The unfiltered directory pages one kind in ID order, with a cursor in
@@ -261,46 +315,31 @@ impl Mirror {
             "invalid directory page"
         );
         let (op, order) = if reverse { ("<", "DESC") } else { (">", "ASC") };
-        let cursor = after.map_or(String::new(), |id| format!("AND i.mbid {op} '{id}'"));
+        let cursor = after.map_or(String::new(), |id| format!("AND i.uuid {op} '{id}'"));
+        let description = description("i");
         let sql = format!(
-            "SELECT i.mbid,i.title,{DATE},coalesce(i.disambiguation,
-                 (SELECT t.name FROM mb.term t WHERE t.id=i.type),
-                 (SELECT t.name FROM mb.release_group d JOIN mb.term t ON t.id=d.primary_type WHERE d.id=i.id),
-                 (SELECT t.name FROM mb.term t WHERE t.id=i.country),'')
-             FROM mb.item i WHERE i.kind={} AND i.sequence IS NOT NULL {cursor}
-             ORDER BY i.mbid {order} LIMIT $1",
-            kind_id(kind)?
+            "SELECT i.uuid,i.title,{DATE},{description} FROM items i
+             WHERE i.kind='{}' {cursor}
+               AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+             ORDER BY i.uuid {order} LIMIT $1",
+            kinds::item_kind(kind)
         );
         let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;
-        self.linked(
-            rows.into_iter()
-                .map(|(id, title, date, description)| SearchHit {
-                    id,
-                    kind: kind.into(),
-                    title,
-                    description,
-                    date,
-                    total: 0,
-                    heya_id: None,
-                })
-                .collect(),
-        )
-        .await
-    }
-
-    /// Add the Heya IDs that the ClickHouse catalogue has for these.
-    async fn linked(&self, mut hits: Vec<SearchHit>) -> Result<Vec<SearchHit>> {
-        if archive::catalog_enabled() && !hits.is_empty() {
-            let db = ClickHouse::connect()?;
-            let linked = search::identities(&db, hits.iter().map(|h| h.id)).await?;
-            for hit in &mut hits {
-                hit.heya_id = linked.get(&(hit.kind.replace('-', "_"), hit.id)).copied();
-            }
-        }
-        Ok(hits)
+        Ok(rows
+            .into_iter()
+            .map(|(id, title, date, description)| SearchHit {
+                id,
+                kind: kind.into(),
+                title,
+                description,
+                date,
+                total: 0,
+                heya_id: Some(id),
+            })
+            .collect())
     }
 }
 
@@ -341,17 +380,19 @@ impl Mirror {
         }
         type Row = (Uuid, Option<Uuid>, Vec<String>, Vec<String>);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT a.mbid,g.mbid,
-                 coalesce(array_agg(y.name ORDER BY l.ord_a) FILTER (WHERE u.id IS NOT NULL),'{}'),
-                 coalesce(array_agg(u.address ORDER BY l.ord_a) FILTER (WHERE u.id IS NOT NULL),'{}')
-             FROM mb.item a
-             LEFT JOIN mb.artist_rank r ON r.artist=a.id
-             LEFT JOIN mb.item g ON g.id=r.cover_group
-             LEFT JOIN mb.link l ON l.a=a.id AND l.ord_a IS NOT NULL
-             LEFT JOIN mb.url u ON u.id=l.b AND u.address LIKE '%deezer.com/%'
-             LEFT JOIN mb.link_type y ON y.id=l.type
-             WHERE a.mbid=ANY($1) AND a.kind=2 AND a.sequence IS NOT NULL
-             GROUP BY a.mbid,g.mbid",
+            "SELECT a.uuid,
+                 (SELECT g.uuid FROM artist_credit_names c
+                  JOIN albums al ON al.artist_credit_id=c.artist_credit_id
+                  JOIN items g ON g.id=al.item_id
+                  WHERE c.artist_id=a.id AND g.date<=to_char(now(),'YYYY-MM-DD')
+                  ORDER BY g.date DESC,g.id DESC LIMIT 1),
+                 ARRAY(SELECT w.type FROM websites w WHERE w.item_id=a.id
+                       AND w.url LIKE '%deezer.com/%' ORDER BY w.type,w.url),
+                 ARRAY(SELECT w.url FROM websites w WHERE w.item_id=a.id
+                       AND w.url LIKE '%deezer.com/%' ORDER BY w.type,w.url)
+             FROM items a
+             WHERE a.uuid=ANY($1) AND a.kind='artist'
+               AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=a.id)",
         )
         .bind(&missing)
         .fetch_all(&self.pool)

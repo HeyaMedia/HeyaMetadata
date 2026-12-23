@@ -1,0 +1,266 @@
+//! What is asked of providers: one row for each part of one thing at one
+//! provider, with the newest answer beside it. The rows are also the queue.
+
+use std::io::{Read, Write};
+
+use anyhow::Result;
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{AssertSqlSafe, PgConnection, Postgres, Transaction};
+
+/// The address of a source. `kind` is the section and `external` the ID or the
+/// search text, under the names that the provider adapters use.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, sqlx::FromRow, PartialEq, Eq)]
+pub struct SourceKey {
+    pub provider: String,
+    pub kind: String,
+    pub external: String,
+    pub language: String,
+}
+
+impl SourceKey {
+    pub fn new(provider: &str, kind: &str, external: &str, language: &str) -> Self {
+        Self {
+            provider: provider.into(),
+            kind: kind.into(),
+            external: external.into(),
+            language: language.into(),
+        }
+    }
+    /// TMDB movies also have their own API with the provider's shape.
+    pub fn legacy(&self) -> bool {
+        self.provider == "tmdb" && self.kind == "movie"
+    }
+}
+
+// How long an answer serves before a new demand asks again.
+macro_rules! fresh {
+    () => {
+        "coalesce(s.checked_at > now() - CASE
+            WHEN s.state='missing' THEN interval '1 day'
+            WHEN starts_with(s.section,'search_') THEN
+                CASE WHEN s.provider='acoustid' THEN interval '90 days' ELSE interval '7 days' END
+            WHEN s.section='track_video' THEN interval '14 days'
+            WHEN s.section='album_preview' THEN interval '5 minutes'
+            ELSE interval '24 hours' END, false)"
+    };
+}
+
+// A settled source that a demand puts back in the queue. AniDB bans those who
+// ask for one anime twice a day.
+macro_rules! stale {
+    () => {
+        concat!(
+            "(s.state IN ('ready','missing') AND NOT ",
+            fresh!(),
+            " OR s.state='failed' AND coalesce(s.checked_at < now() - CASE
+                WHEN s.provider='anidb' THEN interval '24 hours'
+                WHEN s.error='invalid_response' THEN interval '1 day'
+                WHEN s.error IN ('provider_disabled','credentials_rejected') THEN interval '1 hour'
+                ELSE interval '15 minutes' END, true))"
+        )
+    };
+}
+
+/// The state of a source as a demand sees it.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct Status {
+    pub id: i32,
+    pub item_id: Option<i32>,
+    pub state: String,
+    pub error: Option<String>,
+    pub fresh: bool,
+    pub stale: bool,
+}
+
+/// The stored language of a source. Untagged sources have none.
+pub(crate) async fn language(conn: &mut PgConnection, code: &str) -> Result<Option<i16>> {
+    Ok(match code {
+        "" | "und" => None,
+        code => Some(crate::terms::id(conn, "language", code, code).await?),
+    })
+}
+
+pub(crate) async fn status(conn: &mut PgConnection, key: &SourceKey) -> Result<Option<Status>> {
+    let language = language(conn, &key.language).await?;
+    Ok(sqlx::query_as(AssertSqlSafe(concat!(
+        "SELECT s.id,s.item_id,s.state,s.error,",
+        fresh!(),
+        " AS fresh,",
+        stale!(),
+        " AS stale FROM sources s
+         WHERE s.provider=$1 AND s.section=$2 AND s.key=$3 AND s.language_id IS NOT DISTINCT FROM $4"
+    )))
+    .bind(&key.provider)
+    .bind(&key.kind)
+    .bind(&key.external)
+    .bind(language)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The source for this address, queued when it has no answer that still
+/// serves. Returns its ID.
+pub(crate) async fn request(
+    tx: &mut Transaction<'_, Postgres>,
+    item_id: Option<i32>,
+    provider: &str,
+    section: &str,
+    key: &str,
+    language: &str,
+) -> Result<i32> {
+    let address = SourceKey::new(provider, section, key, language);
+    if let Some(found) = status(tx, &address).await?
+        && !found.stale
+        && (item_id.is_none() || found.item_id.is_some())
+    {
+        return Ok(found.id);
+    }
+    let language = self::language(tx, language).await?;
+    // A provider that the schema does not list gets the careful default.
+    sqlx::query(
+        "INSERT INTO providers(provider,interval_ms,slots) SELECT $1,1100,1
+         WHERE NOT EXISTS(SELECT FROM providers WHERE provider=$1) ON CONFLICT DO NOTHING",
+    )
+    .bind(provider)
+    .execute(&mut **tx)
+    .await?;
+    Ok(sqlx::query_scalar(AssertSqlSafe(concat!(
+        "INSERT INTO sources AS s(item_id,provider,section,key,language_id,state,retry_at)
+         VALUES($1,$2,$3,$4,$5,'waiting',now())
+         ON CONFLICT(provider,section,key,language_id) DO UPDATE SET
+           item_id=coalesce(s.item_id,excluded.item_id),
+           state=CASE WHEN ",
+        stale!(),
+        " THEN 'waiting' ELSE s.state END,
+           attempts=CASE WHEN ",
+        stale!(),
+        " THEN 0 ELSE s.attempts END,
+           retry_at=CASE WHEN ",
+        stale!(),
+        " THEN now() ELSE s.retry_at END
+         RETURNING id"
+    )))
+    .bind(item_id)
+    .bind(provider)
+    .bind(section)
+    .bind(key)
+    .bind(language)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Put a waiting source before all background work, because somebody waits.
+pub(crate) async fn urgent(conn: &mut PgConnection, id: i32) -> Result<()> {
+    sqlx::query(
+        "UPDATE sources SET retry_at='-infinity'
+         WHERE id=$1 AND state='waiting' AND attempts=0 AND retry_at<=now()
+           AND retry_at>'-infinity'",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn pack(body: &[u8]) -> Result<Vec<u8>> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(body)?;
+    Ok(gzip.finish()?)
+}
+
+pub(crate) fn unpack(body: &[u8]) -> Result<Vec<u8>> {
+    let mut plain = Vec::new();
+    GzDecoder::new(body).read_to_end(&mut plain)?;
+    Ok(plain)
+}
+
+/// Keep an answer. False when it equals the kept one, so nothing was written.
+pub(crate) async fn answer(
+    tx: &mut Transaction<'_, Postgres>,
+    source_id: i32,
+    body: &[u8],
+) -> Result<bool> {
+    let checksum = Sha256::digest(body).to_vec();
+    let same: Option<bool> =
+        sqlx::query_scalar("SELECT checksum=$2 FROM answers WHERE source_id=$1")
+            .bind(source_id)
+            .bind(&checksum)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if same == Some(true) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "WITH kept AS (
+            INSERT INTO answers(source_id,checksum,body) VALUES($1,$2,$3)
+            ON CONFLICT(source_id) DO UPDATE
+              SET received_at=now(),checksum=excluded.checksum,body=excluded.body
+         )
+         UPDATE sources SET changed_at=now() WHERE id=$1",
+    )
+    .bind(source_id)
+    .bind(checksum)
+    .bind(pack(body)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(true)
+}
+
+/// The kept answer of a source.
+pub(crate) async fn body(conn: &mut PgConnection, source_id: i32) -> Result<Option<Vec<u8>>> {
+    let body: Option<Vec<u8>> = sqlx::query_scalar("SELECT body FROM answers WHERE source_id=$1")
+        .bind(source_id)
+        .fetch_optional(conn)
+        .await?;
+    body.map(|body| unpack(&body)).transpose()
+}
+
+pub(crate) enum Finish<'a> {
+    Ready,
+    Missing,
+    Failed(&'a str),
+    /// Ask again after this many seconds.
+    Retry(&'a str, u64),
+}
+
+/// Record how a request for a source ended.
+pub(crate) async fn finish(
+    tx: &mut Transaction<'_, Postgres>,
+    source_id: i32,
+    outcome: Finish<'_>,
+) -> Result<()> {
+    let (state, error, delay) = match outcome {
+        Finish::Ready => ("ready", None, None),
+        Finish::Missing => ("missing", Some("not_found"), None),
+        Finish::Failed(code) => ("failed", Some(code), None),
+        Finish::Retry(code, secs) => ("waiting", Some(code), Some(secs as f64)),
+    };
+    sqlx::query(
+        "UPDATE sources SET state=$2,error=$3,lease_until=NULL,
+           retry_at=now()+make_interval(secs=>$4),
+           checked_at=CASE WHEN $2='waiting' THEN checked_at ELSE now() END,
+           attempts=CASE WHEN $2 IN ('ready','missing') THEN 0 ELSE attempts END
+         WHERE id=$1",
+    )
+    .bind(source_id)
+    .bind(state)
+    .bind(error)
+    .bind(delay)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// False for a provider that is paused or that no worker is set up to ask.
+pub(crate) async fn enabled(conn: &mut PgConnection, provider: &str) -> sqlx::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce((SELECT NOT paused AND blocked_until IS DISTINCT FROM 'infinity'
+                          FROM providers WHERE provider=$1),true)",
+    )
+    .bind(provider)
+    .fetch_one(conn)
+    .await?)
+}

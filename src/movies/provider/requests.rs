@@ -22,6 +22,7 @@ impl Provider {
         pool: &sqlx::PgPool,
         key: &SourceKey,
         continuation: Option<&str>,
+        input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Result<Prepared<'_>, Outcome> {
         if !self.fixture
             && matches!(
@@ -46,7 +47,7 @@ impl Provider {
                 login_step: None,
                 song: None,
             }),
-            _ => self.music(pool, key, continuation).await,
+            _ => self.music(pool, key, continuation, input).await,
         }
     }
 }

@@ -17,7 +17,7 @@ use axum::{
 use heya_metadata_api::{ArtistMemberships, ArtistVideos};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Json as DbJson};
+use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -167,10 +167,32 @@ async fn recommend(
     rank(&pool, input).await
 }
 
-#[derive(sqlx::FromRow)]
 struct Seed {
     id: Uuid,
-    links: DbJson<Vec<Link>>,
+    links: Vec<Link>,
+}
+
+/// The suggestions that each published seed links to.
+async fn seeds_of(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<Seed>> {
+    let found: Vec<i32> = crate::items::by_uuid(&mut *pool.acquire().await?, ids)
+        .await?
+        .into_values()
+        .collect();
+    let mut rows: Vec<Seed> = crate::catalog::read::records(pool, &found, "en-US")
+        .await?
+        .into_iter()
+        .map(|item| Seed {
+            id: item.record.id,
+            links: item
+                .links
+                .into_iter()
+                .filter(|l| matches!(l.relation.as_str(), "similar" | "recommendation"))
+                .take(500)
+                .collect(),
+        })
+        .collect();
+    rows.sort_by_key(|row| row.id);
+    Ok(rows)
 }
 
 async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations>, ApiError> {
@@ -189,46 +211,40 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
     }
     let seeds: BTreeSet<_> = input.seeds.into_iter().collect();
     let ids = seeds.iter().copied().collect::<Vec<_>>();
-    let mut tx = crate::archive::catalog::scope(pool, &ids)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let mut rows: Vec<Seed>=sqlx::query_as(
-        "WITH chosen AS (SELECT DISTINCT ON (p.entity_id) p.entity_id AS id,p.links
-           FROM projection p JOIN entity e ON p.entity_id=e.id AND NOT e.retired WHERE p.entity_id=ANY($1)
-           ORDER BY p.entity_id,(p.language='en-US') DESC,(p.language='und') DESC,p.language)
-         SELECT id,coalesce((SELECT jsonb_agg(x) FROM
-           (SELECT l AS x FROM jsonb_array_elements(links) l WHERE l->>'relation' IN ('similar','recommendation') LIMIT 500) a),'[]') AS links
-         FROM chosen ORDER BY id")
-        .bind(&ids).fetch_all(&mut *tx).await.map_err(ApiError::unavailable)?;
-    drop(tx);
+    let mut rows = seeds_of(pool, &ids).await.map_err(ApiError::unavailable)?;
     if rows.len() != seeds.len() {
         return Err(missing());
     }
     // Anime providers identify individual cours. Only an unambiguous exact
     // mapping may turn a recommended entry into a Heya series.
-    if rows.iter().any(|row| {
-        row.links.iter().any(|link| {
-            link.target.as_ref().is_some_and(|t| {
-                t.kind == "anime" && matches!(t.scheme.as_str(), "anilist" | "mal")
-            })
-        })
-    }) {
-        let mappings:Vec<(String,String,Uuid)>=sqlx::query_as(
-            "SELECT k.scheme,k.value,(array_agg(DISTINCT s.entity_id))[1]
-             FROM imported_source s JOIN entity e ON e.id=s.entity_id AND NOT e.retired AND e.kind='anime'
-             CROSS JOIN LATERAL jsonb_array_elements(s.facts->'links') l
-             CROSS JOIN LATERAL jsonb_each_text(l->'external_ids') k(scheme,value)
-             WHERE s.provider='anime_lists' AND l->>'relation'='cour' AND k.scheme IN ('anilist','mal')
-             AND coalesce(l->>'role','TV') IN ('TV','ONA')
-             AND l->'placements'->0->'season' > '0'::jsonb
-             GROUP BY k.scheme,k.value HAVING count(DISTINCT s.entity_id)=1")
-             .fetch_all(pool).await.map_err(ApiError::unavailable)?;
+    let (schemes, values): (Vec<String>, Vec<String>) = rows
+        .iter()
+        .flat_map(|row| &row.links)
+        .filter_map(|link| link.target.as_ref())
+        .filter(|t| t.kind == "anime" && matches!(t.scheme.as_str(), "anilist" | "mal"))
+        .map(|t| (t.scheme.clone(), t.value.clone()))
+        .unzip();
+    if !schemes.is_empty() {
+        let mappings: Vec<(String, String, Uuid)> = sqlx::query_as(
+            "SELECT e.provider,e.value,i.uuid FROM unnest($1::text[],$2::text[]) w(provider,value)
+             JOIN external_ids e ON e.kind='season' AND e.provider=w.provider AND e.value=w.value
+             JOIN seasons s ON s.item_id=e.item_id JOIN items i ON i.id=s.show_id
+             UNION
+             SELECT e.provider,e.value,i.uuid FROM unnest($1::text[],$2::text[]) w(provider,value)
+             JOIN external_ids e ON e.kind='show' AND e.provider=w.provider AND e.value=w.value
+             JOIN items i ON i.id=e.item_id",
+        )
+        .bind(schemes)
+        .bind(values)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
         let known: BTreeMap<_, _> = mappings
             .iter()
             .map(|(scheme, value, id)| ((scheme, value), *id))
             .collect();
         for row in &mut rows {
-            for link in &mut row.links.0 {
+            for link in &mut row.links {
                 if let Some(t) = &link.target
                     && t.kind == "anime"
                     && link.entity_id.is_none()
@@ -246,8 +262,9 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
         .flat_map(|r| r.links.iter().filter_map(|l| l.entity_id))
         .collect();
     let known: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT id,EXISTS(SELECT FROM projection WHERE entity_id=e.id)
-        FROM entity e WHERE id=ANY($1) AND NOT retired",
+        "SELECT uuid,EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+             OR EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+         FROM items i WHERE uuid=ANY($1)",
     )
     .bind(targets)
     .fetch_all(pool)
@@ -256,7 +273,7 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
     let saved: BTreeMap<_, _> = known.into_iter().collect();
     for row in rows {
         let mut positions = BTreeMap::new();
-        for link in row.links.0 {
+        for link in row.links {
             let (Some(provider), Some(target)) = (link.source, link.target) else {
                 continue;
             };

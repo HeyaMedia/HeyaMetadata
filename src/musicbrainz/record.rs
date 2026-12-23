@@ -1,17 +1,10 @@
 //! Put a record back together from its rows, in the shape of the MusicBrainz
-//! JSON API. Only the newest published version of a record counts.
-use super::columnar::{Archived, ids};
-use anyhow::Result;
+//! JSON API.
 use heya_metadata_api::ArtistRole;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use uuid::Uuid;
-
-/// Keep the ID list of one query below ClickHouse's 256 KiB default.
-const CHUNK: usize = 2048;
-// Lookups by key are small. More threads only wait for each other.
-const LOOKUP: &str = "max_threads=2,output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow";
 
 type Texts = Vec<String>;
 
@@ -362,7 +355,12 @@ pub(super) fn relation(link: Link) -> Value {
     if let Some(key) = link.ordering_key {
         out["ordering-key"] = key.into();
     }
-    let mut target = json!({"id": link.target});
+    // A web address has no ID of its own.
+    let mut target = if link.target.is_nil() {
+        json!({})
+    } else {
+        json!({"id": link.target})
+    };
     target[label] = link.target_name.into();
     out[target_type] = target;
     out
@@ -391,211 +389,6 @@ pub(super) fn role(link: Link) -> ArtistRole {
             link.target_credit
         },
         artist: link.target,
-    }
-}
-
-impl Archived {
-    pub(super) async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        let sql = format!("{sql} SETTINGS {LOOKUP}");
-        let text = self
-            .db
-            .query_with_limit(&sql, &[], vec![], 512 << 20)
-            .await?;
-        text.lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
-    }
-
-    /// The newest row of each record, by ID.
-    pub(super) async fn items(&self, kind: &str, wanted: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
-        let mut found = HashMap::new();
-        for chunk in wanted.chunks(CHUNK) {
-            let rows: Vec<Value> = self
-                .rows(&format!(
-                    "SELECT * EXCEPT(search_text,name_key,credit_key,batch) FROM heya_mb_item
-                     WHERE kind='{kind}' AND mbid IN ({}) AND batch IN ({})
-                     ORDER BY sequence DESC LIMIT 1 BY mbid",
-                    ids(chunk.iter().copied()),
-                    self.batches
-                ))
-                .await?;
-            for row in rows {
-                if let Some(id) = row["mbid"].as_str().and_then(|id| id.parse().ok()) {
-                    found.insert(id, row);
-                }
-            }
-        }
-        Ok(found)
-    }
-
-    /// Links belong to one version of a record. A newer version replaces all.
-    pub(super) async fn relations(
-        &self,
-        kind: &str,
-        items: &HashMap<Uuid, Value>,
-    ) -> Result<HashMap<Uuid, Vec<Value>>> {
-        let mut found: HashMap<Uuid, Vec<Value>> = HashMap::new();
-        let keys: Vec<(Uuid, u64)> = items
-            .iter()
-            .map(|(id, row)| (*id, row["sequence"].as_u64().unwrap_or_default()))
-            .collect();
-        for chunk in keys.chunks(CHUNK) {
-            let pairs: Vec<_> = chunk
-                .iter()
-                .map(|(id, n)| format!("('{id}',{n})"))
-                .collect();
-            let rows: Vec<Link> = self
-                .rows(&format!(
-                    "SELECT * EXCEPT(batch,sequence,source_kind,ord) FROM heya_mb_link
-                     WHERE source_kind='{kind}' AND source IN ({}) AND batch IN ({})
-                       AND (source,sequence) IN ({})
-                     ORDER BY source,ord",
-                    ids(chunk.iter().map(|(id, _)| *id)),
-                    self.batches,
-                    pairs.join(",")
-                ))
-                .await?;
-            for row in rows {
-                found.entry(row.source).or_default().push(relation(row));
-            }
-        }
-        Ok(found)
-    }
-
-    /// Complete records with their links, without the tracks of a release.
-    pub(super) async fn records(
-        &self,
-        kind: &str,
-        wanted: &[Uuid],
-    ) -> Result<HashMap<Uuid, Value>> {
-        let items = self.items(kind, wanted).await?;
-        let mut links = self.relations(kind, &items).await?;
-        Ok(items
-            .into_iter()
-            .map(|(id, row)| {
-                let links = links.remove(&id).unwrap_or_default();
-                (id, assemble(kind, &row, links))
-            })
-            .collect())
-    }
-
-    pub async fn get(&self, kind: &str, id: Uuid) -> Result<Option<Value>> {
-        let Some(mut doc) = self.records(kind, &[id]).await?.remove(&id) else {
-            return Ok(None);
-        };
-        match kind {
-            "release" => {
-                let group = doc["release-group"]["id"]
-                    .as_str()
-                    .and_then(|id| id.parse::<Uuid>().ok());
-                let (tracks, group) = tokio::try_join!(self.media(id), async {
-                    match group {
-                        Some(group) => self.items("release-group", &[group]).await,
-                        None => Ok(HashMap::new()),
-                    }
-                })?;
-                if let Some(row) = group.values().next() {
-                    doc["release-group"] = document("release-group", row);
-                }
-                place_tracks(&mut doc, &tracks);
-            }
-            "recording" => {
-                let releases = self.song_releases(&[id], 25).await?;
-                doc["releases"] = releases.into_values().flatten().collect();
-            }
-            _ => {}
-        }
-        self.real_names(&mut doc).await?;
-        Ok(Some(doc))
-    }
-
-    /// A credit can use another name. Add the one from the artist's record.
-    async fn real_names(&self, doc: &mut Value) -> Result<()> {
-        let mut wanted = BTreeSet::new();
-        credited(doc, &mut |artist| {
-            wanted.extend(artist["id"].as_str().and_then(|id| id.parse::<Uuid>().ok()));
-        });
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let artists = self
-            .items("artist", &wanted.into_iter().collect::<Vec<_>>())
-            .await?;
-        name_artists(doc, &artists);
-        Ok(())
-    }
-
-    async fn media(&self, release: Uuid) -> Result<Vec<(u32, String, Value)>> {
-        let tracks: Vec<Track> = self
-            .rows(&format!(
-                "SELECT * EXCEPT(batch,sequence) FROM heya_mb_track
-                 WHERE release='{release}' AND batch IN ({}) AND sequence=(
-                    SELECT max(sequence) FROM heya_mb_item
-                    WHERE kind='release' AND mbid='{release}' AND batch IN ({}))
-                 ORDER BY medium,position,id",
-                self.batches, self.batches
-            ))
-            .await?;
-        let songs: BTreeSet<Uuid> = tracks.iter().map(|t| t.recording).collect();
-        let songs = self
-            .records("recording", &songs.into_iter().collect::<Vec<_>>())
-            .await?;
-        Ok(tracks
-            .into_iter()
-            .map(|t| {
-                debug_assert_eq!(t.release, release);
-                self::track(t, &songs)
-            })
-            .collect())
-    }
-
-    /// The releases each recording is on, newest version only.
-    pub(super) async fn song_releases(
-        &self,
-        songs: &[Uuid],
-        each: usize,
-    ) -> Result<HashMap<Uuid, Vec<Value>>> {
-        #[derive(Deserialize)]
-        struct On {
-            recording: Uuid,
-            release: Uuid,
-            sequence: u64,
-        }
-        let mut found: HashMap<Uuid, Vec<Value>> = HashMap::new();
-        if songs.is_empty() {
-            return Ok(found);
-        }
-        let mut on: Vec<On> = Vec::new();
-        for chunk in songs.chunks(CHUNK) {
-            on.extend(
-                self.rows::<On>(&format!(
-                    "SELECT recording,release,max(sequence) AS sequence FROM heya_mb_track
-                     WHERE recording IN ({}) AND batch IN ({})
-                     GROUP BY recording,release ORDER BY release LIMIT {} BY recording",
-                    ids(chunk.iter().copied()),
-                    self.batches,
-                    each * 2
-                ))
-                .await?,
-            );
-        }
-        let releases: BTreeSet<Uuid> = on.iter().map(|o| o.release).collect();
-        let items = self
-            .items("release", &releases.into_iter().collect::<Vec<_>>())
-            .await?;
-        for on in on {
-            let Some(row) = items
-                .get(&on.release)
-                .filter(|row| row["sequence"].as_u64() == Some(on.sequence))
-            else {
-                continue;
-            };
-            let list = found.entry(on.recording).or_default();
-            if list.len() < each {
-                list.push(on_release(on.release, row));
-            }
-        }
-        Ok(found)
     }
 }
 

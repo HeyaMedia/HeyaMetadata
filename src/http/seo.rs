@@ -4,9 +4,9 @@
 use super::{
     ApiError,
     browse::{companies, genres},
+    directory,
     ui::{self, esc},
 };
-use crate::archive::{self, ClickHouse};
 use axum::{
     Router,
     extract::{Path, State},
@@ -89,7 +89,7 @@ async fn index(State(pool): State<PgPool>) -> Result<Response, ApiError> {
     for (name, kinds) in FILES {
         let count = saved
             .iter()
-            .filter(|(kind, _)| kinds.contains(&kind.as_str()))
+            .filter(|(kind, _)| stored(kinds).contains(&kind.as_str()))
             .map(|(_, count)| count)
             .sum();
         files.extend(record_files(name, count));
@@ -215,36 +215,36 @@ fn browse_files(count: usize) -> Vec<String> {
     }
 }
 
-/// Saved, unretired records by kind, counted in one pass for the index.
+/// The stored kinds of the API kinds in one file.
+fn stored(kinds: &[&str]) -> Vec<&'static str> {
+    let mut out: Vec<_> = kinds
+        .iter()
+        .map(|kind| match *kind {
+            "movie" => "movie",
+            "tv" | "anime" => "show",
+            "season" | "anime_season" => "season",
+            "episode" | "anime_episode" => "episode",
+            "collection" => "collection",
+            "person" => "person",
+            "artist" => "artist",
+            "release_group" => "album",
+            "release" => "release",
+            "recording" => "song",
+            _ => "work",
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Records that a provider answered for, by stored kind, counted in one pass
+/// for the index. What is only mentioned or only in MusicBrainz stays unlisted.
 async fn saved(pool: &PgPool) -> Result<Vec<(String, i64)>, ApiError> {
-    if crate::catalog::served::ON {
-        return sqlx::query_as(
-            "SELECT kind,count(*) FROM projection WHERE main AND visible GROUP BY kind",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable);
-    }
-    if archive::catalog_enabled() {
-        let rows = ClickHouse::connect()
-            .map_err(ApiError::unavailable)?
-            .query(
-                "SELECT kind,uniqExact(entity_id) FROM heya_catalog WHERE deleted=0 GROUP BY kind
-                    SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow",
-                &[],
-                vec![],
-            )
-            .await
-            .map_err(ApiError::unavailable)?;
-        return rows
-            .lines()
-            .map(|row| serde_json::from_str(row).map_err(ApiError::unavailable))
-            .collect();
-    }
     sqlx::query_as(
-        "SELECT e.kind,count(*) FROM entity e
-         WHERE NOT e.retired AND EXISTS(SELECT FROM projection p WHERE p.entity_id=e.id)
-         GROUP BY e.kind",
+        "SELECT i.kind::text,count(*) FROM items i
+         WHERE EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+         GROUP BY i.kind",
     )
     .fetch_all(pool)
     .await
@@ -256,61 +256,19 @@ async fn records(
     kinds: &[&str],
     (first, last): (Uuid, Uuid),
 ) -> Result<Vec<Entry>, ApiError> {
-    let groups = crate::musicbrainz::read_enabled();
-    // ClickHouse compares UUIDs by the trailing bytes first. The sitemap
-    // partitions on the first hex digits, so compare canonical strings.
-    let rows: Vec<Uuid> = if crate::catalog::served::ON {
-        sqlx::query_scalar(
-            "SELECT CASE WHEN kind='artist' OR (kind='release_group' AND $5)
-                     THEN coalesce(mbid,entity_id) ELSE entity_id END
-             FROM projection WHERE main AND visible AND kind=ANY($1)
-                 AND entity_id BETWEEN $2 AND $3
-             ORDER BY entity_id LIMIT $4",
-        )
-        .bind(kinds)
-        .bind(first)
-        .bind(last)
-        .bind(MAX_URLS as i64)
-        .bind(groups)
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable)?
-    } else if archive::catalog_enabled() {
-        let result = ClickHouse::connect()
-            .map_err(ApiError::unavailable)?
-            .query(
-                "SELECT if(kind='artist' OR (kind='release_group' AND {groups:UInt8}),
-                         coalesce(any(mbid),entity_id),entity_id) AS id
-                    FROM heya_catalog WHERE deleted=0 AND has(splitByChar(',',{kinds:String}), kind)
-                      AND toString(entity_id) BETWEEN {first:String} AND {last:String}
-                    GROUP BY entity_id,kind ORDER BY toString(entity_id)
-                    LIMIT {limit:UInt32} FORMAT TabSeparated",
-                &[
-                    ("groups", if groups { "1" } else { "0" }),
-                    ("kinds", &kinds.join(",")),
-                    ("first", &first.to_string()),
-                    ("last", &last.to_string()),
-                    ("limit", &MAX_URLS.to_string()),
-                ],
-                vec![],
-            )
-            .await
-            .map_err(ApiError::unavailable)?;
-        result
-            .lines()
-            .map(|row| row.parse().map_err(ApiError::unavailable))
-            .collect::<Result<_, _>>()?
-    } else {
-        sqlx::query_scalar(include_str!("seo.sql"))
-            .bind(kinds)
-            .bind(first)
-            .bind(last)
-            .bind(MAX_URLS as i64)
-            .bind(groups)
-            .fetch_all(pool)
-            .await
-            .map_err(ApiError::unavailable)?
-    };
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT i.uuid FROM items i
+         WHERE i.uuid BETWEEN $2 AND $3 AND i.kind=ANY($1::item_kind[])
+           AND EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+         ORDER BY i.uuid LIMIT $4",
+    )
+    .bind(stored(kinds))
+    .bind(first)
+    .bind(last)
+    .bind(MAX_URLS as i64)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     Ok(rows
         .into_iter()
         .map(|id| Entry {
@@ -345,22 +303,12 @@ async fn browse(pool: &PgPool) -> Result<Vec<String>, ApiError> {
 /// One scope's genres, named as the genres page links them. A genre page
 /// accepts names of up to 80 bytes and matches them case-insensitively.
 async fn genre_names(pool: &PgPool, scope: genres::Scope) -> Result<Vec<String>, ApiError> {
-    let kinds = scope.kinds();
-    let mut names: Vec<String> = if archive::catalog_enabled() {
-        let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
-        genres::published(&db, &kinds, None)
-            .await
-            .map_err(ApiError::unavailable)?
-            .into_iter()
-            .map(|genre| genre.name)
-            .collect()
-    } else {
-        sqlx::query_scalar(include_str!("seo_genres.sql"))
-            .bind(&kinds)
-            .fetch_all(pool)
-            .await
-            .map_err(ApiError::unavailable)?
-    };
+    let mut names: Vec<String> = directory::genre_counts(pool, &scope.kinds(), None)
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .map(|genre| genre.name)
+        .collect();
     names.retain(|name| (1..=80).contains(&name.trim().len()));
     names.sort_by_cached_key(|name| name.to_lowercase());
     Ok(names)

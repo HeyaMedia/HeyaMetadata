@@ -195,12 +195,12 @@ fn same_version(rows: Vec<Value>, song: &Request) -> Vec<Value> {
 async fn ask(pool: &PgPool, request: RequestBuilder) -> Result<Vec<Value>, Reply> {
     // Share the pace with the workers. Do not queue far ahead.
     let wait: Result<Option<i64>, _> = sqlx::query_scalar(
-        "UPDATE provider_gate
-         SET next_start=greatest(next_start,clock_timestamp())+interval_ms*interval '1 millisecond'
+        "UPDATE providers
+         SET next_start_at=greatest(next_start_at,clock_timestamp())+interval_ms*interval '1 millisecond'
          WHERE provider='lrclib' AND NOT paused
-           AND next_start<=clock_timestamp()+interval '2 seconds'
+           AND next_start_at<=clock_timestamp()+interval '2 seconds'
            AND coalesce(blocked_until<=clock_timestamp(),true)
-         RETURNING greatest(0,ceil(extract(epoch FROM next_start-clock_timestamp())*1000)
+         RETURNING greatest(0,ceil(extract(epoch FROM next_start_at-clock_timestamp())*1000)
              -interval_ms)::bigint",
     )
     .fetch_optional(pool)
@@ -222,8 +222,8 @@ async fn ask(pool: &PgPool, request: RequestBuilder) -> Result<Vec<Value>, Reply
             .unwrap_or(60)
             .clamp(1, 3600);
         let _ = sqlx::query(
-            "UPDATE provider_gate
-             SET next_start=greatest(next_start,clock_timestamp()+make_interval(secs=>$1))
+            "UPDATE providers
+             SET next_start_at=greatest(next_start_at,clock_timestamp()+make_interval(secs=>$1))
              WHERE provider='lrclib'",
         )
         .bind(delay as f64)

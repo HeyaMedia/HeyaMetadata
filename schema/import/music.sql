@@ -81,8 +81,8 @@ SELECT DISTINCT ON (item,genre) item,genre,votes,ord,'musicbrainz' FROM mb.item_
 
 -- step: areas
 INSERT INTO areas (item_id,type_id,ended,end_date,iso_codes)
-SELECT a.id,i.type,a.ended,a.end_date,nullif(coalesce(a.iso1,'{}')||coalesce(a.iso2,'{}')||coalesce(a.iso3,'{}'),'{}')
-FROM mb.area a JOIN mb.item i ON i.id=a.id;
+SELECT i.id,i.type,coalesce(a.ended,false),a.end_date,nullif(coalesce(a.iso1,'{}')||coalesce(a.iso2,'{}')||coalesce(a.iso3,'{}'),'{}')
+FROM mb.item i LEFT JOIN mb.area a ON a.id=i.id WHERE i.kind=1;
 
 -- step: artists
 INSERT INTO artists (item_id,area_id,begin_area_id,end_area_id,type_id,gender_id,country_id,ended,end_date,latest_release,ipis,isnis)
@@ -98,15 +98,15 @@ SELECT credit,artist,position,name,join_phrase FROM mb.credit_artist;
 
 -- step: labels
 INSERT INTO labels (item_id,area_id,label_code,type_id,country_id,ended,end_date,ipis,isnis)
-SELECT a.id,a.area,a.label_code,i.type,i.country,a.ended,a.end_date,a.ipis,a.isnis FROM mb.label a JOIN mb.item i ON i.id=a.id;
+SELECT i.id,a.area,a.label_code,i.type,i.country,coalesce(a.ended,false),a.end_date,a.ipis,a.isnis FROM mb.item i LEFT JOIN mb.label a ON a.id=i.id WHERE i.kind=5;
 
 -- step: places
 INSERT INTO places (item_id,latitude,longitude,area_id,type_id,ended,end_date,address)
-SELECT a.id,a.latitude,a.longitude,a.area,i.type,a.ended,a.end_date,a.address FROM mb.place a JOIN mb.item i ON i.id=a.id;
+SELECT i.id,a.latitude,a.longitude,a.area,i.type,coalesce(a.ended,false),a.end_date,a.address FROM mb.item i LEFT JOIN mb.place a ON a.id=i.id WHERE i.kind=6;
 
 -- step: events
 INSERT INTO events (item_id,type_id,cancelled,end_date,start_time,setlist)
-SELECT a.id,i.type,a.cancelled,a.end_date,a.start_time,a.setlist FROM mb.event a JOIN mb.item i ON i.id=a.id;
+SELECT i.id,i.type,coalesce(a.cancelled,false),a.end_date,a.start_time,a.setlist FROM mb.item i LEFT JOIN mb.event a ON a.id=i.id WHERE i.kind=3;
 
 -- step: instruments
 INSERT INTO instruments (item_id,type_id) SELECT i.id,i.type FROM mb.item i WHERE i.kind=4;
@@ -128,8 +128,8 @@ SELECT i.id,i.credit,g.primary_type,g.secondary_types FROM mb.item i LEFT JOIN m
 
 -- step: releases
 INSERT INTO releases (item_id,album_id,artist_credit_id,cover_count,status_id,packaging_id,quality_id,language_id,script_id,country_id,has_front,has_back,barcode,asin)
-SELECT i.id,r.album_group,i.credit,r.cover_count,r.status,r.packaging,r.quality,r.language,r.script,i.country,r.cover_front,r.cover_back,r.barcode,r.asin
-FROM mb.item i JOIN mb.release r ON r.id=i.id WHERE i.kind=8;
+SELECT i.id,r.album_group,i.credit,coalesce(r.cover_count,0),r.status,r.packaging,r.quality,r.language,r.script,i.country,coalesce(r.cover_front,false),coalesce(r.cover_back,false),r.barcode,r.asin
+FROM mb.item i LEFT JOIN mb.release r ON r.id=i.id WHERE i.kind=8;
 
 -- step: songs
 INSERT INTO songs (item_id,artist_credit_id,length_ms,is_video,isrcs)

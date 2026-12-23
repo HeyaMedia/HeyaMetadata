@@ -3,24 +3,20 @@
 # Give the standalone checkout its own data, and so its own preview lock, even
 # when V3 runs on the same host.
 HEYA_METADATA_DATA_DIR ?= $(CURDIR)/.data
-HEYA_METADATA_CATALOG_STORAGE ?= clickhouse
-override LOCAL = HEYA_METADATA_CATALOG_STORAGE="$(HEYA_METADATA_CATALOG_STORAGE)" HEYA_METADATA_MUSICBRAINZ_READ=true HEYA_METADATA_MUSICBRAINZ_STORAGE=clickhouse HEYA_METADATA_DATA_DIR="$(HEYA_METADATA_DATA_DIR)" \
-	HEYA_METADATA_DATABASE_URL=postgres://heya:local-dev-only@127.0.0.1:5471/heya_metadata \
-	HEYA_METADATA_CLICKHOUSE_URL=http://127.0.0.1:58124 \
-	HEYA_METADATA_CLICKHOUSE_DATABASE=heya_metadata HEYA_METADATA_CLICKHOUSE_USER=heya \
-	HEYA_METADATA_CLICKHOUSE_PASSWORD="$$(cat .env.clickhouse-password)"
+override LOCAL = HEYA_METADATA_DATA_DIR="$(HEYA_METADATA_DATA_DIR)" \
+	HEYA_METADATA_DATABASE_URL=postgres://heya:local-dev-only@127.0.0.1:5471/heya_metadata
 override TARGET = $(shell cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 override METADATA = $(LOCAL) "$(TARGET)/debug/heya-metadata"
 
 .PHONY: hooks secrets audit fmt
-.PHONY: help build setup dev worker cron all-in-one meta seed check acceptance columnar workload scale down
+.PHONY: help build setup dev worker cron all-in-one meta seed check acceptance workload scale down
 help:
 	@echo "make hooks            Enable repository hooks in this clone"
 	@echo "make fmt              Format the Rust workspace"
 	@echo "make secrets          Scan tracked content and Git history"
 	@echo "make audit            Check dependencies against RustSec"
 	@echo "make build            Build the server, API types and Rust client"
-	@echo "make setup            Start local PostgreSQL and ClickHouse and initialize storage"
+	@echo "make setup            Start local PostgreSQL and initialize it"
 	@echo "make dev              Run the local catalogue and scheduler with reload"
 	@echo "make worker           Run the provider worker with reload"
 	@echo "make cron             Run a separate scheduler"
@@ -29,7 +25,6 @@ help:
 	@echo "make seed             Request showcase titles from live providers"
 	@echo "make check            Check formatting, lint and run Rust tests"
 	@echo "make acceptance       Run service tests in disposable PostgreSQL"
-	@echo "make columnar         Test ClickHouse storage with disposable databases"
 	@echo "make workload         Exercise worker limits and recovery"
 	@echo "make scale            Check catalogue queries with 200,000 records"
 	@echo "make down             Stop local stores while retaining their data"
@@ -37,30 +32,26 @@ help:
 build:
 	@cargo build --locked --workspace
 
-.env.clickhouse-password:
-	@python3 -c "import os,secrets; os.umask(0o077); open('$@','x').write(secrets.token_hex(32))"
-
-setup: build .env.clickhouse-password
+setup: build
 	@docker compose up -d --wait
 	@$(METADATA) migrate
-	@$(METADATA) archive enable
 
 # The launcher shares the combined target when this checkout is inside Heya.
 DEV_TARGET := $(if $(and $(wildcard ../backend/Cargo.toml),$(wildcard ../.cargo/config.toml)),$(abspath ../target),$(CURDIR)/target)
 
-dev worker: .env.clickhouse-password
+dev worker:
 	@$(LOCAL) sh scripts/dev "$(CURDIR)/Cargo.toml" "$(DEV_TARGET)" $(if $(filter worker,$@),--worker)
 
-cron: build .env.clickhouse-password
+cron: build
 	@$(METADATA) cron
 
-all-in-one: build .env.clickhouse-password
+all-in-one: build
 	@$(METADATA) serve --worker --cron
 
-meta: build .env.clickhouse-password
+meta: build
 	@$(METADATA) $(ARGS)
 
-seed: build .env.clickhouse-password
+seed: build
 	@$(METADATA) catalog seed seeds/showcase.json
 
 fmt:
@@ -105,9 +96,6 @@ acceptance: build
 	@cargo test --locked -p heya-metadata --test service -- --ignored --test-threads=1 --skip columnar:: --skip exchange:: --skip opt_in:: --skip scale:: --skip workload::
 	@python3 -u tests/musicbrainz.py
 
-columnar: build
-	@cargo test --locked -p heya-metadata --test service columnar:: -- --ignored --test-threads=1
-	@python3 -u tests/columnar.py
 
 .PHONY: idle
 idle:

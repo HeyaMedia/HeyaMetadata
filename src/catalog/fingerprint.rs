@@ -1,6 +1,7 @@
 //! Compressed Chromaprint input only. Audio and API keys do not enter jobs.
 use super::{
-    candidates::{self, Choice},
+    candidates::Choice,
+    flows,
     lookup::{self, Decision},
     model::Claims,
     music::mbid,
@@ -26,9 +27,13 @@ pub async fn discover(
     let Some(key) = source(actor, input) else {
         return Ok(Decision::state("invalid"));
     };
-    let result = movies::admit(pool, jobs, actor, &key, None, retry, Some(input)).await?;
-    let response = lookup::decision(pool, &key, result).await?;
-    candidates::saved(pool, actor, &key, response).await
+    // A caller without an account keeps no lookup, so it sees no candidates.
+    if actor.is_nil() || retry {
+        let result = movies::admit(pool, jobs, actor, &key, None, retry, Some(input)).await?;
+        return lookup::decision(pool, &key, result).await;
+    }
+    let found = flows::identify(pool, jobs, actor, key, input.clone()).await?;
+    lookup::answer(pool, found).await
 }
 
 pub(super) fn source(actor: Uuid, input: &Input) -> Option<SourceKey> {

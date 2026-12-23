@@ -13,21 +13,18 @@ const VIDEOS: usize = 48;
 
 impl Mirror {
     pub(crate) async fn videos(&self, artist: Uuid) -> Result<Vec<MusicVideo>> {
-        // A recording lists its addresses as the first end of the link.
         let rows: Vec<(Uuid, String, bool, String)> = sqlx::query_as(
-            "SELECT s.mbid,s.title,s.position>0,u.address FROM (
-                 SELECT s.id,s.mbid,s.title,min(c.position) AS position
-                 FROM mb.item a
-                 JOIN mb.credit_artist c ON c.artist=a.id
-                 JOIN mb.item s ON s.credit=c.credit AND s.kind=7 AND s.sequence IS NOT NULL
-                 JOIN mb.recording r ON r.id=s.id AND r.video
-                 WHERE a.mbid=$1 AND a.kind=2
-                 GROUP BY s.id,s.mbid,s.title ORDER BY s.mbid LIMIT $2) s
-             JOIN mb.link l ON l.a=s.id AND l.ord_a IS NOT NULL
-             JOIN mb.url u ON u.id=l.b
-             LEFT JOIN mb.link_detail d ON d.link=l.id
-             WHERE NOT coalesce(d.ended,false)
-             ORDER BY s.mbid,l.ord_a",
+            "SELECT s.uuid,s.title,s.position>0,w.url FROM (
+                 SELECT i.id,i.uuid,i.title,min(c.position) AS position
+                 FROM items a
+                 JOIN artist_credit_names c ON c.artist_id=a.id
+                 JOIN songs o ON o.artist_credit_id=c.artist_credit_id AND o.is_video
+                 JOIN items i ON i.id=o.item_id
+                 JOIN musicbrainz_records m ON m.item_id=i.id
+                 WHERE a.uuid=$1 AND a.kind='artist'
+                 GROUP BY i.id,i.uuid,i.title ORDER BY i.uuid LIMIT $2) s
+             JOIN websites w ON w.item_id=s.id AND NOT w.ended
+             ORDER BY s.uuid,w.type,w.url",
         )
         .bind(artist)
         .bind(RECORDINGS)

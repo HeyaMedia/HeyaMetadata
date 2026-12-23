@@ -84,12 +84,46 @@ pub(super) struct Reply {
 }
 
 /// Read an answer that was kept, without asking the provider again.
-pub(super) fn answered(body: &[u8], key: &SourceKey) -> Reply {
-    Reply {
-        outcome: parse(body, key),
-        hold: None,
-        raw: None,
+pub(crate) fn answered(body: &[u8], key: &SourceKey) -> Outcome {
+    if key.provider == "anime_lists" {
+        let facts = serde_json::from_slice(body)
+            .ok()
+            .and_then(|rows| crate::catalog::anime::mappings(&key.external, &rows).ok());
+        return facts.map_or(Outcome::invalid("unreadable mapping rows"), |mut facts| {
+            facts.ids.insert("tvdb".into(), key.external.clone());
+            Outcome::Found(Box::new(Payload { movie: None, facts }))
+        });
     }
+    // A TVmaze lookup by another service's ID keeps the show that it led to.
+    if key.provider == "tvmaze"
+        && key.external.contains(':')
+        && let Ok(data) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(id) = data["id"].as_u64()
+    {
+        return parse(
+            body,
+            &SourceKey::new("tvmaze", &key.kind, &id.to_string(), "und"),
+        );
+    }
+    // The Cover Art Archive answers for one release of the release group.
+    if key.provider == "coverart"
+        && key.kind == "release_group"
+        && let Ok(data) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some((_, release)) = data["release"]
+            .as_str()
+            .and_then(|url| url.rsplit_once("/release/"))
+    {
+        let source = SourceKey::new("coverart", "release", release, "und");
+        let mut outcome = parse(body, &source);
+        if let Outcome::Found(payload) = &mut outcome {
+            payload
+                .facts
+                .ids
+                .insert("musicbrainz".into(), key.external.clone());
+        }
+        return outcome;
+    }
+    parse(body, key)
 }
 
 impl Provider {
@@ -99,11 +133,12 @@ impl Provider {
         key: &SourceKey,
         continuation: Option<&str>,
         attempt: i32,
+        input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Reply {
         let mut hold = None;
         let mut raw = None;
         let outcome = self
-            .request(pool, key, continuation, attempt, &mut hold, &mut raw)
+            .request(pool, key, continuation, attempt, input, &mut hold, &mut raw)
             .await;
         Reply { outcome, hold, raw }
     }
@@ -114,6 +149,7 @@ impl Provider {
         key: &SourceKey,
         continuation: Option<&str>,
         attempt: i32,
+        input: Option<&crate::catalog::fingerprint::Input>,
         hold: &mut Option<u64>,
         raw: &mut Option<Vec<u8>>,
     ) -> Outcome {
@@ -180,7 +216,7 @@ impl Provider {
                 song: None,
             }
         } else {
-            match self.prepare(pool, key, continuation).await {
+            match self.prepare(pool, key, continuation, input).await {
                 Ok(request) => request,
                 Err(outcome) => return outcome,
             }
@@ -340,29 +376,11 @@ impl Provider {
         if let Some(target) = youtube_song {
             return target.parse(&body, continuation);
         }
-        // Keep what AniDB said before anything else can fail, so that the
-        // same anime is not asked for again today.
-        if key.provider == "anidb"
-            && let Some((_, aid, _)) = crate::catalog::anime_sources::address(key)
-            && !matches!(parse(&body, key), Outcome::Banned(_))
-            && let Err(error) = sqlx::query("UPDATE anidb_answer SET body=$2 WHERE aid=$1::bigint")
-                .bind(aid)
-                .bind(&body)
-                .execute(pool)
-                .await
-        {
-            tracing::warn!(%error, "could not keep an AniDB answer");
-        }
         if let Some(session) = login_step {
             return session.save(&key.provider, &body);
         }
-        if (crate::archive::capture_enabled()
-            || crate::archive::evidence::enabled(pool)
-                .await
-                .unwrap_or(false))
-            && !matches!(key.provider.as_str(), "youtube" | "acoustid" | "lrclib")
-            && !matches!(key.kind.as_str(), "album_preview" | "track_video")
-        {
+        // Lyrics text is not stored, so neither is that answer.
+        if key.provider != "lrclib" {
             *raw = Some(body.clone());
         }
         if key.provider == "musicbrainz" && crate::catalog::music::mergeable(&key.kind) {
@@ -451,37 +469,6 @@ fn retry_after(value: Option<&HeaderValue>) -> u64 {
         })
         .unwrap_or(60)
         .clamp(1, i32::MAX as u64)
-}
-
-impl Provider {
-    pub(super) async fn reconcile_suggestions(
-        &self,
-        pool: &sqlx::PgPool,
-        key: &SourceKey,
-        generation: uuid::Uuid,
-    ) -> anyhow::Result<()> {
-        let related = key.kind == "artist"
-            && (key.external.ends_with("/similar")
-                || key.external.ends_with("/related")
-                || key.provider == "tidal");
-        if !related || !crate::musicbrainz::read_enabled() {
-            return Ok(());
-        }
-        let owner:Option<uuid::Uuid>=sqlx::query_scalar("SELECT entity_id FROM source_record WHERE generation=$1 AND state='ready' AND entity_id IS NOT NULL")
-            .bind(generation).fetch_optional(pool).await?;
-        let Some(owner) = owner else { return Ok(()) };
-        // Beside the job, which has a time limit that rebuilding after a join
-        // can pass.
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            if let Err(error) =
-                crate::musicbrainz::link_artists(&pool, Some(owner), None, 100).await
-            {
-                tracing::warn!(%error, "could not enrich suggestions");
-            }
-        });
-        Ok(())
-    }
 }
 
 #[cfg(test)]

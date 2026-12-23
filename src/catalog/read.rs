@@ -1,0 +1,1302 @@
+//! The API's record and links of items, read from the tables in one language.
+//! The number of statements does not depend on the number of items.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::Result;
+use sha2::{Digest, Sha256};
+use sqlx::{FromRow, PgPool, postgres::PgRow};
+use uuid::Uuid;
+
+use super::anime::{absolute, order, seasons};
+use super::{model::*, save::TRUST};
+
+/// Release groups of one artist in a record. A page of links shows fewer.
+const LISTED: i64 = 10_000;
+
+pub(crate) struct Stored {
+    pub item_id: i32,
+    /// Grows with every change of the item.
+    pub revision: i64,
+    /// Languages that the item has a name or text in.
+    pub languages: Vec<String>,
+    pub record: Record,
+    pub links: Vec<Link>,
+}
+
+/// How well a text in `tag` serves a page in `wanted`: the language itself, a
+/// region of it, the original, English, no language, then any.
+pub(super) fn locale(tag: Option<&str>, wanted: &str, original: bool) -> u8 {
+    let base = |t: &str| t.split('-').next().unwrap_or_default().to_owned();
+    match tag {
+        Some(tag) if tag == wanted => 0,
+        Some(tag) if base(tag) == base(wanted) => 1,
+        _ if original => 2,
+        Some(tag) if base(tag) == "en" => 3,
+        None => 4,
+        _ => 5,
+    }
+}
+
+fn trust(provider: &str) -> usize {
+    TRUST
+        .iter()
+        .position(|p| *p == provider)
+        .unwrap_or(TRUST.len())
+}
+
+/// The kind of the API for a kind of `items`.
+/// One recommendation for each item, with what each provider said of it. The
+/// link of the most trusted provider stands for them.
+fn fold_recommendations(links: &mut Vec<Link>) {
+    let mut kept: Vec<Link> = Vec::with_capacity(links.len());
+    let mut seen = HashMap::<Uuid, usize>::new();
+    for link in links.drain(..) {
+        let (true, Some(entity), Some(provider), Some(target)) = (
+            link.relation == "recommendation",
+            link.entity_id,
+            link.source.clone(),
+            link.target.clone(),
+        ) else {
+            kept.push(link);
+            continue;
+        };
+        let evidence = RecommendationSource {
+            provider,
+            target,
+            rank: link
+                .position
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or_default(),
+            score: link.score,
+        };
+        match seen.get(&entity) {
+            None => {
+                seen.insert(entity, kept.len());
+                let mut link = link;
+                link.recommendation_sources.push(evidence);
+                kept.push(link);
+            }
+            Some(&at) => {
+                let mut sources = std::mem::take(&mut kept[at].recommendation_sources);
+                sources.push(evidence);
+                if trust(&sources[sources.len() - 1].provider)
+                    < trust(kept[at].source.as_deref().unwrap_or_default())
+                {
+                    kept[at] = link;
+                }
+                kept[at].recommendation_sources = sources;
+            }
+        }
+    }
+    *links = kept;
+}
+
+fn api_kind<'a>(kind: &'a str, anime: bool, role: Option<&str>) -> &'a str {
+    match (kind, anime) {
+        ("show", false) => "tv",
+        ("show", true) => "anime",
+        ("season", true) => "anime_season",
+        ("episode", true) => "anime_episode",
+        ("album", _) => "release_group",
+        ("song", _) => "recording",
+        ("company", _) if role == Some("network") => "network",
+        _ => kind,
+    }
+}
+
+fn claims<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -> Claims {
+    let mut ids = Claims::new();
+    for (provider, value) in rows {
+        let provider = match provider {
+            // Only this service uses these.
+            "show" | "season" | "name" | "tmdb_watch" => continue,
+            "tmdb_network" => "tmdb",
+            other => other,
+        };
+        ids.entry(provider.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    ids
+}
+
+#[derive(FromRow)]
+struct Head {
+    id: i32,
+    uuid: Uuid,
+    kind: String,
+    title: String,
+    sort_title: Option<String>,
+    disambiguation: Option<String>,
+    date: Option<String>,
+    popularity: Option<f32>,
+    revision: i64,
+    musicbrainz: bool,
+    anime: bool,
+    runtime: Option<i32>,
+    budget: Option<i64>,
+    revenue: Option<i64>,
+    status: Option<String>,
+    original_language: Option<String>,
+    adult: Option<bool>,
+    animation: Option<bool>,
+    format: Option<String>,
+    in_production: Option<bool>,
+    last_date: Option<String>,
+    season_count: Option<i32>,
+    episode_count: Option<i32>,
+    air_days: Option<Vec<String>>,
+    air_time: Option<String>,
+    timezone: Option<String>,
+    number: Option<i32>,
+    season_number: Option<i32>,
+    show_id: Option<i32>,
+    production_code: Option<String>,
+    episode_type: Option<String>,
+    gender: Option<String>,
+    department: Option<String>,
+    died: Option<String>,
+    birth_place: Option<String>,
+    artist_type: Option<String>,
+    area: Option<String>,
+    country: Option<String>,
+    ended: Option<bool>,
+    end_date: Option<String>,
+    album_type: Option<String>,
+    other_types: Vec<String>,
+    release_status: Option<String>,
+    script: Option<String>,
+    barcode: Option<String>,
+    length_ms: Option<i32>,
+    is_video: Option<bool>,
+    isrcs: Option<Vec<String>>,
+    work_type: Option<String>,
+    iswcs: Option<Vec<String>>,
+    work_languages: Vec<String>,
+    book_format: Option<String>,
+    book_edition: Option<String>,
+    countries: Vec<String>,
+    languages: Vec<String>,
+    show_episodes: Option<i32>,
+}
+
+const HEADS: &str = "
+SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.date,i.popularity,
+  (extract(epoch from i.changed_at)*1000000)::bigint AS revision,
+  mr.item_id IS NOT NULL AS musicbrainz,
+  coalesce(sh.anime,psh.anime,esh.anime,false) AS anime,
+  coalesce(m.runtime_minutes,sh.runtime_minutes,e.runtime_minutes) AS runtime,m.budget,m.revenue,
+  status.name AS status,language.code AS original_language,m.adult,m.animation,
+  format.name AS format,sh.in_production,sh.last_date,sh.season_count,
+  coalesce(sh.episode_count,se.episode_count) AS episode_count,sh.air_days,sh.air_time,sh.timezone,
+  coalesce(se.number,e.number) AS number,es.number AS season_number,
+  coalesce(se.show_id,es.show_id) AS show_id,e.production_code,etype.name AS episode_type,
+  gender.name AS gender,department.name AS department,p.died,p.birth_place,
+  atype.name AS artist_type,area.title AS area,country.code AS country,a.ended,a.end_date,
+  ptype.name AS album_type,
+  ARRAY(SELECT t.name FROM unnest(al.other_type_ids) WITH ORDINALITY o(id,n)
+        JOIN terms t ON t.id=o.id ORDER BY o.n) AS other_types,
+  rstatus.name AS release_status,script.name AS script,r.barcode,
+  so.length_ms,so.is_video,so.isrcs,wtype.name AS work_type,w.iswcs,
+  ARRAY(SELECT t.name FROM unnest(w.language_ids) WITH ORDINALITY o(id,n)
+        JOIN terms t ON t.id=o.id ORDER BY o.n) AS work_languages,
+  b.format AS book_format,b.edition AS book_edition,
+  ARRAY(SELECT t.code FROM unnest(coalesce(m.country_ids,sh.country_ids)) WITH ORDINALITY o(id,n)
+        JOIN terms t ON t.id=o.id ORDER BY o.n) AS countries,
+  ARRAY(SELECT t.code FROM unnest(coalesce(m.language_ids,sh.language_ids)) WITH ORDINALITY o(id,n)
+        JOIN terms t ON t.id=o.id ORDER BY o.n) AS languages,
+  coalesce(sh.episode_count,psh.episode_count) AS show_episodes
+FROM items i
+LEFT JOIN musicbrainz_records mr ON mr.item_id=i.id
+LEFT JOIN movies m ON m.item_id=i.id
+LEFT JOIN shows sh ON sh.item_id=i.id
+LEFT JOIN seasons se ON se.item_id=i.id
+LEFT JOIN shows psh ON psh.item_id=se.show_id
+LEFT JOIN episodes e ON e.item_id=i.id
+LEFT JOIN seasons es ON es.item_id=e.season_id
+LEFT JOIN shows esh ON esh.item_id=es.show_id
+LEFT JOIN people p ON p.item_id=i.id
+LEFT JOIN artists a ON a.item_id=i.id
+LEFT JOIN items area ON area.id=a.area_id
+LEFT JOIN albums al ON al.item_id=i.id
+LEFT JOIN releases r ON r.item_id=i.id
+LEFT JOIN songs so ON so.item_id=i.id
+LEFT JOIN works w ON w.item_id=i.id
+LEFT JOIN books b ON b.item_id=i.id
+LEFT JOIN terms status ON status.id=coalesce(m.status_id,sh.status_id)
+LEFT JOIN terms language
+  ON language.id=coalesce(m.language_id,sh.language_id,r.language_id,b.language_id)
+LEFT JOIN terms format ON format.id=sh.format_id
+LEFT JOIN terms etype ON etype.id=e.type_id
+LEFT JOIN terms gender ON gender.id=coalesce(p.gender_id,a.gender_id)
+LEFT JOIN terms department ON department.id=p.department_id
+LEFT JOIN terms atype ON atype.id=a.type_id
+LEFT JOIN terms country ON country.id=coalesce(a.country_id,r.country_id)
+LEFT JOIN terms ptype ON ptype.id=al.type_id
+LEFT JOIN terms rstatus ON rstatus.id=r.status_id
+LEFT JOIN terms script ON script.id=r.script_id
+LEFT JOIN terms wtype ON wtype.id=w.type_id
+WHERE i.id=ANY($1)";
+
+#[derive(FromRow)]
+struct Title {
+    item_id: i32,
+    language: Option<String>,
+    r#type: String,
+    title: String,
+    provider: String,
+}
+
+#[derive(FromRow)]
+struct Text {
+    item_id: i32,
+    language: Option<String>,
+    r#type: String,
+    text: String,
+    provider: String,
+}
+
+#[derive(FromRow)]
+struct Score {
+    item_id: i32,
+    provider: String,
+    site: String,
+    value: f32,
+    scale: f32,
+    votes: Option<i32>,
+}
+
+#[derive(FromRow)]
+struct Picture {
+    item_id: i32,
+    provider: String,
+    r#type: String,
+    url: String,
+    thumbnail_url: Option<String>,
+    language: Option<String>,
+    width: Option<i32>,
+    height: Option<i32>,
+    likes: Option<i32>,
+}
+
+#[derive(FromRow)]
+struct Offer {
+    item_id: i32,
+    region: String,
+    r#type: String,
+    service: String,
+    name: String,
+    url: Option<String>,
+    logo: Option<String>,
+}
+
+/// One entry of a list of an item: what it points to and how.
+#[derive(FromRow)]
+struct Edge {
+    item_id: i32,
+    other_id: i32,
+    relation: String,
+    provider: Option<String>,
+    position: Option<i32>,
+    score: Option<f32>,
+    role: Option<String>,
+    character: Option<String>,
+    medium: Option<i32>,
+    track_number: Option<String>,
+    duration_ms: Option<i32>,
+    title: Option<String>,
+}
+
+/// Every list that points from an item to another one, in one statement.
+const EDGES: &str = "
+WITH wanted AS (SELECT unnest($1::int[]) AS id),
+edges AS (
+  SELECT c.item_id,c.person_id AS other_id,
+    CASE WHEN j.code='creator' THEN 'creator' WHEN j.code<>'actor' THEN 'crew'
+         WHEN c.guest THEN 'guest_stars' ELSE 'cast' END AS relation,
+    c.provider,c.position,NULL::real AS score,CASE WHEN j.code<>'actor' THEN j.name END AS role,
+    c.character,NULL::int AS medium,NULL::text AS track_number,NULL::int AS duration_ms,
+    NULL::text AS title
+  FROM credits c JOIN terms j ON j.id=c.job_id WHERE c.item_id=ANY($1)
+  UNION ALL
+  SELECT c.person_id,c.item_id,'filmography',c.provider,c.position,NULL,
+    CASE WHEN j.code<>'actor' THEN j.name END,c.character,NULL,NULL,NULL,NULL
+  FROM credits c JOIN terms j ON j.id=c.job_id WHERE c.person_id=ANY($1)
+  UNION ALL
+  SELECT item_id,company_id,role,provider,position,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM item_companies WHERE item_id=ANY($1)
+  UNION ALL
+  -- A movie is named by its collection.
+  SELECT other_id,item_id,'collection',provider,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM relations WHERE other_id=ANY($1) AND type='member'
+  UNION ALL
+  SELECT item_id,other_id,CASE WHEN type LIKE 'related:%' THEN 'related_anime' ELSE type END,
+    provider,position,score,CASE WHEN type LIKE 'related:%' THEN substr(type,9) END,
+    NULL,NULL,NULL,NULL,NULL
+  FROM relations WHERE item_id=ANY($1)
+  UNION ALL
+  SELECT show_id,item_id,'season',NULL,number,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM seasons WHERE show_id=ANY($1)
+  UNION ALL
+  SELECT season_id,item_id,'episode',NULL,number,NULL,NULL,NULL,NULL,NULL,
+    runtime_minutes*60000,NULL
+  FROM episodes WHERE season_id=ANY($1)
+  UNION ALL
+  -- A mapped season lists episodes of the season it was split from.
+  SELECT m.item_id,e.item_id,'mapped_episode',NULL,e.number,NULL,NULL,NULL,NULL,NULL,
+    e.runtime_minutes*60000,NULL
+  FROM seasons m JOIN seasons o ON o.show_id=m.show_id AND o.number=1
+  JOIN episodes e ON e.season_id=o.item_id
+  WHERE m.item_id=ANY($1) AND m.number<0
+  UNION ALL
+  SELECT s.show_id,e.item_id,'placement',NULL,e.number,NULL,NULL,NULL,s.number,NULL,NULL,NULL
+  FROM seasons s JOIN episodes e ON e.season_id=s.item_id
+  WHERE s.show_id=ANY($1)
+    AND EXISTS (SELECT FROM episode_numbers n WHERE n.episode_id=e.item_id)
+  UNION ALL
+  SELECT k.id,n.artist_id,'artist_credit',NULL,n.position::int,NULL,NULL,NULL,NULL,NULL,NULL,n.name
+  FROM wanted k
+  JOIN LATERAL (
+    SELECT artist_credit_id FROM albums WHERE item_id=k.id
+    UNION ALL SELECT artist_credit_id FROM releases WHERE item_id=k.id
+    UNION ALL SELECT artist_credit_id FROM songs WHERE item_id=k.id
+  ) own ON true
+  JOIN artist_credit_names n ON n.artist_credit_id=own.artist_credit_id
+  UNION ALL
+  SELECT k.id,found.item_id,'release_group',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM wanted k JOIN LATERAL (
+    SELECT a.item_id FROM artist_credit_names n JOIN albums a USING(artist_credit_id)
+      JOIN items i ON i.id=a.item_id
+    WHERE n.artist_id=k.id ORDER BY i.date DESC NULLS LAST,a.item_id LIMIT $2
+  ) found ON true
+  UNION ALL
+  -- A release that only a store knows belongs to no release group.
+  SELECT k.id,found.item_id,'release',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM wanted k JOIN artists ar ON ar.item_id=k.id JOIN LATERAL (
+    SELECT r.item_id FROM artist_credit_names n JOIN releases r USING(artist_credit_id)
+    WHERE n.artist_id=k.id AND r.album_id IS NULL ORDER BY r.item_id LIMIT $2
+  ) found ON true
+  UNION ALL
+  SELECT album_id,item_id,'release',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM releases WHERE album_id=ANY($1)
+  UNION ALL
+  SELECT item_id,album_id,'release_group',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM releases WHERE item_id=ANY($1) AND album_id IS NOT NULL
+  UNION ALL
+  SELECT t.release_id,t.song_id,'track',NULL,t.position::int,NULL,NULL,NULL,d.position::int,
+    t.number,nullif(coalesce(t.length_ms,s.length_ms),-1),t.title
+  FROM tracks t JOIN discs d ON d.id=t.disc_id JOIN songs s ON s.item_id=t.song_id
+  WHERE t.release_id=ANY($1)
+  UNION ALL
+  SELECT release_id,label_id,'label',NULL,position::int,NULL,NULL,NULL,NULL,catalog_number,NULL,NULL
+  FROM release_labels WHERE release_id=ANY($1) AND label_id IS NOT NULL
+)
+SELECT * FROM edges ORDER BY item_id,relation,medium,position,other_id";
+
+/// What a link shows of the item it points to.
+#[derive(FromRow)]
+struct Target {
+    id: i32,
+    uuid: Uuid,
+    kind: String,
+    anime: bool,
+    title: String,
+    date: Option<String>,
+    image_provider: Option<String>,
+    url: Option<String>,
+    thumbnail_url: Option<String>,
+    likes: Option<i32>,
+    providers: Vec<String>,
+    values: Vec<String>,
+}
+
+impl Target {
+    fn ids(&self) -> Claims {
+        claims(
+            self.providers
+                .iter()
+                .map(String::as_str)
+                .zip(self.values.iter().map(String::as_str)),
+        )
+    }
+}
+
+const TARGETS: &str = "
+SELECT i.id,i.uuid,i.kind::text AS kind,
+  coalesce(sh.anime,psh.anime,esh.anime,false) AS anime,
+  coalesce((SELECT t.title FROM titles t JOIN terms l ON l.id=t.language_id
+    WHERE t.item_id=i.id AND t.type IN ('main','translation')
+      AND (l.code=$2 OR split_part(l.code,'-',1)=$3)
+    ORDER BY l.code=$2 DESC,array_position($4,t.provider),t.position LIMIT 1),i.title) AS title,
+  i.date,a.provider AS image_provider,a.url,a.thumbnail_url,a.likes,
+  ARRAY(SELECT x.provider FROM external_ids x WHERE x.item_id=i.id
+    ORDER BY x.provider,x.value) AS providers,
+  ARRAY(SELECT x.value FROM external_ids x WHERE x.item_id=i.id
+    ORDER BY x.provider,x.value) AS values
+FROM items i
+LEFT JOIN artwork a ON a.id=i.image_id
+LEFT JOIN shows sh ON sh.item_id=i.id
+LEFT JOIN seasons se ON se.item_id=i.id LEFT JOIN shows psh ON psh.item_id=se.show_id
+LEFT JOIN episodes e ON e.item_id=i.id LEFT JOIN seasons es ON es.item_id=e.season_id
+LEFT JOIN shows esh ON esh.item_id=es.show_id
+WHERE i.id=ANY($1)";
+
+/// The scheme and value that name a target, preferring the provider of the link.
+fn reference(target: &Target, kind: &str, provider: Option<&str>) -> Option<Reference> {
+    let known = target.ids();
+    let scheme = provider
+        .into_iter()
+        .chain(["musicbrainz", "tmdb", "tvdb", "anidb"])
+        .find(|p| known.contains_key(*p))
+        .or_else(|| known.keys().next().map(String::as_str));
+    let (scheme, value) = match scheme {
+        Some(scheme) => (scheme.to_owned(), known[scheme].clone()),
+        // A MusicBrainz record needs no row for its own ID.
+        None if matches!(
+            kind,
+            "artist" | "release_group" | "release" | "recording" | "label" | "work"
+        ) =>
+        {
+            ("musicbrainz".to_owned(), target.uuid.to_string())
+        }
+        None => return None,
+    };
+    Some(Reference {
+        kind: kind.into(),
+        scheme,
+        value,
+    })
+}
+
+fn group<T>(rows: Vec<T>, item: impl Fn(&T) -> i32) -> HashMap<i32, Vec<T>> {
+    let mut grouped = HashMap::<i32, Vec<T>>::new();
+    for row in rows {
+        grouped.entry(item(&row)).or_default().push(row);
+    }
+    grouped
+}
+
+async fn all<T>(pool: &PgPool, sql: &'static str, ids: &[i32]) -> sqlx::Result<Vec<T>>
+where
+    T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+{
+    sqlx::query_as(sql).bind(ids).fetch_all(pool).await
+}
+
+/// The records of these items in one language, in the order asked. Unknown
+/// items are left out.
+pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Result<Vec<Stored>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (heads, external, titles, texts, scores, pictures) = tokio::try_join!(
+        all::<Head>(pool, HEADS, items),
+        all::<(i32, String, String)>(
+            pool,
+            "SELECT item_id,provider,value FROM external_ids WHERE item_id=ANY($1)
+             ORDER BY item_id,provider,value",
+            items,
+        ),
+        all::<Title>(
+            pool,
+            "SELECT t.item_id,l.code AS language,t.type,t.title,t.provider FROM titles t
+             LEFT JOIN terms l ON l.id=t.language_id WHERE t.item_id=ANY($1)
+             ORDER BY t.item_id,t.position,t.id",
+            items,
+        ),
+        all::<Text>(
+            pool,
+            "SELECT d.item_id,l.code AS language,d.type,d.text,d.provider FROM descriptions d
+             LEFT JOIN terms l ON l.id=d.language_id WHERE d.item_id=ANY($1)
+             ORDER BY d.item_id,d.id",
+            items,
+        ),
+        all::<Score>(
+            pool,
+            "SELECT item_id,provider,site,value,scale,votes FROM ratings WHERE item_id=ANY($1)
+             ORDER BY item_id,provider,site",
+            items,
+        ),
+        all::<Picture>(
+            pool,
+            "SELECT a.item_id,a.provider,a.type,a.url,a.thumbnail_url,l.code AS language,a.width,
+               a.height,a.likes FROM artwork a LEFT JOIN terms l ON l.id=a.language_id
+             WHERE a.item_id=ANY($1) ORDER BY a.item_id,a.type,a.position,a.id",
+            items,
+        ),
+    )?;
+    let edges = async {
+        sqlx::query_as::<_, Edge>(EDGES)
+            .bind(items)
+            .bind(LISTED)
+            .fetch_all(pool)
+            .await
+    };
+    let (genres, websites, videos, lyrics, releases, offers, numbers, edges) = tokio::try_join!(
+        all::<(i32, String, String)>(
+            pool,
+            "SELECT i.item_id,g.type,g.name FROM item_genres i JOIN genres g ON g.id=i.genre_id
+             WHERE i.item_id=ANY($1) ORDER BY i.item_id,i.votes DESC NULLS LAST,i.position,g.name",
+            items,
+        ),
+        all::<(i32, String, String, String)>(
+            pool,
+            "SELECT item_id,type,url,provider FROM websites WHERE item_id=ANY($1) AND NOT ended
+             ORDER BY item_id,type,url",
+            items,
+        ),
+        all::<(i32, String, String, String, Option<String>, String)>(
+            pool,
+            "SELECT item_id,site,key,type,title,provider FROM videos WHERE item_id=ANY($1)
+             ORDER BY item_id,position,key",
+            items,
+        ),
+        all::<(i32, String, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(
+            pool,
+            "SELECT DISTINCT ON (item_id) item_id,key,instrumental,plain_checksum,synced_checksum
+             FROM lyrics WHERE item_id=ANY($1) ORDER BY item_id,provider,key",
+            items,
+        ),
+        all::<(i32, String, Option<String>, Option<String>, Option<String>)>(
+            pool,
+            "SELECT c.item_id,t.code,c.date,c.certification,f.code FROM country_releases c
+             JOIN terms t ON t.id=c.country_id LEFT JOIN terms f ON f.id=c.format_id
+             WHERE c.item_id=ANY($1) ORDER BY c.item_id,t.code,c.date",
+            items,
+        ),
+        all::<Offer>(
+            pool,
+            "SELECT o.item_id,t.code AS region,o.type,x.value AS service,i.title AS name,o.url,
+               a.url AS logo
+             FROM watch_offers o JOIN terms t ON t.id=o.country_id JOIN items i ON i.id=o.company_id
+             JOIN external_ids x ON x.item_id=o.company_id AND x.provider='tmdb_watch'
+             LEFT JOIN artwork a ON a.id=i.image_id
+             WHERE o.item_id=ANY($1) ORDER BY o.item_id,t.code,o.type,o.position",
+            items,
+        ),
+        // Of the episodes themselves and of the episodes of shows.
+        all::<(i32, String, i32, String, String)>(
+            pool,
+            "SELECT n.episode_id,n.ordering,n.season,n.number,n.provider FROM episode_numbers n
+             WHERE n.episode_id = ANY(ARRAY(
+               SELECT unnest($1::int[])
+               UNION SELECT e.item_id FROM seasons s JOIN episodes e ON e.season_id=s.item_id
+                 WHERE s.show_id=ANY($1)
+               UNION SELECT e.item_id FROM seasons m
+                 JOIN seasons o ON o.show_id=m.show_id AND o.number=1
+                 JOIN episodes e ON e.season_id=o.item_id
+                 WHERE m.item_id=ANY($1) AND m.number<0))
+             ORDER BY 1,2,3,4",
+            items,
+        ),
+        edges,
+    )?;
+
+    // Targets of links, and the shows that seasons and episodes belong to.
+    let pointed: Vec<i32> = edges
+        .iter()
+        .map(|e| e.other_id)
+        .chain(heads.iter().filter_map(|h| h.show_id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let targets: HashMap<i32, Target> = sqlx::query_as::<_, Target>(TARGETS)
+        .bind(&pointed)
+        .bind(language)
+        .bind(language.split('-').next().unwrap_or_default())
+        .bind(TRUST)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+
+    let external = group(external, |r| r.0);
+    let mut titles = group(titles, |r| r.item_id);
+    let mut texts = group(texts, |r| r.item_id);
+    let mut scores = group(scores, |r| r.item_id);
+    let mut pictures = group(pictures, |r| r.item_id);
+    let mut genres = group(genres, |r| r.0);
+    let mut websites = group(websites, |r| r.0);
+    let mut videos = group(videos, |r| r.0);
+    let mut lyrics = group(lyrics, |r| r.0);
+    let mut releases = group(releases, |r| r.0);
+    let mut offers = group(offers, |r| r.item_id);
+    let numbers = group(numbers, |r| r.0);
+    let mut edges = group(edges, |e| e.item_id);
+    let placements = |episode: i32| -> Vec<Placement> {
+        let mut found = BTreeMap::<&str, Placement>::new();
+        for (_, ordering, season, number, _) in numbers.get(&episode).into_iter().flatten() {
+            let (scheme, absolute) = match ordering.strip_suffix(" absolute") {
+                Some(scheme) => (scheme, true),
+                None => (ordering.as_str(), false),
+            };
+            let place = found.entry(scheme).or_insert_with(|| Placement {
+                scheme: scheme.into(),
+                season: *season,
+                episode: String::new(),
+                absolute: None,
+            });
+            if absolute {
+                place.absolute = Some(number.clone());
+            } else {
+                place.season = *season;
+                place.episode.clone_from(number);
+            }
+        }
+        found.into_values().collect()
+    };
+
+    let thexem = seasons::placements(
+        numbers
+            .values()
+            .flatten()
+            .filter(|n| n.4 == "thexem")
+            .map(|n| (n.0, n.1.clone(), n.2, n.3.clone())),
+    );
+
+    let mut built = HashMap::new();
+    for head in heads {
+        let id = head.id;
+        let names = titles.remove(&id).unwrap_or_default();
+        let described = texts.remove(&id).unwrap_or_default();
+
+        let original = names.iter().find(|t| t.r#type == "original");
+        let best = names
+            .iter()
+            .filter(|t| matches!(t.r#type.as_str(), "main" | "translation" | "original"))
+            .map(|t| {
+                let rank = locale(t.language.as_deref(), language, t.r#type == "original");
+                (rank, trust(&t.provider), t)
+            })
+            .min_by_key(|t| (t.0, t.1));
+        // `items.title` stands for the English name.
+        let title = match best {
+            Some((rank, _, found)) if rank <= 2 => found.title.clone(),
+            _ => head.title.clone(),
+        };
+        let text = |types: &[&str]| {
+            described
+                .iter()
+                .filter(|d| types.contains(&d.r#type.as_str()))
+                .min_by_key(|d| {
+                    (
+                        locale(d.language.as_deref(), language, false),
+                        trust(&d.provider),
+                    )
+                })
+                .map(|d| d.text.clone())
+        };
+        let overview = text(&["overview", "biography", "note"]);
+        let tagline = text(&["tagline"]);
+        let original_title = original.map(|t| t.title.clone());
+        let mut aliases: BTreeSet<String> = names.iter().map(|t| t.title.clone()).collect();
+        aliases.insert(head.title.clone());
+        aliases.remove(&title);
+        let languages: BTreeSet<String> = names
+            .iter()
+            .filter_map(|t| t.language.clone())
+            .chain(described.iter().filter_map(|d| d.language.clone()))
+            .collect();
+
+        let mut artwork: Vec<(u8, Image)> = pictures
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let rank = locale(p.language.as_deref(), language, false);
+                let size = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok());
+                let image = Image {
+                    id: hex::encode(Sha256::digest(format!(
+                        "{}|{}|{}",
+                        p.provider, p.r#type, p.url
+                    ))),
+                    source: p.provider,
+                    category: p.r#type,
+                    path: p.url,
+                    thumbnail: p.thumbnail_url,
+                    language: p.language,
+                    width: size(p.width),
+                    height: size(p.height),
+                    likes: size(p.likes),
+                };
+                (rank, image)
+            })
+            .collect();
+        artwork.sort_by_key(|(rank, i)| {
+            (
+                i.category.clone(),
+                std::cmp::Reverse(i.likes),
+                *rank,
+                trust(&i.source),
+                std::cmp::Reverse(
+                    u64::from(i.width.unwrap_or(0)) * u64::from(i.height.unwrap_or(0)),
+                ),
+            )
+        });
+
+        let mut ids = claims(
+            external
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .map(|r| (r.1.as_str(), r.2.as_str())),
+        );
+        if head.musicbrainz {
+            ids.insert("musicbrainz".into(), head.uuid.to_string());
+        }
+
+        let mut genre_names = Vec::new();
+        let mut keywords = Vec::new();
+        for (_, genre_type, name) in genres.remove(&id).unwrap_or_default() {
+            let list = if genre_type == "keyword" {
+                &mut keywords
+            } else {
+                &mut genre_names
+            };
+            if !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        let sites = websites.remove(&id).unwrap_or_default();
+        let homepage = sites
+            .iter()
+            .filter(|s| s.1 == "home page")
+            .min_by_key(|s| trust(&s.3))
+            .map(|s| s.2.clone());
+        let events: Vec<ReleaseEvent> = releases
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, region, date, certification, format)| ReleaseEvent {
+                region,
+                date,
+                certification,
+                format: format.and_then(|f| f.parse().ok()),
+            })
+            .collect();
+
+        let mut mine = edges.remove(&id).unwrap_or_default();
+        // TheXEM's split of a single season into several.
+        let listed = |relation: &str, edges: &[Edge]| -> Option<Vec<order::Part>> {
+            let episodes: Vec<&[Placement]> = edges
+                .iter()
+                .filter(|e| e.relation == relation && e.medium.is_none_or(|season| season == 1))
+                .filter_map(|e| thexem.get(&e.other_id).map(Vec::as_slice))
+                .collect();
+            order::split(&episodes, head.show_episodes?)
+        };
+        let mapped = head.kind == "season" && head.number.is_some_and(|n| n < 0);
+        let split = if head.kind == "show" && head.anime && head.season_count == Some(1) {
+            listed("placement", &mine)
+        } else {
+            None
+        };
+        if mapped {
+            let number = head.number.unwrap_or_default().abs();
+            let part = listed("mapped_episode", &mine)
+                .and_then(|parts| parts.into_iter().find(|p| p.season == number));
+            mine.retain_mut(|edge| {
+                if edge.relation != "mapped_episode" {
+                    return true;
+                }
+                let Some(part) = &part else {
+                    return false;
+                };
+                let position = edge.position.unwrap_or_default();
+                edge.relation = "episode".into();
+                edge.position = Some(position - part.first + 1);
+                // The number the provider has for it, shown as a placement.
+                edge.score = Some(position as f32);
+                (part.first..=part.last).contains(&position)
+            });
+            mine.sort_by_key(|e| (e.relation.clone(), e.position));
+        }
+        // TVDB's positions for files that only give an absolute number.
+        let mut absolutes = HashMap::<i32, Placement>::new();
+        if split.is_none() && head.kind == "show" && head.anime {
+            let aired: Vec<absolute::Aired<'_>> = mine
+                .iter()
+                .filter(|e| e.relation == "placement")
+                .filter_map(|e| {
+                    let rows = numbers.get(&e.other_id)?;
+                    let tvdb =
+                        |ordering: &str| rows.iter().find(|r| r.4 == "tvdb" && r.1 == ordering);
+                    let place = tvdb("tvdb")?;
+                    Some(absolute::Aired {
+                        episode_id: e.other_id,
+                        season: place.2,
+                        episode: place.3.parse().ok()?,
+                        absolute: tvdb("tvdb absolute").and_then(|r| r.3.parse().ok()),
+                        date: targets.get(&e.other_id)?.date.as_deref(),
+                    })
+                })
+                .collect();
+            let dated: BTreeMap<i32, Option<&str>> = mine
+                .iter()
+                .filter(|e| e.relation == "season")
+                .filter_map(|e| {
+                    let number = e.position.filter(|n| *n > 0)?;
+                    Some((number, targets.get(&e.other_id)?.date.as_deref()))
+                })
+                .collect();
+            if let Some(count) = head.episode_count
+                && let Some(rows) = absolute::verified(&aired, &dated, count)
+            {
+                for (episode, season, number, position) in rows {
+                    absolutes.insert(
+                        episode,
+                        Placement {
+                            scheme: absolute::SCHEME.into(),
+                            season,
+                            episode: number.to_string(),
+                            absolute: Some(position.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+        let named = |other: i32| targets.get(&other).map(|t| t.title.clone());
+        let series_id = head
+            .show_id
+            .and_then(|s| targets.get(&s))
+            .and_then(|s| {
+                let known = s.ids();
+                known.get("tmdb").or_else(|| known.get("tvdb")).cloned()
+            })
+            .unwrap_or_default();
+        let count = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
+        let season_order: Vec<SeasonRange> = split
+            .iter()
+            .flatten()
+            .map(|part| {
+                let season = mine
+                    .iter()
+                    .find(|e| e.relation == "season" && e.position == Some(-part.season))
+                    .and_then(|e| targets.get(&e.other_id));
+                let first = mine
+                    .iter()
+                    .find(|e| e.relation == "placement" && e.position == Some(part.first))
+                    .and_then(|e| targets.get(&e.other_id));
+                SeasonRange {
+                    entity_id: season.map(|t| t.uuid),
+                    season: part.season,
+                    first_episode: part.first,
+                    last_episode: part.last,
+                    anidb_id: season.and_then(|t| t.ids().get("anidb").cloned()),
+                    date: first.and_then(|t| t.date.clone()),
+                    poster: season.and_then(|t| t.url.clone()),
+                }
+            })
+            .collect();
+        let order_of = ids
+            .get("tmdb")
+            .cloned()
+            .unwrap_or_else(|| series_id.clone());
+        let mut evidence = BTreeMap::new();
+        if !season_order.is_empty() || mapped {
+            evidence.insert(
+                "season_order".to_owned(),
+                Evidence {
+                    source: "thexem".into(),
+                    language: None,
+                    rule: "tvdb_absolute".into(),
+                },
+            );
+        }
+        if mapped {
+            ids.insert(
+                "thexem_order".into(),
+                format!("{series_id}/{}", head.number.unwrap_or_default().abs()),
+            );
+        }
+        let detail = match head.kind.as_str() {
+            "movie" => Detail::Movie(Film {
+                budget: count(head.budget),
+                revenue: count(head.revenue),
+                runtime: head.runtime,
+                status: head.status,
+                tagline,
+                original_language: head.original_language,
+                countries: head.countries,
+                languages: head.languages,
+                keywords,
+                homepage,
+                releases: events,
+                popularity: head.popularity.map(f64::from),
+                adult: head.adult,
+                animation: head.animation,
+            }),
+            "person" => Detail::Person(Person {
+                birth_place: head.birth_place,
+                died: head.died,
+                department: head.department,
+                homepage,
+                gender: match head.gender.as_deref() {
+                    Some("Female") => Some(1),
+                    Some("Male") => Some(2),
+                    Some("Non-binary") => Some(3),
+                    _ => None,
+                },
+                popularity: head.popularity.map(f64::from),
+            }),
+            "show" => {
+                let network = mine
+                    .iter()
+                    .find(|e| e.relation == "network")
+                    .and_then(|e| named(e.other_id));
+                let broadcast =
+                    (head.air_days.is_some() || head.air_time.is_some() || head.timezone.is_some())
+                        .then(|| Broadcast {
+                            network,
+                            days: head.air_days.unwrap_or_default(),
+                            time: head.air_time,
+                            timezone: head.timezone,
+                            ..Default::default()
+                        });
+                let series = Series {
+                    original_language: head.original_language,
+                    status: head.status,
+                    format: head.format,
+                    in_production: head.in_production,
+                    last_air_date: head.last_date,
+                    seasons: match &split {
+                        Some(parts) => Some(parts.len() as i32),
+                        None => head.season_count,
+                    },
+                    season_order,
+                    episodes: head.episode_count,
+                    runtimes: head.runtime.into_iter().collect(),
+                    languages: head.languages,
+                    countries: head.countries,
+                    keywords,
+                    certifications: events
+                        .into_iter()
+                        .filter_map(|e| Some((e.region, e.certification?)))
+                        .collect(),
+                    homepage,
+                    next_air_date: None,
+                    broadcast,
+                };
+                if head.anime {
+                    Detail::Anime(series)
+                } else {
+                    Detail::Tv(series)
+                }
+            }
+            "season" => {
+                let season = Season {
+                    series_id,
+                    number: head.number.unwrap_or_default().abs(),
+                    episode_count: head.episode_count,
+                    anidb_entry: ids.get("anidb").cloned(),
+                };
+                if head.anime {
+                    Detail::AnimeSeason(season)
+                } else {
+                    Detail::Season(season)
+                }
+            }
+            "episode" => {
+                let episode = Episode {
+                    series_id,
+                    season: head.season_number.unwrap_or_default(),
+                    episode: head.number.unwrap_or_default(),
+                    category: head.episode_type,
+                    production_code: head.production_code,
+                    runtime: head.runtime,
+                };
+                if head.anime {
+                    Detail::AnimeEpisode(episode)
+                } else {
+                    Detail::Episode(episode)
+                }
+            }
+            "collection" => Detail::Collection,
+            "artist" => Detail::Artist(Artist {
+                category: head.artist_type,
+                gender: head.gender,
+                sort_name: head.sort_title,
+                area: head.area,
+                country: head.country,
+                ended: head.ended,
+                end_date: head.end_date,
+                disambiguation: head.disambiguation,
+            }),
+            "album" => Detail::ReleaseGroup(Album {
+                primary_type: head.album_type,
+                secondary_types: head.other_types,
+                disambiguation: head.disambiguation,
+            }),
+            "release" => {
+                let mut media = BTreeMap::<i32, i32>::new();
+                for edge in mine.iter().filter(|e| e.relation == "track") {
+                    *media.entry(edge.medium.unwrap_or(1)).or_default() += 1;
+                }
+                Detail::Release(Release {
+                    barcode: head.barcode,
+                    country: head.country,
+                    script: head.script,
+                    language: head.original_language,
+                    status: head.release_status,
+                    media: media
+                        .into_iter()
+                        .map(|(position, tracks)| Medium {
+                            position,
+                            track_count: Some(tracks),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+            }
+            "song" => Detail::Recording(Recording {
+                duration_ms: head.length_ms.map(i64::from),
+                video: head.is_video,
+                isrcs: head.isrcs.unwrap_or_default(),
+                disambiguation: head.disambiguation,
+            }),
+            "work" => Detail::Work(Work {
+                category: head.work_type,
+                iswcs: head.iswcs.unwrap_or_default(),
+                languages: head.work_languages,
+            }),
+            "book" => {
+                let people = |job: &str| -> Vec<String> {
+                    mine.iter()
+                        .filter(|e| e.role.as_deref() == Some(job))
+                        .filter_map(|e| named(e.other_id))
+                        .collect()
+                };
+                let format = match head.book_format.as_deref() {
+                    Some("ebook") => heya_metadata_api::BookFormat::Ebook,
+                    Some("audiobook") => heya_metadata_api::BookFormat::Audiobook,
+                    _ => heya_metadata_api::BookFormat::Print,
+                };
+                let book = heya_metadata_api::BookDetails {
+                    format,
+                    openlibrary_work: ids.get("openlibrary_work").cloned(),
+                    authors: people("author"),
+                    narrators: people("narrator"),
+                    language: head.original_language,
+                    publisher: mine
+                        .iter()
+                        .find(|e| e.relation == "publisher")
+                        .and_then(|e| named(e.other_id)),
+                    published: head.date.clone(),
+                    edition: head.book_edition,
+                };
+                if head.book_format.as_deref() == Some("audiobook") {
+                    Detail::Audiobook(book)
+                } else {
+                    Detail::Book(book)
+                }
+            }
+            // The API has no record of this kind.
+            _ => continue,
+        };
+
+        let mut links = Vec::with_capacity(mine.len());
+        for edge in mine {
+            // The authors and narrators of a book are in its detail.
+            if head.kind == "book" && matches!(edge.role.as_deref(), Some("author" | "narrator")) {
+                continue;
+            }
+            let Some(target) = targets.get(&edge.other_id) else {
+                continue;
+            };
+            let mut edge = edge;
+            // A negative number is a mapped season, listed only while it splits.
+            let part = (head.kind == "show" && edge.relation == "season")
+                .then_some(edge.position)
+                .flatten()
+                .filter(|n| *n < 0)
+                .map(|n| -n);
+            if let Some(number) = part {
+                if split.is_none() {
+                    continue;
+                }
+                edge.position = Some(number);
+                edge.provider = Some("thexem".into());
+            } else if split.is_some() && edge.relation == "season" && edge.position == Some(1) {
+                edge.relation = "source_season".into();
+            }
+            let network = (edge.relation == "network").then_some("network");
+            let target_kind = api_kind(&target.kind, target.anime, network);
+            let provider = edge.provider.as_deref();
+            let mut places = if matches!(edge.relation.as_str(), "placement" | "episode") {
+                placements(edge.other_id)
+            } else {
+                Vec::new()
+            };
+            places.extend(absolutes.get(&edge.other_id).cloned());
+            if mapped
+                && edge.relation == "episode"
+                && let Some(number) = edge.score.take()
+            {
+                places.push(Placement {
+                    scheme: "tmdb_order".into(),
+                    season: 1,
+                    episode: (number as i32).to_string(),
+                    absolute: Some((number as i32).to_string()),
+                });
+            }
+            let mut external_ids = target.ids();
+            if edge.relation == "label"
+                && let Some(number) = &edge.track_number
+            {
+                external_ids.insert("catalog_number".into(), number.clone());
+            }
+            let image_source = target
+                .image_provider
+                .clone()
+                .filter(|p| Some(p.as_str()) != provider);
+            let pointed = match part {
+                Some(number) => Some(Reference {
+                    kind: "anime_season".into(),
+                    scheme: "thexem_order".into(),
+                    value: format!("{order_of}/{number}"),
+                }),
+                None => reference(target, target_kind, provider),
+            };
+            links.push(Link {
+                title: match part {
+                    Some(number) => format!("Season {number}"),
+                    None => edge.title.unwrap_or_else(|| target.title.clone()),
+                },
+                target: pointed,
+                entity_id: Some(target.uuid),
+                role: edge.role,
+                character: edge.character,
+                medium: edge.medium,
+                track_number: edge.track_number.filter(|_| edge.relation == "track"),
+                duration_ms: edge.duration_ms.map(i64::from),
+                external_ids,
+                placements: places,
+                position: edge.position,
+                score: edge.score.map(f64::from),
+                date: target.date.clone(),
+                image: target.url.clone(),
+                image_thumbnail: target.thumbnail_url.clone(),
+                image_source,
+                image_likes: target.likes.and_then(|v| u32::try_from(v).ok()),
+                source: edge.provider,
+                relation: edge.relation,
+                ..Default::default()
+            });
+        }
+        fold_recommendations(&mut links);
+        for (_, site, key, role, name, provider) in videos.remove(&id).unwrap_or_default() {
+            links.push(Link {
+                source: Some(provider),
+                relation: "video".into(),
+                title: name.unwrap_or_else(|| key.clone()),
+                role: Some(role),
+                target: Some(Reference {
+                    kind: "video".into(),
+                    scheme: site,
+                    value: key,
+                }),
+                ..Default::default()
+            });
+        }
+        for (_, role, url, provider) in sites {
+            if role != "home page" {
+                links.push(Link {
+                    source: Some(provider),
+                    relation: "url".into(),
+                    title: url,
+                    role: Some(role),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let mut watch = None;
+        for offer in offers.remove(&id).unwrap_or_default() {
+            let watch = watch.get_or_insert_with(|| WatchAvailability {
+                attribution: "JustWatch".into(),
+                providers: BTreeMap::new(),
+                regions: BTreeMap::new(),
+            });
+            watch
+                .providers
+                .entry(offer.service.clone())
+                .or_insert(WatchProvider {
+                    name: offer.name,
+                    logo_path: offer.logo,
+                    title_url: None,
+                });
+            let category = match offer.r#type.as_str() {
+                "subscription" => "stream",
+                other => other,
+            };
+            watch
+                .regions
+                .entry(offer.region)
+                .or_insert_with(|| WatchRegion {
+                    url: offer.url.unwrap_or_default(),
+                    offers: BTreeMap::new(),
+                })
+                .offers
+                .entry(category.into())
+                .or_default()
+                .push(offer.service);
+        }
+        if let Some(watch) = &mut watch {
+            super::watch::apply_title_links(watch, &detail);
+        }
+        let mut counts = BTreeMap::new();
+        for link in &links {
+            *counts.entry(link.relation.clone()).or_default() += 1;
+        }
+        let record = Record {
+            id: head.uuid,
+            language: language.into(),
+            title,
+            original_title,
+            overview,
+            aliases: aliases.into_iter().collect(),
+            date: head.date,
+            genres: genre_names,
+            lyrics: lyrics.remove(&id).and_then(|mut l| l.pop()).map(
+                |(_, key, instrumental, plain, synced)| Lyrics {
+                    id: key,
+                    instrumental,
+                    plain_sha256: plain.map(hex::encode),
+                    synced_sha256: synced.map(hex::encode),
+                },
+            ),
+            metrics: BTreeMap::new(),
+            ratings: scores
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| Rating {
+                    source: s.provider,
+                    system: s.site,
+                    value: f64::from(s.value),
+                    scale: f64::from(s.scale),
+                    votes: s.votes.and_then(|v| u64::try_from(v).ok()),
+                })
+                .collect(),
+            artwork: artwork.into_iter().map(|a| a.1).collect(),
+            watch,
+            detail,
+            counts,
+            evidence,
+            policy: 1,
+            ids,
+        };
+        built.insert(
+            id,
+            Stored {
+                item_id: id,
+                revision: head.revision,
+                languages: languages.into_iter().collect(),
+                record,
+                links,
+            },
+        );
+    }
+    Ok(items.iter().filter_map(|id| built.remove(id)).collect())
+}

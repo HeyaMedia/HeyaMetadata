@@ -72,9 +72,7 @@ pub(in crate::catalog) fn automatic(kind: &str, ids: &Claims) -> Vec<(&'static s
     for section in sections(kind) {
         // Artist details are either verified MBIDs or the two-step store URL lookup.
         // The local mirror already includes release groups in the artist snapshot.
-        if (section == "detail" && kind == "artist")
-            || (section == "release_groups" && crate::musicbrainz::read_enabled())
-        {
+        if (section == "detail" && kind == "artist") || section == "release_groups" {
             continue;
         }
         let Some(key) = queued_key(kind, ids, "en-US", section, None) else {

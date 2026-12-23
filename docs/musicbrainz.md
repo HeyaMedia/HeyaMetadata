@@ -7,11 +7,9 @@ See [operations](operations.md) for deployment and scheduling.
 
 ## Storage
 
-PostgreSQL keeps the whole mirror in the `mb` schema: the records, their tracks and relationships, the search indexes, the artist ranking and the checkpoint. Every field has its own column. MusicBrainz repeats artists, labels and recordings inside each release. Heya stores each one once and puts a complete record together when you read it.
+PostgreSQL keeps MusicBrainz in the music tables, as described in [the schema notes](../schema/README.md). Every field has its own column. MusicBrainz repeats artists, labels and recordings inside each release. Heya stores each one once and puts a complete record together when you read it.
 
-Set `HEYA_METADATA_MUSICBRAINZ_READ=true` on the server and worker. One writer runs at a time. Connect to PostgreSQL directly or through session pooling so it can hold its lock.
-
-To move an existing ClickHouse mirror, run `heya-metadata musicbrainz load-postgres`. A rerun continues where it stopped. Check the result with `musicbrainz compare-postgres`.
+One writer runs at a time. Connect to PostgreSQL directly or through session pooling so it can hold its lock.
 
 ## First run
 
@@ -25,10 +23,10 @@ gpg --dearmor --output musicbrainz.gpg musicbrainz.asc
 export HEYA_METADATA_MUSICBRAINZ_KEYRING="$PWD/musicbrainz.gpg"
 ```
 
-Start with the types that you need. The default is `artist,release-group`. Adding `release` gives editions and tracks. The supported names are `area`, `artist`, `event`, `instrument`, `label`, `place`, `recording`, `release`, `release-group`, `series` and `work`. Use `--types all` only after sizing the machine.
+A snapshot reads every type. `--types` limits it to some of `area`, `artist`, `event`, `instrument`, `label`, `place`, `recording`, `release`, `release-group`, `series` and `work`. Into empty tables it loads the whole export through the same code as the hourly updates, which takes a long time.
 
 ```sh
-heya-metadata musicbrainz snapshot --types artist,release-group
+heya-metadata musicbrainz snapshot
 heya-metadata musicbrainz status
 ```
 
@@ -42,9 +40,9 @@ Set `HEYA_METADATA_METABRAINZ_TOKEN` from the account's secret store in the sync
 - Run `heya-metadata musicbrainz sync` hourly from a timer. It attempts up to 24 consecutive sequences per run. Use `--max-packets 72` during catch-up. The upper limit is 168.
 - Run `heya-metadata musicbrainz sync --follow` under a supervisor. It releases the connection and lock between polls, waits an hour after each pass and exits on errors. Use a restart delay and alert on persistent failures.
 
-`replication-info` gives an upper bound. [MetaBrainz can omit a file](https://metabrainz.org/api/) when no entities of that type changed. If at least one selected type has a verified archive, Heya publishes the hour and records which types returned 404. At the start of each sync, Heya rechecks only the omitted types in the last two published hours. A late file fills its original hour without moving the checkpoint backwards. The next snapshot reconciles older omissions.
+`replication-info` gives an upper bound. [MetaBrainz can omit a file](https://metabrainz.org/api/) when no entities of that type changed. If at least one type has a verified archive, Heya publishes the hour and records which types returned 404. At the start of each sync, Heya rechecks only the omitted types in the last two published hours. A late file fills its original hour without moving the checkpoint backwards. The next snapshot reconciles older omissions.
 
-If all selected files are absent, Heya keeps the checkpoint unchanged. It waits for the newest two packets and reports an error for an older empty hour. Select active streams alongside sparse ones. A missing or invalid signature, an unexpected schema or sequence number, or any other HTTP failure stops the import. The last committed packet remains queryable.
+If all files are absent, Heya waits for the newest two packets. For an older hour it looks for later recording files. When there are some, the feed skipped that hour and Heya notes it as a gap. A missing or invalid signature, an unexpected schema or sequence number, or any other HTTP failure stops the import. The last committed packet remains queryable.
 
 `status` groups absent files in `omissions_by_kind` and counts the ones eligible for an automatic retry in `files_to_recheck`. The existing `gaps` and `first_gaps` fields count and list file omissions, including quiet hours. Check the sync job outcome for actual failures.
 
@@ -52,17 +50,13 @@ For an offline replay, place `replication-info` and `json-dumps/json-dump-N/{kin
 
 ## Full reconciliation
 
-Run `heya-metadata musicbrainz snapshot` weekly, and after a gap that the feed cannot fill. It compares the signed export with the tables and writes only what differs. To add types, include the existing ones.
+Run `heya-metadata musicbrainz snapshot` weekly, and after a gap that the feed cannot fill. It compares the signed export with the tables and writes only what differs.
 
 An hourly packet never deletes a record because it is missing. A full export removes the records that it no longer has, after all of it was read. It stops if more than one percent of a type would go. Check the export before you pass `--allow-removals`.
 
-## Artist identity reconciliation
-
-`heya-metadata musicbrainz link-artists --artist HEYA_UUID --limit 100` checks a single artist's linked artists against the local mirror. Omit the artist for a catalogue page. Pass the returned `next` as `--after` to continue. Only MusicBrainz URL relations with a unique external ID can connect claims. Conflicting published records and audited decisions remain protected. No network lookups are queued. With mirror reads enabled, incoming artist similarity sections check a bounded page automatically.
-
 ## Read the data
 
-Open `/catalog?group=music` to browse artists, ordered by their latest release. `musicbrainz rank` recomputes those dates.
+Open `/catalog?group=music` to browse artists, ordered by their latest release. Updates keep those dates current for the artists that they touch.
 
 Use `musicbrainz get artist <mbid>`, `musicbrainz groups <artist-mbid>` or `musicbrainz releases <release-group-mbid>`. Both lists put the newest dates first.
 

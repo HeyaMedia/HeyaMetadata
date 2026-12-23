@@ -1,5 +1,5 @@
 use super::{
-    lookup::{self, Decision, Hit},
+    lookup::{self, Decision},
     model::Claims,
     screen::{list, text},
 };
@@ -9,7 +9,7 @@ use heya_metadata_api::{FingerprintRecording, StoreRecording};
 use riverqueue::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,104 +105,16 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
     )
 }
 
-pub async fn saved(
-    pool: &PgPool,
-    actor: Uuid,
-    key: &SourceKey,
-    response: Decision,
-) -> Result<Decision> {
-    if response.state != "no_match" {
-        return Ok(response);
-    }
-    let mut tx = pool.begin().await?;
-    let row:Option<(Uuid,Json<Vec<Choice>>)>=sqlx::query_as(
-        "SELECT generation,document FROM source_record WHERE (provider,kind,external,language)=($1,$2,$3,$4)
-         AND state='ready' AND fresh_until>now() FOR SHARE")
-        .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language).fetch_optional(&mut *tx).await?;
-    let Some((generation, Json(choices))) = row else {
-        return Ok(response);
-    };
-    if choices.is_empty() {
-        return Ok(response);
-    }
-    let candidates = tokens(&mut tx, actor, generation, choices).await?;
-    tx.commit().await?;
-    Ok(Decision {
-        candidates,
-        ..Decision::state("needs_selection")
-    })
-}
-
-pub(super) async fn tokens(
-    tx: &mut super::Tx<'_>,
-    actor: Uuid,
-    generation: Uuid,
-    choices: Vec<Choice>,
-) -> Result<Vec<Hit>> {
-    let tokens:Vec<(i32,Uuid)>=sqlx::query_as(
-        "INSERT INTO candidate(actor,generation,position,expires)
-         SELECT $1,$2,i,now()+interval '15 minutes' FROM generate_series(0,$3::int - 1) i
-         ON CONFLICT (actor,generation,position) DO UPDATE SET
-            token=CASE WHEN candidate.expires<=now() THEN excluded.token ELSE candidate.token END,
-            expires=CASE WHEN candidate.expires<=now() THEN excluded.expires ELSE candidate.expires END
-         RETURNING position,token")
-        .bind(actor).bind(generation).bind(choices.len() as i32).fetch_all(&mut **tx).await?;
-    let ids = super::found::save(tx, &choices).await?;
-    let mut candidates = Vec::new();
-    for (i, c) in choices.into_iter().enumerate() {
-        let token = tokens.iter().find(|(pos, _)| *pos == i as i32).map(|p| p.1);
-        candidates.push(Hit {
-            id: ids[i],
-            musicbrainz: c.ids.get("musicbrainz").and_then(|id| id.parse().ok()),
-            kind: c.kind,
-            title: c.title,
-            date: c.date,
-            candidate: token,
-            recording: c.recording,
-            store: c.store,
-            artist: c.artist,
-            duration_ms: c.duration_ms,
-            exact: false,
-        });
-    }
-    Ok(candidates)
-}
-
-pub(super) async fn choice<'a>(
-    db: impl sqlx::PgExecutor<'a>,
-    actor: Uuid,
-    token: Uuid,
-) -> Result<Option<(Choice, String)>> {
-    let row:Option<(Json<Choice>,String)>=sqlx::query_as(
-        "SELECT s.document->c.position,s.language FROM candidate c JOIN source_record s USING(generation)
-         WHERE c.actor=$1 AND c.token=$2 AND c.expires>now() AND s.fresh_until>now() AND s.state='ready'")
-        .bind(actor).bind(token).fetch_optional(db).await?;
-    // A fingerprint search has no locale. Use the catalogue default for
-    // selection. The recording adapter still uses its neutral source key.
-    let mut row = row;
-    if let Some((Json(choice), _)) = &mut row
-        && choice.title.is_empty()
-    {
-        crate::musicbrainz::hydrate(std::slice::from_mut(choice)).await?;
-    }
-    Ok(row.map(|(Json(choice), lang)| {
-        let language = if lang == "und" {
-            "en-US".to_owned()
-        } else {
-            lang
-        };
-        (choice, language)
-    }))
-}
-
+/// Continue with a candidate that the client picked: the record it named.
 pub async fn select(pool: &PgPool, jobs: &Client, actor: Uuid, token: Uuid) -> Result<Decision> {
-    let Some((choice, lang)) = choice(pool, actor, token).await? else {
+    let mut conn = pool.acquire().await?;
+    let Some(found) = lookup::record(&mut conn, token).await? else {
         return Ok(Decision::state("not_found"));
     };
     let evidence = lookup::Discovery {
-        kind: choice.kind,
-        ids: choice.ids,
-        language: Some(lang),
+        kind: found.api_kind,
+        ids: found.ids,
+        language: Some("en-US".into()),
         ..Default::default()
     };
     lookup::discover(pool, jobs, actor, &evidence).await

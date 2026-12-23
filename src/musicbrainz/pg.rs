@@ -1,9 +1,12 @@
-//! The one way to read MusicBrainz: the `mb` tables. Rows are fetched in the
+//! Read MusicBrainz records from the music tables. Rows are fetched in the
 //! shape that `record` turns into documents of the MusicBrainz JSON API.
 //! A round trip costs more than the query, so one statement brings a whole
 //! set of records, and reads that need nothing of each other run together.
-use super::record::{self, Link, Track};
-use anyhow::{Context, Result};
+use super::{
+    kinds,
+    record::{self, Link, Track},
+};
+use anyhow::Result;
 use heya_metadata_api::{ArtistRole, CreditPage, PerformedWork, RecordingCredits};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
@@ -13,53 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// `mb.kind`, by number.
-pub(super) const KINDS: [&str; 15] = [
-    "",
-    "area",
-    "artist",
-    "event",
-    "instrument",
-    "label",
-    "place",
-    "recording",
-    "release",
-    "release-group",
-    "series",
-    "work",
-    "url",
-    "genre",
-    "mood",
-];
-
-pub(super) fn kind_id(name: &str) -> Result<i16> {
-    KINDS
-        .iter()
-        .position(|k| *k == name)
-        .and_then(|n| i16::try_from(n).ok())
-        .with_context(|| format!("unknown kind {name}"))
-}
-
-/// `mb.term.family`.
-pub(super) mod family {
-    pub const TYPE: i16 = 1;
-    pub const GENDER: i16 = 2;
-    pub const STATUS: i16 = 3;
-    pub const PACKAGING: i16 = 4;
-    pub const PRIMARY: i16 = 5;
-    pub const SECONDARY: i16 = 6;
-    pub const FORMAT: i16 = 7;
-    pub const COUNTRY: i16 = 8;
-    pub const LANGUAGE: i16 = 9;
-    pub const SCRIPT: i16 = 10;
-    pub const QUALITY: i16 = 11;
-    pub const LOCALE: i16 = 12;
-    pub const ALIAS_TYPE: i16 = 13;
-    pub const ATTRIBUTE: i16 = 14;
-    pub const WORK_ATTRIBUTE: i16 = 15;
-}
-
-/// What a ClickHouse row holds where a value is absent.
+/// What a row holds where a value is absent.
 fn blank_row() -> Map<String, Value> {
     let mut row = Map::new();
     let mut fill = |names: &str, value: Value| {
@@ -97,6 +54,9 @@ fn blank_row() -> Map<String, Value> {
 
 const NIL: &str = "'00000000-0000-0000-0000-000000000000'";
 
+/// Only items with a record are MusicBrainz documents. The others are names.
+const RECORD: &str = "EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)";
+
 /// A list of one column over the rows of a subquery.
 fn list(value: &str, from: &str, order: &str) -> String {
     format!("(SELECT jsonb_agg({value} ORDER BY {order}) FROM {from})")
@@ -115,14 +75,24 @@ fn pairs(fields: &[(&str, String)]) -> String {
 }
 
 fn term(column: &str, field: &str) -> String {
-    format!("(SELECT t.{field} FROM mb.term t WHERE t.id={column})")
+    format!("(SELECT t.{field} FROM terms t WHERE t.id={column})")
+}
+
+/// The names of a list of terms, in its order.
+fn terms(column: &str, value: &str, only: &str) -> String {
+    format!(
+        "CASE WHEN {column} IS NULL THEN '[]'::jsonb ELSE
+         (SELECT jsonb_agg({value} ORDER BY n.n) FROM unnest({column})
+          WITH ORDINALITY n(id,n) JOIN terms t ON t.id=n.id {only}) END"
+    )
 }
 
 fn credit_lists(credit: &str) -> [(&'static str, String); 3] {
-    let from =
-        format!("mb.credit_artist c JOIN mb.item a ON a.id=c.artist WHERE c.credit={credit}");
+    let from = format!(
+        "artist_credit_names c JOIN items a ON a.id=c.artist_id WHERE c.artist_credit_id={credit}"
+    );
     [
-        ("credits", list("a.mbid", &from, "c.position")),
+        ("credits", list("a.uuid", &from, "c.position")),
         ("credit_names", list("c.name", &from, "c.position")),
         (
             "credit_joins",
@@ -131,131 +101,142 @@ fn credit_lists(credit: &str) -> [(&'static str, String); 3] {
     ]
 }
 
-/// An area and the name printed for it.
+/// An area and its name.
 fn area(field: &'static str, name: &'static str, column: &str) -> [(&'static str, String); 2] {
-    [
-        (
-            field,
-            format!("(SELECT a.mbid FROM mb.item a WHERE a.id=d.{column})"),
-        ),
-        (
-            name,
-            format!(
-                "coalesce(d.{column}_name,(SELECT a.title FROM mb.item a WHERE a.id=d.{column}))"
-            ),
-        ),
-    ]
+    let of = |value: &str| format!("(SELECT a.{value} FROM items a WHERE a.id=d.{column})");
+    [(field, of("uuid")), (name, of("title"))]
 }
 
 /// The table of a kind and the fields it gives.
 fn detail(kind: &str) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    let (table, _) = kinds::table(kind)?;
     let d = |column: &str| format!("d.{column}");
+    let category = [
+        ("type", term("d.type_id", "name")),
+        ("type_id", term("d.type_id", "musicbrainz_id")),
+    ];
     let span = [
-        ("begin", d("begin_date")),
+        ("begin", "i.date".to_owned()),
         ("end", d("end_date")),
         ("ended", d("ended")),
     ];
-    Some(match kind {
+    let mut fields = Vec::new();
+    match kind {
         "artist" => {
-            let mut fields = span.to_vec();
-            fields.extend(area("area", "area_name", "area"));
-            fields.extend(area("begin_area", "begin_area_name", "begin_area"));
-            fields.extend(area("end_area", "end_area_name", "end_area"));
+            fields.extend(category);
+            fields.extend(span);
+            fields.extend(area("area", "area_name", "area_id"));
+            fields.extend(area("begin_area", "begin_area_name", "begin_area_id"));
+            fields.extend(area("end_area", "end_area_name", "end_area_id"));
             fields.extend([
-                ("gender", term("d.gender", "name")),
-                ("gender_id", term("d.gender", "mbid")),
+                ("country", term("d.country_id", "name")),
+                ("gender", term("d.gender_id", "name")),
+                ("gender_id", term("d.gender_id", "musicbrainz_id")),
                 ("ipis", d("ipis")),
                 ("isnis", d("isnis")),
             ]);
-            ("artist", fields)
         }
         "label" => {
-            let mut fields = span.to_vec();
-            fields.extend(area("area", "area_name", "area"));
+            fields.extend(category);
+            fields.extend(span);
+            fields.extend(area("area", "area_name", "area_id"));
             fields.extend([
+                ("country", term("d.country_id", "name")),
                 ("label_code", d("label_code")),
                 ("ipis", d("ipis")),
                 ("isnis", d("isnis")),
             ]);
-            ("label", fields)
         }
         "area" => {
-            let mut fields = span.to_vec();
-            fields.extend([
-                ("iso1", d("iso1")),
-                ("iso2", d("iso2")),
-                ("iso3", d("iso3")),
-            ]);
-            ("area", fields)
+            fields.extend(category);
+            fields.extend(span);
+            // The three standards differ in the shape of their codes.
+            for (name, shape) in [
+                ("iso1", "length(c)=2"),
+                ("iso2", "c LIKE '%-%'"),
+                ("iso3", "length(c)=4 AND c NOT LIKE '%-%'"),
+            ] {
+                fields.push((
+                    name,
+                    list("c", &format!("unnest(d.iso_codes) c WHERE {shape}"), "c"),
+                ));
+            }
         }
         "place" => {
-            let mut fields = span.to_vec();
-            fields.extend(area("area", "area_name", "area"));
+            fields.extend(category);
+            fields.extend(span);
+            fields.extend(area("area", "area_name", "area_id"));
             fields.extend([
                 ("address", d("address")),
                 ("latitude", d("latitude")),
                 ("longitude", d("longitude")),
             ]);
-            ("place", fields)
         }
         "event" => {
-            let mut fields = span.to_vec();
+            fields.extend(category);
+            fields.extend(span);
             fields.extend([
                 ("time", d("start_time")),
                 ("setlist", d("setlist")),
                 ("cancelled", d("cancelled")),
             ]);
-            ("event", fields)
         }
-        "instrument" => ("instrument", vec![("about", d("description"))]),
+        "instrument" => {
+            fields.extend(category);
+            fields.push((
+                "about",
+                "(SELECT x.text FROM descriptions x WHERE x.item_id=i.id
+                  AND x.provider='musicbrainz' AND x.type='overview' LIMIT 1)"
+                    .into(),
+            ));
+        }
         "work" => {
-            let languages = list(
-                "t.name",
-                "unnest(d.languages) WITH ORDINALITY l(id,n) JOIN mb.term t ON t.id=l.id",
-                "l.n",
-            );
-            (
-                "work",
-                vec![
-                    ("language", term("d.language", "name")),
-                    ("languages", languages),
-                    ("iswcs", d("iswcs")),
-                ],
-            )
+            fields.extend(category);
+            fields.extend([
+                (
+                    "language",
+                    "CASE cardinality(d.language_ids) WHEN 1 THEN
+                     (SELECT t.name FROM terms t WHERE t.id=d.language_ids[1])
+                     ELSE CASE WHEN d.language_ids IS NOT NULL THEN 'mul' END END"
+                        .into(),
+                ),
+                ("languages", terms("d.language_ids", "t.name", "")),
+                ("iswcs", d("iswcs")),
+            ]);
         }
-        "recording" => (
-            "recording",
-            vec![
-                ("length", d("length")),
-                ("video", d("video")),
-                ("date", d("date")),
+        "recording" => {
+            fields.extend(credit_lists("d.artist_credit_id"));
+            fields.extend([
+                ("length", d("length_ms")),
+                ("video", d("is_video")),
+                ("date", "i.date".into()),
                 ("isrcs", d("isrcs")),
-            ],
-        ),
-        "release-group" => {
-            let secondary =
-                "unnest(d.secondary_types) WITH ORDINALITY s(id,n) JOIN mb.term t ON t.id=s.id";
-            (
-                "release_group",
-                vec![
-                    ("date", d("date")),
-                    ("primary_type", term("d.primary_type", "name")),
-                    ("primary_type_id", term("d.primary_type", "mbid")),
-                    ("secondary_types", list("t.name", secondary, "s.n")),
-                    (
-                        "secondary_type_ids",
-                        list(
-                            "t.mbid",
-                            &format!("{secondary} WHERE t.mbid IS NOT NULL"),
-                            "s.n",
-                        ),
-                    ),
-                ],
-            )
+            ]);
         }
-        "release" => ("release", release_fields()),
+        "release-group" => {
+            fields.extend(credit_lists("d.artist_credit_id"));
+            fields.extend([
+                ("date", "i.date".into()),
+                ("primary_type", term("d.type_id", "name")),
+                ("primary_type_id", term("d.type_id", "musicbrainz_id")),
+                ("secondary_types", terms("d.other_type_ids", "t.name", "")),
+                (
+                    "secondary_type_ids",
+                    terms(
+                        "d.other_type_ids",
+                        "t.musicbrainz_id",
+                        "WHERE t.musicbrainz_id IS NOT NULL",
+                    ),
+                ),
+            ]);
+        }
+        "release" => {
+            fields.extend(credit_lists("d.artist_credit_id"));
+            fields.extend(release_fields());
+        }
         _ => return None,
-    })
+    }
+    Some((table, fields))
 }
 
 fn release_fields() -> Vec<(&'static str, String)> {
@@ -263,100 +244,109 @@ fn release_fields() -> Vec<(&'static str, String)> {
     let mut fields = vec![
         (
             "album_group",
-            "(SELECT g.mbid FROM mb.item g WHERE g.id=d.album_group)".into(),
+            "(SELECT g.uuid FROM items g WHERE g.id=d.album_id)".into(),
         ),
-        ("status", term("d.status", "name")),
-        ("status_id", term("d.status", "mbid")),
-        ("packaging", term("d.packaging", "name")),
-        ("packaging_id", term("d.packaging", "mbid")),
-        ("quality", term("d.quality", "name")),
-        ("language", term("d.language", "name")),
-        ("script", term("d.script", "name")),
+        ("status", term("d.status_id", "name")),
+        ("status_id", term("d.status_id", "musicbrainz_id")),
+        ("packaging", term("d.packaging_id", "name")),
+        ("packaging_id", term("d.packaging_id", "musicbrainz_id")),
+        ("quality", term("d.quality_id", "name")),
+        ("language", term("d.language_id", "name")),
+        ("script", term("d.script_id", "name")),
+        ("country", term("d.country_id", "name")),
         ("cover_count", d("cover_count")),
-        ("cover_artwork", d("cover_artwork")),
-        ("cover_front", d("cover_front")),
-        ("cover_back", d("cover_back")),
-        ("cover_darkened", d("cover_darkened")),
-        ("date", d("date")),
+        ("cover_artwork", "d.cover_count>0".into()),
+        ("cover_front", d("has_front")),
+        ("cover_back", d("has_back")),
+        ("date", "i.date".into()),
         ("barcode", d("barcode")),
         ("asin", d("asin")),
     ];
-    let events = "mb.release_event e LEFT JOIN mb.item a ON a.id=e.area WHERE e.release=i.id";
-    let labels = "mb.release_label e LEFT JOIN mb.item a ON a.id=e.label WHERE e.release=i.id";
-    let media = "mb.medium m LEFT JOIN mb.term t ON t.id=m.format WHERE m.release=i.id";
-    let discs = "mb.disc c WHERE c.release=i.id";
+    let events = "release_countries e LEFT JOIN items a ON a.id=e.area_id WHERE e.release_id=i.id";
+    let labels = "release_labels e LEFT JOIN items a ON a.id=e.label_id WHERE e.release_id=i.id";
+    let media = "discs m LEFT JOIN terms t ON t.id=m.format_id WHERE m.release_id=i.id";
+    let discs = "discs m JOIN disc_ids c ON c.disc_id=m.id WHERE m.release_id=i.id";
     for (name, value, from, order) in [
         (
             "event_dates",
             "coalesce(e.date,'')".to_owned(),
             events,
-            "e.ord",
+            "e.position",
         ),
         (
             "event_areas",
-            format!("coalesce(a.mbid,{NIL})"),
+            format!("coalesce(a.uuid,{NIL})"),
             events,
-            "e.ord",
+            "e.position",
         ),
         (
             "event_area_names",
-            "coalesce(e.area_name,a.title,'')".into(),
+            "coalesce(a.title,'')".into(),
             events,
-            "e.ord",
+            "e.position",
         ),
         (
             "label_ids",
-            format!("coalesce(a.mbid,{NIL})"),
+            format!("coalesce(a.uuid,{NIL})"),
             labels,
-            "e.ord",
+            "e.position",
         ),
         (
             "label_names",
-            "coalesce(e.label_name,a.title,'')".into(),
+            "coalesce(a.title,'')".into(),
             labels,
-            "e.ord",
+            "e.position",
         ),
         (
             "catalog_numbers",
             "e.catalog_number".into(),
             labels,
-            "e.ord",
+            "e.position",
         ),
         (
             "medium_ids",
-            format!("coalesce(m.mbid,{NIL})"),
+            format!("coalesce(m.uuid,{NIL})"),
             media,
-            "m.ord",
+            "m.position",
         ),
-        ("medium_positions", "m.position".into(), media, "m.ord"),
+        ("medium_positions", "m.position".into(), media, "m.position"),
         (
             "medium_titles",
             "coalesce(m.title,'')".into(),
             media,
-            "m.ord",
+            "m.position",
         ),
         (
             "medium_formats",
             "coalesce(t.name,'')".into(),
             media,
-            "m.ord",
+            "m.position",
         ),
         (
             "medium_format_ids",
-            "coalesce(t.mbid::text,'')".into(),
+            "coalesce(t.musicbrainz_id::text,'')".into(),
             media,
-            "m.ord",
+            "m.position",
         ),
-        ("medium_counts", "m.track_count".into(), media, "m.ord"),
-        ("medium_offsets", "m.track_offset".into(), media, "m.ord"),
-        ("disc_media", "c.medium_position".into(), discs, "c.ord"),
-        ("disc_ids", "c.disc_id".into(), discs, "c.ord"),
-        ("disc_sectors", "c.sectors".into(), discs, "c.ord"),
+        ("medium_counts", "m.track_count".into(), media, "m.position"),
+        (
+            "disc_media",
+            "m.position".into(),
+            discs,
+            "m.position,c.code",
+        ),
+        ("disc_ids", "c.code".into(), discs, "m.position,c.code"),
+        (
+            "disc_sectors",
+            "c.sectors".into(),
+            discs,
+            "m.position,c.code",
+        ),
         (
             "disc_offsets",
             "coalesce(to_jsonb(c.offsets),'[]')".into(),
             discs,
-            "c.ord",
+            "m.position,c.code",
         ),
     ] {
         fields.push((name, list(&value, from, order)));
@@ -367,134 +357,161 @@ fn release_fields() -> Vec<(&'static str, String)> {
 /// Whole rows of one kind, those that meet `condition`. With `links`, the
 /// relationships of each come along.
 fn item_query(kind: &str, condition: &str, links: bool) -> Result<String> {
-    let number = kind_id(kind)?;
+    let item = kinds::item_kind(kind);
+    anyhow::ensure!(super::TYPES.contains(&kind), "unknown kind {kind}");
     let links = if links {
-        links_column("")
+        links_column(Only::All)
     } else {
         "NULL::text".into()
     };
     let d = |column: &str| format!("i.{column}");
+    let rating = |value: &str| {
+        format!(
+            "(SELECT r.{value} FROM ratings r WHERE r.item_id=i.id
+              AND r.provider='musicbrainz' AND r.site='musicbrainz')"
+        )
+    };
     let mut fields = vec![
-        ("mbid", d("mbid")),
-        ("sequence", d("sequence")),
-        ("raw_bytes", d("raw_bytes")),
+        ("mbid", d("uuid")),
         ("title", d("title")),
-        ("sort_name", d("sort_name")),
+        ("sort_name", d("sort_title")),
         ("disambiguation", d("disambiguation")),
         (
             "annotation",
-            "(SELECT n.text FROM mb.note n WHERE n.item=i.id)".into(),
+            "(SELECT x.text FROM descriptions x WHERE x.item_id=i.id
+              AND x.provider='musicbrainz' AND x.type='note' LIMIT 1)"
+                .into(),
         ),
-        ("type", term("i.type", "name")),
-        ("type_id", term("i.type", "mbid")),
-        ("country", term("i.country", "name")),
-        ("rating", d("rating")),
-        ("votes", d("votes")),
+        ("rating", rating("value")),
+        ("votes", rating("votes")),
     ];
-    fields.extend(credit_lists("i.credit"));
-    let aliases =
-        "mb.alias a LEFT JOIN mb.term l ON l.id=a.locale LEFT JOIN mb.term t ON t.id=a.type
-                   WHERE a.item=i.id";
+    let aliases = "titles a LEFT JOIN terms l ON l.id=a.language_id
+                   WHERE a.item_id=i.id AND a.provider='musicbrainz'";
     for (name, value) in [
-        ("alias_names", "a.name"),
-        ("alias_sorts", "coalesce(a.sort_name,a.name)"),
+        ("alias_names", "a.title"),
+        ("alias_sorts", "coalesce(a.sort_title,a.title)"),
         ("alias_locales", "coalesce(l.name,'')"),
-        ("alias_types", "coalesce(t.name,'')"),
-        ("alias_type_ids", "coalesce(t.mbid::text,'')"),
         (
-            "alias_primary",
-            "CASE a.is_primary WHEN true THEN 1 WHEN false THEN 0 ELSE -1 END",
+            "alias_types",
+            "CASE a.type WHEN 'legal name' THEN 'Legal name'
+             WHEN 'search hint' THEN 'Search hint' ELSE '' END",
         ),
+        ("alias_type_ids", "''::text"),
+        ("alias_primary", "CASE WHEN a.is_primary THEN 1 ELSE -1 END"),
         ("alias_begins", "coalesce(a.begin_date,'')"),
         ("alias_ends", "coalesce(a.end_date,'')"),
-        ("alias_ended", "a.ended"),
+        ("alias_ended", "a.end_date IS NOT NULL"),
     ] {
-        fields.push((name, list(value, aliases, "a.ord")));
+        fields.push((name, list(value, aliases, "a.position")));
     }
     for (name, value, tag) in [
-        ("genre_names", "g.name", false),
-        ("genre_ids", "coalesce(g.mbid::text,'')", false),
-        ("genre_counts", "x.votes", false),
-        ("genre_notes", "coalesce(g.note,'')", false),
-        ("tag_names", "g.name", true),
-        ("tag_counts", "x.votes", true),
+        ("genre_names", "g.name", "genre"),
+        ("genre_ids", "coalesce(g.musicbrainz_id::text,'')", "genre"),
+        ("genre_counts", "x.votes", "genre"),
+        ("genre_notes", "coalesce(g.note,'')", "genre"),
+        ("tag_names", "g.name", "tag"),
+        ("tag_counts", "x.votes", "tag"),
     ] {
         let from = format!(
-            "mb.item_genre x JOIN mb.genre g ON g.id=x.genre WHERE x.item=i.id AND x.is_tag={tag}"
+            "item_genres x JOIN genres g ON g.id=x.genre_id
+             WHERE x.item_id=i.id AND x.provider='musicbrainz' AND g.type='{tag}'"
         );
-        fields.push((name, list(value, &from, "x.ord")));
+        fields.push((name, list(value, &from, "x.position")));
     }
     let mut row = pairs(&fields);
     if let Some((table, fields)) = detail(kind) {
         row = format!(
-            "{row}||coalesce((SELECT {} FROM mb.{table} d WHERE d.id=i.id),'{{}}')",
+            "{row}||coalesce((SELECT {} FROM {table} d WHERE d.item_id=i.id),'{{}}')",
             pairs(&fields)
         );
     }
     let attributes = if kind == "work" {
-        let from = "mb.work_attribute w LEFT JOIN mb.term t ON t.id=w.type WHERE w.work=i.id";
+        let from = "work_attributes w LEFT JOIN terms t ON t.id=w.type_id WHERE w.work_id=i.id";
         let fields: Vec<_> = [
             ("attribute_types", "coalesce(t.name,'')"),
-            ("attribute_type_ids", "coalesce(t.mbid::text,'')"),
+            ("attribute_type_ids", "coalesce(t.musicbrainz_id::text,'')"),
             ("attribute_values", "coalesce(w.value,'')"),
             ("attribute_value_ids", "coalesce(w.value_id::text,'')"),
         ]
         .into_iter()
-        .map(|(name, value)| (name, list(value, from, "w.ord")))
+        .map(|(name, value)| (name, list(value, from, "w.position")))
         .collect();
         format!("||{}", pairs(&fields))
     } else {
         String::new()
     };
     Ok(format!(
-        "SELECT i.mbid,({row}{attributes})::text,{links} FROM mb.item i
-         WHERE {condition} AND i.kind={number} AND i.sequence IS NOT NULL"
+        "SELECT i.uuid,({row}{attributes})::text,{links} FROM items i
+         WHERE {condition} AND i.kind='{item}' AND {RECORD}"
     ))
 }
 
+/// Which relationships of a record to read.
+#[derive(Clone, Copy)]
+enum Only {
+    All,
+    /// Those with artists and works.
+    Credits,
+}
+
+/// The web addresses of record `i`, as relationships.
+const ADDRESSES: &str = "SELECT NULL::int AS ord, json_build_object(
+        'source',i.uuid,'type',w.type,'type_id','','direction','forward','target_kind','url',
+        'target','00000000-0000-0000-0000-000000000000','target_name',w.url,
+        'begin','','end','','ended',w.ended,'attributes','[]'::json,'attribute_ids','[]'::json,
+        'value_names','[]'::json,'value_texts','[]'::json,'credit_attributes','[]'::json,
+        'credit_texts','[]'::json,'ordering_key',NULL,'source_credit','','target_credit','') AS link
+    FROM websites w WHERE w.item_id=i.id AND w.provider='musicbrainz'";
+
 /// The relationships that the document of record `i` lists, from either
-/// side, as one JSON list. `only` narrows them by the kind of the other end.
-fn links_column(only: &str) -> String {
+/// side, as one JSON list.
+fn links_column(only: Only) -> String {
     let attributes = |column: &str, value: &str| {
         format!(
             "CASE WHEN {column} IS NULL THEN '[]'::json ELSE
              coalesce((SELECT json_agg({value} ORDER BY n.n) FROM unnest({column})
-             WITH ORDINALITY n(id,n) JOIN mb.term t ON t.id=n.id),'[]') END"
+             WITH ORDINALITY n(id,n) JOIN terms t ON t.id=n.id),'[]') END"
         )
     };
-    let side = |own: &str, other: &str, direction: &str, kind: &str, mine: &str, theirs: &str| {
-        let only = only.replace("other_kind", &format!("y.{kind}"));
+    let side = |own: &str, other: &str, direction: &str| {
+        let kind = format!("y.{other}_kind");
+        let filter = match only {
+            Only::All => String::new(),
+            Only::Credits => format!("AND {kind} IN ('artist','work')"),
+        };
         format!(
-            "SELECT l.ord_{own} AS ord, json_build_object(
-                'source',i.mbid,'type',y.name,'type_id',coalesce(y.mbid::text,''),
-                'direction','{direction}','target_kind',k.name,
-                'target',coalesce(o.mbid,u.mbid),
-                'target_name',coalesce(d.name_{other},o.title,u.address,''),
+            "SELECT l.{own}_position AS ord, json_build_object(
+                'source',i.uuid,'type',y.name,'type_id',coalesce(y.musicbrainz_id::text,''),
+                'direction','{direction}','target_kind',{target},
+                'target',o.uuid,'target_name',o.title,
                 'begin',coalesce(d.begin_date,''),'end',coalesce(d.end_date,''),
                 'ended',coalesce(d.ended,false),
                 'attributes',{}, 'attribute_ids',{},
-                'value_names',{}, 'value_texts',coalesce(to_json(d.value_texts),'[]'),
-                'credit_attributes',{}, 'credit_texts',coalesce(to_json(d.credit_texts),'[]'),
-                'ordering_key',d.ordering_key,
-                'source_credit',coalesce(d.{mine},''),'target_credit',coalesce(d.{theirs},'')
+                'value_names',{}, 'value_texts',coalesce(to_json(d.attribute_values),'[]'),
+                'credit_attributes',{}, 'credit_texts',coalesce(to_json(d.credited_names),'[]'),
+                'ordering_key',d.ordering,
+                'source_credit',coalesce(d.{own}_name,''),'target_credit',coalesce(d.{other}_name,'')
              ) AS link
-             FROM mb.link l
-             JOIN mb.link_type y ON y.id=l.type
-             JOIN mb.kind k ON k.id=y.{kind}
-             LEFT JOIN mb.link_detail d ON d.link=l.id
-             LEFT JOIN mb.item o ON o.id=l.{other}
-             LEFT JOIN mb.url u ON u.id=l.{other}
-             WHERE l.{own}=i.id AND l.ord_{own} IS NOT NULL {only}",
-            attributes("d.attributes", "t.name"),
-            attributes("d.attributes", "coalesce(t.mbid::text,'')"),
-            attributes("d.value_names", "t.name"),
-            attributes("d.credit_names", "t.name"),
+             FROM links l
+             JOIN link_types y ON y.id=l.type_id
+             JOIN items o ON o.id=l.{other}_id
+             LEFT JOIN link_details d ON d.link_id=l.id
+             WHERE l.{own}_id=i.id AND l.{own}_position IS NOT NULL {filter}",
+            attributes("d.attribute_ids", "t.name"),
+            attributes("d.attribute_ids", "coalesce(t.musicbrainz_id::text,'')"),
+            attributes("d.value_ids", "t.name"),
+            attributes("d.credited_ids", "t.name"),
+            target = kinds::sql_name(&kind),
         )
     };
+    let addresses = match only {
+        Only::All => format!("UNION ALL {ADDRESSES}"),
+        Only::Credits => String::new(),
+    };
     format!(
-        "(SELECT json_agg(x.link ORDER BY x.ord)::text FROM ({} UNION ALL {}) x)",
-        side("a", "b", "forward", "kind1", "credit_a", "credit_b"),
-        side("b", "a", "backward", "kind0", "credit_b", "credit_a"),
+        "(SELECT json_agg(x.link ORDER BY x.ord)::text FROM ({} UNION ALL {} {addresses}) x)",
+        side("from", "to", "forward"),
+        side("to", "from", "backward"),
     )
 }
 
@@ -506,29 +523,33 @@ fn parse_links(text: Option<String>) -> Result<Vec<Link>> {
 }
 
 fn track_query() -> String {
-    let lists = credit_lists("coalesce(t.credit,s.credit)");
+    let lists = credit_lists("coalesce(t.artist_credit_id,c.artist_credit_id)");
     let fields: Vec<(&str, String)> = [
-        ("release", "r.mbid"),
-        ("medium", "t.medium"),
+        ("release", "r.uuid".to_owned()),
+        ("medium", "m.position".into()),
         (
             "part",
-            "CASE t.part WHEN 0 THEN 'pregap' WHEN 2 THEN 'data' ELSE 'track' END",
+            "CASE t.part WHEN 0 THEN 'pregap' WHEN 2 THEN 'data' ELSE 'track' END".into(),
         ),
-        ("position", "t.position"),
-        ("id", "t.mbid"),
-        ("number", "coalesce(t.number,t.position::text)"),
-        ("title", "coalesce(t.title,s.title)"),
-        ("length", "nullif(coalesce(t.length,c.length),-1)"),
-        ("recording", "s.mbid"),
+        ("position", "t.position".into()),
+        ("id", format!("coalesce(t.uuid,{NIL})")),
+        ("number", "coalesce(t.number,t.position::text)".into()),
+        ("title", "coalesce(t.title,s.title)".into()),
+        (
+            "length",
+            "nullif(coalesce(t.length_ms,c.length_ms),-1)".into(),
+        ),
+        ("recording", "s.uuid".into()),
     ]
     .into_iter()
-    .map(|(k, v)| (k, v.to_owned()))
     .chain(lists.map(|(k, v)| (k, format!("coalesce({v},'[]')"))))
     .collect();
     format!(
-        "SELECT ({})::text FROM mb.item r JOIN mb.track t ON t.release=r.id
-         JOIN mb.item s ON s.id=t.recording LEFT JOIN mb.recording c ON c.id=s.id
-         WHERE r.mbid=ANY($1) AND r.kind=8 ORDER BY r.mbid,t.ord",
+        "SELECT ({})::text FROM items r JOIN tracks t ON t.release_id=r.id
+         JOIN discs m ON m.id=t.disc_id
+         JOIN items s ON s.id=t.song_id LEFT JOIN songs c ON c.item_id=s.id
+         WHERE r.uuid=ANY($1) AND r.kind='release'
+         ORDER BY r.uuid,m.position,t.part,t.position",
         pairs(&fields)
     )
 }
@@ -548,15 +569,11 @@ impl Relation {
     }
 }
 
-/// What the last update said: when it came, and which kinds we hold.
-type Published = (i64, Vec<String>);
-
 #[derive(Clone)]
 pub(crate) struct Mirror {
     pub(super) pool: PgPool,
     /// Changes with every update.
     pub(crate) version: u64,
-    kinds: Vec<String>,
 }
 
 fn item_row(text: &str) -> Result<Value> {
@@ -567,71 +584,46 @@ fn item_row(text: &str) -> Result<Value> {
 }
 
 impl Mirror {
-    /// The mirror, when this server is set to read it and it is loaded.
+    /// The mirror, when something is loaded. Looked up at most every two
+    /// seconds.
     pub(crate) async fn published(pool: &PgPool) -> Result<Option<Self>> {
-        if !super::read_enabled() {
-            return Ok(None);
-        }
-        Self::open(pool).await
-    }
-
-    /// The mirror, when it is loaded. Looked up at most every two seconds.
-    pub(super) async fn open(pool: &PgPool) -> Result<Option<Self>> {
-        static RECENT: tokio::sync::Mutex<Option<(Instant, Option<Published>)>> =
+        static RECENT: tokio::sync::Mutex<Option<(Instant, Option<i64>)>> =
             tokio::sync::Mutex::const_new(None);
         let mut recent = RECENT.lock().await;
         let held = match recent.as_ref() {
-            Some((read, held)) if read.elapsed() < Duration::from_secs(2) => held.clone(),
+            Some((read, held)) if read.elapsed() < Duration::from_secs(2) => *held,
             _ => {
-                // The last index that the load builds marks it as usable.
-                let held: Option<Published> = sqlx::query_as(
-                    "SELECT (extract(epoch FROM (SELECT max(applied_at) FROM mb.update))*1000)::int8,
-                        kinds FROM mb.update
-                     WHERE kinds IS NOT NULL AND to_regclass('mb.link_b') IS NOT NULL
-                     ORDER BY sequence DESC LIMIT 1",
+                let held: Option<i64> = sqlx::query_scalar(
+                    "SELECT (extract(epoch FROM max(applied_at))*1000)::int8
+                     FROM musicbrainz_updates",
                 )
-                .fetch_optional(pool)
+                .fetch_one(pool)
                 .await?;
-                *recent = Some((Instant::now(), held.clone()));
+                *recent = Some((Instant::now(), held));
                 held
             }
         };
-        Ok(held.map(|(version, kinds)| Self {
+        Ok(held.map(|version| Self {
             pool: pool.clone(),
             version: version.try_into().unwrap_or_default(),
-            kinds,
         }))
     }
 
-    /// Whatever is in the tables, for the comparison with ClickHouse.
-    pub(super) fn unchecked(pool: PgPool) -> Self {
-        Self {
-            pool,
-            version: 0,
-            kinds: super::TYPES.iter().map(|k| k.to_string()).collect(),
-        }
-    }
-
     pub(crate) fn has(&self, kind: &str) -> bool {
-        self.kinds.iter().any(|k| k == kind)
+        super::TYPES.contains(&kind)
     }
 
-    /// The one kind of record that has this ID.
+    /// The kind of the record that has this ID.
     pub(crate) async fn kind(&self, id: Uuid) -> Result<Option<String>> {
-        let found: Vec<i16> = sqlx::query_scalar(
-            "SELECT kind FROM mb.item WHERE mbid=$1 AND sequence IS NOT NULL LIMIT 2",
-        )
+        let found: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT i.kind::text FROM items i WHERE i.uuid=$1 AND {RECORD}"
+        )))
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(match found[..] {
-            [kind] => usize::try_from(kind)
-                .ok()
-                .and_then(|k| KINDS.get(k))
-                .filter(|name| self.has(name))
-                .map(|name| name.to_string()),
-            _ => None,
-        })
+        Ok(found
+            .and_then(|kind| kinds::of_item(&kind))
+            .map(str::to_owned))
     }
 
     async fn fetch(
@@ -643,7 +635,7 @@ impl Mirror {
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = item_query(kind, "i.mbid=ANY($1)", links)?;
+        let sql = item_query(kind, "i.uuid=ANY($1)", links)?;
         Ok(sqlx::query_as(AssertSqlSafe(sql))
             .bind(wanted)
             .fetch_all(&self.pool)
@@ -682,8 +674,8 @@ impl Mirror {
     async fn groups_of(&self, releases: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
         let sql = item_query(
             "release-group",
-            "i.id IN (SELECT d.album_group FROM mb.item r JOIN mb.release d ON d.id=r.id
-                      WHERE r.mbid=ANY($1) AND r.kind=8)",
+            "i.id IN (SELECT d.album_id FROM items r JOIN releases d ON d.item_id=r.id
+                      WHERE r.uuid=ANY($1) AND r.kind='release')",
             false,
         )?;
         let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
@@ -765,10 +757,8 @@ impl Mirror {
     pub(super) async fn artists(&self, ids: &[Uuid]) -> Result<Vec<Value>> {
         // Only addresses join artists. A popular one has thousands of others.
         let sql = format!(
-            "SELECT i.mbid,{} FROM mb.item i
-             WHERE i.mbid=ANY($1) AND i.kind={} AND i.sequence IS NOT NULL",
-            links_column("AND other_kind=12"),
-            kind_id("artist")?
+            "SELECT i.uuid,(SELECT json_agg(x.link)::text FROM ({ADDRESSES}) x) FROM items i
+             WHERE i.uuid=ANY($1) AND i.kind='artist' AND {RECORD}"
         );
         let (rows, links) = tokio::try_join!(self.items("artist", ids), async {
             Ok(
@@ -802,17 +792,19 @@ impl Mirror {
         let kind = relation.kind();
         let from = match relation {
             Relation::Groups => {
-                "SELECT x.id,x.mbid,d.date FROM mb.item a
-                 JOIN mb.credit_artist c ON c.artist=a.id
-                 JOIN mb.item x ON x.credit=c.credit AND x.kind=9 AND x.sequence IS NOT NULL
-                 LEFT JOIN mb.release_group d ON d.id=x.id
-                 WHERE a.mbid=$1 AND a.kind=2 GROUP BY x.id,x.mbid,d.date"
+                "SELECT x.id,x.uuid AS mbid,x.date FROM items a
+                 JOIN artist_credit_names c ON c.artist_id=a.id
+                 JOIN albums d ON d.artist_credit_id=c.artist_credit_id
+                 JOIN items x ON x.id=d.item_id
+                 JOIN musicbrainz_records m ON m.item_id=x.id
+                 WHERE a.uuid=$1 AND a.kind='artist' GROUP BY x.id,x.uuid,x.date"
             }
             Relation::Releases => {
-                "SELECT x.id,x.mbid,d.date FROM mb.item g
-                 JOIN mb.release d ON d.album_group=g.id
-                 JOIN mb.item x ON x.id=d.id AND x.sequence IS NOT NULL
-                 WHERE g.mbid=$1 AND g.kind=9"
+                "SELECT x.id,x.uuid AS mbid,x.date FROM items g
+                 JOIN releases d ON d.album_id=g.id
+                 JOIN items x ON x.id=d.item_id
+                 JOIN musicbrainz_records m ON m.item_id=x.id
+                 WHERE g.uuid=$1 AND g.kind='album'"
             }
         };
         let rows = item_query(kind, "i.id=ANY(ARRAY(SELECT id FROM page))", false)?;
@@ -846,17 +838,19 @@ impl Mirror {
         let kind = relation.kind();
         let from = match relation {
             Relation::Groups => {
-                "SELECT a.mbid AS owner,x.id,x.mbid,d.date FROM mb.item a
-                 JOIN mb.credit_artist c ON c.artist=a.id
-                 JOIN mb.item x ON x.credit=c.credit AND x.kind=9 AND x.sequence IS NOT NULL
-                 LEFT JOIN mb.release_group d ON d.id=x.id
-                 WHERE a.mbid=ANY($1) AND a.kind=2 GROUP BY a.mbid,x.id,x.mbid,d.date"
+                "SELECT a.uuid AS owner,x.id,x.uuid AS mbid,x.date FROM items a
+                 JOIN artist_credit_names c ON c.artist_id=a.id
+                 JOIN albums d ON d.artist_credit_id=c.artist_credit_id
+                 JOIN items x ON x.id=d.item_id
+                 JOIN musicbrainz_records m ON m.item_id=x.id
+                 WHERE a.uuid=ANY($1) AND a.kind='artist' GROUP BY a.uuid,x.id,x.uuid,x.date"
             }
             Relation::Releases => {
-                "SELECT g.mbid AS owner,x.id,x.mbid,d.date FROM mb.item g
-                 JOIN mb.release d ON d.album_group=g.id
-                 JOIN mb.item x ON x.id=d.id AND x.sequence IS NOT NULL
-                 WHERE g.mbid=ANY($1) AND g.kind=9"
+                "SELECT g.uuid AS owner,x.id,x.uuid AS mbid,x.date FROM items g
+                 JOIN releases d ON d.album_id=g.id
+                 JOIN items x ON x.id=d.item_id
+                 JOIN musicbrainz_records m ON m.item_id=x.id
+                 WHERE g.uuid=ANY($1) AND g.kind='album'"
             }
         };
         let rows = item_query(kind, "i.id=ANY(ARRAY(SELECT id FROM page))", false)?;
@@ -927,18 +921,18 @@ impl Mirror {
             Option<String>,
         );
         let rows: Vec<On> = sqlx::query_as(
-            "SELECT w.mbid,o.mbid,o.title,d.date,c.name,t.name
+            "SELECT w.uuid,o.uuid,o.title,o.date,c.name,t.name
              FROM unnest($1::uuid[]) q(mbid)
-             JOIN mb.item w ON w.mbid=q.mbid AND w.kind=7
+             JOIN items w ON w.uuid=q.mbid AND w.kind='song'
              CROSS JOIN LATERAL (
-                 SELECT r.id,r.mbid,r.title,r.country FROM mb.item r
-                 WHERE r.id IN (SELECT release FROM mb.track WHERE recording=w.id)
-                   AND r.sequence IS NOT NULL
-                 ORDER BY r.mbid LIMIT $2) o
-             JOIN mb.release d ON d.id=o.id
-             LEFT JOIN mb.term c ON c.id=o.country
-             LEFT JOIN mb.term t ON t.id=d.status
-             ORDER BY w.mbid,o.mbid",
+                 SELECT r.id,r.uuid,r.title,r.date FROM items r
+                 WHERE r.id IN (SELECT release_id FROM tracks WHERE song_id=w.id)
+                   AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=r.id)
+                 ORDER BY r.uuid LIMIT $2) o
+             JOIN releases d ON d.item_id=o.id
+             LEFT JOIN terms c ON c.id=d.country_id
+             LEFT JOIN terms t ON t.id=d.status_id
+             ORDER BY w.uuid,o.uuid",
         )
         .bind(songs)
         .bind(i64::try_from(each)?)
@@ -962,10 +956,9 @@ impl Mirror {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT {} FROM mb.item i
-             WHERE i.mbid=ANY($1) AND i.kind={} AND i.sequence IS NOT NULL",
-            links_column("AND other_kind IN (2,11)"),
-            kind_id(kind)?
+            "SELECT {} FROM items i WHERE i.uuid=ANY($1) AND i.kind='{}' AND {RECORD}",
+            links_column(Only::Credits),
+            kinds::item_kind(kind)
         );
         let rows: Vec<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(wanted)
@@ -1032,26 +1025,20 @@ impl Mirror {
         Ok(page)
     }
 
-    /// Records and their size by kind.
+    /// Records by kind, and the size of the database.
     pub(super) async fn stats(&self) -> Result<Value> {
-        let types: Vec<(i16, i64, i64)> = sqlx::query_as(
-            "SELECT kind,count(*),coalesce(sum(raw_bytes),0)::int8 FROM mb.item
-             WHERE sequence IS NOT NULL GROUP BY kind ORDER BY kind",
+        let types: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT i.kind::text,count(*) FROM musicbrainz_records m
+             JOIN items i ON i.id=m.item_id GROUP BY i.kind ORDER BY i.kind",
         )
         .fetch_all(&self.pool)
         .await?;
-        let bytes: i64 = sqlx::query_scalar(
-            "SELECT coalesce(sum(pg_total_relation_size(c.oid)),0)::int8 FROM pg_class c
-             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='mb' AND c.relkind IN ('r','S')",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let bytes: i64 = sqlx::query_scalar("SELECT pg_database_size(current_database())")
+            .fetch_one(&self.pool)
+            .await?;
         let types: Vec<Value> = types
             .into_iter()
-            .map(|(kind, records, raw_bytes)| {
-                let kind = usize::try_from(kind).ok().and_then(|k| KINDS.get(k));
-                json!({"kind": kind, "records": records, "raw_bytes": raw_bytes})
-            })
+            .map(|(kind, records)| json!({"kind": kinds::of_item(&kind), "records": records}))
             .collect();
         Ok(json!({"storage": "postgres", "storage_bytes": bytes, "types": types}))
     }

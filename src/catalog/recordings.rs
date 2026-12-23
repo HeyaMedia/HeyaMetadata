@@ -1,7 +1,7 @@
 //! Candidate versions within the same credited artist. Keep each store's IDs.
-use super::{discography::track_name, model::*};
+use super::{discography::track_name, model::Recording};
 use heya_metadata_api::RecordingMatch;
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -34,71 +34,84 @@ fn compare(a: &str, b: &str, first: &Recording, other: &Recording) -> Option<(bo
     Some((shared, right))
 }
 
+type Song = (
+    i32,
+    String,
+    Option<i32>,
+    Option<Vec<String>>,
+    Option<String>,
+);
+
+/// The provider that a song is known from.
+macro_rules! source {
+    () => {
+        "CASE WHEN EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
+           THEN 'musicbrainz' ELSE (SELECT x.provider FROM external_ids x
+           WHERE x.item_id=i.id ORDER BY x.provider LIMIT 1) END"
+    };
+}
+
 pub async fn matches(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Vec<RecordingMatch>>> {
-    let Some(item) = super::read(pool, id, "en-US").await? else {
+    let first: Option<Song> = sqlx::query_as(concat!(
+        "SELECT i.id,i.title,s.length_ms,s.isrcs,",
+        source!(),
+        " FROM items i JOIN songs s ON s.item_id=i.id WHERE i.uuid=$1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((song, title, length, isrcs, source)) = first else {
         return Ok(None);
     };
-    let Detail::Recording(first) = &item.record.detail else {
-        return Ok(None);
+    let Some(length) = length else {
+        return Ok(Some(Vec::new()));
     };
-    // Use the reverse dependency index for the primary credited artist. A
+    let first = Recording {
+        duration_ms: Some(i64::from(length)),
+        isrcs: isrcs.unwrap_or_default(),
+        ..Default::default()
+    };
+    // Only songs that the same artist is first credited on can match. A
     // featured guest alone must not join two unrelated recordings.
-    let mut ids = vec![id];
-    if crate::archive::catalog_enabled() {
-        // Only recordings that credit the same artist can match. Exclude
-        // unrelated albums and every other relation on the artist's page.
-        let candidates: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT d.source FROM dependency own
-             JOIN entity artist ON artist.id=own.target AND artist.kind='artist'
-             JOIN dependency d ON d.target=artist.id AND d.source<>$1
-             JOIN entity e ON e.id=d.source AND e.kind='recording' AND NOT e.retired
-             WHERE own.source=$1",
-        )
-        .bind(id)
+    let rows: Vec<(Uuid, String, i32, Option<Vec<String>>, Option<String>)> =
+        sqlx::query_as(concat!(
+            "SELECT i.uuid,i.title,s.length_ms,s.isrcs,",
+            source!(),
+            " FROM songs own
+             JOIN LATERAL (SELECT artist_id FROM artist_credit_names
+               WHERE artist_credit_id=own.artist_credit_id ORDER BY position LIMIT 1) a ON true
+             JOIN artist_credit_names n ON n.artist_id=a.artist_id
+             JOIN songs s ON s.artist_credit_id=n.artist_credit_id AND s.item_id<>own.item_id
+               AND s.length_ms BETWEEN $2-2500 AND $2+2500
+             JOIN items i ON i.id=s.item_id
+             WHERE own.item_id=$1 AND NOT EXISTS (SELECT FROM artist_credit_names o
+               WHERE o.artist_credit_id=n.artist_credit_id AND o.position<n.position)
+             LIMIT 1000"
+        ))
+        .bind(song)
+        .bind(length)
         .fetch_all(pool)
         .await?;
-        ids.extend(candidates);
-    }
-    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
-    let rows: Vec<Json<Record>>=sqlx::query_scalar(
-        "WITH artist AS (
-           SELECT (l->>'entity_id')::uuid AS id FROM projection p, jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,pos)
-           WHERE p.entity_id=$1 AND l->>'relation'='artist_credit' AND l->>'entity_id' IS NOT NULL
-           ORDER BY p.language,pos LIMIT 1
-        )
-        SELECT DISTINCT ON (p.entity_id) p.body FROM artist a JOIN dependency d ON d.target=a.id
-         JOIN entity e ON e.id=d.source AND e.kind='recording' AND NOT e.retired AND e.id<>$1
-         JOIN projection p ON p.entity_id=e.id
-         WHERE (SELECT l->>'entity_id' FROM jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,pos)
-                 WHERE l->>'relation'='artist_credit' AND l->>'entity_id' IS NOT NULL ORDER BY pos LIMIT 1)=a.id::text
-         ORDER BY p.entity_id,p.language LIMIT 1000")
-        .bind(id).fetch_all(&mut *tx).await?;
-    drop(tx);
     let mut hits = Vec::new();
-    for Json(row) in rows {
-        let Detail::Recording(other) = &row.detail else {
+    for (other_id, other_title, other_length, other_isrcs, other_source) in rows {
+        let other = Recording {
+            duration_ms: Some(i64::from(other_length)),
+            isrcs: other_isrcs.unwrap_or_default(),
+            ..Default::default()
+        };
+        let Some((shared_isrc, duration_ms)) = compare(&title, &other_title, &first, &other) else {
             continue;
         };
-        let Some((shared_isrc, duration_ms)) =
-            compare(&item.record.title, &row.title, first, other)
-        else {
+        let Some(provider) = other_source else {
             continue;
         };
-        let Some(source) = row.evidence.get("title") else {
-            continue;
-        };
-        if item
-            .record
-            .evidence
-            .get("title")
-            .is_some_and(|s| s.source == source.source)
-        {
+        if source.as_ref() == Some(&provider) {
             continue;
         }
         hits.push(RecordingMatch {
-            id: row.id,
-            title: row.title,
-            provider: source.source.clone(),
+            id: other_id,
+            title: other_title,
+            provider,
             duration_ms,
             shared_isrc,
             confidence: if shared_isrc { 98 } else { 80 },

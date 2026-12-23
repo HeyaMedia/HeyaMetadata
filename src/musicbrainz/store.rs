@@ -1,15 +1,6 @@
 use anyhow::{Result, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
-
-/// Where the mirror stands, or stood in ClickHouse.
-#[derive(Deserialize)]
-pub(super) struct Checkpoint {
-    pub kinds: Vec<String>,
-    pub snapshot: i64,
-    pub sequence: i64,
-}
 
 /// One writer at a time, for as long as its connection lives.
 pub(super) async fn lock(conn: &mut PgConnection) -> Result<()> {

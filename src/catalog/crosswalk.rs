@@ -1,12 +1,8 @@
 //! TMDB users enter TVDB episode IDs by hand. A wrong one would join two
 //! different episodes, so the series' own TVDB list has to support it.
-use super::{Tx, model::*, store};
-use crate::movies::SourceKey;
+use super::{Tx, model::*};
+use crate::{sources, sources::SourceKey};
 use anyhow::Result;
-use sqlx::types::Json;
-use uuid::Uuid;
-
-type Stored = (Option<Json<Facts>>, Option<Uuid>, Option<Vec<u8>>);
 
 fn words(title: &str) -> String {
     let title = title.to_lowercase().replace('&', " and ");
@@ -70,77 +66,37 @@ fn differs(tmdb: &Facts, tvdb: &Link) -> bool {
         })
 }
 
-/// The TVDB ID this TMDB episode names, when it belongs to another episode.
-pub(super) async fn contradicted(
-    tx: &mut Tx<'_>,
-    key: &SourceKey,
-    facts: &Facts,
-) -> Result<Option<String>> {
-    let series_kind = match key.kind.as_str() {
-        "episode" => "tv",
-        "anime_episode" => "anime",
-        _ => return Ok(None),
+/// Whether the TVDB ID that a TMDB episode names belongs to another episode,
+/// by the series' own TVDB list.
+pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -> Result<bool> {
+    let Some(id) = facts.ids.get("tvdb") else {
+        return Ok(false);
     };
-    let (Some(id), Some((series, _))) = (facts.ids.get("tvdb"), key.external.split_once('/'))
-    else {
-        return Ok(None);
-    };
-    if key.provider != "tmdb" {
-        return Ok(None);
-    }
-    let lists: Vec<Stored> = sqlx::query_as(
-        "SELECT CASE WHEN s.archive_id IS NULL THEN coalesce(s.facts,s.document) END,s.archive_id,s.archive_sha
-         FROM claim c JOIN source_record s ON s.entity_id=c.entity_id AND s.provider='tvdb'
-           AND s.external !~ '/' AND s.document IS NOT NULL
-         WHERE c.kind=$1 AND c.scheme='tmdb' AND c.value=$2",
+    let lists: Vec<(i32, String, String)> = sqlx::query_as(
+        "SELECT t.id,t.section,t.key FROM episodes e JOIN seasons s ON s.item_id=e.season_id
+         JOIN sources t ON t.item_id=s.show_id AND t.provider='tvdb' AND t.state='ready'
+           AND t.section IN ('tv','anime') AND t.key !~ '/'
+         WHERE e.item_id=$1",
     )
-    .bind(series_kind)
-    .bind(series)
+    .bind(episode)
     .fetch_all(&mut **tx)
     .await?;
-    for (local, archive, sha) in lists {
-        let Some(list) = store::source_facts(local, archive, sha).await? else {
+    for (source, section, key) in lists {
+        let Some(body) = sources::body(tx, source).await? else {
             continue;
         };
-        let episode = list.links.iter().find(|link| {
+        let address = SourceKey::new("tvdb", &section, &key, "und");
+        let Some(list) = super::episodic::tvdb(&address, &serde_json::from_slice(&body)?) else {
+            continue;
+        };
+        let named = list.links.iter().find(|link| {
             link.target
                 .as_ref()
-                .is_some_and(|t| t.scheme == "tvdb" && t.kind == key.kind && t.value == *id)
+                .is_some_and(|t| t.scheme == "tvdb" && t.value == *id)
         });
-        if let Some(episode) = episode {
-            return Ok(differs(facts, episode).then(|| id.clone()));
+        if let Some(named) = named {
+            return Ok(differs(facts, named));
         }
     }
-    Ok(None)
-}
-
-/// Remove such an ID from an episode that TVDB itself does not describe.
-pub(super) async fn withdraw(tx: &mut Tx<'_>, entity: Uuid) -> Result<()> {
-    let sources: Vec<(String, String, String, Option<Json<Facts>>, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT kind,external,language,CASE WHEN archive_id IS NULL THEN coalesce(facts,document) END,archive_id,archive_sha
-         FROM source_record s WHERE entity_id=$1 AND provider='tmdb' AND kind IN ('episode','anime_episode')
-           AND document IS NOT NULL
-           AND NOT EXISTS (SELECT FROM source_record own WHERE own.entity_id=$1 AND own.provider='tvdb')",
-    )
-    .bind(entity)
-    .fetch_all(&mut **tx)
-    .await?;
-    for (kind, external, language, local, archive, sha) in sources {
-        let Some(facts) = store::source_facts(local, archive, sha).await? else {
-            continue;
-        };
-        let key = SourceKey::new("tmdb", &kind, &external, &language);
-        if let Some(id) = contradicted(tx, &key, &facts).await? {
-            let removed =
-                sqlx::query("DELETE FROM claim WHERE entity_id=$1 AND scheme='tvdb' AND value=$2")
-                    .bind(entity)
-                    .bind(&id)
-                    .execute(&mut **tx)
-                    .await?;
-            if removed.rows_affected() > 0 {
-                tracing::info!(%entity, tvdb = %id, "withdrew a TVDB ID that names another episode");
-            }
-        }
-    }
-    Ok(())
+    Ok(false)
 }

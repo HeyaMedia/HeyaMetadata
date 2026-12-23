@@ -168,25 +168,25 @@ impl Provider {
                 providers.push(name);
             }
         }
-        let mut tx = pool.begin().await?;
-        for name in &providers {
-            crate::catalog::suggestions::gate(&mut tx, name).await?;
-        }
+        // A provider that no worker can ask must not leave a page pending.
         sqlx::query(
-            "UPDATE provider_gate SET automatic=(provider=ANY($1))
-            WHERE automatic IS DISTINCT FROM (provider=ANY($1))",
+            "INSERT INTO providers(provider,interval_ms,slots) SELECT name,1100,1
+             FROM unnest($1::text[]) name
+             WHERE NOT EXISTS(SELECT FROM providers p WHERE p.provider=name)
+             ON CONFLICT DO NOTHING",
         )
-        .bind(providers)
-        .execute(&mut *tx)
+        .bind(&providers)
+        .execute(pool)
         .await?;
-        // A disabled provider must not leave the page pending indefinitely.
         sqlx::query(
-            "DELETE FROM lookup_extra x USING provider_gate g
-            WHERE x.provider=g.provider AND x.generation IS NULL AND NOT g.automatic",
+            "UPDATE providers SET blocked_until=
+                CASE WHEN provider=ANY($1) THEN NULL ELSE 'infinity'::timestamptz END
+             WHERE (provider=ANY($1) AND blocked_until='infinity')
+                OR (NOT provider=ANY($1) AND blocked_until IS DISTINCT FROM 'infinity')",
         )
-        .execute(&mut *tx)
+        .bind(&providers)
+        .execute(pool)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 }

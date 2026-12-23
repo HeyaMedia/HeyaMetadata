@@ -1,18 +1,47 @@
 //! Resolve metadata requests independently of the caller's transport.
-pub(crate) mod linked;
 mod plan;
 mod sections;
-use super::model::*;
-use crate::movies::{self, Admission, SourceKey};
+use super::{anime_sources, flows, model::*};
+use crate::{
+    items,
+    movies::{self, Admission, Outcome, SourceKey},
+    sources,
+};
 use anyhow::Result;
+use heya_metadata_api::LookupState as State;
 pub use heya_metadata_api::{Decision, Discovery, Hints, Hit};
 pub(super) use plan::{Plan, local_hits, plan};
 use riverqueue::Client;
 pub use sections::primary;
-pub(super) use sections::{automatic, queued_key, section_key, valid_section};
-use sqlx::PgPool;
+pub(super) use sections::{automatic, section_key, valid_section};
+use sqlx::{PgConnection, PgPool};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+/// The API's name for the kind of the item `i`.
+macro_rules! api_kind {
+    () => {
+        "CASE i.kind::text
+            WHEN 'show' THEN CASE WHEN EXISTS(SELECT FROM shows w WHERE w.item_id=i.id AND w.anime)
+                THEN 'anime' ELSE 'tv' END
+            WHEN 'album' THEN 'release_group' WHEN 'song' THEN 'recording' ELSE i.kind::text END"
+    };
+}
+
+/// Kinds that a search without one looks through. Songs, releases and works
+/// are far more than the rest and are searched only when named.
+const GENERAL: [&str; 8] = [
+    "movie",
+    "show",
+    "person",
+    "company",
+    "collection",
+    "book",
+    "artist",
+    "album",
+];
+/// IDs that a search box can be given.
+const SEARCHABLE: [&str; 6] = ["imdb", "tmdb", "tvdb", "musicbrainz", "isbn13", "asin"];
 
 pub(crate) fn name_key(title: &str) -> String {
     title
@@ -22,30 +51,156 @@ pub(crate) fn name_key(title: &str) -> String {
         .collect()
 }
 
+/// Items as search hits, in the order of `ids`.
+pub(crate) async fn hits(conn: &mut PgConnection, ids: &[i32]) -> Result<Vec<Hit>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        musicbrainz: Option<Uuid>,
+        kind: String,
+        title: String,
+        date: Option<String>,
+        artist: Option<String>,
+        duration_ms: Option<i64>,
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT i.uuid AS id,
+            CASE WHEN EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id) THEN i.uuid
+                 ELSE (SELECT CASE WHEN e.value ~ '^[0-9a-fA-F-]{36}$' THEN e.value::uuid END
+                       FROM external_ids e WHERE e.item_id=i.id AND e.provider='musicbrainz' LIMIT 1)
+            END AS musicbrainz,
+            ",
+        api_kind!(),
+        " AS kind,i.title,i.date,
+            (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)
+             FROM artist_credit_names n WHERE n.artist_credit_id=coalesce(
+                (SELECT artist_credit_id FROM songs s WHERE s.item_id=i.id),
+                (SELECT artist_credit_id FROM albums a WHERE a.item_id=i.id),
+                (SELECT artist_credit_id FROM releases r WHERE r.item_id=i.id))) AS artist,
+            (SELECT nullif(length_ms,-1)::bigint FROM songs s WHERE s.item_id=i.id) AS duration_ms
+         FROM unnest($1::int[]) WITH ORDINALITY x(id,n) JOIN items i ON i.id=x.id ORDER BY x.n"
+    ))
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Hit {
+            id: Some(r.id),
+            musicbrainz: r.musicbrainz,
+            kind: r.kind,
+            title: r.title,
+            date: r.date,
+            artist: r.artist,
+            duration_ms: r.duration_ms,
+            ..Default::default()
+        })
+        .collect())
+}
+
+/// What lookups need to know about an item.
+pub(crate) struct Item {
+    pub id: i32,
+    pub uuid: Uuid,
+    /// The kind of `items`.
+    pub kind: String,
+    /// The kind of the API.
+    pub api_kind: String,
+    pub ids: Claims,
+    /// It has facts of its own, not only a name that something else mentions.
+    pub published: bool,
+}
+
+pub(crate) async fn item(conn: &mut PgConnection, id: i32) -> Result<Item> {
+    let (uuid, kind, api_kind, published): (Uuid, String, String, bool) = sqlx::query_as(concat!(
+        "SELECT i.uuid,i.kind::text,",
+        api_kind!(),
+        ",EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+              OR EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+             FROM items i WHERE i.id=$1"
+    ))
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut ids: Claims = sqlx::query_as::<_, (String, String)>(
+        "SELECT provider,value FROM external_ids WHERE item_id=$1 ORDER BY value DESC",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    if published && super::music::endpoint(&api_kind).is_some() {
+        let mirrored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM musicbrainz_records WHERE item_id=$1)")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if mirrored {
+            ids.insert("musicbrainz".into(), uuid.to_string());
+        }
+    }
+    Ok(Item {
+        id,
+        uuid,
+        kind,
+        api_kind,
+        ids,
+        published,
+    })
+}
+
+/// The item with a public ID, or the one that it became part of.
+pub(crate) async fn record(conn: &mut PgConnection, uuid: Uuid) -> Result<Option<Item>> {
+    let id: Option<i32> = sqlx::query_scalar(
+        "WITH RECURSIVE moved(uuid,depth) AS (
+            SELECT $1::uuid,0
+            UNION ALL
+            SELECT c.merged_into,m.depth+1 FROM moved m
+            JOIN changes c ON c.item_uuid=m.uuid AND c.action='merged' WHERE m.depth<8
+         )
+         SELECT i.id FROM moved m JOIN items i ON i.uuid=m.uuid ORDER BY m.depth LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match id {
+        Some(id) => Ok(Some(item(conn, id).await?)),
+        None => Ok(None),
+    }
+}
+
 // Only inspect the fixed local shortlist. A strong score still requires selection.
-pub(super) async fn rank(
-    hints: &Hints,
-    pool: &PgPool,
-    candidates: &mut [Hit],
-    lang: &str,
-) -> Result<()> {
+pub(super) async fn rank(hints: &Hints, pool: &PgPool, candidates: &mut [Hit]) -> Result<()> {
     if candidates.len() < 2 {
         return Ok(());
     }
     let ids: Vec<Uuid> = candidates.iter().filter_map(|h| h.id).collect();
-    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
-    let ranks:std::collections::BTreeMap<Uuid,i32>=sqlx::query_as::<_,(Uuid,i32)>(
-            "SELECT DISTINCT ON(entity_id) entity_id,
-                (CASE WHEN $2 IS NOT NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(links) l
-                    WHERE l->>'relation'='artist_credit' AND lower(l->>'title')=lower($2)) THEN 1 ELSE 0 END)
-                + (CASE WHEN $3 IS NOT NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(links) l
-                    WHERE l->>'relation'='cast' AND lower(l->>'title')=lower($3)) THEN 1 ELSE 0 END)
-                + (CASE WHEN abs((body#>>'{detail,data,duration_ms}')::bigint-$4::bigint)<=2000 THEN 1 ELSE 0 END)
-                + (CASE WHEN (body#>>'{counts,track}')::int=$5 THEN 1 ELSE 0 END) AS score
-             FROM projection WHERE entity_id=ANY($1)
-             ORDER BY entity_id,(language=$6) DESC,(language='und') DESC,language")
-             .bind(ids).bind(hints.artist.as_deref()).bind(hints.cast.as_deref()).bind(hints.duration_ms).bind(hints.track_count)
-             .bind(lang).fetch_all(&mut *tx).await?.into_iter().collect();
+    let ranks: std::collections::BTreeMap<Uuid, i32> = sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT i.uuid,
+            (CASE WHEN $2::text IS NOT NULL AND EXISTS(SELECT FROM artist_credit_names n
+                WHERE n.artist_credit_id=coalesce(s.artist_credit_id,al.artist_credit_id,r.artist_credit_id)
+                  AND lower(n.name)=lower($2)) THEN 1 ELSE 0 END)
+          + (CASE WHEN $3::text IS NOT NULL AND EXISTS(SELECT FROM credits c JOIN items p ON p.id=c.person_id
+                WHERE c.item_id=i.id AND lower(p.title)=lower($3)) THEN 1 ELSE 0 END)
+          + (CASE WHEN abs(s.length_ms-$4::bigint)<=2000 THEN 1 ELSE 0 END)
+          + (CASE WHEN r.item_id IS NOT NULL AND (SELECT count(*) FROM tracks t
+                WHERE t.release_id=i.id)=$5 THEN 1 ELSE 0 END)
+         FROM items i LEFT JOIN songs s ON s.item_id=i.id LEFT JOIN albums al ON al.item_id=i.id
+         LEFT JOIN releases r ON r.item_id=i.id WHERE i.uuid=ANY($1)",
+    )
+    .bind(ids)
+    .bind(hints.artist.as_deref())
+    .bind(hints.cast.as_deref())
+    .bind(hints.duration_ms)
+    .bind(hints.track_count.map(i64::from))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     candidates.sort_by_key(|h| {
         std::cmp::Reverse(
             h.id.and_then(|id| ranks.get(&id).copied())
@@ -67,16 +222,18 @@ pub fn read_locale(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Our own items by name, title in any language or ID. Exact names first.
 pub async fn search(
     pool: &PgPool,
     query: &str,
     kind: Option<&str>,
-    language: &str,
+    // Titles in every language are searched; the answer names the main one.
+    _language: &str,
     year: Option<i32>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Hit>> {
-    let q = query.trim().to_lowercase();
+    let q = query.trim();
     if q.is_empty()
         || q.len() > 256
         || !(1..=100).contains(&limit)
@@ -84,49 +241,55 @@ pub async fn search(
     {
         return Ok(vec![]);
     }
-    let aliases = if kind.is_none() || kind == Some("anime") {
-        super::search::series_aliases(pool, query).await?
-    } else {
-        Vec::new()
+    let kinds: Vec<&str> = match kind {
+        Some(kind) if heya_metadata_api::KINDS.contains(&kind) => vec![items::kind(kind)],
+        Some(_) => return Ok(vec![]),
+        None => GENERAL.to_vec(),
     };
-    if crate::archive::catalog_enabled() {
-        return super::search::Query {
-            q: query,
-            series: &aliases,
-            kind: kind.unwrap_or_default(),
-            language,
-            year,
-            limit,
-            offset,
-            ..Default::default()
-        }
-        .hits(None)
-        .await;
-    }
-    Ok(sqlx::query_as(
-        "WITH candidates AS (
-           SELECT DISTINCT ON (p.entity_id) p.entity_id AS id,e.kind,
-              coalesce(CASE WHEN p.language<>$3 THEN catalog_text(p.localized,$3,'title')->>'value' END,p.body->>'title') AS title,
-              p.body->>'date' AS date, NULL::uuid AS candidate,
-              CASE WHEN $1=ANY(names) THEN 0 WHEN p.entity_id=ANY($7) OR $8=ANY(names) THEN 1 ELSE 2 END AS rank
-           FROM projection p JOIN entity e ON e.id=p.entity_id
-           WHERE NOT e.retired AND e.redirect IS NULL AND ($2 IS NULL OR e.kind=$2)
-             AND ($4 IS NULL OR left(p.body->>'date',4)=$4)
-             AND (p.entity_id=ANY($7) OR $8=ANY(names) OR EXISTS(SELECT 1 FROM unnest(names) n WHERE strpos(n,$1)>0)
-                OR EXISTS(SELECT 1 FROM claim WHERE entity_id=e.id AND lower(value)=$1))
-           ORDER BY p.entity_id,(p.language=$3) DESC,(p.language='und') DESC,(p.language='en-US') DESC,p.language)
-         SELECT * FROM candidates ORDER BY rank,title,id LIMIT $5 OFFSET $6",
-    )
+    // Every branch stops early, so that a common word stays cheap.
+    let rows: Vec<(i32, i32)> = sqlx::query_as(concat!(
+        "WITH q AS (
+            SELECT $1::text AS text,fold($1) AS name,
+                plainto_tsquery('simple',array_to_string(tsvector_to_array(words($1)),' ')) AS words
+         ), found AS (
+            (SELECT i.id,0 AS rank FROM items i,q
+             WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=q.name AND q.name<>'' LIMIT 500)
+            UNION ALL
+            (SELECT t.item_id,1 FROM titles t,q WHERE fold(t.title)=q.name AND q.name<>'' LIMIT 500)
+            UNION ALL
+            (SELECT e.item_id,0 FROM external_ids e,q WHERE e.kind=ANY($2::text[]::item_kind[])
+             AND e.provider=ANY($7) AND e.value=q.text LIMIT 20)
+            UNION ALL
+            (SELECT i.id,2 FROM items i,q
+             WHERE words(i.title) @@ q.words AND i.kind=ANY($2::text[]::item_kind[]) LIMIT 500)
+         )
+         SELECT i.id,min(f.rank) FROM found f JOIN items i ON i.id=f.id
+         WHERE i.kind=ANY($2::text[]::item_kind[])
+           AND ($3::text IS NULL OR left(i.date,4)=$3)
+           AND ($4::text IS NULL OR $4=(",
+        api_kind!(),
+        "))
+         GROUP BY i.id
+         ORDER BY min(f.rank),i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,i.title,i.id
+         LIMIT $5 OFFSET $6"
+    ))
     .bind(q)
-    .bind(kind)
-    .bind(language)
-    .bind(year.map(|v| v.to_string()))
+    .bind(kinds)
+    .bind(year.map(|y| y.to_string()))
+    // TV and anime share a kind of item.
+    .bind(kind.filter(|k| matches!(*k, "tv" | "anime")))
     .bind(limit)
     .bind(offset)
-    .bind(aliases)
-    .bind(name_key(query))
+    .bind(SEARCHABLE.as_slice())
     .fetch_all(pool)
-    .await?)
+    .await?;
+    let mut conn = pool.acquire().await?;
+    let ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
+    let mut found = hits(&mut conn, &ids).await?;
+    for (hit, (_, rank)) in found.iter_mut().zip(&rows) {
+        hit.exact = *rank < 2;
+    }
+    Ok(found)
 }
 
 pub fn positive(s: &str) -> bool {
@@ -147,22 +310,18 @@ pub async fn request(
 pub async fn decision(pool: &PgPool, key: &SourceKey, result: Admission) -> Result<Decision> {
     Ok(match result {
         Admission::Pending(r) => Decision {
-            request_id: Some(r.request_id),
+            request_id: Some(r.request_id).filter(|id| !id.is_nil()),
             ..Decision::state("pending")
         },
         Admission::Fresh => {
-            let id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT entity_id FROM source_record
-                WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4",
-            )
-            .bind(&key.provider)
-            .bind(&key.kind)
-            .bind(&key.external)
-            .bind(&key.language)
-            .fetch_one(pool)
-            .await?;
-            id.map(Decision::matched)
-                .unwrap_or_else(|| Decision::state("no_match"))
+            let mut conn = pool.acquire().await?;
+            let item = sources::status(&mut conn, key)
+                .await?
+                .and_then(|s| s.item_id);
+            match item {
+                Some(id) => Decision::matched(self::item(&mut conn, id).await?.uuid),
+                None => Decision::state("no_match"),
+            }
         }
         Admission::Missing => Decision::state("no_match"),
         Admission::Paused => Decision::state("paused"),
@@ -204,54 +363,82 @@ pub async fn discover(
     if !valid_evidence(d) {
         return Ok(Decision::state("invalid"));
     }
-    // Our own records come first. Without an agreeing one, ask a provider.
-    let local = local_hits(pool, d, lang).await?;
-    if !d.ids.is_empty() {
-        crate::archive::catalog::drain(pool).await?;
+    // A caller without an account keeps no lookup.
+    if actor.is_nil() {
+        let local = local_hits(pool, d, lang).await?;
+        return Ok(
+            match plan(&mut *pool.acquire().await?, d, lang, local).await? {
+                Plan::Ready(id) => Decision::matched(id),
+                Plan::Select(candidates) => Decision {
+                    candidates,
+                    ..Decision::state("needs_selection")
+                },
+                Plan::Fetch(key) => request(pool, jobs, actor, &key, None, false).await?,
+                Plan::Invalid => Decision::state("invalid"),
+                Plan::NoMatch => Decision::state("no_match"),
+            },
+        );
     }
-    let mut next = plan(&mut *pool.acquire().await?, d, lang, local).await?;
-    if let Plan::Fetch(mut key) = next {
-        let mut followed = false;
-        while key.kind.starts_with("search_") {
-            let decision = request(pool, jobs, actor, &key, None, false).await?;
-            if decision.state == "no_match"
-                && let Some(following) = super::store_search::after(pool, &key).await?
-            {
-                key = following;
-                followed = true;
-                continue;
-            }
-            return super::candidates::saved(pool, actor, &key, decision).await;
-        }
-        let decision = request(pool, jobs, actor, &key, None, false).await?;
-        // The fallback chose this record. Replanning the text would search again.
-        if followed {
-            crate::archive::catalog::drain(pool).await?;
-            if let Some(id) = decision.entity_id {
-                super::enrichment::on_read(pool, id).await;
-            }
-            return Ok(decision);
-        }
-        if decision.entity_id.is_none() {
-            return Ok(decision);
-        }
-        // A concurrent publication can win between planning and admission.
-        // Check every submitted ID even on a provider cache hit.
-        crate::archive::catalog::drain(pool).await?;
-        next = plan(&mut *pool.acquire().await?, d, lang, Vec::new()).await?;
-    }
-    Ok(match next {
-        Plan::Ready(id) => {
-            super::enrichment::on_read(pool, id).await;
-            Decision::matched(id)
-        }
-        Plan::Select(candidates) => Decision {
-            candidates,
-            ..Decision::state("needs_selection")
+    answer(pool, flows::discovery(pool, jobs, actor, d, lang).await?).await
+}
+
+/// A lookup as the immediate endpoints answer it.
+pub(super) async fn answer(pool: &PgPool, submission: flows::Submission) -> Result<Decision> {
+    Ok(match submission {
+        flows::Submission::Result(r) => match r.state {
+            State::Pending => Decision {
+                request_id: Some(r.request_id),
+                ..Decision::state("pending")
+            },
+            State::Ready => match r.entity_id {
+                Some(id) => {
+                    super::enrichment::on_read(pool, id).await;
+                    Decision::matched(id)
+                }
+                None => Decision::state("no_match"),
+            },
+            State::NeedsSelection => Decision {
+                candidates: r.candidates,
+                ..Decision::state("needs_selection")
+            },
+            State::NoMatch => Decision::state("no_match"),
+            State::Failed => Decision::state("failed"),
         },
-        Plan::Invalid => Decision::state("invalid"),
-        Plan::NoMatch | Plan::Fetch(_) => Decision::state("no_match"),
+        flows::Submission::Full => Decision::state("full"),
+        flows::Submission::Paused => Decision::state("paused"),
+        _ => Decision::state("invalid"),
     })
+}
+
+/// Take the candidate that a client picked. Its token is the item's ID.
+pub async fn select(pool: &PgPool, jobs: &Client, actor: Uuid, token: Uuid) -> Result<Decision> {
+    let found = record(&mut *pool.acquire().await?, token).await?;
+    let Some(found) = found else {
+        return Ok(Decision::state("not_found"));
+    };
+    if found.published {
+        super::enrichment::on_read(pool, found.uuid).await;
+        return Ok(Decision::matched(found.uuid));
+    }
+    ensure_section(pool, jobs, actor, found.uuid, "en-US", "detail", false).await
+}
+
+/// The source for a scoped anime entry, from the series' kept mapping.
+async fn scoped(conn: &mut PgConnection, item: &Item, section: &str) -> Result<Option<SourceKey>> {
+    let Some(tvdb) = item.ids.get("tvdb") else {
+        return Ok(None);
+    };
+    let lists = SourceKey::new("anime_lists", "anime", tvdb, "und");
+    let Some(status) = sources::status(conn, &lists).await? else {
+        return Ok(None);
+    };
+    let Some(body) = sources::body(conn, status.id).await? else {
+        return Ok(None);
+    };
+    let Outcome::Found(payload) = movies::answered(&body, &lists) else {
+        return Ok(None);
+    };
+    Ok(anime_sources::scoped(&payload.facts, tvdb, section))
 }
 
 pub async fn ensure_section(
@@ -263,63 +450,62 @@ pub async fn ensure_section(
     section: &str,
     retry: bool,
 ) -> Result<Decision> {
-    // Follow published aliases just as a detail read would. Validating an
-    // explicit request must not start unrelated jobs or import a new record.
-    let id = super::access::resolve_id(pool, id, false).await?;
-    let Some(item) = super::read(pool, id, lang).await? else {
-        if section == "detail"
-            && !retry
-            && let Some(link) = linked::find(pool, None, id).await?
-        {
-            return link.request_in(pool, jobs, actor, lang).await;
-        }
-        if section == "detail"
-            && !retry
-            && let Some(decision) = super::found::request(pool, jobs, actor, id, lang).await?
-        {
-            return Ok(decision);
-        }
+    let mut conn = pool.acquire().await?;
+    let Some(item) = record(&mut conn, id).await? else {
         return Ok(Decision::state("not_found"));
     };
-    let kind: String = sqlx::query_scalar("SELECT kind FROM entity WHERE id=$1")
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-    let ids = &item.record.ids;
-    if section == "watch"
-        && !retry
-        && item.record.watch.is_some()
-        && super::watch::fresh(pool, id).await?
-    {
-        return Ok(Decision::matched(id));
+    let id = item.uuid;
+    let kind = item.api_kind.as_str();
+    // A name that something else mentions is fetched whole, whatever was asked.
+    if !item.published {
+        if section != "detail" || retry {
+            return Ok(Decision::state("not_found"));
+        }
+        drop(conn);
+        return Ok(match primary(kind, &item.ids, lang) {
+            Some(key) => request(pool, jobs, actor, &key, Some(id), false).await?,
+            None => Decision::state("not_found"),
+        });
     }
     let key = match section {
-        scoped if kind == "anime" && scoped.contains(':') => {
-            super::anime_sources::key(pool, id, ids, scoped).await?
+        wanted if kind == "anime" && wanted.contains(':') => {
+            scoped(&mut conn, &item, wanted).await?
         }
-        _ => section_key(&kind, ids, lang, section),
+        _ => section_key(kind, &item.ids, lang, section),
     };
-    let Some(key) = key else {
-        return Ok(Decision::state("invalid"));
-    };
-    if let Some((_, offset)) = super::music::group_address(&key)
-        && offset > 0
-        && (offset
-            > item
-                .record
-                .metrics
-                .get("musicbrainz.release_groups.through")
-                .copied()
-                .unwrap_or(0)
-            || offset
-                >= item
-                    .record
-                    .metrics
-                    .get("musicbrainz.release_groups.total")
-                    .copied()
-                    .unwrap_or(0))
-    {
-        return Ok(Decision::state("invalid"));
+    drop(conn);
+    match key {
+        None => Ok(Decision::state("invalid")),
+        // Our copy of MusicBrainz already has all that it can give.
+        Some(key) if key.provider == "musicbrainz" => Ok(Decision::matched(id)),
+        Some(key) => request(pool, jobs, actor, &key, Some(id), retry).await,
     }
-    request(pool, jobs, actor, &key, Some(id), retry).await
+}
+
+/// Ask for the records of a bulk page that are only names so far.
+pub(crate) async fn enqueue_missing(
+    pool: &PgPool,
+    jobs: &Client,
+    actor: Uuid,
+    roots: &[Uuid],
+    page: &mut heya_metadata_api::CatalogBulkPage,
+) -> Result<()> {
+    let missing: Vec<Uuid> = page
+        .unavailable
+        .iter()
+        .copied()
+        .filter(|id| roots.contains(id))
+        .collect();
+    for id in missing {
+        let decision = ensure_section(pool, jobs, actor, id, "en-US", "detail", false).await?;
+        match (decision.state.as_str(), decision.request_id) {
+            ("pending", Some(receipt)) => {
+                page.pending.insert(id, receipt);
+            }
+            ("full" | "paused", _) => page.busy.push(id),
+            _ => continue,
+        }
+        page.unavailable.retain(|other| *other != id);
+    }
+    Ok(())
 }

@@ -25,8 +25,14 @@ impl Worker<Task> for Maintenance {
     async fn work(&self, ctx: WorkContext, job: Job<Task>) -> Result<WorkOutcome> {
         let pool = &self.0;
         let name = job.args.name.as_str();
-        let claimed=sqlx::query("UPDATE task_run SET started_at=now() WHERE job_id=$1 AND name=$2 AND started_at IS NULL AND finished_at IS NULL")
-            .bind(job.id()).bind(name).execute(pool).await?;
+        // A run that another delivery finished is not repeated.
+        let claimed = sqlx::query(
+            "UPDATE task_runs SET started_at=now() WHERE id=$1 AND name=$2 AND finished_at IS NULL",
+        )
+        .bind(job.args.run)
+        .bind(name)
+        .execute(pool)
+        .await?;
         if claimed.rows_affected() == 0 {
             return Ok(WorkOutcome::Cancel);
         }
@@ -43,8 +49,8 @@ impl Worker<Task> for Maintenance {
                 ("failed", None, WorkOutcome::Discard)
             }
         };
-        sqlx::query("UPDATE task_run SET finished_at=now(),outcome=$2,affected=$3 WHERE job_id=$1")
-            .bind(job.id())
+        sqlx::query("UPDATE task_runs SET finished_at=now(),outcome=$2,affected=$3 WHERE id=$1")
+            .bind(job.args.run)
             .bind(outcome)
             .bind(affected)
             .execute(pool)
@@ -57,9 +63,12 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
     match name {
         "cleanup" => {
             movies::park_abandoned(pool).await?;
-            let result=sqlx::query("DELETE FROM task_run WHERE job_id IN
-               (SELECT job_id FROM task_run WHERE finished_at < now()-interval '30 days' ORDER BY job_id LIMIT 5000)")
-               .execute(pool).await?;
+            let result = sqlx::query(
+                "DELETE FROM task_runs WHERE id IN (SELECT id FROM task_runs
+                 WHERE finished_at<now()-interval '30 days' ORDER BY id LIMIT 5000)",
+            )
+            .execute(pool)
+            .await?;
             Ok(Some(result.rows_affected() as i64))
         }
         "anidb_titles" => {
@@ -78,10 +87,11 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
         "musicbrainz_sync" | "musicbrainz_snapshot" => {
             // Reuse the standalone, logging-isolated importer. A scheduled
             // reconciliation must never bootstrap a multi-GB database.
-            ensure!(
-                crate::musicbrainz::initialized(pool).await?,
-                "initialize the mirror first"
-            );
+            let initialized: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM musicbrainz_records)")
+                    .fetch_one(pool)
+                    .await?;
+            ensure!(initialized, "initialize the mirror first");
             let snapshot = name == "musicbrainz_snapshot";
             let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
             cmd.kill_on_drop(true).arg("musicbrainz").arg(if snapshot {
@@ -100,7 +110,6 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
             ensure!(cmd.status().await?.success(), "import failed");
             Ok(None)
         }
-        "clickhouse_flush" => Ok(Some(crate::archive::flush(pool).await?)),
         _ => bail!("unknown task"),
     }
 }
@@ -115,18 +124,24 @@ async fn refresh(pool: &PgPool, jobs: &Client) -> Result<i64> {
         .filter(|s| !s.is_empty())
         .collect();
     ensure!(!providers.is_empty(), "set refresh providers");
-    let rows: Vec<SourceKey>=sqlx::query_as(
-        "SELECT s.provider,s.kind,s.external,s.language FROM source_record s
-         JOIN entity e ON e.id=s.entity_id AND NOT e.retired AND e.kind=s.kind
-         JOIN provider_gate g ON g.provider=s.provider AND NOT g.paused AND g.next_start<=now()
-         WHERE s.provider=ANY($1) AND s.state='ready' AND s.fresh_until<=now()
-           AND s.kind IN ('movie','tv','anime','artist','release_group','release','person')
-           AND EXISTS(SELECT FROM claim c WHERE c.entity_id=e.id AND c.scheme=s.provider AND c.value=s.external)
-           AND (s.checked_at < now()-interval '30 days' OR
-                (s.kind IN ('artist','tv','anime') AND s.checked_at < now()-interval '7 days') OR
-                (coalesce(s.facts,s.document)->>'date' >= to_char(current_date-90,'YYYY-MM-DD')))
-         ORDER BY s.fresh_until,s.generation LIMIT 5")
-        .bind(&providers).fetch_all(pool).await?;
+    // Titles that change often, and those that are new, are read again.
+    let rows: Vec<SourceKey> = sqlx::query_as(
+        "SELECT s.provider,s.section AS kind,s.key AS external,
+            coalesce((SELECT code FROM terms t WHERE t.id=s.language_id),'und') AS language
+         FROM sources s JOIN items i ON i.id=s.item_id
+         JOIN providers p ON p.provider=s.provider AND NOT p.paused AND p.next_start_at<=now()
+         WHERE s.provider=ANY($1) AND s.state='ready'
+           AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
+           AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
+                      AND e.provider=s.provider AND e.value=s.key)
+           AND (s.checked_at<now()-interval '30 days' OR s.checked_at<now()-interval '1 day'
+                AND (s.checked_at<now()-interval '7 days' AND s.section IN ('artist','tv','anime')
+                     OR i.date>=to_char(current_date-90,'YYYY-MM-DD')))
+         ORDER BY s.checked_at,s.id LIMIT 5",
+    )
+    .bind(&providers)
+    .fetch_all(pool)
+    .await?;
     let mut admitted = 0;
     for key in rows {
         if matches!(

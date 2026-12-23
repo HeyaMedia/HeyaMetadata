@@ -1,3 +1,4 @@
+//! Requests to providers, the worker that sends them, and the TMDB movie API.
 pub use heya_metadata_api::{Movie, Progress, Receipt, Snapshot};
 pub(crate) mod clips;
 mod login;
@@ -6,15 +7,17 @@ pub(crate) mod video;
 mod worker;
 
 use anyhow::{Context, Result};
-use riverqueue::{Client, InsertOpts, JobArgs, database::begin_postgres};
-use schemars::JsonSchema;
+use riverqueue::{Client, InsertOpts, JobArgs};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
+pub use crate::sources::SourceKey;
 pub use provider::Provider;
-pub(crate) use worker::WORKERS;
-pub use worker::{dispatch, fetch, park_abandoned};
+pub(crate) use provider::{Outcome, answered};
+pub use worker::{fingerprint, park_abandoned, reparse, run};
+
+use crate::sources;
 
 /// The identity our AniDB allowance is tied to. Send it on every AniDB request.
 pub(crate) const ANIDB_USER_AGENT: &str = "heya-media/1.0 anidb-titles-sync";
@@ -33,73 +36,53 @@ impl Key {
             language: language.to_owned(),
         })
     }
+    fn source(&self) -> SourceKey {
+        SourceKey::new("tmdb", "movie", &self.id.to_string(), &self.language)
+    }
 }
 
+/// The last movie answer, in the shape that TMDB sent it.
 pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
-    type Saved = (
-        Option<Json<Movie>>,
-        Option<Uuid>,
-        i64,
-        bool,
-        Option<Uuid>,
-        Option<Vec<u8>>,
-    );
-    let row: Option<Saved> = sqlx::query_as(
-        "SELECT CASE WHEN movie_sha IS NULL THEN document END, entity_id,revision, state='ready' AND fresh_until>now(),archive_id,movie_sha
-        FROM source_record WHERE external=$1::bigint::text AND language=$2 AND document IS NOT NULL
-            AND provider='tmdb' AND kind='movie' AND NOT EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired)",
-    )
-    .bind(key.id)
-    .bind(&key.language)
-    .fetch_optional(pool)
-    .await?;
-    let Some((local, owner, revision, fresh, id, sha)) = row else {
+    let source = key.source();
+    let mut conn = pool.acquire().await?;
+    let Some(status) = sources::status(&mut conn, &source).await? else {
         return Ok(None);
     };
-    if let Some(owner) = owner {
-        crate::catalog::enrichment::on_read(pool, owner).await;
-    }
-    let movie = match id.zip(sha) {
-        Some((id, sha)) => crate::archive::answers::movie(pool, id, &sha).await?,
-        None => local.context("missing movie response")?.0,
+    let Some(body) = sources::body(&mut conn, status.id).await? else {
+        return Ok(None);
     };
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT coalesce(floor(extract(epoch FROM changed_at)*1000),1)::bigint
+         FROM sources WHERE id=$1",
+    )
+    .bind(status.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    drop(conn);
+    let Outcome::Found(payload) = answered(&body, &source) else {
+        return Ok(None);
+    };
+    if let Some(item) = status.item_id {
+        crate::catalog::enrichment::on_read_item(pool, item).await;
+    }
     Ok(Some((
         Snapshot {
             language: key.language.clone(),
             revision,
-            movie,
+            movie: payload.movie.context("movie answer without a movie")?,
         },
-        fresh,
+        status.fresh && status.state == "ready",
     )))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, sqlx::FromRow, PartialEq, Eq)]
-pub struct SourceKey {
-    pub provider: String,
-    pub kind: String,
-    pub external: String,
-    pub language: String,
-}
-
-impl SourceKey {
-    pub fn new(provider: &str, kind: &str, external: &str, language: &str) -> Self {
-        Self {
-            provider: provider.into(),
-            kind: kind.into(),
-            external: external.into(),
-            language: language.into(),
-        }
-    }
-    pub fn legacy(&self) -> bool {
-        self.provider == "tmdb" && self.kind == "movie"
-    }
-}
-
+/// A lookup whose source answers from an audio fingerprint. The fingerprint
+/// lives only in the job.
 #[derive(Debug, Clone, Serialize, Deserialize, JobArgs)]
-#[river(kind = "fetch_source")]
-pub struct FetchSource {
-    previous_attempts: i32,
-    generation: Uuid,
+#[river(kind = "fingerprint")]
+pub struct FingerprintJob {
+    pub(crate) source_id: i32,
+    pub(crate) duration: i32,
+    pub(crate) fingerprint: String,
 }
 
 pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
@@ -122,34 +105,45 @@ pub async fn progress_batch(
         progress: Progress,
     }
     let rows = sqlx::query_as::<_, Entry>(
-        "SELECT r.id, s.state, s.attempts, s.revision, s.error_code, s.entity_id
-         FROM receipt r JOIN source_record s USING (generation)
-         WHERE r.client_id=$1 AND r.id=ANY($2)",
+        "SELECT l.id,
+            CASE l.state WHEN 'pending' THEN
+                   CASE WHEN bool_or(s.state='running') THEN 'running' ELSE 'queued' END
+                 WHEN 'no_match' THEN 'missing' WHEN 'failed' THEN 'failed' ELSE 'ready' END AS state,
+            coalesce(max(s.attempts),0)::int AS attempts,
+            coalesce(floor(extract(epoch FROM max(s.changed_at))*1000),0)::bigint AS revision,
+            l.error AS error_code,
+            i.uuid AS entity_id
+         FROM lookups l
+         LEFT JOIN lookup_sections w ON w.lookup_id=l.id
+         LEFT JOIN sources s ON s.id=w.source_id
+         LEFT JOIN items i ON i.id=l.item_id
+         WHERE l.client_id=$1 AND l.id=ANY($2)
+         GROUP BY l.id,i.uuid",
     )
     .bind(client)
     .bind(requests)
     .fetch_all(pool)
     .await?;
-    // A worker can settle a receipt just before delivering its publication.
-    // Flush once for the whole page before advertising ready editions.
-    if rows
-        .iter()
-        .any(|entry| entry.progress.state == "ready" && entry.progress.entity_id.is_some())
-    {
-        crate::archive::catalog::drain(pool).await?;
-    }
     Ok(rows.into_iter().map(|row| (row.id, row.progress)).collect())
 }
 
-pub async fn explain(pool: &PgPool, key: &Key) -> sqlx::Result<Option<Progress>> {
-    sqlx::query_as(
-        "SELECT state, attempts, revision, error_code, entity_id FROM source_record
-        WHERE provider='tmdb' AND kind='movie' AND external=$1::bigint::text AND language=$2",
+pub async fn explain(pool: &PgPool, key: &Key) -> Result<Option<Progress>> {
+    let source = key.source();
+    let mut conn = pool.acquire().await?;
+    let Some(status) = sources::status(&mut conn, &source).await? else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_as(
+        "SELECT i.uuid AS entity_id,
+            CASE s.state WHEN 'waiting' THEN 'queued' ELSE s.state END AS state,
+            s.attempts::int AS attempts,
+            coalesce(floor(extract(epoch FROM s.changed_at)*1000),0)::bigint AS revision,
+            s.error AS error_code
+         FROM sources s LEFT JOIN items i ON i.id=s.item_id WHERE s.id=$1",
     )
-    .bind(key.id)
-    .bind(&key.language)
-    .fetch_optional(pool)
-    .await
+    .bind(status.id)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 #[derive(Debug)]
@@ -163,17 +157,6 @@ pub enum Admission {
     NotFailed,
 }
 
-#[derive(sqlx::FromRow)]
-struct Current {
-    generation: Uuid,
-    state: String,
-    fresh: bool,
-    retired: bool,
-    retryable: bool,
-}
-
-// All starts (including CLI retries) use one short admission transaction. The gate
-// serializes cold misses and quotas across API replicas. No network I/O under it.
 pub async fn ensure(
     pool: &PgPool,
     jobs: &Client,
@@ -181,10 +164,11 @@ pub async fn ensure(
     key: &Key,
     retry: bool,
 ) -> Result<Admission> {
-    let source = SourceKey::new("tmdb", "movie", &key.id.to_string(), &key.language);
-    admit(pool, jobs, caller, &source, None, retry, None).await
+    admit(pool, jobs, caller, &key.source(), None, retry, None).await
 }
 
+/// Ask for one source. `owner` is the public ID of the item that it describes.
+/// A nil caller is the service itself and gets no receipt.
 pub async fn admit(
     pool: &PgPool,
     jobs: &Client,
@@ -194,251 +178,72 @@ pub async fn admit(
     retry: bool,
     input: Option<&crate::catalog::fingerprint::Input>,
 ) -> Result<Admission> {
-    if !retry {
-        let fresh: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM source_record
-              WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4
-              AND state='ready' AND fresh_until>now()
-              AND NOT EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired))",
-        )
-        .bind(&key.provider)
-        .bind(&key.kind)
-        .bind(&key.external)
-        .bind(&key.language)
-        .fetch_one(pool)
-        .await?;
-        if fresh {
-            return Ok(Admission::Fresh);
+    let mut tx = pool.begin().await?;
+    let current = sources::status(&mut tx, key).await?;
+    if retry && current.as_ref().is_none_or(|s| s.state != "failed") {
+        return Ok(Admission::NotFailed);
+    }
+    let joins = match &current {
+        Some(s) if s.state == "ready" && s.fresh => return Ok(Admission::Fresh),
+        Some(s) if s.state == "missing" && s.fresh => return Ok(Admission::Missing),
+        Some(s) if s.state == "failed" && !s.stale && !retry => return Ok(Admission::Failed),
+        Some(s) => matches!(s.state.as_str(), "waiting" | "running"),
+        None => false,
+    };
+    if !joins {
+        if !sources::enabled(&mut tx, &key.provider).await? {
+            return Ok(Admission::Paused);
+        }
+        let (open, own) = crate::limits::open(&mut tx, caller).await?;
+        if open >= crate::limits::ALL_QUEUE || own >= crate::limits::CLIENT_QUEUE {
+            return Ok(Admission::Full);
         }
     }
-    let mut tx = begin_postgres(pool).await?;
-    let status = reserve(&mut tx, jobs, caller, key, owner, retry, input).await?;
-    let Admission::Pending(Receipt {
-        request_id: generation,
-    }) = status
-    else {
-        // A lookup that was put off is recorded even though nothing is pending.
-        tx.commit().await?;
-        return Ok(status);
+    let item = match owner {
+        Some(id) => crate::items::by_uuid(&mut tx, &[id]).await?.remove(&id),
+        None => None,
     };
-    // CLI requests are inspected locally by key. Only API callers need a private receipt.
-    let request_id = if caller.is_nil() {
-        generation
-    } else {
-        // The generation is locked above. A join can reuse its receipt without writing.
-        sqlx::query_scalar(
-            "WITH created AS (
-                INSERT INTO receipt(generation,client_id) VALUES($1,$2)
-                ON CONFLICT DO NOTHING RETURNING id
-             )
-             SELECT id FROM created UNION ALL
-             SELECT id FROM receipt WHERE generation=$1 AND client_id=$2",
+    let source = sources::request(
+        &mut tx,
+        item,
+        &key.provider,
+        &key.kind,
+        &key.external,
+        &key.language,
+    )
+    .await?;
+    if retry {
+        sqlx::query(
+            "UPDATE sources SET state='waiting',attempts=0,error=NULL,retry_at=now() WHERE id=$1",
         )
-        .bind(generation)
-        .bind(caller)
-        .fetch_one(&mut *tx)
-        .await?
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(input) = input {
+        // Only the job has the fingerprint, so the queue must not take this.
+        sqlx::query("UPDATE sources SET retry_at=NULL WHERE id=$1 AND state='waiting'")
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+        if !joins {
+            jobs.insert(FingerprintJob {
+                source_id: source,
+                duration: input.duration,
+                fingerprint: input.fingerprint.clone(),
+            })
+            .opts(InsertOpts::default().with_max_attempts(1))
+            .tx(&mut tx)
+            .await?;
+        }
+    } else {
+        sources::urgent(&mut tx, source).await?;
+    }
+    let request_id = if caller.is_nil() {
+        Uuid::nil()
+    } else {
+        crate::catalog::flows::receipt(&mut tx, caller, key, source).await?
     };
     tx.commit().await?;
     Ok(Admission::Pending(Receipt { request_id }))
-}
-
-/// A source for follow-up or operator work, within its own share of the queue.
-pub(crate) async fn reserve(
-    tx: &mut crate::catalog::Tx<'_>,
-    jobs: &Client,
-    caller: Uuid,
-    key: &SourceKey,
-    owner: Option<Uuid>,
-    retry: bool,
-    input: Option<&crate::catalog::fingerprint::Input>,
-) -> Result<Admission> {
-    admission(tx, jobs, caller, key, owner, retry, input, false).await
-}
-
-/// A source that a lookup waits for.
-pub(crate) async fn reserve_lookup(
-    tx: &mut crate::catalog::Tx<'_>,
-    jobs: &Client,
-    caller: Uuid,
-    key: &SourceKey,
-    input: Option<&crate::catalog::fingerprint::Input>,
-) -> Result<Admission> {
-    admission(tx, jobs, caller, key, None, false, input, true).await
-}
-
-// Caller holds the transaction until it has attached either a legacy receipt
-// or a durable lookup. A worker cannot publish in the gap between the two.
-#[allow(clippy::too_many_arguments)]
-async fn admission(
-    tx: &mut crate::catalog::Tx<'_>,
-    jobs: &Client,
-    caller: Uuid,
-    key: &SourceKey,
-    owner: Option<Uuid>,
-    retry: bool,
-    input: Option<&crate::catalog::fingerprint::Input>,
-    lookup: bool,
-) -> Result<Admission> {
-    // Enforce a single outstanding budget across the provider queues.
-    sqlx::query("SELECT pg_advisory_xact_lock(27090341)")
-        .execute(&mut **tx)
-        .await?;
-    crate::catalog::suggestions::gate(tx, &key.provider).await?;
-    // A ban locks the gate for update, so it still waits for this admission.
-    // Claims and dispatch only move the next start and can go on.
-    // With the gate, whether the provider can take no more: its credits are
-    // spoken for, or what waits already fills its spacing.
-    let (paused, banned, defer, saturated): (bool, bool, bool, bool) = sqlx::query_as(
-        "SELECT paused OR coalesce(blocked_until>clock_timestamp()+interval '15 minutes',false),
-        coalesce(banned_until>clock_timestamp(),false),
-        next_start>clock_timestamp()+interval '1500 milliseconds',
-        (SELECT coalesce(p.credits>=b.remaining,false) OR
-             (NOT $2 AND greatest(now(),g.next_start)+p.ahead*g.interval_ms*interval '1 millisecond'
-                 >= now()+interval '14 minutes')
-         FROM (
-            SELECT count(*) FILTER (WHERE state='queued') AS ahead,
-                   count(*) FILTER (WHERE state='queued'
-                       AND (provider<>'youtube' OR continuation IS NULL)) AS credits
-            FROM source_record WHERE state IN ('queued','running') AND provider=$1
-         ) p LEFT JOIN provider_usage b ON b.provider=g.provider)
-        FROM provider_gate g WHERE provider=$1 FOR KEY SHARE",
-    )
-    .bind(&key.provider)
-    .bind(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled())
-    .fetch_one(&mut **tx)
-    .await?;
-    // Give a configured local mirror a chance during normal start spacing.
-    // The worker still enforces the shared gate on every actual HTTP miss.
-    // Strict text searches always wait in the deferred set, where dispatch
-    // starts lookups by ID first.
-    let defer = (defer || crate::catalog::store_search::strict(key))
-        && !(key.provider == "musicbrainz" && crate::musicbrainz::read_enabled());
-    let current: Option<Current> = sqlx::query_as(
-        "SELECT generation, state, coalesce(fresh_until>now(),false) AS fresh,
-                EXISTS(SELECT 1 FROM entity WHERE id=entity_id AND retired) AS retired,
-                coalesce(error_code IN ('quota_exhausted','later') OR
-                    (error_code='expired' AND attempts=0) OR
-                    (starts_with(kind,'search_') AND deadline<now()) OR
-                    (provider='acoustid' AND error_code IN ('provider_disabled','credentials_rejected')) OR
-                    -- A failure that need not last, for a source that never
-                    -- made a record.
-                    (entity_id IS NULL AND deadline<now() AND error_code IN
-                        ('budget_exhausted','upstream_unavailable','rate_limited')) OR
-                    -- The parser may have changed since, or the provider.
-                    (entity_id IS NULL AND error_code='invalid_response'
-                        AND deadline<now()-interval '1 day') OR
-                    -- A lookup by ID that never made a record, such as one for
-                    -- a merged ID, can be asked again once its budget ran out.
-                    (provider='musicbrainz' AND entity_id IS NULL
-                        AND (error_code='expired'
-                            OR error_code IN ('invalid_response','rate_limited') AND deadline<now())),
-                    false) AS retryable
-         FROM source_record WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4 FOR UPDATE",
-    )
-    .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if current.as_ref().is_some_and(|c| c.retired) {
-        return Ok(Admission::Missing);
-    }
-    if retry && current.as_ref().is_none_or(|m| m.state != "failed") {
-        return Ok(Admission::NotFailed);
-    }
-    let generation = match current {
-        Some(m) if m.state == "ready" && m.fresh => {
-            return Ok(Admission::Fresh);
-        }
-        Some(m) if m.state == "missing" && m.fresh => return Ok(Admission::Missing),
-        // A lease can expire while the provider gate is closed. A new demand
-        // may requeue unstarted work through the same quota and spacing checks.
-        // A fingerprint that failed for want of a working key is not an answer
-        // either. A refused key also pauses the gate until the operator resumes.
-        Some(m) if m.state == "failed" && !retry && !m.retryable => return Ok(Admission::Failed),
-        Some(m) if matches!(m.state.as_str(), "queued" | "running") => m.generation,
-        // A banned provider takes no new work. Record that it is to be asked
-        // later, so that a lookup finishes with what the others know.
-        _ if banned => {
-            let recorded = sqlx::query(
-                "INSERT INTO source_record AS s(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,error_code)
-                 VALUES($1,$2,$3,$4,$5,$6,'failed',now(),$7,'later')
-                 ON CONFLICT(provider,kind,external,language) DO UPDATE SET state='failed',
-                   error_code='later',lease_until=NULL,entity_id=coalesce(s.entity_id,excluded.entity_id)
-                 WHERE s.document IS NULL")
-                .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
-                .bind(Uuid::new_v4()).bind(caller).bind(owner)
-                .execute(&mut **tx).await?;
-            return Ok(if recorded.rows_affected() == 1 {
-                Admission::Failed
-            } else {
-                Admission::Paused
-            });
-        }
-        _ => {
-            if paused {
-                return Ok(Admission::Paused);
-            }
-            // Recheck headroom after locking the gate. Count unstarted work
-            // against remaining credits, but only charge actual HTTP starts.
-            // Leave a minute of the 15-minute lease for the final request.
-            let (all, waiting, follow_ups): (i64, i64, i64) =
-                sqlx::query_as(crate::limits::OUTSTANDING)
-                    .bind(caller)
-                    .fetch_one(&mut **tx)
-                    .await?;
-            let full = all >= crate::limits::ALL_QUEUE
-                || if lookup {
-                    waiting >= crate::limits::CLIENT_QUEUE
-                } else {
-                    follow_ups >= crate::limits::CLIENT_FOLLOW_UPS
-                };
-            if saturated {
-                return Ok(Admission::Paused);
-            }
-            if full {
-                return Ok(Admission::Full);
-            }
-            let generation = Uuid::new_v4();
-            // What the old generation had goes with it, in the same statement.
-            sqlx::query(
-                "WITH old AS (
-                    SELECT generation FROM source_record
-                    WHERE provider=$1 AND kind=$2 AND external=$3 AND language=$4
-                 ), candidates AS (
-                    DELETE FROM candidate WHERE generation=(SELECT generation FROM old)
-                 ), receipts AS (
-                    DELETE FROM receipt WHERE generation=(SELECT generation FROM old)
-                 )
-                 INSERT INTO source_record(provider,kind,external,language,generation,requested_by,state,deadline,entity_id,deferred)
-                 VALUES($1,$2,$3,$4,$5,$6,'queued',now()+interval '15 minutes',$7,$8)
-                 ON CONFLICT(provider,kind,external,language) DO UPDATE SET generation=$5,requested_by=$6,
-                   state='queued',deferred=excluded.deferred,continuation=NULL,attempts=0,error_code=NULL,lease_until=NULL,deadline=excluded.deadline")
-                .bind(&key.provider).bind(&key.kind).bind(&key.external).bind(&key.language)
-                .bind(generation).bind(caller).bind(owner).bind(defer).execute(&mut **tx).await?;
-            if let Some(input) = input {
-                sqlx::query(
-                    "INSERT INTO fingerprint_input(generation,duration,fingerprint,expires)
-                    VALUES($1,$2,$3,now()+interval '15 minutes')",
-                )
-                .bind(generation)
-                .bind(input.duration)
-                .bind(&input.fingerprint)
-                .execute(&mut **tx)
-                .await?;
-            }
-            if !defer {
-                jobs.insert(FetchSource {
-                    generation,
-                    previous_attempts: 0,
-                })
-                .opts(InsertOpts::default().with_max_attempts(1))
-                .tx(tx)
-                .await?;
-            }
-            generation
-        }
-    };
-    Ok(Admission::Pending(Receipt {
-        request_id: generation,
-    }))
 }

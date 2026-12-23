@@ -38,36 +38,35 @@ pub(crate) async fn lookup(pool: &PgPool, key: &SourceKey) -> sqlx::Result<Optio
     let (Ok(parent), Ok(id)) = (Uuid::parse_str(parent), Uuid::parse_str(id)) else {
         return Ok(None);
     };
-    let mut ids = vec![parent];
-    if crate::archive::catalog_enabled() {
-        let artists: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT d.target FROM dependency d JOIN entity e ON e.id=d.target
-           WHERE d.source=$1 AND e.kind='artist'",
-        )
-        .bind(parent)
-        .fetch_all(pool)
-        .await?;
-        ids.extend(artists);
-    }
-    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
+    // The song must be on the release, or credited to the artist.
     sqlx::query_as(
-        "SELECT t->>'title' AS title,
-            coalesce(nullif(t#>>'{credits,0,name}',''),a->>'title',CASE WHEN e.kind='artist' THEN p.body->>'title' END,'') AS artist,
-            (t->>'duration_ms')::bigint AS duration_ms,
-            ARRAY(SELECT split_part(split_part(url->>'title','/channel/',2),'/',1)
-              FROM projection artist, jsonb_array_elements(artist.links) url
-              WHERE artist.entity_id=CASE WHEN e.kind='artist' THEN e.id ELSE (a->>'entity_id')::uuid END
-                AND url->>'relation'='url' AND url->>'title' ~ '^https://(www[.]|music[.])?youtube[.]com/channel/[a-zA-Z0-9_-]+/?$') AS channels
-         FROM projection p JOIN entity e ON p.entity_id=e.id AND NOT e.retired
-         JOIN entity song ON song.id=$2 AND song.kind='recording' AND NOT song.retired
-         CROSS JOIN LATERAL jsonb_array_elements(p.links) WITH ORDINALITY AS rows(t,n)
-         LEFT JOIN LATERAL (SELECT c AS a FROM jsonb_array_elements(p.links) WITH ORDINALITY credit(c,pos)
-             WHERE c->>'relation'='artist_credit' ORDER BY pos LIMIT 1) artist ON true
-         WHERE p.entity_id=$1 AND p.language='und' AND t->>'entity_id'=$2::text
-           AND ((e.kind='release' AND t->>'relation' IN ('track','store_track'))
-             OR (e.kind='artist' AND t->>'relation'='top_track'))
-         ORDER BY n LIMIT 1"
-    ).bind(parent).bind(id).fetch_optional(&mut *tx).await
+        "SELECT coalesce(t.title,i.title) AS title,
+            coalesce((SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)
+                      FROM artist_credit_names n
+                      WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)),
+                     CASE WHEN p.kind='artist' THEN p.title END,'') AS artist,
+            nullif(coalesce(t.length_ms,s.length_ms),-1)::bigint AS duration_ms,
+            ARRAY(SELECT split_part(split_part(w.url,'/channel/',2),'/',1) FROM websites w
+              WHERE w.item_id=CASE WHEN p.kind='artist' THEN p.id ELSE
+                    (SELECT n.artist_id FROM artist_credit_names n
+                     WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)
+                     ORDER BY n.position LIMIT 1) END
+                AND w.url ~ '^https://(www[.]|music[.])?youtube[.]com/channel/[a-zA-Z0-9_-]+/?$')
+              AS channels
+         FROM items p
+         JOIN items i ON i.uuid=$2 AND i.kind='song'
+         JOIN songs s ON s.item_id=i.id
+         LEFT JOIN LATERAL (SELECT title,artist_credit_id,length_ms,true AS found FROM tracks
+             WHERE p.kind='release' AND release_id=p.id AND song_id=i.id
+             ORDER BY disc_id,part,position LIMIT 1) t ON true
+         WHERE p.uuid=$1 AND (t.found OR p.kind='artist' AND EXISTS(
+             SELECT FROM artist_credit_names n
+             WHERE n.artist_credit_id=s.artist_credit_id AND n.artist_id=p.id))",
+    )
+    .bind(parent)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
 }
 
 fn seconds(value: &str) -> Option<u64> {

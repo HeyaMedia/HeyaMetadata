@@ -56,6 +56,7 @@ impl Provider {
         pool: &sqlx::PgPool,
         key: &SourceKey,
         continuation: Option<&str>,
+        input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Result<Prepared<'_>, Outcome> {
         let mut login_step = None;
         let mut song = None;
@@ -78,14 +79,12 @@ impl Provider {
                         req = req.header("Acoustid-User-Key", user);
                     }
                 }
-                let row:Result<Option<(i32,String)>,_>=sqlx::query_as("SELECT duration,fingerprint FROM fingerprint_input
-                    JOIN source_record USING(generation) WHERE provider='acoustid' AND external=$1 AND expires>now()
-                    AND (requested_by=$2 OR EXISTS(SELECT 1 FROM api_client WHERE id=requested_by))")
-                    .bind(&key.external).bind(uuid::Uuid::nil()).fetch_optional(pool).await;
-                let (duration, fp) = match row {
-                    Ok(Some(r)) => r,
-                    Ok(None) => return Err(Outcome::invalid("no fingerprint for this request")),
-                    Err(_) => return Err(Outcome::Transient),
+                let Some(crate::catalog::fingerprint::Input {
+                    duration,
+                    fingerprint: fp,
+                }) = input
+                else {
+                    return Err(Outcome::invalid("no fingerprint for this request"));
                 };
                 // Fingerprints have been restricted to the URL-safe alphabet during admission.
                 req.header("Content-Type", "application/x-www-form-urlencoded")

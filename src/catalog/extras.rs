@@ -406,134 +406,32 @@ pub struct Song {
     duration: i64,
 }
 
+/// What LRCLIB matches a MusicBrainz recording by. None when a part is missing.
 pub async fn song(pool: &PgPool, key: &SourceKey) -> anyhow::Result<Option<Song>> {
-    let facts = if super::served::ON {
-        // MusicBrainz records are not copied: read this one from `mb`.
-        crate::musicbrainz::facts(pool, &recording(&key.external)).await?
-    } else {
-        saved_recording(pool, &key.external).await?
-    };
-    let Some(facts) = facts else {
+    let Ok(mbid) = key.external.parse::<uuid::Uuid>() else {
         return Ok(None);
     };
-    // Some editions link to a recording whose own document has no releases.
-    // Follow the reverse edge and require the exact MBID in the track list.
-    let album = match facts.links.iter().find(|l| l.relation == "release") {
-        Some(link) => Some(link.title.clone()),
-        None => recording_album(pool, &key.external).await?,
-    };
-    let (Some(Detail::Recording(recording)), Some(track_name), Some(album_name)) =
-        (facts.detail, facts.title, album)
-    else {
+    let row: Option<(String, Option<String>, Option<String>, Option<i32>)> = sqlx::query_as(
+        "SELECT i.title,
+           (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)
+              FROM artist_credit_names n WHERE n.artist_credit_id=s.artist_credit_id),
+           (SELECT r.title FROM tracks t JOIN items r ON r.id=t.release_id
+              WHERE t.song_id=i.id ORDER BY r.date NULLS LAST,r.id LIMIT 1),
+           s.length_ms
+         FROM items i JOIN songs s ON s.item_id=i.id WHERE i.uuid=$1",
+    )
+    .bind(mbid)
+    .fetch_optional(pool)
+    .await?;
+    let Some((track_name, Some(artist_name), Some(album_name), Some(duration))) = row else {
         return Ok(None);
     };
-    let Some(duration) = recording.duration_ms.filter(|ms| *ms >= 1000) else {
-        return Ok(None);
-    };
-    let artist_name = facts
-        .links
-        .iter()
-        .filter(|link| link.relation == "artist_credit")
-        .flat_map(|link| link.credits.iter())
-        .map(|credit| format!("{}{}", credit.name, credit.join_phrase))
-        .collect::<String>();
-    if artist_name.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Song {
+    Ok((duration >= 1000).then(|| Song {
         track_name,
         artist_name,
         album_name,
-        duration: duration / 1000,
+        duration: i64::from(duration) / 1000,
     }))
-}
-
-fn recording(mbid: &str) -> SourceKey {
-    SourceKey::new("musicbrainz", "recording", mbid, "und")
-}
-
-async fn saved_recording(pool: &PgPool, mbid: &str) -> anyhow::Result<Option<super::model::Facts>> {
-    let row = sqlx::query_as(
-        "SELECT CASE WHEN NOT $2 OR archive_id IS NULL THEN document END,
-          CASE WHEN $2 THEN archive_id END, archive_sha FROM source_record
-       WHERE kind='recording' AND provider='musicbrainz' AND external=$1 AND document IS NOT NULL",
-    )
-    .bind(mbid)
-    .bind(crate::archive::catalog_enabled())
-    .fetch_optional(pool)
-    .await?;
-    let Some((local, id, sha)) = row else {
-        return Ok(None);
-    };
-    super::store::source_facts(local, id, sha).await
-}
-
-/// The title of the first release, among those the catalogue links to this
-/// recording, that lists it, read from `mb` in one batch.
-async fn mirrored_album(pool: &PgPool, mbid: &str) -> anyhow::Result<Option<String>> {
-    let releases: Vec<String> = sqlx::query_scalar(
-        "SELECT r.value FROM claim c JOIN dependency d ON d.target=c.entity_id
-         JOIN entity e ON e.id=d.source AND e.kind='release' AND NOT e.retired AND e.redirect IS NULL
-         JOIN claim r ON r.entity_id=e.id AND r.scheme='musicbrainz'
-         WHERE c.kind='recording' AND c.scheme='musicbrainz' AND c.value=$1
-         ORDER BY r.value LIMIT 3",
-    )
-    .bind(mbid)
-    .fetch_all(pool)
-    .await?;
-    let ids: Vec<uuid::Uuid> = releases.iter().filter_map(|v| v.parse().ok()).collect();
-    let Some(mirror) = crate::musicbrainz::Mirror::published(pool).await? else {
-        return Ok(None);
-    };
-    let documents = mirror.documents("release", &ids).await?;
-    for id in ids {
-        let key = SourceKey::new("musicbrainz", "release", &id.to_string(), "und");
-        if let Some(release) = documents
-            .get(&id)
-            .and_then(|doc| super::music::normalize(&key, doc))
-            && lists(&release, mbid)
-        {
-            return Ok(release.title);
-        }
-    }
-    Ok(None)
-}
-
-fn lists(release: &super::model::Facts, mbid: &str) -> bool {
-    release.links.iter().any(|link| {
-        link.relation == "track"
-            && link.target.as_ref().is_some_and(|target| {
-                target.scheme == "musicbrainz" && target.kind == "recording" && target.value == mbid
-            })
-    })
-}
-
-async fn recording_album(pool: &PgPool, mbid: &str) -> anyhow::Result<Option<String>> {
-    if super::served::ON {
-        return mirrored_album(pool, mbid).await;
-    }
-    let rows = sqlx::query_as(
-        "SELECT CASE WHEN NOT $2 OR s.archive_id IS NULL THEN s.document END,
-                CASE WHEN $2 THEN s.archive_id END, s.archive_sha
-         FROM claim c JOIN dependency d ON d.target=c.entity_id
-         JOIN entity e ON e.id=d.source AND e.kind='release' AND NOT e.retired AND e.redirect IS NULL
-         JOIN source_record s ON s.entity_id=e.id AND s.kind='release' AND s.provider='musicbrainz'
-         WHERE c.kind='recording' AND c.scheme='musicbrainz' AND c.value=$1
-           AND s.state='ready' AND s.document IS NOT NULL
-         ORDER BY s.external LIMIT 3",
-    )
-    .bind(mbid)
-    .bind(crate::archive::catalog_enabled())
-    .fetch_all(pool)
-    .await?;
-    for (local, id, sha) in rows {
-        if let Some(release) = super::store::source_facts(local, id, sha).await?
-            && lists(&release, mbid)
-        {
-            return Ok(release.title);
-        }
-    }
-    Ok(None)
 }
 
 impl Song {

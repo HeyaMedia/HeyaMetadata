@@ -7,10 +7,6 @@ use super::{
     },
     shared::{self, Actor},
 };
-use crate::{
-    archive::{self, ClickHouse},
-    catalog::search::Query as CatalogQuery,
-};
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
@@ -19,7 +15,7 @@ use axum::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Json as DbJson};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -116,8 +112,8 @@ pub(super) struct StudioTitles {
     next: Option<i64>,
 }
 #[derive(Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
-struct GenreCount {
-    name: String,
+pub(super) struct GenreCount {
+    pub name: String,
     titles: i64,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -138,39 +134,53 @@ pub(super) struct GenreTitles {
     next: Option<i64>,
 }
 
-async fn published_titles(
-    kinds: &[&str],
-    company: Option<(&str, &str)>,
-    genre: &str,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<DirectoryTitle>, ApiError> {
-    let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
-    let rows = CatalogQuery {
-        kinds,
-        company,
-        genre,
-        language: "en-US",
-        sort: "newest",
-        limit: limit + 1,
-        offset,
-        ..Default::default()
+/// The API names shows by whether they are anime, and albums release groups.
+macro_rules! api_kind {
+    () => {
+        "CASE i.kind WHEN 'show' THEN CASE WHEN EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime)
+             THEN 'anime' ELSE 'tv' END WHEN 'album' THEN 'release_group' ELSE i.kind::text END"
+    };
+}
+
+/// The stored kinds of some API kinds, and which shows belong to them.
+fn stored(kinds: &[&str]) -> (Vec<&'static str>, Vec<bool>) {
+    let (mut items, mut anime) = (Vec::new(), Vec::new());
+    for kind in kinds {
+        items.push(match *kind {
+            "movie" => "movie",
+            "tv" | "anime" => "show",
+            "collection" => "collection",
+            "artist" => "artist",
+            _ => "album",
+        });
+        if matches!(*kind, "tv" | "anime") {
+            anime.push(*kind == "anime");
+        }
     }
-    .page(&db, None)
+    (items, anime)
+}
+
+/// Distinct titles per genre name, by name or else most titles first.
+pub(super) async fn genre_counts(
+    pool: &PgPool,
+    kinds: &[&str],
+    page: Option<(i64, i64)>,
+) -> sqlx::Result<Vec<GenreCount>> {
+    let (items, anime) = stored(kinds);
+    let (limit, offset) = page.map_or((None, 0), |(limit, offset)| (Some(limit), offset));
+    sqlx::query_as(
+        "SELECT min(t.name) AS name,count(DISTINCT g.item_id) AS titles
+         FROM terms t JOIN item_genres g ON g.genre_id=t.id JOIN items i ON i.id=g.item_id
+         WHERE t.family='genre' AND i.kind=ANY($1::item_kind[])
+           AND (i.kind<>'show' OR EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime=ANY($2)))
+         GROUP BY lower(t.name) ORDER BY lower(t.name) LIMIT $3 OFFSET $4",
+    )
+    .bind(items)
+    .bind(anime)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
     .await
-    .map_err(ApiError::unavailable)?;
-    Ok(rows
-        .data
-        .into_iter()
-        .filter_map(|row| {
-            Some(DirectoryTitle {
-                id: row.id?,
-                kind: row.kind,
-                title: row.title,
-                date: (!row.date.is_empty()).then_some(row.date),
-            })
-        })
-        .collect())
 }
 
 async fn search(
@@ -204,45 +214,51 @@ async fn studio(
     if !companies::valid(&id.kind, &id.id) || !crate::catalog::lookup::positive(&id.id) {
         return Err(invalid());
     }
-    if archive::catalog_enabled() {
-        let studio = companies::published_company(&id.kind, &id.id)
-            .await?
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
-        let mut items = published_titles(
-            &Scope::Screen.kinds(),
-            Some((&id.kind, &id.id)),
-            "",
-            limit,
-            offset,
-        )
-        .await?;
-        return Ok(Json(StudioTitles {
-            studio,
-            next: next(&mut items, limit, offset),
-            items,
-        }));
-    }
-    let link = serde_json::json!({"relation":companies::relation(&id.kind),"target":{"scheme":"tmdb","kind":id.kind,"value":id.id}});
-    let pattern = serde_json::json!([link]);
-    let (name,total,DbJson(mut items)):(Option<String>,i64,DbJson<Vec<DirectoryTitle>>)=sqlx::query_as(
-        "WITH hits AS (
-          SELECT DISTINCT ON (p.entity_id) p.entity_id id,e.kind,p.body->>'title' title,
-            nullif(p.body->>'date','') date,
-            (SELECT l->>'title' FROM jsonb_array_elements(p.links) l WHERE l @> $2 LIMIT 1) name
-          FROM projection p JOIN entity e ON p.entity_id=e.id AND NOT e.retired
-          WHERE e.kind IN ('movie','tv','anime','collection') AND p.links @> $1
-          ORDER BY p.entity_id,(p.language='en-US') DESC,p.language)
-        SELECT min(name),count(*),coalesce((SELECT jsonb_agg(t) FROM
-           (SELECT id,kind,title,date FROM hits ORDER BY date DESC NULLS LAST,lower(title),id LIMIT $3 OFFSET $4) t),'[]')
-        FROM hits")
-        .bind(DbJson(pattern)).bind(DbJson(link)).bind(limit+1).bind(offset).fetch_one(&pool).await.map_err(ApiError::unavailable)?;
-    let name = name.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
+    // TMDB numbers its networks and its companies separately.
+    let scheme = if id.kind == "network" {
+        "tmdb_network"
+    } else {
+        "tmdb"
+    };
+    let role = companies::relation(&id.kind);
+    let (name, titles): (String, i64) = sqlx::query_as(
+        "SELECT i.title,count(DISTINCT c.item_id) FROM external_ids x
+         JOIN items i ON i.id=x.item_id
+         JOIN item_companies c ON c.company_id=x.item_id AND c.role=$3
+         JOIN items t ON t.id=c.item_id AND t.kind IN ('movie','show','collection')
+         WHERE x.kind='company' AND x.provider=$1 AND x.value=$2 GROUP BY i.title",
+    )
+    .bind(scheme)
+    .bind(&id.id)
+    .bind(role)
+    .fetch_optional(&pool)
+    .await
+    .map_err(ApiError::unavailable)?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
+    let mut items: Vec<DirectoryTitle> = sqlx::query_as(concat!(
+        "SELECT i.uuid AS id,",
+        api_kind!(),
+        " AS kind,i.title,i.date FROM items i
+         WHERE i.id IN (SELECT c.item_id FROM external_ids x
+             JOIN item_companies c ON c.company_id=x.item_id AND c.role=$3
+             WHERE x.kind='company' AND x.provider=$1 AND x.value=$2)
+           AND i.kind IN ('movie','show','collection')
+         ORDER BY i.date DESC NULLS LAST,lower(i.title),i.id LIMIT $4 OFFSET $5"
+    ))
+    .bind(scheme)
+    .bind(&id.id)
+    .bind(role)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     Ok(Json(StudioTitles {
         studio: Company {
             name,
             kind: id.kind,
             value: id.id,
-            titles: total,
+            titles,
         },
         next: next(&mut items, limit, offset),
         items,
@@ -260,32 +276,9 @@ async fn genres(
     }
     .bounds()?;
     let kinds = group(q.group.as_deref())?;
-    let mut items = if archive::catalog_enabled() {
-        let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
-        super::browse::genres::published(&db, &kinds, Some((limit + 1, offset)))
-            .await
-            .map_err(ApiError::unavailable)?
-            .into_iter()
-            .map(|g| GenreCount {
-                name: g.name,
-                titles: g.titles,
-            })
-            .collect()
-    } else {
-        sqlx::query_as(concat!(
-            include_str!("genres.sql"),
-            "
-      SELECT mode() WITHIN GROUP (ORDER BY g) AS name,count(DISTINCT id) AS titles FROM saved
-      CROSS JOIN LATERAL jsonb_array_elements_text(body->'genres') g WHERE btrim(g)<>''
-      GROUP BY lower(g) ORDER BY lower(g) LIMIT $2 OFFSET $3"
-        ))
-        .bind(kinds)
-        .bind(limit + 1)
-        .bind(offset)
-        .fetch_all(&pool)
+    let mut items = genre_counts(&pool, &kinds, Some((limit + 1, offset)))
         .await
-        .map_err(ApiError::unavailable)?
-    };
+        .map_err(ApiError::unavailable)?;
     Ok(Json(Genres {
         next: next(&mut items, limit, offset),
         items,
@@ -306,24 +299,25 @@ async fn titles(
         return Err(invalid());
     }
     let kinds = group(f.group.as_deref())?;
-    let mut items = if archive::catalog_enabled() {
-        published_titles(&kinds, None, genre, limit, offset).await?
-    } else {
-        sqlx::query_as(concat!(
-            include_str!("genres.sql"),
-            "
-      SELECT id,kind,body->>'title' AS title,nullif(body->>'date','') AS date FROM saved
-      WHERE EXISTS(SELECT FROM jsonb_array_elements_text(body->'genres') g WHERE lower(g)=lower($2))
-      ORDER BY date DESC NULLS LAST,lower(body->>'title'),id LIMIT $3 OFFSET $4"
-        ))
-        .bind(kinds)
-        .bind(genre)
-        .bind(limit + 1)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await
-        .map_err(ApiError::unavailable)?
-    };
+    let (stored_kinds, anime) = stored(&kinds);
+    let mut items: Vec<DirectoryTitle> = sqlx::query_as(concat!(
+        "SELECT i.uuid AS id,",
+        api_kind!(),
+        " AS kind,i.title,i.date FROM items i
+         WHERE i.id IN (SELECT g.item_id FROM terms t JOIN item_genres g ON g.genre_id=t.id
+             WHERE t.family='genre' AND lower(t.name)=lower($3))
+           AND i.kind=ANY($1::item_kind[])
+           AND (i.kind<>'show' OR EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime=ANY($2)))
+         ORDER BY i.date DESC NULLS LAST,lower(i.title),i.id LIMIT $4 OFFSET $5"
+    ))
+    .bind(stored_kinds)
+    .bind(anime)
+    .bind(genre)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     Ok(Json(GenreTitles {
         next: next(&mut items, limit, offset),
         items,
