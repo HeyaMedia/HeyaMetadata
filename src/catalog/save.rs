@@ -1157,7 +1157,9 @@ async fn mention<'a>(
         .iter()
         .zip(&found)
         .map(|(l, id)| {
-            let length = l.duration_ms.filter(|ms| *ms > 0 && kind == "song");
+            let length = l
+                .duration_ms
+                .filter(|ms| *ms > 0 && items::kind(kind) == "song");
             (
                 *id,
                 day(l.date.as_deref()),
