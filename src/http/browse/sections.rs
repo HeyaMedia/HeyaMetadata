@@ -666,8 +666,12 @@ pub(super) async fn connections(
     // The filmography already shows these titles; this is their ranking for clients.
     links.retain(|l| l.relation != "known_for");
     let releases = if kind == "artist" {
-        links.extend(youtube::artist_matches(pool, node.id).await?);
-        discography::collect(pool, node.id, &mut links).await?
+        let (videos, releases) = tokio::try_join!(
+            youtube::artist_matches(pool, node.id),
+            discography::collect(pool, node.id, &mut links)
+        )?;
+        links.extend(videos);
+        releases
     } else {
         BTreeMap::new()
     };

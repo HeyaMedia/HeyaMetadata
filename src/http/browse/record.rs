@@ -1092,34 +1092,41 @@ pub(super) async fn detail(
     }
     let (shortcuts, body) = match tab {
         "overview" => {
-            let (shortcuts, mut sections, providers) =
-                sections::connections(&pool, r, node, &view, links).await?;
-            if node.kind == "artist"
-                && node.musicbrainz.is_some()
-                && let mbid = node.id
-                && (mbid == catalog::music::VARIOUS_ARTISTS
-                    || r.metrics
-                        .get("musicbrainz.release_groups.total")
-                        .is_some_and(|&n| n > catalog::music::MAX_GROUPS))
-                && let Some(mirror) = crate::musicbrainz::Mirror::published(&pool)
-                    .await
-                    .map_err(ApiError::unavailable)?
-            {
-                sections.push_str(r#"<div id="more-releases">"#);
-                musicbrainz::discography(
-                    &mut sections,
-                    &mirror,
-                    mbid,
-                    "artist",
-                    if mbid == catalog::music::VARIOUS_ARTISTS {
-                        view.offset
-                    } else {
-                        view.offset.max(catalog::music::MAX_GROUPS as i64)
-                    },
-                )
-                .await?;
-                sections.push_str("</div>");
-            }
+            // The releases beyond those of the record come from the mirror,
+            // while the rest of the page is read.
+            let more = async {
+                let mut more = String::new();
+                if node.kind == "artist"
+                    && node.musicbrainz.is_some()
+                    && let mbid = node.id
+                    && (mbid == catalog::music::VARIOUS_ARTISTS
+                        || r.metrics
+                            .get("musicbrainz.release_groups.total")
+                            .is_some_and(|&n| n > catalog::music::MAX_GROUPS))
+                    && let Some(mirror) = crate::musicbrainz::Mirror::published(&pool)
+                        .await
+                        .map_err(ApiError::unavailable)?
+                {
+                    more.push_str(r#"<div id="more-releases">"#);
+                    musicbrainz::discography(
+                        &mut more,
+                        &mirror,
+                        mbid,
+                        "artist",
+                        if mbid == catalog::music::VARIOUS_ARTISTS {
+                            view.offset
+                        } else {
+                            view.offset.max(catalog::music::MAX_GROUPS as i64)
+                        },
+                    )
+                    .await?;
+                    more.push_str("</div>");
+                }
+                Ok::<_, ApiError>(more)
+            };
+            let ((shortcuts, mut sections, providers), more) =
+                tokio::try_join!(sections::connections(&pool, r, node, &view, links), more)?;
+            sections.push_str(&more);
             track_form(&mut picker, &providers, &view, lang);
             let numbering = view.range.as_ref().map(|part| match &r.detail {
                 Detail::AnimeEpisode(e) => {

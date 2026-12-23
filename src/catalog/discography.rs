@@ -30,14 +30,18 @@ type Track = (String, Option<i64>);
 /// Releases and release groups of one artist. A store's releases belong to no
 /// group until the titles and tracks say so.
 const ENTRIES: &str = "
+-- Each side gives its first ones, so that the hundreds of thousands of a
+-- compiler are not all sorted. A credit can name an artist twice.
 WITH entries AS (
-  SELECT al.item_id AS id,'release_group' AS relation,NULL::int AS album_id
-  FROM artist_credit_names n JOIN albums al USING(artist_credit_id) WHERE n.artist_id=$1
+  (SELECT al.item_id AS id,'release_group' AS relation,NULL::int AS album_id
+   FROM artist_credit_names n JOIN albums al USING(artist_credit_id) WHERE n.artist_id=$1
+   ORDER BY al.item_id LIMIT 10000)
   UNION
-  SELECT r.item_id,CASE WHEN r.album_id IS NULL THEN 'store_release' ELSE 'editions' END,
-    r.album_id
-  FROM artist_credit_names n JOIN releases r USING(artist_credit_id) WHERE n.artist_id=$1
-  LIMIT 5000
+  (SELECT r.item_id,CASE WHEN r.album_id IS NULL THEN 'store_release' ELSE 'editions' END,
+     r.album_id
+   FROM artist_credit_names n JOIN releases r USING(artist_credit_id) WHERE n.artist_id=$1
+   ORDER BY r.item_id LIMIT 10000)
+  ORDER BY 1,2,3 LIMIT 5000
 )
 SELECT i.uuid,i.title,i.date,e.relation,p.uuid AS parent,r.barcode,
   primary_type.name AS primary_type,secondary.name AS secondary_type,picture.url AS image,
