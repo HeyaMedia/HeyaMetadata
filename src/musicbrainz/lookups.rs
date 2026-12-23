@@ -112,10 +112,18 @@ impl Known {
             return Ok(Some(id));
         }
         let id: i16 = sqlx::query_scalar(
-            "INSERT INTO terms(family,code,name,musicbrainz_id) VALUES($1,$2,$3,$4)
-             ON CONFLICT (family,code) DO UPDATE
-                 SET musicbrainz_id=coalesce(terms.musicbrainz_id,excluded.musicbrainz_id)
-             RETURNING id",
+            // A term that needs nothing is only read: an upsert would write it again.
+            "WITH held AS (
+                 SELECT id FROM terms WHERE family=$1 AND code=$2
+                   AND (musicbrainz_id IS NOT NULL OR $4::uuid IS NULL)
+             ), made AS (
+                 INSERT INTO terms(family,code,name,musicbrainz_id)
+                 SELECT $1,$2,$3,$4 WHERE NOT EXISTS (SELECT FROM held)
+                 ON CONFLICT (family,code) DO UPDATE
+                     SET musicbrainz_id=coalesce(terms.musicbrainz_id,excluded.musicbrainz_id)
+                 RETURNING id
+             )
+             SELECT id FROM held UNION ALL SELECT id FROM made",
         )
         .bind(family)
         .bind(&key.1)
@@ -141,10 +149,18 @@ impl Known {
             return Ok(id);
         }
         let id: i32 = sqlx::query_scalar(
-            "INSERT INTO genres(type,name,note,musicbrainz_id) VALUES($1,$2,nullif($3,''),$4)
-             ON CONFLICT (type,name,note) DO UPDATE
-                 SET musicbrainz_id=coalesce(genres.musicbrainz_id,excluded.musicbrainz_id)
-             RETURNING id",
+            "WITH held AS (
+                 SELECT id FROM genres WHERE type=$1 AND name=$2
+                   AND note IS NOT DISTINCT FROM nullif($3,'')
+                   AND (musicbrainz_id IS NOT NULL OR $4::uuid IS NULL)
+             ), made AS (
+                 INSERT INTO genres(type,name,note,musicbrainz_id)
+                 SELECT $1,$2,nullif($3,''),$4 WHERE NOT EXISTS (SELECT FROM held)
+                 ON CONFLICT (type,name,note) DO UPDATE
+                     SET musicbrainz_id=coalesce(genres.musicbrainz_id,excluded.musicbrainz_id)
+                 RETURNING id
+             )
+             SELECT id FROM held UNION ALL SELECT id FROM made",
         )
         .bind(kind)
         .bind(&key.1)
