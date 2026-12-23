@@ -102,6 +102,14 @@ pub async fn run_file(pool: &PgPool, path: &std::path::Path) -> Result<()> {
         let sql = sql.trim().trim_end_matches(';');
         let started = std::time::Instant::now();
         let mut count = 0;
+        if sql.starts_with("EXPLAIN") {
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql.to_owned()))
+                .fetch_all(pool)
+                .await
+                .with_context(|| name.to_owned())?;
+            println!("{name}\n{}", plan.join("\n"));
+            continue;
+        }
         if sql.starts_with("SELECT") {
             let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(x)::text FROM ({sql}) x"

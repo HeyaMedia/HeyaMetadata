@@ -1,9 +1,6 @@
 -- Put back the indexes and foreign keys that music.sql removed, one at a time.
 -- It can be stopped and run again: what is back is skipped.
 
--- step: planner statistics
-ANALYZE items; ANALYZE tracks; ANALYZE links; ANALYZE titles; ANALYZE songs; ANALYZE releases; ANALYZE albums; ANALYZE artist_credit_names;
-
 -- step: indexes and unique rules
 DO $$ DECLARE r record; began timestamptz; BEGIN
     PERFORM set_config('maintenance_work_mem','2GB',false);
@@ -33,3 +30,6 @@ END $$;
 -- step: anything missing
 SELECT s.tab,s.name FROM public.import_saved s
 WHERE CASE WHEN s.type='f' THEN NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid=s.tab::regclass AND c.conname=s.name) ELSE to_regclass(s.name) IS NULL END;
+
+-- step: planner statistics, after the indexes because names are indexed by expression
+ANALYZE items; ANALYZE tracks; ANALYZE links; ANALYZE titles; ANALYZE songs; ANALYZE releases; ANALYZE albums; ANALYZE artist_credit_names;

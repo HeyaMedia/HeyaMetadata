@@ -45,7 +45,7 @@ SELECT i.uuid,i.title,i.date,e.relation,p.uuid AS parent,r.barcode,
     FROM external_ids x WHERE x.item_id=i.id ORDER BY x.provider LIMIT 1) END AS source,
   ARRAY(SELECT DISTINCT t.title FROM titles t WHERE t.item_id=i.id AND t.title<>i.title
     ORDER BY 1 LIMIT 16) AS aliases,
-  coalesce(track.total>0,false) AS tracks,track.sequence,
+  EXISTS (SELECT FROM tracks t WHERE t.release_id=i.id) AS tracks,track.sequence,
   CASE decision.action WHEN 'join' THEN decision.bucket WHEN 'separate' THEN i.uuid END
     AS reviewed
 FROM entries e
@@ -58,11 +58,12 @@ LEFT JOIN terms primary_type ON primary_type.id=al.type_id
 LEFT JOIN terms secondary ON secondary.id=al.other_type_ids[1]
 LEFT JOIN artwork picture ON picture.id=i.image_id
 LEFT JOIN LATERAL (
-  SELECT count(*) AS total,
-    jsonb_agg(jsonb_build_array(s.title,s.length_ms) ORDER BY s.disc,s.position) AS sequence
+  -- Only an album of a store is compared by its tracks.
+  SELECT jsonb_agg(jsonb_build_array(s.title,s.length_ms) ORDER BY s.disc,s.position) AS sequence
   FROM (SELECT coalesce(t.title,song.title) AS title,t.length_ms,d.position AS disc,t.position
     FROM tracks t JOIN discs d ON d.id=t.disc_id JOIN items song ON song.id=t.song_id
-    WHERE t.release_id=i.id ORDER BY d.position,t.position LIMIT 32) s
+    WHERE t.release_id=i.id AND EXISTS (SELECT FROM entries WHERE relation='store_release')
+    ORDER BY d.position,t.position LIMIT 32) s
 ) track ON true
 LEFT JOIN LATERAL (
   SELECT d.action,album.uuid AS bucket FROM album_decisions d

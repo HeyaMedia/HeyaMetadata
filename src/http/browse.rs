@@ -1007,7 +1007,7 @@ async fn beyond(
         year: None,
         language: "en-US",
     };
-    let progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::from_millis(2500))
+    let progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::ZERO)
         .await
         .map_err(ApiError::unavailable)?;
     changing();
