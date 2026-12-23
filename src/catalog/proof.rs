@@ -165,6 +165,8 @@ pub(super) async fn musicbrainz(tx: &mut Tx<'_>, item: i32, facts: &Facts) -> Re
                  WHERE s.isrcs && $1 AND s.length_ms IS NOT NULL LIMIT 100",
             )
             .bind(codes)
+            // A plan for any list of codes reads all songs.
+            .persistent(false)
             .fetch_all(&mut **tx)
             .await?;
             let name = track_name(facts.title.as_deref().unwrap_or(&title));

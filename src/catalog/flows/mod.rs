@@ -739,6 +739,8 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
         .bind(code.map_or_else(|| title.to_owned(), str::to_uppercase))
         .bind(items::kind(section))
         .bind(artist)
+        // A plan for any code reads all songs.
+        .persistent(code.is_none())
         .fetch_all(&mut *conn)
         .await?;
     let complete = rows.len() < LIMIT;
