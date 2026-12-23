@@ -401,17 +401,27 @@ pub(super) async fn page(
 ) -> Result<Html<String>, ApiError> {
     check(&scheme, &kind, &value)?;
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
-    let item = company_item(&pool, &kind, &value)
-        .await?
-        .ok_or_else(missing)?;
-    let name = published_company(&kind, &value, &pool)
-        .await?
-        .ok_or_else(missing)?
-        .name;
+    let (item, published) = tokio::try_join!(
+        company_item(&pool, &kind, &value),
+        published_company(&kind, &value, &pool),
+    )?;
+    let item = item.ok_or_else(missing)?;
+    let name = published.ok_or_else(missing)?.name;
     // Sections in the catalogue's own order, each with its first tiles.
     let mut sections = Vec::new();
-    for (anchor, title, section) in genres::Scope::Screen.sections() {
-        let rows = titles(&pool, item, &kind, section, FIRST, 0).await?;
+    // Read at the same time, and kept in their order.
+    let mut reads = tokio::task::JoinSet::new();
+    for (at, (_, _, section)) in genres::Scope::Screen.sections().iter().enumerate() {
+        let (pool, kind) = (pool.clone(), kind.clone());
+        reads.spawn(async move { (at, titles(&pool, item, &kind, section, FIRST, 0).await) });
+    }
+    let mut read = Vec::new();
+    while let Some(done) = reads.join_next().await {
+        read.push(done.map_err(ApiError::unavailable)?);
+    }
+    read.sort_by_key(|(at, _)| *at);
+    for ((anchor, title, _), (_, rows)) in genres::Scope::Screen.sections().iter().zip(read) {
+        let rows = rows?;
         if let Some(total) = rows.first().map(|r| r.total) {
             sections.push((*anchor, *title, total, rows));
         }
