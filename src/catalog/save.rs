@@ -133,6 +133,26 @@ struct Subject<'a> {
     leads: bool,
     /// The answer may remove what its provider said before.
     full: bool,
+    saved: Chosen,
+}
+
+/// The values of `items` that an answer can state, as they are saved.
+#[derive(sqlx::FromRow)]
+struct Chosen {
+    title: String,
+    date: Option<String>,
+    popularity: Option<f32>,
+    sort_title: Option<String>,
+    disambiguation: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Before {
+    kind: String,
+    music: bool,
+    better: bool,
+    #[sqlx(flatten)]
+    saved: Chosen,
 }
 
 /// Store one answer. Returns whether anything changed.
@@ -149,11 +169,13 @@ pub(crate) async fn save(
         return Ok(false);
     }
     let item_id = super::proof::musicbrainz(tx, item_id, facts).await?;
-    let (kind, music, better): (String, bool, bool) = sqlx::query_as(
-        "SELECT kind::text,
-            EXISTS (SELECT FROM musicbrainz_records WHERE item_id=$1),
+    let before: Before = sqlx::query_as(
+        "SELECT kind::text AS kind,
+            EXISTS (SELECT FROM musicbrainz_records WHERE item_id=$1) AS music,
             EXISTS (SELECT FROM titles WHERE item_id=$1 AND type='main'
               AND coalesce(array_position($2,provider),99)<coalesce(array_position($2,$3),99))
+              AS better,
+            title,date,popularity,sort_title,disambiguation
          FROM items WHERE id=$1",
     )
     .bind(item_id)
@@ -163,12 +185,13 @@ pub(crate) async fn save(
     .await?;
     let item = Subject {
         id: item_id,
-        kind,
+        kind: before.kind,
         provider,
         language,
-        music,
-        leads: !music && !better,
+        music: before.music,
+        leads: !before.music && !before.better,
         full: english(language),
+        saved: before.saved,
     };
 
     let mut written = if provider == "tmdb"
@@ -372,7 +395,10 @@ async fn descriptions(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Res
            RETURNING 1
          ), up AS (
            INSERT INTO descriptions(item_id,language_id,provider,type,text)
-           SELECT $1,language_id,$2,type,text FROM want
+           SELECT $1,language_id,$2,type,text FROM want w
+           WHERE NOT EXISTS (SELECT FROM descriptions d WHERE d.item_id=$1 AND d.provider=$2
+             AND d.type=w.type AND d.language_id IS NOT DISTINCT FROM w.language_id
+             AND d.text=w.text)
            ON CONFLICT (item_id,provider,type,language_id) DO UPDATE SET text=excluded.text
              WHERE descriptions.text<>excluded.text
            RETURNING 1
@@ -411,7 +437,10 @@ async fn ratings(tx: &mut Tx<'_>, item: &Subject<'_>, ratings: &[Rating]) -> Res
              AND site NOT IN (SELECT site FROM want) RETURNING 1
          ), up AS (
            INSERT INTO ratings(item_id,provider,site,value,scale,votes)
-           SELECT $1,$2,site,value,scale,votes FROM want
+           SELECT $1,$2,site,value,scale,votes FROM want w
+           WHERE NOT EXISTS (SELECT FROM ratings r WHERE r.item_id=$1 AND r.provider=$2
+             AND r.site=w.site
+             AND (r.value,r.scale,r.votes) IS NOT DISTINCT FROM (w.value,w.scale,w.votes))
            ON CONFLICT (item_id,provider,site) DO UPDATE
              SET value=excluded.value,scale=excluded.scale,votes=excluded.votes
              WHERE (ratings.value,ratings.scale,ratings.votes)
@@ -456,7 +485,11 @@ async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Resul
              AND NOT EXISTS (SELECT FROM want w WHERE w.type=a.type AND w.url=a.url) RETURNING 1
          ), up AS (
            INSERT INTO artwork(item_id,provider,type,url,thumbnail_url,language_id,width,height,likes,position)
-           SELECT $1,$2,type,url,thumbnail,language_id,width,height,likes,n FROM want
+           SELECT $1,$2,type,url,thumbnail,language_id,width,height,likes,n FROM want w
+           WHERE NOT EXISTS (SELECT FROM artwork a WHERE a.item_id=$1 AND a.provider=$2
+             AND a.type=w.type AND a.url=w.url
+             AND (a.thumbnail_url,a.language_id,a.width,a.height,a.likes)
+               IS NOT DISTINCT FROM (w.thumbnail,w.language_id,w.width,w.height,w.likes))
            ON CONFLICT (item_id,provider,type,url) DO UPDATE SET
              thumbnail_url=excluded.thumbnail_url,language_id=excluded.language_id,
              width=excluded.width,height=excluded.height,likes=excluded.likes,position=excluded.position
@@ -708,7 +741,11 @@ async fn videos(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u
              AND NOT EXISTS (SELECT FROM want w WHERE w.site=v.site AND w.key=v.key) RETURNING 1
          ), up AS (
            INSERT INTO videos(item_id,provider,site,key,type,title,position)
-           SELECT $1,$2,site,key,type,title,n FROM want
+           SELECT $1,$2,site,key,type,title,n FROM want w
+           -- A video that another provider holds stays as it is.
+           WHERE NOT EXISTS (SELECT FROM videos v WHERE v.item_id=$1 AND v.site=w.site
+             AND v.key=w.key
+             AND (v.provider<>$2 OR (v.type,v.title) IS NOT DISTINCT FROM (w.type,w.title)))
            ON CONFLICT (item_id,site,key) DO UPDATE SET type=excluded.type,title=excluded.title
              WHERE videos.provider=$2
                AND (videos.type,videos.title) IS DISTINCT FROM (excluded.type,excluded.title)
@@ -744,7 +781,10 @@ async fn lyrics(tx: &mut Tx<'_>, item: &Subject<'_>, lyrics: Option<&Lyrics>) ->
     let checksum = |v: &Option<String>| v.as_deref().and_then(|v| hex::decode(v).ok());
     Ok(sqlx::query(
         "INSERT INTO lyrics(item_id,provider,key,instrumental,plain_checksum,synced_checksum)
-         VALUES($1,$2,$3,$4,$5,$6)
+         SELECT $1,$2,$3,$4,$5,$6
+         WHERE NOT EXISTS (SELECT FROM lyrics WHERE item_id=$1 AND provider=$2 AND key=$3
+           AND (instrumental,plain_checksum,synced_checksum)
+             IS NOT DISTINCT FROM ($4,$5::bytea,$6::bytea))
          ON CONFLICT (item_id,provider,key) DO UPDATE SET instrumental=excluded.instrumental,
            plain_checksum=excluded.plain_checksum,synced_checksum=excluded.synced_checksum
          WHERE (lyrics.instrumental,lyrics.plain_checksum,lyrics.synced_checksum) IS DISTINCT FROM
@@ -941,7 +981,11 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
             let language = optional(tx, "language", book.language.as_deref()).await?;
             let format = serde_json::to_value(book.format)?;
             let changed = sqlx::query(
-                "INSERT INTO books(item_id,language_id,format,edition) VALUES($1,$2,$3,$4)
+                "INSERT INTO books(item_id,language_id,format,edition)
+                 SELECT $1,$2,$3,$4
+                 WHERE NOT EXISTS (SELECT FROM books b WHERE b.item_id=$1
+                   AND (b.language_id,b.format,b.edition) IS NOT DISTINCT FROM
+                     (coalesce($2,b.language_id),$3,coalesce($4,b.edition)))
                  ON CONFLICT (item_id) DO UPDATE
                    SET language_id=coalesce(excluded.language_id,books.language_id),
                      format=excluded.format,edition=coalesce(excluded.edition,books.edition)
@@ -1190,6 +1234,10 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
          ), up AS (
            INSERT INTO credits(item_id,provider,person_id,job_id,character,position,guest)
            SELECT $1,$2,w.* FROM want w
+           WHERE NOT EXISTS (SELECT FROM credits c WHERE c.item_id=$1 AND c.provider=$2
+             AND c.person_id=w.person_id AND c.job_id=w.job_id
+             AND c.character IS NOT DISTINCT FROM w.character
+             AND (c.position,c.guest) IS NOT DISTINCT FROM (w.position,w.guest))
            ON CONFLICT (item_id,person_id,job_id,provider,character) DO UPDATE
              SET position=excluded.position,guest=excluded.guest
              WHERE (credits.position,credits.guest) IS DISTINCT FROM (excluded.position,excluded.guest)
@@ -1355,7 +1403,11 @@ async fn relate(
              AND r.other_id NOT IN (SELECT other_id FROM want) RETURNING 1
          ), up AS (
            INSERT INTO relations(item_id,other_id,provider,type,position,score)
-           SELECT item_id,other_id,$1,$2,position,score FROM want
+           SELECT item_id,other_id,$1,$2,position,score FROM want w
+           WHERE NOT EXISTS (SELECT FROM relations r WHERE r.item_id=w.item_id AND r.type=$2
+             AND r.other_id=w.other_id AND r.provider=$1
+             AND (r.position,r.score)
+               IS NOT DISTINCT FROM (coalesce(w.position,r.position),w.score))
            ON CONFLICT (item_id,type,other_id,provider) DO UPDATE
              SET position=coalesce(excluded.position,relations.position),score=excluded.score
              WHERE (relations.position,relations.score) IS DISTINCT FROM
@@ -1819,7 +1871,9 @@ async fn named<'a>(
            RETURNING i.id
          ), described AS (
            INSERT INTO descriptions(item_id,provider,type,text)
-           SELECT id,$6,'overview',overview FROM want WHERE overview<>''
+           SELECT id,$6,'overview',overview FROM want w WHERE overview<>''
+             AND NOT EXISTS (SELECT FROM descriptions d WHERE d.item_id=w.id AND d.provider=$6
+               AND d.type='overview' AND d.language_id IS NULL AND d.text=w.overview)
            ON CONFLICT (item_id,provider,type,language_id) DO UPDATE SET text=excluded.text
              WHERE descriptions.text<>excluded.text
            RETURNING item_id
@@ -1969,7 +2023,10 @@ async fn translated(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resu
            RETURNING item_id
          ), described AS (
            INSERT INTO descriptions(item_id,language_id,provider,type,text)
-           SELECT item_id,$1,'tvdb','overview',overview FROM want WHERE overview<>''
+           SELECT item_id,$1,'tvdb','overview',overview FROM want w WHERE overview<>''
+             AND NOT EXISTS (SELECT FROM descriptions d WHERE d.item_id=w.item_id
+               AND d.provider='tvdb' AND d.type='overview' AND d.language_id=$1
+               AND d.text=w.overview)
            ON CONFLICT (item_id,provider,type,language_id) DO UPDATE SET text=excluded.text
              WHERE descriptions.text<>excluded.text
            RETURNING item_id
@@ -2238,6 +2295,9 @@ async fn watch_offers(
          ), up AS (
            INSERT INTO watch_offers(item_id,provider,country_id,company_id,type,position,url)
            SELECT $1,$2,w.* FROM want w
+           WHERE NOT EXISTS (SELECT FROM watch_offers o WHERE o.item_id=$1
+             AND o.country_id=w.country_id AND o.type=w.type AND o.company_id=w.company_id
+             AND (o.position,o.url) IS NOT DISTINCT FROM (w.position,w.url))
            ON CONFLICT (item_id,country_id,type,company_id) DO UPDATE
              SET position=excluded.position,url=excluded.url
              WHERE (watch_offers.position,watch_offers.url) IS DISTINCT FROM (excluded.position,excluded.url)
@@ -2282,6 +2342,27 @@ async fn chosen(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u6
         .title
         .as_deref()
         .filter(|t| item.full && !t.trim().is_empty());
+    let date = day(facts.date.as_deref());
+    let popularity = popularity.map(|p| p as f32);
+    // Most answers say what is saved. Then nothing is sent.
+    let held = &item.saved;
+    let same_title = !item.leads || title.is_none_or(|t| t == held.title);
+    let same_date = match &date {
+        Some(date) => held.date.as_ref() == Some(date) || !item.leads && held.date.is_some(),
+        None => true,
+    };
+    let same_popularity = match popularity {
+        Some(p) => held.popularity == Some(p) || !item.leads && held.popularity.is_some(),
+        None => true,
+    };
+    if same_title
+        && same_date
+        && same_popularity
+        && (held.sort_title.is_some() || sort_title.is_none())
+        && (held.disambiguation.is_some() || disambiguation.is_none())
+    {
+        return Ok(0);
+    }
     Ok(sqlx::query(
         "UPDATE items SET
            title=CASE WHEN $2 THEN coalesce($3,title) ELSE title END,
@@ -2297,8 +2378,8 @@ async fn chosen(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u6
     .bind(item.id)
     .bind(item.leads)
     .bind(title)
-    .bind(day(facts.date.as_deref()))
-    .bind(popularity.map(|p| p as f32))
+    .bind(date)
+    .bind(popularity)
     .bind(sort_title)
     .bind(disambiguation)
     .execute(&mut **tx)

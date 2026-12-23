@@ -504,7 +504,9 @@ async fn keep_video(
             DELETE FROM videos WHERE item_id=$1 AND provider='youtube' AND key<>$2
          )
          INSERT INTO videos AS v(item_id,provider,site,key,type,title)
-         VALUES($1,'youtube','youtube',$2,'music video',$3)
+         SELECT $1,'youtube','youtube',$2,'music video',$3
+         WHERE NOT EXISTS (SELECT FROM videos WHERE item_id=$1 AND site='youtube' AND key=$2
+           AND title IS NOT DISTINCT FROM $3)
          ON CONFLICT(item_id,site,key) DO UPDATE SET title=excluded.title
          WHERE v.title IS DISTINCT FROM excluded.title",
     )
