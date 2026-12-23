@@ -281,8 +281,9 @@ async fn search(
         return Err(invalid());
     }
     let kind = q.kind.as_deref();
+    let exact = q.exact == Some(true);
     let local = async || {
-        catalog::search::all(&pool, &q.q, kind, lang, q.year, limit, offset)
+        catalog::search::find(&pool, &q.q, kind, lang, q.year, limit, offset, exact)
             .await
             .map_err(ApiError::unavailable)
     };
@@ -293,7 +294,7 @@ async fn search(
     use catalog::found::{self, Ask, Progress};
     let mut kinds = kind.map_or_else(|| found::GENERAL.to_vec(), |kind| vec![kind]);
     kinds.retain(|kind| !hits.iter().any(|hit| hit.exact && hit.kind == *kind));
-    if offset == 0 && !kinds.is_empty() {
+    if offset == 0 && !kinds.is_empty() && !exact && q.saved != Some(true) {
         let ask = Ask {
             query: &q.q,
             kinds: &kinds,

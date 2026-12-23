@@ -566,7 +566,7 @@ pub(crate) async fn titled_artists(pool: &PgPool, name: &str, language: &str) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn find(
+pub(crate) async fn find(
     pool: &PgPool,
     query: &str,
     kind: Option<&str>,

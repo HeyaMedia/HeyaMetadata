@@ -172,6 +172,9 @@ async fn roles(
                 if let Err(error) = applied.await {
                     tracing::warn!(%error, "could not apply the ClickHouse migrations");
                 }
+                if let Err(error) = archive::log_sizes().await {
+                    tracing::warn!(%error, "could not read the ClickHouse table sizes");
+                }
                 std::future::pending().await
             });
         }

@@ -128,7 +128,7 @@ fn report(minute: &mut Minute) {
             c.bytes,
         );
     }
-    tracing::debug!(
+    tracing::info!(
         seconds,
         calls,
         ms,

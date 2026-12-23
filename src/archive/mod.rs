@@ -17,6 +17,30 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+/// Log what each ClickHouse table and its indexes take.
+pub(crate) async fn log_sizes() -> Result<()> {
+    let rows = ClickHouse::connect()?
+        .query(
+            "SELECT concat(p.table,' rows=',toString(p.rows),
+                 ' disk=',formatReadableSize(p.disk),' columns=',formatReadableSize(p.packed),
+                 ' unpacked=',formatReadableSize(p.raw),' indexes=',formatReadableSize(i.bytes))
+             FROM (SELECT table,sum(rows) AS rows,sum(bytes_on_disk) AS disk,
+                     sum(data_compressed_bytes) AS packed,sum(data_uncompressed_bytes) AS raw
+                 FROM system.parts WHERE active AND database=currentDatabase() GROUP BY table) p
+             LEFT JOIN (SELECT table,sum(data_compressed_bytes) AS bytes
+                 FROM system.data_skipping_indices WHERE database=currentDatabase()
+                 GROUP BY table) i ON i.table=p.table
+             ORDER BY p.disk DESC FORMAT TSVRaw",
+            &[],
+            vec![],
+        )
+        .await?;
+    for row in rows.lines() {
+        tracing::info!("ClickHouse table {row}");
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Create the archive tables in a dedicated ClickHouse database.
