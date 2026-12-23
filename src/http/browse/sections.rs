@@ -1,7 +1,6 @@
 use super::{data::Node, record::View, *};
 use crate::catalog::model::{Link, Record, SeasonRange};
 
-use sqlx::types::Json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn link_image(link: &Link) -> Option<String> {
@@ -99,18 +98,14 @@ fn label_for(rel: &str, kind: &str) -> String {
     name.into()
 }
 
-fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
+fn href(link: &Link, parent: Uuid) -> Option<String> {
     if link.relation == "event"
         && let Some(id) = link
             .external_ids
             .get("musicbrainz")
             .and_then(|v| catalog::music::mbid(v))
     {
-        return Some(if crate::musicbrainz::read_enabled() {
-            format!("/catalog/{id}")
-        } else {
-            format!("https://musicbrainz.org/event/{id}")
-        });
+        return Some(format!("/catalog/{id}"));
     }
     if let Some(target) = &link.target
         && target.kind == "artist"
@@ -119,13 +114,15 @@ fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
     {
         return Some(format!("/catalog/{mbid}"));
     }
-    if let Some(target) = link.entity_id.filter(|id| {
-        known.contains(id) && !matches!(link.relation.as_str(), "track" | "store_track")
-    }) {
-        return Some(format!("/catalog/{target}"));
-    }
     if let Some(id) = link.entity_id {
-        return Some(format!("/catalog/{id}?from={parent}"));
+        // A track keeps the list that it was opened from.
+        return Some(
+            if matches!(link.relation.as_str(), "track" | "store_track") {
+                format!("/catalog/{id}?from={parent}")
+            } else {
+                format!("/catalog/{id}")
+            },
+        );
     }
     if link.relation == "url" {
         return catalog::music::relationship_url(&link.title).map(|url| esc(url.as_str()));
@@ -145,12 +142,11 @@ fn href(link: &Link, parent: Uuid, known: &BTreeSet<Uuid>) -> Option<String> {
 fn row_html(
     link: &Link,
     parent: Uuid,
-    known: &BTreeSet<Uuid>,
     art: Option<String>,
     similar_sources: Option<&str>,
 ) -> String {
     let rel = &*link.relation;
-    let url = href(link, parent, known);
+    let url = href(link, parent);
     let person = matches!(rel, "cast" | "crew" | "guest_stars" | "creator");
     let is_external = url
         .as_ref()
@@ -420,48 +416,12 @@ fn is_album(key: &str) -> bool {
     )
 }
 
-// Include published children even when the provider's embedded list omitted
-// them (e.g. a direct episode lookup, or a release beyond its first results).
-pub(super) fn supplement(links: &mut Vec<Link>, kind: &str, nodes: &[Node]) {
-    let present: BTreeSet<_> = links.iter().filter_map(|l| l.entity_id).collect();
-    for node in nodes
-        .iter()
-        .filter(|n| n.depth > 0 && !present.contains(&n.id))
-    {
-        let rel = match (kind, node.kind.as_str()) {
-            ("artist", "recording") => "recordings",
-            ("artist", "work") => "works",
-            ("release_group", "release") => "release",
-            ("recording", "work") => "work",
-            ("tv" | "anime", "season" | "anime_season") => "season",
-            ("season" | "anime_season", "episode" | "anime_episode") if node.depth == 1 => {
-                "episode"
-            }
-            _ => continue,
-        };
-        let position = match node.detail.as_deref() {
-            Some(Detail::Episode(e) | Detail::AnimeEpisode(e)) => Some(e.episode),
-            Some(Detail::Season(s) | Detail::AnimeSeason(s)) => Some(s.number),
-            _ => None,
-        };
-        links.push(Link {
-            relation: rel.into(),
-            source: node.musicbrainz.as_ref().map(|_| "musicbrainz".to_owned()),
-            entity_id: Some(node.id),
-            title: node.title.clone(),
-            date: node.date.clone(),
-            position,
-            role: node.detail.as_deref().and_then(summary),
-            ..Default::default()
-        });
-    }
-}
-
 struct Context<'a> {
     similar: BTreeMap<Uuid, String>,
     order: &'a [SeasonRange],
-    nodes: BTreeMap<Uuid, &'a Node>,
-    known: BTreeSet<Uuid>,
+    cover: Option<String>,
+    /// How many episodes each listed season has.
+    episodes: BTreeMap<Uuid, i32>,
     releases: BTreeMap<Uuid, catalog::discography::DiscographyItem>,
 }
 
@@ -477,28 +437,14 @@ impl Context<'_> {
         };
         let mut html = format!(r#"<ul class="items {layout}">"#);
         for &l in items {
-            let node = l.entity_id.and_then(|id| self.nodes.get(&id));
-            let art = node.and_then(|n| {
-                n.cover().or_else(|| {
-                    if n.kind != "recording" && n.kind != "work" {
-                        return None;
-                    }
-                    n.path
-                        .iter()
-                        .rev()
-                        .filter_map(|id| self.nodes.get(id))
-                        .filter(|p| matches!(p.kind.as_str(), "release" | "release_group"))
-                        .find_map(|p| p.cover())
-                })
-            });
             if is_album(key)
                 && let Some(group) = l.entity_id.and_then(|id| self.releases.get(&id))
             {
-                html.push_str(&discography::card(group, art));
+                html.push_str(&discography::card(group, None));
             } else if matches!(key, "studio" | "network") {
                 html.push_str(&studios::tile(l));
             } else if key == "season"
-                && let Some(url) = href(l, parent, &self.known)
+                && let Some(url) = href(l, parent)
             {
                 let part = self.order.iter().find(|p| Some(p.season) == l.position);
                 let year = l
@@ -510,7 +456,9 @@ impl Context<'_> {
                 let count = if let Some(part) = part {
                     Some(plural(part.episode_count(), "episode"))
                 } else {
-                    node.and_then(|n| n.detail.as_deref()).and_then(summary)
+                    l.entity_id
+                        .and_then(|id| self.episodes.get(&id))
+                        .map(|&n| plural(n, "episode"))
                 };
                 let meta = [year, count]
                     .into_iter()
@@ -519,9 +467,8 @@ impl Context<'_> {
                     .join(" · ");
                 let cover = part
                     .and_then(|p| preview(p.poster.as_deref()?))
-                    .or(art)
                     .or_else(|| link_image(l))
-                    .or_else(|| self.nodes.get(&parent)?.cover());
+                    .or_else(|| self.cover.clone());
                 write!(
                     html,
                     r#"<li><a href="{url}">{}<span><b>{}</b><small>{meta}</small></span></a></li>"#,
@@ -537,7 +484,7 @@ impl Context<'_> {
                 } else {
                     None
                 };
-                html.push_str(&row_html(l, parent, &self.known, art, label));
+                html.push_str(&row_html(l, parent, None, label));
             }
         }
         html + "</ul>"
@@ -655,23 +602,19 @@ fn provider_seasons(
 /// Returns the section shortcuts separately so the page can place them in its record bar.
 pub(super) async fn connections(
     pool: &PgPool,
-    r: Option<&Record>,
+    r: &Record,
     node: &Node,
     view: &View,
-    nodes: &[Node],
+    mut links: Vec<Link>,
 ) -> Result<(String, String, Vec<String>), ApiError> {
     let kind = node.kind.as_str();
-    let lang = r.map_or("en-US", |r| &r.language);
-    let mut snapshot = crate::archive::catalog::scope(pool, &[node.id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let mut links = sqlx::query_scalar::<_,Json<Vec<Link>>>(
-        "SELECT links FROM projection WHERE entity_id=$1
-           ORDER BY (language=$2) DESC,(language='und') DESC,(language='en-US') DESC,language LIMIT 1")
-        .bind(node.id).bind(lang).fetch_optional(&mut *snapshot).await.map_err(ApiError::unavailable)?
-        .map(|r|r.0).unwrap_or_default();
-    drop(snapshot);
-    supplement(&mut links, kind, nodes);
+    for link in &mut links {
+        if link.relation == "mapped_episode" {
+            link.relation = "episode".into();
+        }
+    }
+    // Mapped seasons are listed with the other episode orders, not here.
+    links.retain(|l| l.relation != "season" || l.position.is_none_or(|n| n >= 0));
     if kind == "recording"
         && let Some(matches) = catalog::recordings::matches(pool, node.id)
             .await
@@ -710,8 +653,8 @@ pub(super) async fn connections(
             true
         });
     }
-    let order = match r.map(|r| &r.detail) {
-        Some(Detail::Anime(series)) => series.season_order.as_slice(),
+    let order = match &r.detail {
+        Detail::Anime(series) => series.season_order.as_slice(),
         _ => &[],
     };
     let series = matches!(kind, "tv" | "anime");
@@ -722,33 +665,46 @@ pub(super) async fn connections(
     };
     // The filmography already shows these titles; this is their ranking for clients.
     links.retain(|l| l.relation != "known_for");
-    let ids: Vec<_> = links.iter().filter_map(|l| l.entity_id).collect();
-    let known: Vec<Uuid> =
-        sqlx::query_scalar("SELECT DISTINCT entity_id FROM projection WHERE entity_id=ANY($1)")
-            .bind(ids)
-            .fetch_all(pool)
-            .await
-            .map_err(ApiError::unavailable)?;
-    let known = known.into_iter().collect();
     let releases = if kind == "artist" {
         links.extend(youtube::artist_matches(pool, node.id).await?);
-        discography::collect(pool, node.id, &mut links, &known).await?
+        discography::collect(pool, node.id, &mut links).await?
     } else {
         BTreeMap::new()
+    };
+    let seasons: Vec<Uuid> = links
+        .iter()
+        .filter(|l| l.relation == "season")
+        .filter_map(|l| l.entity_id)
+        .collect();
+    let episodes: Vec<(Uuid, i32)> = if seasons.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT i.uuid,s.episode_count FROM items i JOIN seasons s ON s.item_id=i.id
+             WHERE i.uuid=ANY($1) AND s.episode_count IS NOT NULL",
+        )
+        .bind(&seasons)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?
     };
     let ctx = Context {
         similar: similar_rows(&mut links),
         order,
         releases,
-        nodes: nodes.iter().map(|n| (n.id, n)).collect(),
-        known,
+        cover: node.cover(),
+        episodes: episodes.into_iter().collect(),
     };
     let mut groups = shelves(&links, kind);
     let mut out = String::from(r#"<section class="connections" id="connections">"#);
     let mut track_count = 0;
     let mut providers = Vec::new();
     if matches!(kind, "release_group" | "release") {
-        let artist = tracks::artist(nodes, view.from);
+        let artist = links
+            .iter()
+            .find(|l| l.relation == "artist_credit")
+            .and_then(|l| l.entity_id)
+            .or(view.from);
         let album =
             tracks::overview(pool, node.id, artist, &links, view.track_source.as_deref()).await?;
         out.push_str(&album.html);
@@ -859,10 +815,7 @@ pub(super) async fn connections(
         let map = if key == "similar" && super::graph::has(&node.kind) {
             format!(
                 r#"<a class="section-map" href="/catalog/{}/graph?only={key}">{}Map</a>"#,
-                node.musicbrainz
-                    .as_deref()
-                    .and_then(|v| v.parse::<Uuid>().ok())
-                    .unwrap_or(node.id),
+                node.id,
                 icon("graph")
             )
         } else {

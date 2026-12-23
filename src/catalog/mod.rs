@@ -17,7 +17,6 @@ pub mod fingerprint;
 pub mod flows;
 pub mod found;
 pub mod lookup;
-mod merge;
 pub mod model;
 pub mod music;
 pub mod optional;

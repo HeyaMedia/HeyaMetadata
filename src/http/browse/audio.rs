@@ -21,46 +21,64 @@ fn state(state: &'static str) -> Json<Clip> {
 }
 
 async fn resolve(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<Track, ApiError> {
-    let mut tx = crate::archive::catalog::scope(pool, &[parent])
-        .await
-        .map_err(ApiError::unavailable)?;
     let ids: Option<(String, String)> = sqlx::query_as(
-        "SELECT a.value,t.value FROM projection p
-         JOIN entity album ON album.id=p.entity_id AND NOT album.retired AND album.kind='release'
-         JOIN claim a ON a.entity_id=p.entity_id AND a.scheme='deezer' AND a.kind='release'
-         JOIN entity song ON song.id=$2 AND NOT song.retired AND song.kind='recording'
-         JOIN claim t ON t.entity_id=song.id AND t.scheme='deezer' AND t.kind='recording'
-         WHERE p.entity_id=$1 AND p.language='und' AND EXISTS (
-             SELECT FROM jsonb_array_elements(p.links) l WHERE l->>'relation'='store_track'
-             AND l->>'source'='deezer' AND l->>'entity_id'=$2::text
-             AND l#>>'{target,scheme}'='deezer' AND l#>>'{target,kind}'='recording'
-             AND l#>>'{target,value}'=t.value)",
+        "SELECT a.value,t.value FROM items p
+         JOIN items s ON s.uuid=$2 AND s.kind='song'
+         JOIN external_ids a ON a.item_id=p.id AND a.provider='deezer'
+         JOIN external_ids t ON t.item_id=s.id AND t.provider='deezer'
+         WHERE p.uuid=$1 AND p.kind='release'
+           AND EXISTS(SELECT FROM tracks x WHERE x.release_id=p.id AND x.song_id=s.id)
+         LIMIT 1",
     )
     .bind(parent)
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await
     .map_err(ApiError::unavailable)?;
-    drop(tx);
     let (album, id) = ids
         .filter(|(a, t)| catalog::lookup::positive(a) && catalog::lookup::positive(t))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
     Ok(Track { album, id })
 }
 
+/// The preview address of one track in Deezer's answer about its album.
+fn clip(body: &[u8], track: &str) -> Option<String> {
+    let data: serde_json::Value = serde_json::from_slice(body).ok()?;
+    data["tracks"]["data"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"].as_u64().is_some_and(|id| id.to_string() == track))?["preview"]
+        .as_str()
+        .filter(|url| movies::clips::allowed(url))
+        .map(str::to_owned)
+}
+
 async fn read(pool: &PgPool, track: &Track) -> Result<Json<Clip>, ApiError> {
-    let result:Option<(String,Option<String>)> = sqlx::query_as(
-        "SELECT s.state,CASE WHEN s.state='ready' AND s.fresh_until>now() THEN p.clips->>$2::text END
-         FROM source_record s LEFT JOIN deezer_preview p USING(generation)
-         WHERE s.provider='deezer' AND s.kind='album_preview' AND s.external=$1 AND s.language='und'"
-    ).bind(&track.album).bind(&track.id).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
-    Ok(match result {
-        Some((s, _)) if s == "running" || s == "queued" => state("pending"),
-        Some((s, Some(url))) if s == "ready" && movies::clips::allowed(&url) => Json(Clip {
-            state: "ready",
-            url: Some(url),
-        }),
-        Some((s, _)) if s == "failed" => state("failed"),
+    // The addresses are signed and expire, so only a fresh answer serves.
+    let found: Option<(i32, String, bool)> = sqlx::query_as(
+        "SELECT id,state,coalesce(checked_at>now()-interval '5 minutes',false) FROM sources
+         WHERE provider='deezer' AND section='album_preview' AND key=$1",
+    )
+    .bind(&track.album)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    Ok(match found {
+        Some((_, s, _)) if s == "running" || s == "waiting" => state("pending"),
+        Some((source, s, true)) if s == "ready" => {
+            let mut conn = pool.acquire().await.map_err(ApiError::unavailable)?;
+            let body = crate::sources::body(&mut conn, source)
+                .await
+                .map_err(ApiError::unavailable)?;
+            match body.and_then(|body| clip(&body, &track.id)) {
+                Some(url) => Json(Clip {
+                    state: "ready",
+                    url: Some(url),
+                }),
+                None => state("missing"),
+            }
+        }
+        Some((_, s, _)) if s == "failed" => state("failed"),
         _ => state("missing"),
     })
 }

@@ -1,4 +1,4 @@
-//! Search as you type over saved names and IDs. Reads only.
+//! Search as you type over saved names. Reads only.
 use super::*;
 use axum::Json;
 use serde::Serialize;
@@ -28,17 +28,6 @@ struct Suggestion {
     shape: &'static str,
 }
 
-#[derive(sqlx::FromRow)]
-struct Hit {
-    id: Uuid,
-    kind: String,
-    score: f64,
-    title: Option<String>,
-    year: Option<String>,
-    context: Option<String>,
-    art: sqlx::types::Json<Vec<Image>>,
-}
-
 pub(super) async fn suggest(
     State(pool): State<PgPool>,
     Query(ask): Query<Ask>,
@@ -53,105 +42,42 @@ pub(super) async fn suggest(
             results: Vec::new(),
         }));
     }
-    let mut results = published(&pool, &query).await?;
-    if results.is_empty() && !crate::archive::catalog_enabled() {
-        results = saved(&pool, &query).await?;
-    }
+    let results = found(&pool, &query).await?;
     Ok(Json(Suggestions { query, results }))
 }
 
-async fn published(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
-    let f = Filters {
-        q: query.into(),
-        limit: LIMIT,
-        sort: Filters::default_sort("").into(),
-        ..Default::default()
-    };
-    let tiles = data::tiles(pool, &f, false)
+/// The kinds that a suggestion can be.
+const KINDS: [&str; 5] = ["movie", "tv", "anime", "artist", "person"];
+
+/// Exact names first, then the best known.
+async fn found(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
+    let ids: Vec<i32> = data::found(pool, query, &KINDS, LIMIT)
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut tiles = data::load(pool, &ids, 0)
         .await
         .map_err(ApiError::unavailable)?;
+    let name = catalog::lookup::name_key(query);
+    tiles.sort_by(|a, b| {
+        let exact = |t: &data::Tile| catalog::lookup::name_key(&t.title) == name;
+        exact(b)
+            .cmp(&exact(a))
+            .then_with(|| b.popularity().total_cmp(&a.popularity()))
+    });
     Ok(tiles
         .into_iter()
-        .map(|t| (t.summary(), t))
-        .map(|(context, t)| Suggestion {
+        .take(LIMIT as usize)
+        .map(|t| Suggestion {
             href: t.href(),
-            title: t.title,
-            kind: label(&t.kind),
-            year: t.year,
-            context,
+            context: t.summary(),
             image: cover(&t.art),
             shape: shape(&t.kind),
-        })
-        .collect())
-}
-
-async fn saved(pool: &PgPool, query: &str) -> Result<Vec<Suggestion>, ApiError> {
-    let low = query.to_lowercase();
-    let escaped = low
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    let mut tx = pool.begin().await.map_err(ApiError::unavailable)?;
-    // Allow one or two mistyped letters in a word.
-    sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.45")
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let hits: Vec<Hit> = sqlx::query_as(include_str!("search.sql"))
-        .bind(&low)
-        .bind(format!("%{escaped}%"))
-        .bind(catalog::lookup::name_key(query))
-        .bind(format!("{escaped}%"))
-        .bind(LIMIT)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(ApiError::unavailable)?;
-    tx.commit().await.map_err(ApiError::unavailable)?;
-    // With an exact or prefix match on top, drop hits that only resemble the query.
-    let floor = if hits.first().is_some_and(|h| h.score >= 2.0) {
-        1.0
-    } else {
-        0.0
-    };
-    let artist_ids: Vec<_> = hits
-        .iter()
-        .filter(|h| h.kind == "artist")
-        .map(|h| h.id)
-        .collect();
-    let mut mbids = std::collections::HashMap::new();
-    if !artist_ids.is_empty() {
-        let claims: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT entity_id,value FROM claim WHERE kind='artist' AND scheme='musicbrainz'
-               AND entity_id=ANY($1) ORDER BY value",
-        )
-        .bind(&artist_ids)
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable)?;
-        for (id, value) in claims {
-            if let Ok(mbid) = Uuid::parse_str(&value) {
-                mbids.entry(id).or_insert(mbid);
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    Ok(hits
-        .into_iter()
-        .filter(|h| h.score >= floor)
-        // Editions of one album often share a title. Show it once.
-        .filter(|h| {
-            h.kind == "artist" || seen.insert((h.title.clone(), h.kind.clone(), h.context.clone()))
-        })
-        .filter_map(|h| {
-            Some(Suggestion {
-                href: format!("/catalog/{}", mbids.get(&h.id).copied().unwrap_or(h.id)),
-                title: h.title?,
-                kind: label(&h.kind),
-                year: h.year.filter(|y| !y.is_empty()),
-                context: h.context,
-                image: cover(&h.art),
-                shape: shape(&h.kind),
-            })
+            kind: label(&t.kind),
+            year: t.year,
+            title: t.title,
         })
         .collect())
 }

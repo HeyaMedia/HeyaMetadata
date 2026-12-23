@@ -38,8 +38,6 @@ mod previews;
 mod readiness;
 #[path = "service/recommendations.rs"]
 mod recommendations;
-#[path = "service/scale.rs"]
-mod scale;
 #[path = "service/scheduler.rs"]
 mod scheduler;
 #[path = "service/store_search.rs"]

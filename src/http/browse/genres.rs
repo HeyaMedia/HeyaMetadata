@@ -2,10 +2,7 @@
 //! genres are far more numerous and fine-grained. A genre's page shows every
 //! title in it, in sections that the bar under the masthead jumps between.
 use super::*;
-use crate::{
-    archive::{self, ClickHouse},
-    catalog::{search, served},
-};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::http) enum Scope {
@@ -64,124 +61,84 @@ impl Scope {
     }
 }
 
-#[derive(sqlx::FromRow)]
 struct Genre {
     name: String,
     titles: i64,
-    art: sqlx::types::Json<Vec<Vec<Image>>>,
-}
-
-#[derive(Deserialize)]
-pub(in crate::http) struct PublishedGenre {
-    pub name: String,
-    pub titles: i64,
-    covers: Vec<(Uuid, String)>,
-}
-
-/// Count distinct titles in the preferred edition. Only keep keys for
-/// the three most rated covers, even for genres with many titles.
-pub(in crate::http) async fn published(
-    db: &ClickHouse,
-    kinds: &[&str],
-    page: Option<(i64, i64)>,
-) -> anyhow::Result<Vec<PublishedGenre>> {
-    if served::ON {
-        return counted(served::pool()?, kinds, page).await;
-    }
-    let order = match page {
-        Some((limit, offset)) => format!("key LIMIT {limit} OFFSET {offset}"),
-        None => "titles DESC,key".into(),
-    };
-    let sql = format!(
-        "WITH chosen AS (
-            SELECT entity_id,language,genres,votes,has_cover
-            FROM heya_catalog WHERE deleted=0 AND notEmpty(genres) AND has(splitByChar(',',{{kinds:String}}),kind)
-            ORDER BY entity_id,language!='en-US',language!='und',language LIMIT 1 BY entity_id
-         ), tagged AS (
-            SELECT entity_id,language,g,lowerUTF8(g) AS key,votes,has_cover,
-                count() OVER (PARTITION BY g) AS frequency
-            FROM chosen ARRAY JOIN genres AS g WHERE notEmpty(trimBoth(g))
-         )
-         SELECT argMin(g,(-toInt64(frequency),g)) AS name,uniqExact(entity_id) AS titles,
-            arrayMap(x->(x.2,x.3),groupArraySortedIf(3)((-toInt64(votes),entity_id,language),has_cover)) AS covers
-         FROM tagged GROUP BY key ORDER BY {order}
-         SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow"
-    );
-    let response = db
-        .query(&sql, &[("kinds", &kinds.join(","))], vec![])
-        .await?;
-    response
-        .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
-}
-
-/// The same from the rows, in one grouped statement.
-async fn counted(
-    pool: &PgPool,
-    kinds: &[&str],
-    page: Option<(i64, i64)>,
-) -> anyhow::Result<Vec<PublishedGenre>> {
-    let order = match page {
-        Some(_) => "key",
-        None => "titles DESC,key",
-    };
-    let (limit, offset) = page.map_or((None, 0), |(limit, offset)| (Some(limit), offset));
-    let rows: Vec<(String, i64, Vec<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT coalesce((SELECT g.name FROM genre_name n JOIN genre g ON g.id=n.genre
-                    WHERE lower(n.name)=counted.key LIMIT 1),key) AS name,titles,covers FROM (
-            SELECT g AS key,count(*) AS titles,
-                coalesce((array_agg(p.entity_id ORDER BY p.votes DESC,p.entity_id)
-                    FILTER (WHERE p.has_cover))[1:3],'{{}}') AS covers
-            FROM projection p CROSS JOIN LATERAL unnest(p.genre_keys) g
-            WHERE p.main AND p.visible AND p.kind=ANY($1)
-            GROUP BY g
-         ) counted ORDER BY {order} LIMIT $2 OFFSET $3"
-    )))
-    .bind(kinds)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(name, titles, covers)| PublishedGenre {
-            name,
-            titles,
-            covers: covers.into_iter().map(|id| (id, String::new())).collect(),
-        })
-        .collect())
-}
-
-async fn published_cards(scope: Scope) -> anyhow::Result<Vec<Genre>> {
-    let db = ClickHouse::connect()?;
-    let rows = published(&db, &scope.kinds(), None).await?;
-    let ids = rows
-        .iter()
-        .take(CARDS)
-        .flat_map(|g| g.covers.iter().cloned())
-        .collect::<Vec<_>>();
-    let art = data::artwork(&db, &ids).await?;
-    Ok(rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, row)| Genre {
-            name: row.name,
-            titles: row.titles,
-            art: sqlx::types::Json(if index < CARDS {
-                row.covers
-                    .into_iter()
-                    .filter_map(|(id, _)| art.get(&id).cloned())
-                    .collect()
-            } else {
-                Vec::new()
-            }),
-        })
-        .collect())
+    art: Vec<Vec<Image>>,
 }
 
 /// The most used genres get a card. The long tail follows as plain links.
 const CARDS: usize = 60;
+/// Titles of a rare genre are counted up to here; common ones are estimated.
+const COUNTED: i64 = 1_000;
+
+/// Every genre of a scope, the most used first. MusicBrainz names the genres
+/// of music; the others belong to films and shows.
+async fn ranked(pool: PgPool, scope: Scope) -> anyhow::Result<Vec<Genre>> {
+    let kinds: &[&str] = if scope == Scope::Music {
+        &["artist", "album"]
+    } else {
+        &["movie", "show", "collection"]
+    };
+    let rows: Vec<(String, i64, Vec<i32>)> = sqlx::query_as(
+        "WITH common AS (
+           SELECT v.genre,(v.share*greatest(c.reltuples,0))::bigint AS n
+           FROM pg_stats s JOIN pg_class c ON c.oid='heya.item_genres'::regclass
+           CROSS JOIN LATERAL unnest(s.most_common_vals::text::int[],s.most_common_freqs)
+             AS v(genre,share)
+           WHERE s.schemaname='heya' AND s.tablename='item_genres' AND s.attname='genre_id'),
+         each AS (
+           SELECT g.name,coalesce(common.n,
+               (SELECT count(*) FROM (SELECT DISTINCT item_id FROM item_genres x
+                  WHERE x.genre_id=g.id LIMIT $3) x)) AS n,g.id
+           FROM genres g LEFT JOIN common ON common.genre=g.id
+           WHERE g.type='genre' AND (g.musicbrainz_id IS NOT NULL)=$1
+             AND EXISTS(SELECT FROM (SELECT item_id FROM item_genres x WHERE x.genre_id=g.id
+                   LIMIT 50) x JOIN items i ON i.id=x.item_id WHERE i.kind::text=ANY($2))),
+         named AS (
+           SELECT min(name) AS name,sum(n)::bigint AS n,array_agg(id) AS ids
+           FROM each GROUP BY lower(name)),
+         ordered AS (
+           SELECT *,row_number() OVER (ORDER BY n DESC,lower(name)) AS at FROM named)
+         SELECT o.name,o.n,coalesce(covers.ids,'{}')
+         FROM ordered o LEFT JOIN LATERAL (
+           SELECT array_agg(id) AS ids FROM (
+             SELECT i.id FROM (SELECT item_id FROM item_genres WHERE genre_id=ANY(o.ids)
+                 LIMIT 300) x
+             JOIN items i ON i.id=x.item_id
+             WHERE o.at<=$4 AND i.image_id IS NOT NULL AND i.kind::text=ANY($2)
+             GROUP BY i.id ORDER BY i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,i.id
+             LIMIT 3) best) covers ON true
+         ORDER BY o.at",
+    )
+    .bind(scope == Scope::Music)
+    .bind(kinds)
+    .bind(COUNTED)
+    .bind(CARDS as i64)
+    .fetch_all(&pool)
+    .await?;
+    let ids: Vec<i32> = rows.iter().flat_map(|r| r.2.iter().copied()).collect();
+    let mut tiles = data::load(&pool, &ids, 0).await?.into_iter();
+    Ok(rows
+        .into_iter()
+        .map(|(name, titles, covers)| Genre {
+            name,
+            titles,
+            art: tiles.by_ref().take(covers.len()).map(|t| t.art).collect(),
+        })
+        .collect())
+}
+
+async fn cards(pool: &PgPool, scope: Scope) -> anyhow::Result<Arc<Vec<Genre>>> {
+    static SCREEN: kept::Kept<Vec<Genre>> = kept::Kept::new();
+    static MUSIC: kept::Kept<Vec<Genre>> = kept::Kept::new();
+    let slot = if scope == Scope::Music {
+        &MUSIC
+    } else {
+        &SCREEN
+    };
+    slot.get(ranked(pool.clone(), scope)).await
+}
 
 /// A fan of up to three covers.
 fn fan(art: &[Vec<Image>]) -> String {
@@ -215,17 +172,7 @@ pub(super) async fn music_genre(
 }
 
 async fn index(pool: &PgPool, scope: Scope) -> Result<Html<String>, ApiError> {
-    let genres: Vec<Genre> = if archive::catalog_enabled() {
-        published_cards(scope)
-            .await
-            .map_err(ApiError::unavailable)?
-    } else {
-        sqlx::query_as(include_str!("genres.sql"))
-            .bind(scope.kinds())
-            .fetch_all(pool)
-            .await
-            .map_err(ApiError::unavailable)?
-    };
+    let genres = cards(pool, scope).await.map_err(ApiError::unavailable)?;
     let title = if scope == Scope::Music {
         "Music genres"
     } else {
@@ -333,24 +280,10 @@ async fn titles(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<data::Tile>, ApiError> {
-    if archive::catalog_enabled() {
-        return data::published_tiles(search::Query {
-            kinds: &[kind],
-            genre: key,
-            sort: "votes",
-            limit,
-            offset,
-            ..Default::default()
-        })
+    let (ids, total) = data::genre(pool, key, kind, offset, limit)
         .await
-        .map_err(ApiError::unavailable);
-    }
-    sqlx::query_as(include_str!("genre.sql"))
-        .bind(key)
-        .bind(vec![kind])
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
+        .map_err(ApiError::unavailable)?;
+    data::load(pool, &ids, total)
         .await
         .map_err(ApiError::unavailable)
 }
@@ -429,8 +362,7 @@ async fn page(pool: &PgPool, scope: Scope, name: &str) -> Result<Html<String>, A
     let name = sections
         .iter()
         .flat_map(|s| &s.3)
-        .filter_map(|r| r.genres.as_deref())
-        .flatten()
+        .flat_map(|r| &r.genres)
         .find(|g| g.to_lowercase() == key)
         .map_or(name.trim(), String::as_str)
         .to_owned();

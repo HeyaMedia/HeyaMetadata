@@ -25,12 +25,20 @@ async fn checked(pool: &PgPool, parent: Uuid, id: Uuid) -> Result<SourceKey, Api
 }
 
 async fn read(pool: &PgPool, key: &SourceKey) -> Result<Json<Match>, ApiError> {
-    let result:Option<(String,Option<String>,Option<sqlx::types::Json<video::Video>>)>=sqlx::query_as(
-        "SELECT state,error_code,CASE WHEN state='ready' AND fresh_until>now() THEN document END
-         FROM source_record WHERE provider='youtube' AND kind='track_video' AND external=$1 AND language='und'"
-    ).bind(&key.external).fetch_optional(pool).await.map_err(ApiError::unavailable)?;
+    let result: Option<(String, Option<String>, bool, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT s.state,s.error,coalesce(s.checked_at>now()-interval '14 days',false),
+               v.key,v.title
+             FROM sources s
+             LEFT JOIN videos v ON v.item_id=s.item_id AND v.site='youtube' AND v.provider='youtube'
+             WHERE s.provider='youtube' AND s.section='track_video' AND s.key=$1",
+        )
+        .bind(&key.external)
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
     Ok(match result {
-        Some((_, Some(reason), _))
+        Some((_, Some(reason), ..))
             if matches!(
                 reason.as_str(),
                 "provider_quota"
@@ -42,12 +50,18 @@ async fn read(pool: &PgPool, key: &SourceKey) -> Result<Json<Match>, ApiError> {
         {
             state("paused")
         }
-        Some((s, _, _)) if s == "queued" || s == "running" => state("pending"),
-        Some((_, _, Some(v))) if video::valid_id(&v.video) => Json(Match {
-            state: "ready",
-            video: Some(v.0),
-        }),
-        Some((s, _, _)) if s == "failed" => state("failed"),
+        Some((s, ..)) if s == "waiting" || s == "running" => state("pending"),
+        Some((s, _, true, Some(id), title)) if s == "ready" && video::valid_id(&id) => {
+            Json(Match {
+                state: "ready",
+                video: Some(video::Video {
+                    video: id,
+                    title: title.unwrap_or_default(),
+                    channel: String::new(),
+                }),
+            })
+        }
+        Some((s, ..)) if s == "failed" => state("failed"),
         _ => state("missing"),
     })
 }
@@ -100,55 +114,37 @@ pub(super) async fn cached(
     }
 }
 
-// Artist pages reuse current, already-resolved matches. A cached match
-// alone cannot establish that an album belongs to the requested artist.
+// Artist pages list the videos already found for their songs.
 pub(super) async fn artist_matches(pool: &PgPool, id: Uuid) -> Result<Vec<Link>, ApiError> {
-    let parents: Vec<Uuid> = if crate::archive::catalog_enabled() {
-        sqlx::query_scalar(
-           "SELECT DISTINCT p.id FROM (SELECT $1::uuid AS id UNION ALL
-                SELECT source FROM dependency d JOIN entity e ON d.source=e.id
-                WHERE target=$1 AND e.kind='release' AND NOT e.retired) p
-            JOIN source_record s ON p.id::text=split_part(s.external,'/',1)
-            WHERE s.provider='youtube' AND s.kind='track_video' AND s.state='ready' AND s.fresh_until>now()")
-            .bind(id).fetch_all(pool).await.map_err(ApiError::unavailable)?
-    } else {
-        Vec::new()
-    };
-    let mut tx = crate::archive::catalog::scope(pool, &parents)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let rows: Vec<sqlx::types::Json<video::Video>>=sqlx::query_scalar(
-        "WITH parents AS (
-            SELECT p.entity_id,p.links FROM projection p JOIN entity e ON p.entity_id=e.id
-            WHERE NOT e.retired AND p.language='und' AND (e.id=$1 OR
-              (e.kind='release' AND e.id IN (SELECT source FROM dependency WHERE target=$1)
-               AND p.links @> jsonb_build_array(jsonb_build_object('relation','artist_credit','entity_id',$1::uuid))))
-         )
-         SELECT DISTINCT ON (s.document->>'video') s.document FROM source_record s
-         JOIN parents p ON p.entity_id::text=split_part(s.external,'/',1)
-         WHERE s.provider='youtube' AND s.kind='track_video' AND s.state='ready' AND s.fresh_until>now()
-           AND EXISTS(SELECT FROM jsonb_array_elements(p.links) l WHERE l->>'relation' IN ('track','store_track','top_track')
-             AND l->>'entity_id'=split_part(s.external,'/',2))
-         ORDER BY s.document->>'video',s.checked_at DESC"
-    ).bind(id).fetch_all(&mut *tx).await.map_err(ApiError::unavailable)?;
-    drop(tx);
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT v.key,v.title FROM (
+           SELECT s.item_id FROM items a
+           JOIN artist_credit_names n ON n.artist_id=a.id
+           JOIN songs s ON s.artist_credit_id=n.artist_credit_id
+           WHERE a.uuid=$1 LIMIT 5000) own
+         JOIN videos v ON v.item_id=own.item_id AND v.site='youtube' AND v.provider='youtube'
+         LIMIT 100",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     let mut links = rows
         .into_iter()
-        .map(|r| r.0)
-        .filter(|v| video::valid_id(&v.video))
-        .map(|v| Link {
+        .filter(|(key, _)| video::valid_id(key))
+        .map(|(key, title)| Link {
             relation: "video".into(),
-            title: v.title,
-            role: Some(v.channel),
+            title: title.unwrap_or_default(),
             source: Some("youtube".into()),
             target: Some(Reference {
                 kind: "video".into(),
                 scheme: "youtube".into(),
-                value: v.video,
+                value: key,
             }),
             ..Default::default()
         })
         .collect::<Vec<_>>();
     links.sort_by(|a, b| a.title.cmp(&b.title));
+    links.dedup_by(|a, b| a.title == b.title);
     Ok(links)
 }

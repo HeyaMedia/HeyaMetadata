@@ -1,11 +1,7 @@
 //! Studio and network pages. Companies are links inside records, so a page
 //! lists every published record that credits one. Reads only.
 use super::*;
-use crate::{
-    archive::{self, ClickHouse},
-    catalog::{search, served},
-};
-use serde_json::json;
+use sqlx::AssertSqlSafe;
 
 /// Only TMDB companies and networks have pages, addressed by their numeric ID.
 pub(in crate::http) fn valid(kind: &str, value: &str) -> bool {
@@ -26,7 +22,7 @@ pub(super) fn href(kind: &str, value: &str) -> Option<String> {
     valid(kind, value).then(|| format!("/studios/tmdb/{kind}/{value}"))
 }
 
-#[derive(sqlx::FromRow, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(in crate::http) struct Company {
     pub name: String,
     pub kind: String,
@@ -58,8 +54,70 @@ impl Company {
     }
 }
 
-/// Studios and networks whose names contain the query, most credited first
-/// after exact and prefix matches.
+/// Counting a company's titles stops here.
+const COUNTED: i64 = 10_000;
+/// The most studios and networks that a ranking holds.
+const RANKED: i64 = 20_000;
+
+/// The role a company of this kind has on a title, and the scheme of its ID.
+fn credit(kind: &str) -> (&'static str, &'static str) {
+    if kind == "network" {
+        ("network", "tmdb_network")
+    } else {
+        ("studio", "tmdb")
+    }
+}
+
+/// The pages of these company items, in this order.
+async fn pages(pool: &PgPool, items: &[i32]) -> sqlx::Result<Vec<Company>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT i.title AS name,CASE x.provider WHEN 'tmdb' THEN 'company' ELSE 'network' END AS kind,
+           x.value,n.titles
+         FROM unnest($1::int[]) WITH ORDINALITY f(id,at)
+         JOIN items i ON i.id=f.id
+         JOIN external_ids x ON x.item_id=i.id AND x.provider IN ('tmdb','tmdb_network')
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS titles FROM (
+             SELECT 1 FROM item_companies c WHERE c.company_id=i.id
+               AND c.role=CASE x.provider WHEN 'tmdb' THEN 'studio' ELSE 'network' END
+             LIMIT {COUNTED}) c) n
+         WHERE n.titles>0
+         ORDER BY f.at,x.provider,x.value"
+    )))
+    .bind(items)
+    .fetch_all(pool)
+    .await
+}
+
+/// Every studio and network, the most credited first.
+async fn ranking(pool: &PgPool) -> Result<std::sync::Arc<Vec<Company>>, ApiError> {
+    static RANKING: kept::Kept<Vec<Company>> = kept::Kept::new();
+    let pool = pool.clone();
+    RANKING
+        .get(async move {
+            sqlx::query_as::<_, Company>(
+                "WITH used AS (
+                   SELECT company_id,role,count(DISTINCT item_id) AS titles FROM item_companies
+                   WHERE role IN ('studio','network') GROUP BY company_id,role
+                   ORDER BY titles DESC,company_id LIMIT $1)
+                 SELECT i.title AS name,
+                   CASE u.role WHEN 'network' THEN 'network' ELSE 'company' END AS kind,
+                   x.value,u.titles
+                 FROM used u JOIN items i ON i.id=u.company_id
+                 JOIN external_ids x ON x.item_id=i.id
+                   AND x.provider=CASE u.role WHEN 'network' THEN 'tmdb_network' ELSE 'tmdb' END
+                 ORDER BY u.titles DESC,i.title,x.value",
+            )
+            .bind(RANKED)
+            .fetch_all(&pool)
+            .await
+        })
+        .await
+        .map_err(ApiError::unavailable)
+}
+
+/// Studios and networks whose names match the query, or all of them, most
+/// credited first.
 pub(super) async fn find(pool: &PgPool, query: &str, limit: i64) -> Result<Vec<Company>, ApiError> {
     find_page(pool, query, limit, 0).await
 }
@@ -70,174 +128,80 @@ pub(in crate::http) async fn find_page(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Company>, ApiError> {
-    let low = query.trim().to_lowercase();
-    if !low.is_empty() && low.chars().count() < 2 {
+    let query = query.trim();
+    let skip = usize::try_from(offset).unwrap_or_default();
+    let take = usize::try_from(limit).unwrap_or_default();
+    if query.is_empty() {
+        return Ok(ranking(pool)
+            .await?
+            .iter()
+            .skip(skip)
+            .take(take)
+            .cloned()
+            .collect());
+    }
+    if query.chars().count() < 2 {
         return Ok(Vec::new());
     }
-    if archive::catalog_enabled() {
-        return published(&low, "", "", limit, offset)
-            .await
-            .map_err(ApiError::unavailable);
-    }
-    let escaped = low
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    sqlx::query_as(
-        "WITH m AS (
-            SELECT p.entity_id,l->>'title' AS title,l#>>'{target,kind}' AS kind,l#>>'{target,value}' AS value
-            FROM projection p CROSS JOIN LATERAL jsonb_array_elements(p.links) l
-            JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind IN ('movie','tv','anime','collection')
-            WHERE company_text(p.links) LIKE $2 AND l->>'relation' IN ('studio','network')
-              AND lower(l->>'title') LIKE $2 AND l#>>'{target,scheme}'='tmdb'
-              AND l#>>'{target,kind}' IN ('company','network') AND l#>>'{target,value}' ~ '^[0-9]{1,12}$'
-        )
-        SELECT min(title) AS name,kind,value,count(DISTINCT entity_id) AS titles FROM m
-        GROUP BY kind,value
-        ORDER BY bool_or(lower(title)=$1) DESC,bool_or(lower(title) LIKE $3) DESC,
-            count(DISTINCT entity_id) DESC,min(title),kind,value
-        LIMIT $4 OFFSET $5",
+    let search = catalog::find::Search {
+        kind: "company",
+        query,
+        year: None,
+        artist: None,
+    };
+    let items = catalog::find::search(pool, &search, offset.saturating_add(limit).min(200))
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(pages(pool, &items)
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .skip(skip)
+        .take(take)
+        .collect())
+}
+
+/// The item of a studio's or network's page.
+async fn company_item(pool: &PgPool, kind: &str, value: &str) -> Result<Option<i32>, ApiError> {
+    sqlx::query_scalar(
+        "SELECT item_id FROM external_ids WHERE kind='company' AND provider=$1 AND value=$2",
     )
-    .bind(&low)
-    .bind(format!("%{escaped}%"))
-    .bind(format!("{escaped}%"))
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
+    .bind(credit(kind).1)
+    .bind(value)
+    .fetch_optional(pool)
     .await
     .map_err(ApiError::unavailable)
-}
-
-/// The same from the links of the rows, in one grouped statement.
-async fn counted(
-    pool: &PgPool,
-    q: &str,
-    kind: &str,
-    value: &str,
-    limit: i64,
-    offset: i64,
-) -> anyhow::Result<Vec<Company>> {
-    let escaped = q
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    // Each optional condition is left out, so that its index can be used.
-    let mut sql = sqlx::QueryBuilder::new(format!(
-        "SELECT min(c.name) AS name,k.name AS kind,r.value,count(DISTINCT s.entity_id) AS titles
-         FROM reference r
-         JOIN word t ON t.id=r.scheme AND t.name='tmdb'
-         JOIN word k ON k.id=r.kind
-         JOIN entity_company e ON e.target=r.id AND e.network=(k.name='network')
-         JOIN company c ON c.id=e.company
-         JOIN {} s ON s.source_key=e.source
-         JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible
-             AND p.kind IN ('movie','tv','anime','collection')
-         WHERE r.value ~ '^[0-9]{{1,12}}$' AND k.name=ANY(",
-        served::read::SOURCES
-    ));
-    let kinds: &[&str] = match kind {
-        "company" => &["company"],
-        "network" => &["network"],
-        _ => &["company", "network"],
-    };
-    sql.push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
-        .push(")");
-    if !q.is_empty() {
-        sql.push(" AND lower(c.name) LIKE ")
-            .push_bind(format!("%{escaped}%"));
-    }
-    if !value.is_empty() {
-        sql.push(" AND r.value=").push_bind(value.to_owned());
-    }
-    sql.push(" GROUP BY k.name,r.value ORDER BY bool_or(lower(c.name)=")
-        .push_bind(q.to_owned())
-        .push(") DESC,bool_or(lower(c.name) LIKE ")
-        .push_bind(format!("{escaped}%"))
-        .push(") DESC,titles DESC,name,k.name,r.value LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
-    Ok(sql.build_query_as().fetch_all(pool).await?)
-}
-
-// Query only the typed studio and network columns. Season and episode
-// links duplicate their show's credits, so they do not count as titles.
-async fn published(
-    q: &str,
-    kind: &str,
-    value: &str,
-    limit: i64,
-    offset: i64,
-) -> anyhow::Result<Vec<Company>> {
-    if served::ON {
-        return counted(served::pool()?, q, kind, value, limit, offset).await;
-    }
-    let sql = "SELECT min(c.3) AS name,c.1 AS company_kind,c.2 AS value,uniqExact(entity_id) AS titles
-         FROM heya_catalog ARRAY JOIN companies AS c
-         WHERE deleted=0 AND kind IN ('movie','tv','anime','collection')
-           AND ({q:String}='' OR (hasAllTokens(company_text,{q:String}) AND position(lowerUTF8(c.3),{q:String})>0))
-           AND ({company:String}='' OR c.1={company:String}) AND ({value:String}='' OR c.2={value:String})
-         GROUP BY c.1,c.2
-         ORDER BY max(lowerUTF8(c.3)={q:String}) DESC,max(startsWith(lowerUTF8(c.3),{q:String})) DESC,
-            titles DESC,name,c.1,c.2
-         LIMIT {limit:UInt64} OFFSET {offset:UInt64}
-         SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow";
-    let response = ClickHouse::connect()?
-        .query(
-            sql,
-            &[
-                ("q", &search::param(q)),
-                ("company", kind),
-                ("value", value),
-                ("limit", &limit.to_string()),
-                ("offset", &offset.to_string()),
-            ],
-            vec![],
-        )
-        .await?;
-    response
-        .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
 }
 
 pub(in crate::http) async fn published_company(
     kind: &str,
     value: &str,
+    pool: &PgPool,
 ) -> Result<Option<Company>, ApiError> {
-    Ok(published("", kind, value, 1, 0)
+    let Some(item) = company_item(pool, kind, value).await? else {
+        return Ok(None);
+    };
+    Ok(pages(pool, &[item])
         .await
         .map_err(ApiError::unavailable)?
-        .pop())
+        .into_iter()
+        .find(|c| c.kind == kind))
 }
 
-/// The studios or networks credited on the most titles.
-async fn credited(pool: &PgPool, relation: &str, limit: i64) -> Result<Vec<Company>, ApiError> {
-    if archive::catalog_enabled() {
-        let kind = if relation == "studio" {
-            "company"
-        } else {
-            "network"
-        };
-        return published("", kind, "", limit, 0)
-            .await
-            .map_err(ApiError::unavailable);
-    }
-    sqlx::query_as(
-        "SELECT min(l->>'title') AS name,l#>>'{target,kind}' AS kind,l#>>'{target,value}' AS value,
-            count(DISTINCT p.entity_id) AS titles
-        FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired
-            AND e.kind IN ('movie','tv','anime','collection')
-        CROSS JOIN LATERAL jsonb_array_elements(p.links) l
-        WHERE l->>'relation'=$1 AND l#>>'{target,scheme}'='tmdb'
-          AND l#>>'{target,kind}' IN ('company','network') AND l#>>'{target,value}' ~ '^[0-9]{1,12}$'
-        GROUP BY 2,3 ORDER BY count(DISTINCT p.entity_id) DESC,min(l->>'title') LIMIT $2",
-    )
-    .bind(relation)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)
+/// The most used studios or networks.
+async fn credited(pool: &PgPool, relation: &str, limit: usize) -> Result<Vec<Company>, ApiError> {
+    let kind = if relation == "studio" {
+        "company"
+    } else {
+        "network"
+    };
+    Ok(ranking(pool)
+        .await?
+        .iter()
+        .filter(|c| c.kind == kind)
+        .take(limit)
+        .cloned()
+        .collect())
 }
 
 fn cards(out: &mut String, companies: &[Company]) {
@@ -350,45 +314,62 @@ pub(super) async fn strip(pool: &PgPool, query: &str) -> Result<String, ApiError
     Ok(out + "</section>")
 }
 
-fn pattern(scheme: &str, kind: &str, value: &str) -> Result<serde_json::Value, ApiError> {
+fn check(scheme: &str, kind: &str, value: &str) -> Result<(), ApiError> {
     if scheme != "tmdb" || !valid(kind, value) {
         return Err(invalid());
     }
-    Ok(
-        json!({"relation": relation(kind), "target": {"scheme": scheme, "kind": kind, "value": value}}),
-    )
+    Ok(())
 }
 
 /// One section's titles crediting a studio or network, newest first.
 async fn titles(
     pool: &PgPool,
-    element: &serde_json::Value,
+    company: i32,
     kind: &str,
+    section: &str,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<data::Tile>, ApiError> {
-    if archive::catalog_enabled() {
-        let target = &element["target"];
-        return data::published_tiles(search::Query {
-            kinds: &[kind],
-            company: Some((
-                target["kind"].as_str().ok_or_else(invalid)?,
-                target["value"].as_str().ok_or_else(invalid)?,
-            )),
-            sort: "newest",
-            limit,
-            offset,
-            ..Default::default()
-        })
+    let (item, shows) = match section {
+        "tv" => (
+            "show",
+            " AND EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND NOT s.anime)",
+        ),
+        "anime" => (
+            "show",
+            " AND EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime)",
+        ),
+        "collection" => ("collection", ""),
+        _ => ("movie", ""),
+    };
+    let found = format!(
+        "FROM items i WHERE i.kind='{item}'{shows} AND EXISTS(
+           SELECT FROM item_companies c WHERE c.company_id=$1 AND c.item_id=i.id AND c.role=$2)"
+    );
+    let role = credit(kind).0;
+    let ids: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT i.id {found} ORDER BY i.date DESC NULLS LAST,i.id OFFSET $3 LIMIT $4"
+    )))
+    .bind(company)
+    .bind(role)
+    .bind(offset)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let total: i64 = if (ids.len() as i64) < limit {
+        offset + ids.len() as i64
+    } else {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM (SELECT 1 {found} LIMIT {COUNTED}) f"
+        )))
+        .bind(company)
+        .bind(role)
+        .fetch_one(pool)
         .await
-        .map_err(ApiError::unavailable);
-    }
-    sqlx::query_as(include_str!("companies.sql"))
-        .bind(sqlx::types::Json(json!([element])))
-        .bind(vec![kind])
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
+        .map_err(ApiError::unavailable)?
+    };
+    data::load(pool, &ids, total)
         .await
         .map_err(ApiError::unavailable)
 }
@@ -400,13 +381,17 @@ pub(super) async fn tiles(
     Query(slice): Query<Slice>,
 ) -> Result<Html<String>, ApiError> {
     slice.check()?;
-    let element = pattern(&scheme, &kind, &value)?;
+    check(&scheme, &kind, &value)?;
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
+    let item = company_item(&pool, &kind, &value)
+        .await?
+        .ok_or_else(missing)?;
     let (anchor, _, section) = genres::Scope::Screen
         .sections()
         .iter()
         .find(|s| s.0 == slice.section)
         .ok_or_else(invalid)?;
-    let rows = titles(&pool, &element, section, slice.limit, slice.offset).await?;
+    let rows = titles(&pool, item, &kind, section, slice.limit, slice.offset).await?;
     Ok(fragment(&rows, anchor))
 }
 
@@ -414,27 +399,19 @@ pub(super) async fn page(
     State(pool): State<PgPool>,
     Path((scheme, kind, value)): Path<(String, String, String)>,
 ) -> Result<Html<String>, ApiError> {
-    let element = pattern(&scheme, &kind, &value)?;
-    let name: Option<String> = if archive::catalog_enabled() {
-        published_company(&kind, &value).await?.map(|c| c.name)
-    } else {
-        sqlx::query_scalar(
-        "SELECT l->>'title' FROM projection p CROSS JOIN LATERAL jsonb_array_elements(p.links) l
-         WHERE p.links @> $1 AND l @> $2 ORDER BY (p.language='en-US') DESC,p.language LIMIT 1",
-    )
-    .bind(sqlx::types::Json(json!([element])))
-    .bind(sqlx::types::Json(&element))
-    .fetch_optional(&pool)
-    .await
-    .map_err(ApiError::unavailable)?
-    };
-    let Some(name) = name else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
-    };
+    check(&scheme, &kind, &value)?;
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
+    let item = company_item(&pool, &kind, &value)
+        .await?
+        .ok_or_else(missing)?;
+    let name = published_company(&kind, &value, &pool)
+        .await?
+        .ok_or_else(missing)?
+        .name;
     // Sections in the catalogue's own order, each with its first tiles.
     let mut sections = Vec::new();
     for (anchor, title, section) in genres::Scope::Screen.sections() {
-        let rows = titles(&pool, &element, section, FIRST, 0).await?;
+        let rows = titles(&pool, item, &kind, section, FIRST, 0).await?;
         if let Some(total) = rows.first().map(|r| r.total) {
             sections.push((*anchor, *title, total, rows));
         }

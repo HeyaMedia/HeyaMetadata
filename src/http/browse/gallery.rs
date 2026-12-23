@@ -115,30 +115,23 @@ fn category(a: &Image) -> (&'static str, &'static str) {
     }
 }
 
-// A cast member may have many roles. Take one portrait per verified
-// person in credit order, directly from the saved credits. No person
-// request is needed to open the gallery.
-pub(super) async fn portraits(
-    pool: &PgPool,
-    id: Uuid,
-    language: &str,
-) -> Result<Vec<(Image, String)>, ApiError> {
-    let mut snapshot = crate::archive::catalog::scope(pool, &[id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let rows: Vec<(String,String)> = sqlx::query_as(
-        "SELECT photo,name FROM (
-            SELECT DISTINCT ON (l->>'entity_id') l->>'image' AS photo,l->>'title' AS name,n
-            FROM projection p CROSS JOIN LATERAL jsonb_array_elements(p.links) WITH ORDINALITY AS credit(l,n)
-            JOIN claim c ON c.entity_id=(l->>'entity_id')::uuid AND c.kind='person'
-                AND c.scheme='tmdb' AND c.value=l#>>'{target,value}'
-            JOIN entity e ON e.id=c.entity_id AND NOT e.retired
-            WHERE p.entity_id=$1 AND p.language=$2 AND l->>'source'='tmdb'
-                AND l->>'relation' IN ('cast','guest_stars') AND l->>'image' IS NOT NULL
-                AND l#>>'{target,scheme}'='tmdb' AND l#>>'{target,kind}'='person'
-            ORDER BY l->>'entity_id',n
-        ) people ORDER BY n")
-        .bind(id).bind(language).fetch_all(&mut *snapshot).await.map_err(ApiError::unavailable)?;
+// A cast member may have many roles. Take one portrait per person in credit
+// order. No person page is needed to open the gallery.
+pub(super) async fn portraits(pool: &PgPool, id: Uuid) -> Result<Vec<(Image, String)>, ApiError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.url,p.title FROM (
+           SELECT c.person_id,min(c.position) AS n FROM items i
+           JOIN credits c ON c.item_id=i.id
+           JOIN terms j ON j.id=c.job_id AND j.code='actor'
+           WHERE i.uuid=$1 GROUP BY c.person_id ORDER BY n,c.person_id LIMIT 200) x
+         JOIN items p ON p.id=x.person_id
+         JOIN artwork a ON a.id=p.image_id AND a.provider='tmdb'
+         ORDER BY x.n,x.person_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     Ok(rows
         .into_iter()
         .filter(|(path, _)| tmdb(path, "w185").is_some())

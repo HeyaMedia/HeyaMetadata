@@ -32,39 +32,29 @@ struct Saved {
     links: Vec<Link>,
 }
 
-type Row = (
-    Uuid,
-    String,
-    sqlx::types::Json<serde_json::Value>,
-    sqlx::types::Json<Vec<Link>>,
-);
-
-/// Saved projections for these entities, preferring the untagged original.
-/// A body that no longer matches the model is skipped rather than failing the page.
+/// The saved records of these songs and albums.
 async fn saved(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Saved>, ApiError> {
-    let mut tx = crate::archive::catalog::scope(pool, ids)
+    let items: Vec<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
         .await
         .map_err(ApiError::unavailable)?;
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT DISTINCT ON (p.entity_id) p.entity_id,e.kind,p.body,p.links FROM projection p
-             JOIN entity e ON e.id=p.entity_id AND NOT e.retired
-             WHERE p.entity_id=ANY($1)
-             ORDER BY p.entity_id,(p.language='und') DESC,(p.language='en-US') DESC,p.language",
-    )
-    .bind(ids)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(ApiError::unavailable)?;
-    drop(tx);
-    Ok(rows
+    Ok(catalog::read::records(pool, &items, "en-US")
+        .await
+        .map_err(ApiError::unavailable)?
         .into_iter()
-        .filter_map(|(id, kind, body, links)| {
-            Some(Saved {
-                id,
-                kind,
-                record: serde_json::from_value(body.0).ok()?,
-                links: links.0,
-            })
+        .map(|stored| {
+            let kind = match &stored.record.detail {
+                Detail::Release(_) => "release",
+                Detail::ReleaseGroup(_) => "release_group",
+                _ => "recording",
+            };
+            Saved {
+                id: stored.record.id,
+                kind: kind.into(),
+                record: stored.record,
+                links: stored.links,
+            }
         })
         .collect())
 }
@@ -106,15 +96,13 @@ fn is_youtube(url: &Url) -> bool {
     )
 }
 
-/// `record` is the saved recording, if any. `entry` is the album's track entry
-/// and that album, which a preview has even when nothing else is saved.
+/// `record` is the recording of the page.
 pub(super) async fn gather(
     pool: &PgPool,
     id: Uuid,
     from: Option<Uuid>,
     nodes: &[data::Node],
-    record: Option<&Record>,
-    entry: Option<(&Link, Uuid, &str)>,
+    record: &Record,
 ) -> Result<Song, ApiError> {
     let found = tracks::song(pool, id, from, nodes).await?;
     let (play, sources) = found.map(|s| (s.play, s.sources)).unwrap_or_default();
@@ -123,12 +111,7 @@ pub(super) async fn gather(
     let album_id = sources
         .iter()
         .find(|s| s.entity == Some(id))
-        .map(|s| s.album)
-        .or_else(|| {
-            entry
-                .filter(|e| matches!(e.0.relation.as_str(), "track" | "store_track"))
-                .map(|e| e.1)
-        });
+        .map(|s| s.album);
     let mut ids: Vec<Uuid> = std::iter::once(id)
         .chain(sources.iter().filter_map(|s| s.entity))
         .chain(album_id)
@@ -137,7 +120,7 @@ pub(super) async fn gather(
     ids.dedup();
     let saved = saved(pool, &ids).await?;
     let own = saved.iter().find(|s| s.id == id);
-    let own_record = record.or(own.map(|s| &s.record));
+    let own_record = Some(record);
     // Other providers' saved versions of this song, in the album view's order.
     let siblings: Vec<&Saved> = sources
         .iter()
@@ -152,11 +135,7 @@ pub(super) async fn gather(
             .chain(siblings.iter().map(|s| &s.record))
     };
 
-    let title = own_record
-        .map(|r| r.title.clone())
-        .or_else(|| entry.map(|e| e.0.title.clone()))
-        .or_else(|| siblings.first().map(|s| s.record.title.clone()))
-        .unwrap_or_default();
+    let title = record.title.clone();
     // Named credits link to an artist page when any saved version knows it.
     let known: Vec<(String, Option<Uuid>)> = own
         .map(|s| artists(&s.links))
@@ -172,15 +151,6 @@ pub(super) async fn gather(
             .map(|s| artists(&s.links))
             .find(|a| !a.is_empty())
             .unwrap_or_default();
-    }
-    if credited.is_empty()
-        && let Some((link, ..)) = entry
-    {
-        credited = link
-            .credits
-            .iter()
-            .map(|c| (c.name.clone(), None))
-            .collect();
     }
     if credited.is_empty() {
         credited = album.map(|s| artists(&s.links)).unwrap_or_default();
@@ -202,20 +172,14 @@ pub(super) async fn gather(
     }
     credited.dedup_by(|a, b| a.0 == b.0);
 
-    let album_title = album
-        .map(|s| s.record.title.clone())
-        .or_else(|| entry.map(|e| e.2.to_owned()));
+    let album_title = album.map(|s| s.record.title.clone());
     let cover = records()
         .find_map(|r| cover(&r.artwork))
-        .or_else(|| album.and_then(album_cover))
-        .or_else(|| entry.and_then(|e| sections::link_image(e.0)));
+        .or_else(|| album.and_then(album_cover));
     let date = records()
         .find_map(|r| r.date.clone())
-        .or_else(|| entry.and_then(|e| e.0.date.clone()))
         .or_else(|| album.and_then(|s| s.record.date.clone()));
-    let duration_ms = records()
-        .find_map(|r| recording(r)?.duration_ms)
-        .or_else(|| entry.and_then(|e| e.0.duration_ms));
+    let duration_ms = records().find_map(|r| recording(r)?.duration_ms);
     let genres = records()
         .map(|r| &r.genres)
         .chain(album.map(|s| &s.record.genres))
@@ -444,56 +408,4 @@ pub(super) fn recording_link(out: &mut String, song: &Song) {
             icon("launch")
         ).unwrap();
     }
-}
-
-/// The Details card for a song that is not saved yet. `ids` are the
-/// identifiers the album's entry carries.
-pub(super) fn facts(s: &Song, ids: &[(String, String)]) -> String {
-    let mut out = format!(
-        r#"<aside class="facts"><h2>{}Details</h2><dl>"#,
-        icon("docs")
-    );
-    if let Some(date) = &s.date {
-        write!(
-            out,
-            "<div><dt>Release date</dt><dd>{}</dd></div>",
-            esc(date)
-        )
-        .unwrap();
-    }
-    if let Some(ms) = s.duration_ms {
-        write!(out, "<div><dt>Duration</dt><dd>{}</dd></div>", duration(ms)).unwrap();
-    }
-    if !s.isrcs.is_empty() {
-        write!(
-            out,
-            "<div><dt>ISRC</dt><dd>{}</dd></div>",
-            esc(&s.isrcs.join(", "))
-        )
-        .unwrap();
-    }
-    recording_link(&mut out, s);
-    if !s.genres.is_empty() {
-        out.push_str(r#"<div class="wide"><dt>Genres</dt><dd class="chips">"#);
-        for genre in &s.genres {
-            out.push_str(&genre_link(genres::Scope::Music, genre));
-        }
-        out.push_str("</dd></div>");
-    }
-    write!(
-        out,
-        r#"</dl><h3>{}Identifiers</h3><dl class="ids">"#,
-        icon("box")
-    )
-    .unwrap();
-    for (scheme, value) in ids {
-        write!(
-            out,
-            "<div><dt>{}</dt><dd>{}</dd></div>",
-            esc(ui::provider(scheme)),
-            esc(value)
-        )
-        .unwrap();
-    }
-    out + "</dl></aside>"
 }

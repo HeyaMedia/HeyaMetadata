@@ -94,7 +94,6 @@ pub(super) async fn collect(
     pool: &PgPool,
     artist: Uuid,
     links: &mut Vec<Link>,
-    known: &BTreeSet<Uuid>,
 ) -> Result<BTreeMap<Uuid, DiscographyItem>, ApiError> {
     let mut groups = BTreeMap::new();
     if let Some(discography) = music::read(pool, artist)
@@ -103,11 +102,12 @@ pub(super) async fn collect(
     {
         links.retain(|l| !matches!(l.relation.as_str(), "release_group" | "store_release"));
         for mut release in discography.items {
-            // Use the published album group as the common landing page. An
-            // unfilled group must never displace a cached store album.
-            if let Some(i) = release.versions.iter().position(|v| {
-                v.relation == "release_group" && v.entity_id.is_some_and(|id| known.contains(&id))
-            }) {
+            // Use the album group as the common landing page.
+            if let Some(i) = release
+                .versions
+                .iter()
+                .position(|v| v.relation == "release_group")
+            {
                 release.versions.swap(0, i);
             }
             let Some(id) = release.versions.first().and_then(|l| l.entity_id) else {
@@ -136,18 +136,7 @@ fn provider(l: &Link) -> &str {
 pub(super) fn card(release: &DiscographyItem, art: Option<String>) -> String {
     let primary = &release.versions[0];
     let id = primary.entity_id.expect("discography identity");
-    let canonical = if crate::musicbrainz::read_enabled() {
-        release
-            .versions
-            .iter()
-            .filter_map(|v| v.target.as_ref())
-            .find(|t| t.kind == "release_group" && t.scheme == "musicbrainz")
-            .and_then(|t| t.value.parse::<Uuid>().ok())
-            .unwrap_or(id)
-    } else {
-        id
-    };
-    let href = format!("/catalog/{canonical}");
+    let href = format!("/catalog/{id}");
     let photo = art
         .or_else(|| {
             release

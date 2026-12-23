@@ -10,10 +10,9 @@ mod mirror;
 pub(in crate::http) mod videos;
 
 use super::*;
-use crate::catalog::served;
-use crate::{
-    archive::{self, ClickHouse},
-    catalog::{model::Link, music},
+use crate::catalog::{
+    model::{Link, Reference},
+    music,
 };
 use axum::Json;
 use axum::{
@@ -21,6 +20,7 @@ use axum::{
     response::{IntoResponse, Redirect},
 };
 use serde::Serialize;
+use sqlx::AssertSqlSafe;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How many neighbours of each kind of evidence a view returns.
@@ -119,36 +119,65 @@ struct Saved {
     mbid: Option<Uuid>,
 }
 
-type Row = (
-    String,
-    Option<String>,
-    sqlx::types::Json<Vec<Image>>,
-    sqlx::types::Json<Vec<Link>>,
-    Option<String>,
-);
-
-/// A record's own saved edition, preferring English, then the original.
+/// An artist with the relationships and suggestions that are saved for them,
+/// without the releases.
 async fn saved(pool: &PgPool, id: Uuid) -> Result<Option<Saved>, ApiError> {
-    let mut tx = archive::catalog::scope(pool, &[id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),coalesce(p.links,'[]'),c.value
-         FROM entity e LEFT JOIN projection p ON p.entity_id=e.id
-         LEFT JOIN claim c ON c.entity_id=e.id AND c.kind='artist' AND c.scheme='musicbrainz'
-         WHERE e.id=$1 AND NOT e.retired
-         ORDER BY (p.language='en-US') DESC,(p.language='und') DESC,p.language LIMIT 1",
+    let artist: Option<(i32, String, bool)> = sqlx::query_as(
+        "SELECT i.id,i.title,
+           EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+         FROM items i WHERE i.uuid=$1 AND i.kind='artist'",
     )
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await
     .map_err(ApiError::unavailable)?;
-    Ok(row.map(|(kind, title, art, links, mbid)| Saved {
-        kind,
-        title: title.unwrap_or_default(),
-        art: art.0,
-        links: links.0,
-        mbid: mbid.as_deref().and_then(mirror::parse_id),
+    let Some((item, title, mirrored)) = artist else {
+        return Ok(None);
+    };
+    type Row = (
+        String,
+        String,
+        Option<i32>,
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT r.type,r.provider,r.position,o.uuid,o.title,a.url,a.thumbnail_url
+         FROM relations r JOIN items o ON o.id=r.other_id AND o.kind='artist'
+         LEFT JOIN artwork a ON a.id=o.image_id
+         WHERE r.item_id=$1 AND r.type IN ('similar','member','artist')
+         ORDER BY r.type,r.provider,r.position,o.id LIMIT 500",
+    )
+    .bind(item)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let links = rows
+        .into_iter()
+        .map(
+            |(relation, provider, position, uuid, name, image, image_thumbnail)| Link {
+                relation,
+                title: name,
+                entity_id: Some(uuid),
+                source: Some(provider),
+                position,
+                image,
+                image_thumbnail,
+                ..Default::default()
+            },
+        )
+        .collect();
+    let art = data::images(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Some(Saved {
+        kind: "artist".into(),
+        title,
+        art,
+        links,
+        mbid: mirrored.then_some(id),
     }))
 }
 
@@ -160,51 +189,61 @@ struct Back {
     links: Vec<Link>,
 }
 
-type BackRow = (Uuid, String, Option<String>, sqlx::types::Json<Vec<Link>>);
+/// $1 the artist, $2 how many records at most.
+const SHARED: &str = "
+WITH me AS (SELECT id FROM items WHERE uuid=$1),
+  mine AS (
+    SELECT DISTINCT n.artist_credit_id AS id FROM me
+    JOIN artist_credit_names n ON n.artist_id=me.id
+    WHERE EXISTS(SELECT FROM artist_credit_names o
+      WHERE o.artist_credit_id=n.artist_credit_id AND o.artist_id<>me.id)
+    LIMIT $2),
+  shared AS (
+    (SELECT a.item_id,a.artist_credit_id FROM mine JOIN albums a ON a.artist_credit_id=mine.id
+      LIMIT $2)
+    UNION ALL (SELECT r.item_id,r.artist_credit_id FROM mine
+      JOIN releases r ON r.artist_credit_id=mine.id LIMIT $2)
+    UNION ALL (SELECT s.item_id,s.artist_credit_id FROM mine
+      JOIN songs s ON s.artist_credit_id=mine.id LIMIT $2)
+    LIMIT $2)
+SELECT i.uuid,
+  CASE i.kind::text WHEN 'album' THEN 'release_group' WHEN 'song' THEN 'recording'
+    ELSE i.kind::text END,
+  i.title,array_agg(a.uuid ORDER BY n.position),array_agg(n.name ORDER BY n.position)
+FROM shared s JOIN items i ON i.id=s.item_id
+JOIN artist_credit_names n ON n.artist_credit_id=s.artist_credit_id
+JOIN items a ON a.id=n.artist_id
+GROUP BY i.id ORDER BY i.id";
 
-/// Records of the given kinds that link to `id`, one edition each.
-async fn linking(pool: &PgPool, id: Uuid, kinds: &[&str]) -> Result<Vec<Back>, ApiError> {
-    // Bound the reverse lookup before loading any published documents.
-    let ids = if archive::catalog_enabled() {
-        sqlx::query_scalar(
-            "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
-             WHERE d.target=$1 AND NOT e.retired AND e.kind=ANY($2)
-               AND EXISTS(SELECT FROM projection p WHERE p.entity_id=d.source)
-             ORDER BY d.source LIMIT $3",
-        )
+/// Records that credit `id` together with someone else.
+async fn linking(pool: &PgPool, id: Uuid) -> Result<Vec<Back>, ApiError> {
+    let rows: Vec<(Uuid, String, String, Vec<Uuid>, Vec<String>)> = sqlx::query_as(SHARED)
         .bind(id)
-        .bind(kinds)
         .bind(REVERSE)
         .fetch_all(pool)
         .await
-        .map_err(ApiError::unavailable)?
-    } else {
-        vec![]
-    };
-    let mut tx = archive::catalog::scope(pool, &ids)
-        .await
         .map_err(ApiError::unavailable)?;
-    let rows: Vec<BackRow> = sqlx::query_as(
-        "SELECT DISTINCT ON (p.entity_id) p.entity_id,e.kind,p.body->>'title',p.links
-         FROM dependency d JOIN entity e ON e.id=d.source AND NOT e.retired AND e.kind=ANY($2)
-         JOIN projection p ON p.entity_id=d.source
-         WHERE d.target=$1
-         ORDER BY p.entity_id,(p.language='und') DESC,(p.language='en-US') DESC,p.language
-         LIMIT $3",
-    )
-    .bind(id)
-    .bind(kinds)
-    .bind(REVERSE)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(ApiError::unavailable)?;
     Ok(rows
         .into_iter()
-        .map(|(id, kind, title, links)| Back {
+        .map(|(id, kind, title, artists, names)| Back {
             id,
             kind,
-            title: title.unwrap_or_default(),
-            links: links.0,
+            title,
+            links: artists
+                .into_iter()
+                .zip(names)
+                .map(|(artist, name)| Link {
+                    relation: "artist_credit".into(),
+                    title: name,
+                    entity_id: Some(artist),
+                    target: Some(Reference {
+                        kind: "artist".into(),
+                        scheme: "musicbrainz".into(),
+                        value: artist.to_string(),
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
         })
         .collect())
 }
@@ -415,7 +454,7 @@ async fn assemble(
     heya_id: Uuid,
     browser: bool,
 ) -> Result<Graph, ApiError> {
-    let credited = linking(pool, heya_id, &["release_group", "release", "recording"]).await?;
+    let credited = linking(pool, heya_id).await?;
     let (nodes, mut classes) = artist_view(&center, heya_id, &credited, browser);
     let (title, image) = (center.title.clone(), cover(&center.art));
     let mut nodes = cut(nodes, &mut classes);
@@ -425,13 +464,17 @@ async fn assemble(
     let saved: BTreeSet<Uuid> = if ids.is_empty() {
         BTreeSet::new()
     } else {
-        sqlx::query_scalar("SELECT DISTINCT entity_id FROM projection WHERE entity_id=ANY($1)")
-            .bind(&ids)
-            .fetch_all(pool)
-            .await
-            .map_err(ApiError::unavailable)?
-            .into_iter()
-            .collect()
+        sqlx::query_scalar(
+            "SELECT i.uuid FROM items i WHERE i.uuid=ANY($1) AND (
+               EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+               OR EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready'))",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .collect()
     };
     // The same name under different IDs stays apart, and says so.
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -575,15 +618,6 @@ struct Start {
     note: String,
 }
 
-type RecordRow = (
-    Uuid,
-    String,
-    Option<String>,
-    sqlx::types::Json<Vec<Image>>,
-    i64,
-    Option<String>,
-);
-
 fn cards(out: &mut String, title: &str, note: &str, starts: &[Start]) {
     if starts.is_empty() {
         return;
@@ -619,180 +653,60 @@ fn cards(out: &mut String, title: &str, note: &str, starts: &[Start]) {
     out.push_str("</ul></section>");
 }
 
-async fn records(
-    pool: &PgPool,
-    sql: &'static str,
-    count: &'static str,
-    limit: i64,
-) -> Result<Vec<RecordRow>, ApiError> {
-    if served::ON {
-        return connected(count.contains("member"), limit)
-            .await
-            .map_err(ApiError::unavailable);
-    }
-    if archive::catalog_enabled() {
-        let db = ClickHouse::connect().map_err(ApiError::unavailable)?;
-        let rows = db
-            .query(
-                &format!(
-                    "WITH JSONExtractArrayRaw(links) AS edges
-                 SELECT entity_id,kind,title,{count} AS n,mbid
-                 FROM heya_catalog
-                 WHERE deleted=0 AND kind='artist' AND language='und'
-                 ORDER BY n DESC,title,entity_id LIMIT {limit}
-                 SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONCompactEachRow"
-                ),
-                &[],
-                vec![],
-            )
-            .await
-            .map_err(ApiError::unavailable)?;
-        let rows: Vec<(Uuid, String, String, i64, Option<Uuid>)> = rows
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()
-            .map_err(ApiError::unavailable)?;
-        let ids = rows
-            .iter()
-            .filter(|r| r.3 > 0)
-            .map(|r| (r.0, "und".to_owned()))
-            .collect::<Vec<_>>();
-        let mut art = data::artwork(&db, &ids)
-            .await
-            .map_err(ApiError::unavailable)?;
-        return Ok(rows
-            .into_iter()
-            .map(|(id, kind, title, n, mbid)| {
-                (
-                    id,
-                    kind,
-                    Some(title),
-                    sqlx::types::Json(art.remove(&id).unwrap_or_default()),
-                    n,
-                    mbid.map(|id| id.to_string()),
-                )
-            })
-            .collect());
-    }
-    sqlx::query_as(sql)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable)
-}
+/// Artists with their picture and a count, for the cards to start from.
+type Ranked = Vec<(Uuid, String, Option<String>, Option<String>, i64)>;
 
-/// The artists with the most similar artists, or with the most members and
-/// bands, from the links of the rows.
-async fn connected(members: bool, limit: i64) -> anyhow::Result<Vec<RecordRow>> {
-    let db = ClickHouse::connect()?;
-    let linked = if members {
-        // From providers, with a musician named as MusicBrainz knows them, and
-        // from the band relations of `mb`, read from both ends.
-        format!(
-            "SELECT p.entity_id,coalesce(CASE WHEN t.name='musicbrainz' THEN r.value END,x.value,
-                     r.value,m.name) AS who
-             FROM member m
-             JOIN {sources} s ON s.source_key=m.source
-             JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible AND p.kind='artist'
-             LEFT JOIN reference r ON r.id=m.member
-             LEFT JOIN word t ON t.id=r.scheme
-             LEFT JOIN claim c ON c.kind='artist' AND c.scheme=t.name AND c.value=r.value
-             LEFT JOIN claim x ON x.entity_id=c.entity_id AND x.scheme='musicbrainz'
-             UNION
-             SELECT p.entity_id,o.mbid::text
-             FROM mb.link_type y
-             JOIN mb.link l ON l.type=y.id
-             CROSS JOIN LATERAL (VALUES (l.a,l.b),(l.b,l.a)) e(own,other)
-             JOIN mb.item a ON a.id=e.own AND a.kind=2
-             JOIN projection p ON p.mbid=a.mbid AND p.main AND p.visible AND p.kind='artist'
-             JOIN mb.item o ON o.id=e.other AND o.kind=2
-             WHERE y.name='member of band'",
-            sources = served::read::SOURCES
-        )
-    } else {
-        format!(
-            "SELECT DISTINCT p.entity_id,coalesce(m.title::text,m.name) AS who
-             FROM similar_title m
-             JOIN {sources} s ON s.source_key=m.source
-             JOIN projection p ON p.entity_id=s.entity_id AND p.main AND p.visible AND p.kind='artist'
-             WHERE NOT m.recommended",
-            sources = served::read::SOURCES
-        )
-    };
-    let rows: Vec<(Uuid, String, String, i64, Option<Uuid>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT p.entity_id,p.kind,p.title,f.n,p.mbid
-             FROM (SELECT entity_id,count(*) AS n FROM ({linked}) found GROUP BY entity_id) f
-             JOIN projection p ON p.entity_id=f.entity_id AND p.main
-             ORDER BY f.n DESC,p.title,p.entity_id LIMIT $1"
-        )))
-        .bind(limit)
-        .fetch_all(served::pool()?)
-        .await?;
-    let ids: Vec<_> = rows.iter().map(|r| (r.0, "und".to_owned())).collect();
-    let mut art = data::artwork(&db, &ids).await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, kind, title, n, mbid)| {
-            (
-                id,
-                kind,
-                Some(title),
-                sqlx::types::Json(art.remove(&id).unwrap_or_default()),
-                n,
-                mbid.map(|id| id.to_string()),
-            )
-        })
-        .collect())
+/// $1 is 'similar' or 'members', $2 how many.
+const SIMILAR: &str = "
+WITH found AS (
+  SELECT item_id AS id,count(DISTINCT other_id) AS n FROM relations WHERE type='similar'
+  GROUP BY item_id ORDER BY n DESC,item_id LIMIT $1)";
+const BANDS: &str = "
+WITH member AS (SELECT id FROM link_types WHERE name='member of band'),
+  found AS (
+    SELECT to_id AS id,count(DISTINCT from_id) AS n FROM links
+    WHERE type_id IN (SELECT id FROM member)
+    GROUP BY to_id ORDER BY n DESC,to_id LIMIT $1)";
+
+/// Ranking every artist reads whole tables, so it is kept.
+async fn ranked(pool: PgPool, found: &'static str, limit: i64) -> sqlx::Result<Ranked> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "{found}
+         SELECT i.uuid,i.title,a.url,a.thumbnail_url,f.n FROM found f
+         JOIN items i ON i.id=f.id AND i.kind='artist'
+         LEFT JOIN artwork a ON a.id=i.image_id
+         ORDER BY f.n DESC,i.title,i.id"
+    )))
+    .bind(limit)
+    .fetch_all(&pool)
+    .await
 }
 
 /// Where to start: a search, the artists with the most similar artists, and
 /// bands with their members.
 pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
-    let starts = |rows: Vec<RecordRow>, what: &str| -> Vec<Start> {
-        rows.into_iter()
-            .filter(|r| r.4 > 0)
-            .map(|(id, _, name, art, n, mbid)| Start {
-                id: mbid.as_deref().and_then(mirror::parse_id).unwrap_or(id),
+    static SUGGESTED: kept::Kept<Ranked> = kept::Kept::new();
+    static MEMBERS: kept::Kept<Ranked> = kept::Kept::new();
+    let starts = |rows: &Ranked, what: &str| -> Vec<Start> {
+        rows.iter()
+            .map(|(id, name, url, thumbnail, n)| Start {
+                id: *id,
                 kind: "artist",
-                image: cover(&art),
-                name: name.unwrap_or_default(),
+                image: url
+                    .as_deref()
+                    .and_then(|url| preview(thumbnail.as_deref().unwrap_or(url))),
+                name: name.clone(),
                 note: format!("{n} {what}"),
             })
             .collect()
     };
-    let similar = starts(
-        records(
-            &pool,
-            "SELECT p.entity_id,e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),
-                (SELECT count(*) FROM jsonb_array_elements(p.links) l WHERE l->>'relation'='similar'),c.value
-             FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
-             LEFT JOIN claim c ON c.entity_id=e.id AND c.scheme='musicbrainz'
-             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
-            "arrayCount(l -> JSONExtractString(l,'relation')='similar', edges)",
-            12,
-        )
-        .await?,
-        "similar artists",
-    );
-    let bands = starts(
-        records(
-            &pool,
-            "SELECT p.entity_id,e.kind,p.body->>'title',coalesce(p.body->'artwork','[]'),
-                (SELECT count(DISTINCT coalesce(l->>'entity_id',l->>'title')) FROM jsonb_array_elements(p.links) l
-                 WHERE l->>'relation'='member' OR (l->>'relation'='artist' AND l->>'role' LIKE '%member%')),c.value
-             FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired AND e.kind='artist'
-             LEFT JOIN claim c ON c.entity_id=e.id AND c.scheme='musicbrainz'
-             WHERE p.language='und' ORDER BY 5 DESC,p.body->>'title' LIMIT $1",
-            "arrayUniq(arrayMap(l -> coalesce(nullIf(JSONExtractString(l,'entity_id'),''),
-                JSONExtractString(l,'title')), arrayFilter(l ->
-                JSONExtractString(l,'relation')='member' OR
-                (JSONExtractString(l,'relation')='artist' AND JSONExtractString(l,'role') LIKE '%member%'), edges)))",
-            8,
-        )
-        .await?,
-        "members and bands",
-    );
+    let (similar, bands) = tokio::try_join!(
+        SUGGESTED.get(ranked(pool.clone(), SIMILAR, 12)),
+        MEMBERS.get(ranked(pool.clone(), BANDS, 8)),
+    )
+    .map_err(ApiError::unavailable)?;
+    let similar = starts(&similar, "similar artists");
+    let bands = starts(&bands, "members and bands");
     let mut out = format!(
         r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/catalog">{0}Catalogue</a>{1}<a href="/catalog?group=music">{2}Music</a>{1}<span aria-current="page">Connections</span></nav><div class="graph-intro"><p class="eyebrow">Connections</p><h1>Follow an artist to the next one</h1><p>Each map shows who an artist plays with, who they share credits with, and who music services suggest alongside them, and why. Sound similarity from Heya servers joins later.</p><form class="studio-search graph-find" role="search" action="/catalog">{3}<input type="hidden" name="group" value="music"><input type="search" name="q" placeholder="Find an artist…" aria-label="Find an artist" maxlength="256" autocomplete="off"></form><ul class="graph-found" aria-live="polite"></ul></div>"#,
         icon("catalog"),

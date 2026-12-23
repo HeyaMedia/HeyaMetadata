@@ -1,6 +1,5 @@
 //! Heya's own pages: what Heya is, and where it will be downloaded from.
 use super::*;
-use crate::archive::{self, ClickHouse};
 use axum::{
     extract::RawQuery,
     response::{IntoResponse, Redirect},
@@ -40,52 +39,18 @@ const FEATURES: [(&str, &str, &str); 6] = [
     ),
 ];
 
-async fn published_posters() -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>>> {
-    let db = ClickHouse::connect()?;
-    if crate::catalog::served::ON {
-        let ids: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT entity_id,language FROM (
-                SELECT entity_id,language FROM projection
-                WHERE main AND visible AND has_cover AND kind IN ('movie','tv','anime')
-                ORDER BY votes DESC LIMIT 500
-             ) known ORDER BY random() LIMIT 60",
-        )
-        .fetch_all(crate::catalog::served::pool()?)
-        .await?;
-        return posters(&db, ids).await;
-    }
-    let rows = db
-        .query(
-            "SELECT entity_id,language FROM heya_catalog
-            WHERE deleted=0 AND kind IN ('movie','tv','anime') AND language='en-US' AND has_cover
-            ORDER BY rand() LIMIT 60 FORMAT JSONCompactEachRow",
-            &[],
-            vec![],
-        )
-        .await?;
-    let ids = rows
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<Vec<_>, _>>()?;
-    posters(&db, ids).await
-}
-
-async fn posters(
-    db: &ClickHouse,
-    ids: Vec<(Uuid, String)>,
-) -> anyhow::Result<Vec<sqlx::types::Json<Vec<Image>>>> {
-    let mut art = data::artwork(db, &ids).await?;
-    Ok(ids
-        .into_iter()
-        .filter_map(|(id, _)| {
-            let mut posters = art.remove(&id)?;
-            posters
-                .retain(|a| matches!(a.category.as_str(), "poster" | "movieposter" | "tvposter"));
-            posters.sort_by_key(|a| std::cmp::Reverse(a.likes.unwrap_or_default()));
-            posters.truncate(3);
-            Some(sqlx::types::Json(posters))
-        })
-        .collect())
+/// Posters of well known films and shows, a different set on each visit.
+async fn posters(pool: &PgPool) -> anyhow::Result<Vec<data::Tile>> {
+    let ids: Vec<i32> = sqlx::query_scalar(
+        "SELECT id FROM (
+           (SELECT id FROM items WHERE kind='movie' ORDER BY votes DESC NULLS LAST,id LIMIT 300)
+           UNION ALL
+           (SELECT id FROM items WHERE kind='show' ORDER BY votes DESC NULLS LAST,id LIMIT 200)
+         ) known ORDER BY random() LIMIT 40",
+    )
+    .fetch_all(pool)
+    .await?;
+    data::load(pool, &ids, 0).await
 }
 
 pub(super) async fn landing(
@@ -99,25 +64,22 @@ pub(super) async fn landing(
         let path = &url.as_str()["http://localhost".len()..];
         return Ok(Redirect::permanent(path).into_response());
     }
-    let art: Vec<sqlx::types::Json<Vec<Image>>> = if archive::catalog_enabled() {
-        published_posters().await.map_err(ApiError::unavailable)?
-    } else {
-        sqlx::query_scalar(
-        "SELECT coalesce((SELECT jsonb_agg(a) FROM (SELECT a FROM jsonb_array_elements(p.body->'artwork') a
-            WHERE a->>'category' IN ('poster','movieposter','tvposter')
-            ORDER BY coalesce((a->>'likes')::bigint,0) DESC LIMIT 3) x),'[]'::jsonb)
-         FROM projection p JOIN entity e ON e.id=p.entity_id AND NOT e.retired
-         WHERE e.kind IN ('movie','tv','anime') AND p.language='en-US' ORDER BY random() LIMIT 60",
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(ApiError::unavailable)?
-    };
-    let s = crate::stats::read(&pool)
+    let art = posters(&pool).await.map_err(ApiError::unavailable)?;
+    let counts = data::totals(&pool).await.map_err(ApiError::unavailable)?;
+    let count = |kinds: &[&str]| -> i64 { kinds.iter().filter_map(|k| counts.get(*k)).sum() };
+    let music = count(&["artist", "release_group", "release", "recording", "work"]);
+    let (movies, tv, anime) = (count(&["movie"]), count(&["tv"]), count(&["anime"]));
+    let providers: i64 = sqlx::query_scalar("SELECT count(*) FROM providers")
+        .fetch_one(&pool)
         .await
         .map_err(ApiError::unavailable)?;
     let mut wall = String::new();
-    for (i, url) in art.iter().filter_map(|a| cover(a)).take(30).enumerate() {
+    for (i, url) in art
+        .iter()
+        .filter_map(|t| cover(&t.art))
+        .take(30)
+        .enumerate()
+    {
         write!(
             wall,
             r#"<span class="art portrait"><img src="{}" alt=""{}></span>"#,
@@ -144,12 +106,12 @@ pub(super) async fn landing(
         out,
         r#"</div></section><section class="home-metadata"><div><p class="eyebrow">Heya Metadata</p><h2>Metadata, already reconciled</h2><p>TMDB, TheTVDB, AniDB, MusicBrainz and more, merged behind one ID for every title. The catalogue on this site is that service, so Heya can stay focused on your libraries and your playback.</p><div class="home-actions"><a class="ghost" href="/catalog">Browse the catalogue{0}</a><a class="ghost" href="/providers">See the providers{0}</a></div></div><dl class="home-stats"><div><dt>Published records</dt><dd>{1}</dd></div><div><dt>Movies</dt><dd>{2}</dd></div><div><dt>TV shows</dt><dd>{3}</dd></div><div><dt>Anime</dt><dd>{4}</dd></div><div><dt>Music</dt><dd>{5}</dd></div><div><dt>Providers</dt><dd>{6}</dd></div></dl></section>"#,
         icon("go"),
-        s.catalog.total,
-        s.catalog.movies,
-        s.catalog.tv,
-        s.catalog.anime,
-        s.catalog.music,
-        s.providers.len()
+        movies + tv + anime + music,
+        movies,
+        tv,
+        anime,
+        music,
+        providers
     )
     .unwrap();
     let card = ui::Card {

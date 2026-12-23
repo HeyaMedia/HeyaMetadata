@@ -1,14 +1,10 @@
 //! Regional watch links and hero trailers are read-only catalogue operations.
 use super::*;
 use crate::{
-    catalog::{
-        model::{Broadcast, WatchProvider, WatchRegion},
-        watch,
-    },
+    catalog::{model::Broadcast, watch},
     movies::video,
 };
-use sqlx::types::Json;
-use std::collections::{BTreeMap, BTreeSet};
+use sqlx::AssertSqlSafe;
 
 pub(super) struct Offer {
     pub name: String,
@@ -59,71 +55,59 @@ pub(super) fn schedule(out: &mut String, b: &Broadcast) {
     write!(out, r#"<small><a href="{}" target="_blank" rel="noopener noreferrer">TVmaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a></small></dd></div>"#,esc(&b.source_url)).unwrap();
 }
 
-async fn subjects(pool: &PgPool, id: Uuid) -> Result<crate::catalog::Tx<'static>, ApiError> {
-    if !crate::archive::catalog_enabled() {
-        return pool.begin().await.map_err(ApiError::unavailable);
-    }
-    let ids: Vec<Uuid> = sqlx::query_scalar(concat!(
-        include_str!("availability.sql"),
-        " SELECT id FROM subjects"
-    ))
-    .bind(id)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)?;
-    crate::archive::catalog::scope(pool, &ids)
-        .await
-        .map_err(ApiError::unavailable)
-}
+/// The record and what its offers and trailers may come from: its own season,
+/// then its series. The nearest is first.
+const SUBJECTS: &str = "
+WITH own AS (SELECT id FROM items WHERE uuid=$1),
+  season AS (SELECT e.season_id AS id FROM own JOIN episodes e ON e.item_id=own.id),
+  series AS (SELECT s.show_id AS id FROM seasons s
+    WHERE s.item_id IN (SELECT id FROM season UNION ALL SELECT id FROM own)),
+  subjects AS (
+    SELECT id,0 AS priority FROM own
+    UNION ALL SELECT id,1 FROM season
+    UNION ALL SELECT id,2 FROM series)
+";
 
 pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<Offer>, ApiError> {
     let code = region.to_ascii_uppercase();
     if !watch::valid_region(&code) {
         return Ok(vec![]);
     }
-    // Send only the selected market and the shared directory to the renderer.
-    type Market = (
-        Option<Json<WatchRegion>>,
-        Json<BTreeMap<String, WatchProvider>>,
-    );
-    let mut tx = subjects(pool, id).await?;
-    let data: Vec<Market> = sqlx::query_as(concat!(
-        include_str!("availability.sql"),
-        "
-            SELECT DISTINCT ON (priority) p.body#>ARRAY['watch','regions',$2], p.body#>'{watch,providers}'
-            FROM subjects s JOIN projection p ON p.entity_id=s.id
-            WHERE p.body ? 'watch'
-            ORDER BY priority,(p.language='en-US') DESC,p.language"
-    ))
-    .bind(id)
-    .bind(&code)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(ApiError::unavailable)?;
     // A season with no offers in this market is authoritative. A show-wide
     // subscription must not silently fill that gap.
-    let Some((Some(Json(region)), Json(providers))) = data.first() else {
-        return Ok(vec![]);
-    };
-    let mut seen = BTreeSet::new();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> =
+        sqlx::query_as(AssertSqlSafe(format!(
+            "{SUBJECTS}, nearest AS (
+               SELECT id FROM subjects s
+               WHERE EXISTS(SELECT FROM watch_offers o WHERE o.item_id=s.id)
+               ORDER BY priority LIMIT 1)
+             SELECT c.title,o.type,o.url,a.url
+             FROM nearest n JOIN watch_offers o ON o.item_id=n.id
+             JOIN terms country ON country.id=o.country_id AND country.code=$2
+             JOIN items c ON c.id=o.company_id
+             LEFT JOIN artwork a ON a.id=c.image_id
+             ORDER BY o.position,c.title"
+        )))
+        .bind(id)
+        .bind(&code)
+        .fetch_all(pool)
+        .await
+        .map_err(ApiError::unavailable)?;
     let mut offers = Vec::new();
     for kind in watch::KINDS {
-        for provider in region.offers.get(kind).into_iter().flatten() {
-            if let Some(p) = providers.get(provider)
-                && seen.insert(provider)
+        for (name, how, url, logo) in &rows {
+            let how = if how == "subscription" { "stream" } else { how };
+            if how == kind
+                && let Some(url) = url
+                && !offers.iter().any(|o: &Offer| &o.name == name)
             {
-                let direct = if matches!(kind, "stream" | "free" | "ads") {
-                    // A title homepage opens the series, never a guessed episode.
-                    data.iter()
-                        .find_map(|(_, directory)| directory.get(provider)?.title_url.as_ref())
-                } else {
-                    None
-                };
                 offers.push(Offer {
-                    name: p.name.clone(),
+                    name: name.clone(),
                     kind,
-                    url: direct.unwrap_or(&region.url).clone(),
-                    logo: p.logo_path.as_deref().and_then(|path| tmdb(path, "w92")),
+                    url: url.clone(),
+                    logo: logo
+                        .as_deref()
+                        .and_then(|path| tmdb(path, "w92").or_else(|| preview(path))),
                 });
             }
         }
@@ -134,20 +118,17 @@ pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<O
 /// An episode or season trailer takes precedence over a show-wide one.
 /// Ignore teasers, recaps, clips, openings and unvalidated video IDs.
 pub(super) async fn trailer(pool: &PgPool, id: Uuid) -> Result<Option<(String, String)>, ApiError> {
-    let mut tx = subjects(pool, id).await?;
-    let found: Option<(String, String)> = sqlx::query_as(concat!(
-        include_str!("availability.sql"),
-        "
-        SELECT l#>>'{target,value}', l->>'title' FROM subjects s JOIN projection p ON p.entity_id=s.id
-        CROSS JOIN LATERAL jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,pos)
-        WHERE l->>'relation'='video' AND lower(l->>'role')='trailer'
-          AND l#>>'{target,kind}'='video' AND l#>>'{target,scheme}'='youtube'
-          AND l#>>'{target,value}' ~ '^[A-Za-z0-9_-]{11}$'
-        ORDER BY priority,(language='en-US') DESC,(lower(l->>'title') LIKE '%official%') DESC,language,pos LIMIT 1"
-    ))
+    let found: Option<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        "{SUBJECTS}
+         SELECT v.key,v.title FROM subjects s JOIN videos v ON v.item_id=s.id
+         WHERE v.site='youtube' AND lower(v.type)='trailer' AND v.key ~ '^[A-Za-z0-9_-]{{11}}$'
+         ORDER BY priority,(lower(v.title) LIKE '%official%') DESC NULLS LAST,v.position LIMIT 1"
+    )))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await
     .map_err(ApiError::unavailable)?;
-    Ok(found.filter(|(id, _)| video::valid_id(id)))
+    Ok(found
+        .filter(|(id, _)| video::valid_id(id))
+        .map(|(id, title)| (id, title.unwrap_or_else(|| "Trailer".into()))))
 }

@@ -320,64 +320,45 @@ pub(super) struct Song {
     pub sources: Vec<Source>,
 }
 
-/// A share link can point at a recording reference before its own details
-/// arrive. Use an actual track-list edge, never an arbitrary referring album.
+/// An item's own number and its links, for the lists that play it.
+async fn listed(pool: &PgPool, item: i32) -> Result<Vec<Link>, ApiError> {
+    Ok(catalog::read::records(pool, &[item], "en-US")
+        .await
+        .map_err(ApiError::unavailable)?
+        .pop()
+        .map(|stored| stored.links)
+        .unwrap_or_default())
+}
+
+/// A share link can point at a recording without its release. Use an actual
+/// track list, never an arbitrary referring album.
 pub(super) async fn song(
     pool: &PgPool,
     id: Uuid,
     from: Option<Uuid>,
     nodes: &[data::Node],
 ) -> Result<Option<Song>, ApiError> {
-    let albums: Vec<Uuid> = if crate::archive::catalog_enabled() {
-        sqlx::query_scalar(
-            "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
-             WHERE d.target=$1 AND e.kind='release' AND NOT e.retired",
-        )
-        .bind(id)
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::unavailable)?
-    } else {
-        Vec::new()
-    };
-    let mut tx = crate::archive::catalog::scope(pool, &albums)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let parent: Option<(Uuid, sqlx::types::Json<Vec<Link>>)> = sqlx::query_as(
-        "SELECT p.entity_id,p.links FROM dependency d
-         JOIN entity album ON album.id=d.source AND album.kind='release' AND NOT album.retired
-         JOIN entity track ON track.id=d.target AND track.kind='recording' AND NOT track.retired
-         JOIN projection p ON p.entity_id=album.id AND p.language='und'
-         WHERE d.target=$1 AND EXISTS (SELECT FROM jsonb_array_elements(p.links) l
-             WHERE l->>'relation' IN ('track','store_track') AND l->>'entity_id'=$1::text)
-         ORDER BY (p.entity_id=$2) DESC,p.entity_id LIMIT 1",
+    let parent: Option<(i32, Uuid)> = sqlx::query_as(
+        "SELECT r.id,r.uuid FROM items s JOIN tracks t ON t.song_id=s.id
+         JOIN items r ON r.id=t.release_id WHERE s.uuid=$1
+         ORDER BY (r.uuid=$2) DESC NULLS LAST,r.id LIMIT 1",
     )
     .bind(id)
     .bind(from)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await
     .map_err(ApiError::unavailable)?;
-    drop(tx);
-    let Some((parent, sqlx::types::Json(links))) = parent else {
+    let Some((item, parent)) = parent else {
         return Ok(None);
     };
+    let links = listed(pool, item).await?;
     let credit = links.iter().find(|l| l.relation == "artist_credit");
-    let mut artist_id = credit.and_then(|l| l.entity_id).or_else(|| {
+    let artist_id = credit.and_then(|l| l.entity_id).or_else(|| {
         nodes
             .iter()
-            .find(|n| n.kind == "artist" && n.depth < 0 && n.path.contains(&parent))
+            .find(|n| n.kind == "artist" && n.depth < 0)
             .map(|n| n.id)
     });
-    if artist_id.is_none() {
-        artist_id = sqlx::query_scalar(
-            "SELECT e.id FROM dependency d JOIN entity e ON e.id=d.source AND NOT e.retired
-             WHERE d.target=$1 AND e.kind='artist' ORDER BY e.id LIMIT 1",
-        )
-        .bind(parent)
-        .fetch_optional(pool)
-        .await
-        .map_err(ApiError::unavailable)?;
-    }
     let mut rows = album_rows(pool, parent, artist_id, &links).await?;
     let belongs =
         |row: &Row| entries(row).any(|e| e.album == parent && e.link.entity_id == Some(id));
@@ -424,6 +405,8 @@ pub(super) async fn song(
     }))
 }
 
+const QUEUED_ALBUMS: usize = 100;
+
 // Building a queue performs no remote lookups. The client only resolves the
 // current song and enough upcoming candidates to fill its three video slots.
 pub(super) async fn queue(
@@ -431,15 +414,17 @@ pub(super) async fn queue(
     Path(id): Path<Uuid>,
     Query(view): Query<record::View>,
 ) -> Result<axum::Json<Playlist>, ApiError> {
-    let mut tx = crate::archive::catalog::scope(&pool, &[id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let (kind,title,sqlx::types::Json(mut links)):(String,String,sqlx::types::Json<Vec<Link>>)=sqlx::query_as(
-        "SELECT e.kind,p.body->>'title',p.links FROM entity e JOIN projection p ON e.id=p.entity_id
-           WHERE e.id=$1 AND NOT e.retired AND p.language='und' AND e.kind IN ('artist','release','release_group')"
-    ).bind(id).fetch_optional(&mut *tx).await.map_err(ApiError::unavailable)?
-        .ok_or_else(||ApiError::new(StatusCode::NOT_FOUND,"not_cached"))?;
-    drop(tx);
+    let found: Option<(i32, String, String)> = sqlx::query_as(
+        "SELECT id,kind::text,title FROM items
+         WHERE uuid=$1 AND kind IN ('artist','release','album')",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let (item, kind, title) =
+        found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?;
+    let links = listed(&pool, item).await?;
     let is_artist = kind == "artist";
     let rows = if is_artist {
         let releases = discography::read(&pool, id)
@@ -447,19 +432,21 @@ pub(super) async fn queue(
             .map_err(ApiError::unavailable)?
             .map(|d| d.items)
             .unwrap_or_default();
+        // The player only needs enough songs to start with.
         let groups = releases
             .iter()
+            .take(QUEUED_ALBUMS)
             .map(|g| g.track_lists.as_slice())
             .collect::<Vec<_>>();
         tracklist::read_groups(&pool, Uuid::nil(), &groups)
             .await
             .map_err(ApiError::unavailable)?
     } else {
-        let nodes = data::family(&pool, id)
-            .await
-            .map_err(ApiError::unavailable)?;
-        sections::supplement(&mut links, &kind, &nodes);
-        album_rows(&pool, id, artist(&nodes, view.from), &links).await?
+        let credit = links
+            .iter()
+            .find(|l| l.relation == "artist_credit")
+            .and_then(|l| l.entity_id);
+        album_rows(&pool, id, credit.or(view.from), &links).await?
     };
     let primary = links.iter().find(|l| l.relation == "artist_credit");
     let artist_id = if is_artist {
@@ -529,54 +516,6 @@ pub(super) async fn overview(
             solo.and_then(|l| l.entity_id),
         )
     };
-    // A cold album may request one edition. A warm list never silently
-    // starts fetching every remaining provider or pressing.
-    if links.iter().any(|l| l.relation == "release")
-        && !rows
-            .iter()
-            .flat_map(entries)
-            .any(|e| e.provider() == "musicbrainz")
-    {
-        let targets = links
-            .iter()
-            .filter(|l| l.relation == "release")
-            .filter_map(|l| l.entity_id)
-            .collect::<Vec<_>>();
-        let target = catalog::lookup::linked::edition(pool, id, &targets, &["musicbrainz"])
-            .await
-            .map_err(ApiError::unavailable)?;
-        if let Some(child) = target {
-            out.push_str(&if rows.is_empty() {
-                open::button(id, child, "Load tracks", "edition")
-            } else {
-                open::button(id, child, "Check MusicBrainz tracks", "compare")
-            });
-        }
-    }
-    // A group can be published before its MusicBrainz editions. Offer
-    // one verified store edition from this artist's combined discography.
-    if out.is_empty()
-        && !links.is_empty()
-        && let Some(parent) = artist
-        && let Some(item) = group(pool, Some(parent), id).await?
-        && item
-            .versions
-            .iter()
-            .any(|v| v.entity_id == Some(id) && v.relation == "release_group")
-    {
-        let choices = item
-            .versions
-            .iter()
-            .filter(|v| v.relation == "store_release")
-            .filter_map(|v| v.entity_id)
-            .collect::<Vec<_>>();
-        let target = catalog::lookup::linked::edition(pool, parent, &choices, &["deezer", "apple"])
-            .await
-            .map_err(ApiError::unavailable)?;
-        if let Some(edition) = target {
-            out.push_str(&open::button(parent, edition, "Load tracks", "edition"));
-        }
-    }
     if out.is_empty() && !links.is_empty() {
         changing();
         out.push_str(r#"<p class="lead">No track list is saved for this album yet.</p>"#);
@@ -592,29 +531,21 @@ pub(super) async fn overview(
 // without asking readers to choose one before seeing their tracks.
 pub(super) async fn sources(
     pool: &PgPool,
-    node: &data::Node,
-    nodes: &[data::Node],
+    id: Uuid,
+    pressings: &[Link],
     artist: Option<Uuid>,
 ) -> Result<String, ApiError> {
-    let id = node.id;
     let mut links = group(pool, artist, id)
         .await?
         .map(|g| g.versions)
         .unwrap_or_default();
-    let mut tx = crate::archive::catalog::scope(pool, &[id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let pressings: Vec<sqlx::types::Json<Link>> = sqlx::query_scalar(
-        "SELECT l FROM projection p, jsonb_array_elements(p.links) l WHERE p.entity_id=$1
-            AND l->>'relation'='release' ORDER BY l->>'date' DESC,l->>'title'",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(ApiError::unavailable)?;
-    drop(tx);
-    links.extend(pressings.into_iter().map(|r| r.0));
-    sections::supplement(&mut links, &node.kind, nodes);
+    let mut releases: Vec<Link> = pressings
+        .iter()
+        .filter(|l| l.relation == "release")
+        .cloned()
+        .collect();
+    releases.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.title.cmp(&b.title)));
+    links.extend(releases);
     let mut seen = BTreeSet::from([id]);
     let mut body = String::new();
     for l in links {

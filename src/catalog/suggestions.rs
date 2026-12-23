@@ -156,17 +156,3 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
     }
     (!f.links.is_empty()).then_some(f)
 }
-
-// Optional providers are provisioned only when requested. A repeated request
-// never overrides an operator pause, cooldown or custom spacing.
-pub async fn gate(tx: &mut super::Tx<'_>, provider: &str) -> sqlx::Result<()> {
-    let interval = match provider {
-        "listenbrainz" => 1500,
-        "trakt" => 1100,
-        "apple_music" => 3200,
-        _ => return Ok(()),
-    };
-    sqlx::query("INSERT INTO provider_gate(provider,interval_ms,slots) VALUES($1,$2,1) ON CONFLICT DO NOTHING")
-        .bind(provider).bind(interval).execute(&mut **tx).await?;
-    Ok(())
-}

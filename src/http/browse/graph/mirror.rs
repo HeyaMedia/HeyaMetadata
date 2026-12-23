@@ -49,19 +49,15 @@ pub(super) async fn target_ids(
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let values: Vec<_> = ids.iter().map(Uuid::to_string).collect();
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT c.value,c.entity_id FROM claim c JOIN entity e ON c.entity_id=e.id
-         WHERE c.kind='artist' AND c.scheme='musicbrainz' AND c.value=ANY($1) AND NOT e.retired",
-    )
-    .bind(values)
-    .fetch_all(pool)
-    .await
-    .map_err(ApiError::unavailable)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(value, id)| Some((parse_id(&value)?, id)))
-        .collect())
+    // MusicBrainz IDs are the public IDs of the artists.
+    let ids: Vec<Uuid> = ids.into_iter().collect();
+    let found: Vec<Uuid> =
+        sqlx::query_scalar("SELECT uuid FROM items WHERE uuid=ANY($1) AND kind='artist'")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+            .map_err(ApiError::unavailable)?;
+    Ok(found.into_iter().map(|id| (id, id)).collect())
 }
 
 fn occurrence(link: &Link) -> Option<(Uuid, Option<String>, Option<String>)> {

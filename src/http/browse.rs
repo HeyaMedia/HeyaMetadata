@@ -11,11 +11,11 @@ pub(super) mod genres;
 pub(super) mod graph;
 mod home;
 mod images;
+mod kept;
 mod language;
 mod limits;
 mod musicbrainz;
 use images::{backdrop, original, preview, thumbnail, tmdb};
-mod open;
 mod outlets;
 mod progress;
 mod record;
@@ -177,10 +177,6 @@ pub fn routes() -> Router<PgPool> {
         .route(
             "/catalog/{id}/grouping",
             axum::routing::post(discography::review),
-        )
-        .route(
-            "/catalog/{parent}/lookup/{id}",
-            get(open::status).post(open::request),
         )
         .route_layer(middleware::from_fn(actions));
     pages
@@ -876,7 +872,7 @@ fn spotlight(rows: &[data::Tile]) -> String {
     let mut steps = String::new();
     for (i, (row, img)) in picks.iter().enumerate() {
         let mut info = vec![];
-        if let Some(r) = row.ratings.as_deref().and_then(|v| score(v)) {
+        if let Some(r) = score(&row.ratings) {
             info.push(score_html(r))
         }
         if let Some(y) = &row.year {
@@ -885,9 +881,7 @@ fn spotlight(rows: &[data::Tile]) -> String {
         if let Some(text) = row.summary() {
             info.push(esc(&text))
         }
-        if let Some(genres) = &row.genres {
-            info.extend(genres.iter().take(2).map(|g| esc(g)))
-        }
+        info.extend(row.genres.iter().take(2).map(|g| esc(g)));
         let name = esc(&row.title);
         let heading = gallery::heading(&row.title, &row.kind, "en-US", &row.art, i != 0);
         let source = if i == 0 {
@@ -925,14 +919,14 @@ fn spotlight(rows: &[data::Tile]) -> String {
 
 /// One catalogue tile. Studio and network pages reuse it.
 fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
-    let date = match row.detail.as_deref() {
+    let date = match row.summary.as_deref() {
         _ if group == "music" && row.kind == "artist" && row.sort_date.is_some() => {
             format!(
                 " · Latest {}",
                 esc(row.sort_date.as_deref().unwrap_or_default())
             )
         }
-        _ if row.kind == "artist" && (row.detail.is_some() || row.summary.is_some()) => row
+        _ if row.kind == "artist" && (row.summary.is_some()) => row
             .summary()
             .map(|s| format!(" · {}", esc(&s)))
             .unwrap_or_default(),
@@ -943,12 +937,7 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
             .map(|y| format!(" · {}", esc(y)))
             .unwrap_or_default(),
     };
-    let rating = row
-        .ratings
-        .as_deref()
-        .and_then(|v| score(v))
-        .map(score_html)
-        .unwrap_or_default();
+    let rating = score(&row.ratings).map(score_html).unwrap_or_default();
     let sources = if row.providers == 0 && row.kind == "collection" {
         String::from("From films")
     } else if row.providers == 0 {
@@ -975,9 +964,9 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
     )
 }
 
-/// What the providers know beyond the saved catalogue. Opening a result saves
-/// its full record. Crawlers and visitors over their allowance see only what
-/// earlier searches found.
+/// What the providers know beyond the saved catalogue. A search asks them, and
+/// what they find is saved and listed here. Crawlers and visitors over their
+/// allowance see only what is saved.
 async fn beyond(
     pool: &PgPool,
     jobs: &riverqueue::Client,
@@ -1009,40 +998,47 @@ async fn beyond(
                 .any(|row| row.kind == *kind && catalog::lookup::name_key(&row.title) == name)
         })
         .collect();
-    let mut progress = Progress::Complete;
-    if may_ask && !missing.is_empty() {
-        let ask = Ask {
-            query: &filter.q,
-            kinds: &missing,
-            year: None,
-            language: "en-US",
-        };
-        progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::from_millis(2500))
-            .await
-            .map_err(ApiError::unavailable)?;
-        changing();
+    if !may_ask || missing.is_empty() {
+        return Ok(String::new());
     }
-    let mut hits = Vec::new();
-    for kind in kinds {
-        let mut some = Vec::new();
-        found::extend(pool, &mut some, &filter.q, Some(kind), None, 12)
-            .await
-            .map_err(ApiError::unavailable)?;
-        hits.append(&mut some);
-    }
-    hits.sort_by_key(|hit| !hit.exact);
+    let ask = Ask {
+        query: &filter.q,
+        kinds: &missing,
+        year: None,
+        language: "en-US",
+    };
+    let progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::from_millis(2500))
+        .await
+        .map_err(ApiError::unavailable)?;
+    changing();
+    let ids: Vec<i32> = data::found(pool, &filter.q, &missing, 12)
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .flatten()
+        .collect();
+    let hits = data::load(pool, &ids, 0)
+        .await
+        .map_err(ApiError::unavailable)?;
     let mut out = String::new();
-    if !hits.is_empty() {
+    let new: Vec<_> = hits
+        .iter()
+        .filter(|hit| !rows.iter().any(|row| row.id == hit.id))
+        .take(24)
+        .collect();
+    if !new.is_empty() {
         out.push_str(r#"<section class="credits"><h2>More results</h2><ul>"#);
-        for hit in hits.iter().take(24) {
-            let Some(id) = hit.id else { continue };
-            let year = hit.date.as_deref().and_then(|date| date.get(..4));
+        for hit in new {
             write!(
                 out,
-                r#"<li><a href="/catalog/{id}" rel="nofollow">{}</a> <span class="muted">{}{}</span></li>"#,
+                r#"<li><a href="{}" rel="nofollow">{}</a> <span class="muted">{}{}</span></li>"#,
+                hit.href(),
                 esc(&hit.title),
                 label(&hit.kind),
-                year.map(|year| format!(" · {}", esc(year))).unwrap_or_default(),
+                hit.year
+                    .as_deref()
+                    .map(|year| format!(" · {}", esc(year)))
+                    .unwrap_or_default(),
             )
             .unwrap();
         }
@@ -1060,6 +1056,34 @@ async fn beyond(
     Ok(out)
 }
 
+/// The groups of a search over everything: the kind, its heading, the shelf's
+/// shape and the tab that lists more.
+const SEARCHED: [(&str, &str, &str, &str); 8] = [
+    ("movie", "Movies", "movies", "movies"),
+    ("tv", "TV Shows", "tv", "tv"),
+    ("anime", "Anime", "anime", "anime"),
+    ("person", "People", "people", "people"),
+    ("artist", "Artists", "music", "music"),
+    ("release_group", "Albums", "music", ""),
+    ("recording", "Songs", "music", ""),
+    ("book", "Books", "books", "books"),
+];
+const SEARCHED_EACH: i64 = 12;
+
+/// The best matches of each group, searched at the same time.
+async fn searched(pool: &PgPool, query: &str) -> Result<(Vec<data::Tile>, Vec<usize>), ApiError> {
+    let kinds = SEARCHED.map(|group| group.0);
+    let found = data::found(pool, query, &kinds, SEARCHED_EACH)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let ids: Vec<i32> = found.iter().flatten().copied().collect();
+    let mut rows = data::load(pool, &ids, ids.len() as i64)
+        .await
+        .map_err(ApiError::unavailable)?;
+    data::fill_artists(pool, &mut rows).await;
+    Ok((rows, found.iter().map(Vec::len).collect()))
+}
+
 async fn index(
     State(pool): State<PgPool>,
     axum::Extension(jobs): axum::Extension<riverqueue::Client>,
@@ -1068,10 +1092,19 @@ async fn index(
 ) -> Result<Html<String>, ApiError> {
     filter.check()?;
     filter.limit = PAGE;
-    let (rows, strip) = tokio::try_join!(
+    // A search over everything shows each kind apart.
+    let grouped = !filter.q.is_empty()
+        && filter.group.is_empty()
+        && filter.genre.is_empty()
+        && filter.provider.is_empty();
+    let ((rows, sizes), strip) = tokio::try_join!(
         async {
+            if grouped {
+                return searched(&pool, &filter.q).await;
+            }
             data::tiles(&pool, &filter, true)
                 .await
+                .map(|rows| (rows, Vec::new()))
                 .map_err(ApiError::unavailable)
         },
         companies::strip(
@@ -1096,8 +1129,7 @@ async fn index(
         let key = filter.genre.to_lowercase();
         let name = rows
             .iter()
-            .filter_map(|r| r.genres.as_deref())
-            .flatten()
+            .flat_map(|r| &r.genres)
             .find(|g| g.to_lowercase() == key)
             .unwrap_or(&filter.genre);
         esc(name)
@@ -1189,12 +1221,32 @@ async fn index(
     // From the first page the browser fills in the rest as it scrolls. The
     // page links remain for browsers without scripts and later pages.
     // The browser's scroll placeholders cannot represent millions of tiles.
-    let more =
-        (filter.offset == 0 && (filter.group != "music" || total <= 10_000)).then(|| filter.more());
-    if !rows.is_empty() {
+    let more = (filter.offset == 0 && !grouped && total <= 10_000).then(|| filter.more());
+    if grouped {
+        let mut rest = rows.as_slice();
+        for ((_, name, shape, tab), size) in SEARCHED.into_iter().zip(sizes) {
+            let (these, others) = rest.split_at(size.min(rest.len()));
+            rest = others;
+            if these.is_empty() {
+                continue;
+            }
+            let title = if tab.is_empty() {
+                name.to_owned()
+            } else {
+                format!(r#"<a href="{}">{name}</a>"#, filter.url(tab, "category", 0))
+            };
+            write!(
+                out,
+                r#"<section class="company-group"><div class="title-row"><h2>{title} <small>{}</small></h2></div>{}</section>"#,
+                these.len(),
+                shelf(shape, these, these.len() as i64, None)
+            )
+            .unwrap();
+        }
+    } else if !rows.is_empty() {
         out.push_str(&shelf(&filter.group, &rows, total, more.as_deref()));
     }
-    if filter.offset > 0 || filter.offset + PAGE < total {
+    if !grouped && (filter.offset > 0 || filter.offset + PAGE < total) {
         out.push_str(if more.is_some() {
             r#"<nav class="paging virtual" aria-label="Pages">"#
         } else {
@@ -1260,12 +1312,26 @@ async fn index(
 }
 
 async fn providers(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
-    let rows:Vec<(String,i64,i64)>=sqlx::query_as(
-        "SELECT provider,count(distinct entity_id),count(*) FROM (
-            SELECT provider,entity_id FROM source_record WHERE revision>0 AND entity_id IS NOT NULL
-            UNION ALL SELECT provider,entity_id FROM imported_source
-         ) s JOIN entity e ON s.entity_id=e.id WHERE NOT retired GROUP BY provider ORDER BY provider")
-         .fetch_all(&pool).await.map_err(ApiError::unavailable)?;
+    // The planner's counts: counting the rows would take longer than a page may.
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "WITH share AS (
+           SELECT s.tablename,v.provider,(v.share*greatest(c.reltuples,0))::bigint AS n
+           FROM pg_stats s
+           JOIN pg_class c ON c.oid=('heya.'||s.tablename)::regclass
+           CROSS JOIN LATERAL unnest(s.most_common_vals::text::text[],s.most_common_freqs)
+             AS v(provider,share)
+           WHERE s.schemaname='heya' AND s.attname='provider'
+             AND s.tablename IN ('external_ids','sources')
+         )
+         SELECT p.provider,
+           coalesce(max(n) FILTER (WHERE tablename='external_ids'),0),
+           coalesce(max(n) FILTER (WHERE tablename='sources'),0)
+         FROM providers p JOIN share USING (provider)
+         GROUP BY p.provider ORDER BY p.provider",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
     let most = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1);
     let mut out = format!(
         r#"<div class="page-title"><h1>Providers</h1><span class="total">{}</span></div><p class="lead">Browse published records by their contributing source.</p><div class="provider-grid">"#,

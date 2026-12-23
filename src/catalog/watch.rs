@@ -172,21 +172,6 @@ pub fn apply_title_links(watch: &mut WatchAvailability, detail: &Detail) {
     }
 }
 
-/// An appended result satisfies a section request in any language, including
-/// when TMDb reported that no markets currently have offers.
-pub async fn fresh<'e>(
-    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
-    id: uuid::Uuid,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM source_record WHERE entity_id=$1 AND provider='tmdb'
-         AND state='ready' AND fresh_until>now() AND coalesce(facts,document) ? 'watch')",
-    )
-    .bind(id)
-    .fetch_one(db)
-    .await
-}
-
 fn watch_url(raw: &str, section: &str, id: &str, region: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw).ok()?;
     if raw.len() > 2048

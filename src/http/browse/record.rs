@@ -1,7 +1,8 @@
 use super::data::Node;
 use super::*;
-use crate::catalog::model::{Explanation, Link, Record, SeasonRange};
+use crate::catalog::model::{Edition, Explanation, Link, Record, SeasonRange};
 use axum::response::{IntoResponse, Redirect};
+use heya_metadata_api::SourceState;
 
 pub(super) fn redirect(id: Uuid, uri: &axum::http::Uri) -> Redirect {
     Redirect::temporary(&target(id, uri))
@@ -33,7 +34,6 @@ pub(super) struct View {
     #[serde(skip)]
     pub range: Option<SeasonRange>,
     pub from: Option<Uuid>,
-    release: Option<Uuid>,
     #[serde(default)]
     offset: i64,
     /// The country for streaming offers, when the viewer picks one.
@@ -54,7 +54,7 @@ fn mapped_range(
     let order = nodes
         .iter()
         .filter(|n| n.depth < 0)
-        .find_map(|n| match n.detail.as_deref() {
+        .find_map(|n| match &n.detail {
             Some(Detail::Anime(series)) if !series.season_order.is_empty() => {
                 Some(&series.season_order)
             }
@@ -103,7 +103,6 @@ fn breadcrumb(nodes: &[Node], kind: &str, range: Option<&SeasonRange>, current: 
                     .unwrap();
                     continue;
                 }
-                let id = music_id(parent).unwrap_or(*id);
                 let title = if matches!(parent.kind.as_str(), "recording" | "release") {
                     label(&parent.kind).into()
                 } else {
@@ -393,6 +392,7 @@ async fn header(
     view: &View,
     requested: &str,
     region: &str,
+    links: &[Link],
 ) -> Result<String, ApiError> {
     let range = view.range.as_ref();
     let r = &item.result.record;
@@ -406,19 +406,10 @@ async fn header(
             .iter()
             .find(|n| matches!(n.kind.as_str(), "tv" | "anime"))
     {
-        let mut snapshot = crate::archive::catalog::scope(pool, &[show.id])
+        let art = data::images(pool, show.id)
             .await
             .map_err(ApiError::unavailable)?;
-        let art: Option<sqlx::types::Json<Vec<Image>>> = sqlx::query_scalar(
-            "SELECT body->'artwork' FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
-        )
-        .bind(show.id)
-        .bind(&r.language)
-        .fetch_optional(&mut *snapshot)
-        .await
-        .map_err(ApiError::unavailable)?;
-        drop(snapshot);
-        background = art.and_then(|a| backdrop(&a));
+        background = backdrop(&art);
     }
     let background =
         background.or_else(|| photo.clone().filter(|_| group(kind) == "music" || episode));
@@ -468,30 +459,14 @@ async fn header(
         let artists: Vec<_> = nodes
             .iter()
             .filter(|n| n.depth < 0 && n.kind == "artist")
-            .map(|n| {
-                format!(
-                    r#"<a href="/catalog/{}">{}</a>"#,
-                    music_id(n).unwrap_or(n.id),
-                    esc(&n.title)
-                )
-            })
+            .map(|n| format!(r#"<a href="/catalog/{}">{}</a>"#, n.id, esc(&n.title)))
             .collect();
         if !artists.is_empty() {
             write!(out, r#"<p class="credited">{}</p>"#, artists.join(" · ")).unwrap();
         }
     }
     progress_panel(&mut out, item, kind);
-    let mut description = r.overview.clone();
-    if kind == "artist"
-        && description
-            .as_ref()
-            .is_none_or(|s| s.starts_with("* [") || s.starts_with('['))
-    {
-        let bio = crate::archive::evidence::biography(pool, r.id)
-            .await
-            .map_err(ApiError::unavailable)?;
-        description = bio.or(description)
-    }
+    let description = r.overview.clone();
     if let Some(text) = description {
         let attrs = language::attributes(r, "overview");
         let trimmed = text.split("<a href=").next().unwrap_or(&text).trim();
@@ -543,21 +518,8 @@ async fn header(
         rows.push_str(&outlets::offers(&offers, shown));
     }
     // Links straight to the services that carry it.
-    let mut snapshot = crate::archive::catalog::scope(pool, &[r.id])
-        .await
-        .map_err(ApiError::unavailable)?;
-    let links: Option<sqlx::types::Json<Vec<Link>>> = sqlx::query_scalar(
-        "SELECT links FROM projection WHERE entity_id=$1 ORDER BY (language=$2) DESC,language LIMIT 1",
-    )
-    .bind(r.id)
-    .bind(&r.language)
-    .fetch_optional(&mut *snapshot)
-    .await
-    .map_err(ApiError::unavailable)?;
-    drop(snapshot);
     let urls = links
         .iter()
-        .flat_map(|l| l.iter())
         .filter(|l| l.relation == "url")
         .filter_map(|l| outlets::web(&l.title))
         .chain(outlets::from_ids(kind, r.ids.iter()))
@@ -865,28 +827,60 @@ fn evidence(explained: &Explanation) -> String {
     out + "</div>"
 }
 
-fn music_id(node: &Node) -> Option<Uuid> {
-    if node.kind != "artist"
-        && !(node.kind == "release_group" && crate::musicbrainz::read_enabled())
-    {
-        return None;
-    }
-    node.musicbrainz.as_deref()?.parse().ok()
+/// The providers that were asked about a record, for the operator.
+async fn sources(pool: &PgPool, item: i32) -> sqlx::Result<Vec<SourceState>> {
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        String,
+        i16,
+        Option<String>,
+        bool,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT s.provider,s.key,l.code,
+               CASE s.state WHEN 'waiting' THEN 'queued' ELSE s.state END,s.attempts,s.error,
+               coalesce(s.checked_at>now()-interval '24 hours',false),
+               (extract(epoch FROM s.checked_at)*1000)::bigint
+             FROM sources s LEFT JOIN terms l ON l.id=s.language_id
+             WHERE s.item_id=$1 ORDER BY s.provider,s.section,s.key",
+    )
+    .bind(item)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(provider, external, language, state, attempts, error_code, fresh, checked_at)| {
+                SourceState {
+                    provider,
+                    external,
+                    language: language.unwrap_or_else(|| "und".into()),
+                    state,
+                    attempts: attempts.into(),
+                    error_code,
+                    fresh,
+                    revision: 0,
+                    adapter: 0,
+                    checked_at,
+                    observed_title: None,
+                    observed_date: None,
+                    deferred: false,
+                    deadline: None,
+                    digest: None,
+                }
+            },
+        )
+        .collect())
 }
 
-async fn saved(
-    pool: &PgPool,
-    id: Uuid,
-    lang: &str,
-) -> Result<(Option<Explanation>, Vec<Node>), ApiError> {
-    tokio::try_join!(
-        async {
-            catalog::explain(pool, id, lang)
-                .await
-                .map_err(ApiError::unavailable)
-        },
-        async { data::family(pool, id).await.map_err(ApiError::unavailable) }
-    )
+async fn item(pool: &PgPool, id: Uuid) -> Result<catalog::lookup::Item, ApiError> {
+    let mut conn = pool.acquire().await.map_err(ApiError::unavailable)?;
+    catalog::lookup::record(&mut conn, id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))
 }
 
 pub(super) async fn detail(
@@ -905,101 +899,74 @@ pub(super) async fn detail(
     if view.offset < 0 || (view.offset > 100_000 && requested != catalog::music::VARIOUS_ARTISTS) {
         return Err(invalid());
     }
-    if let Some(release) = view.release {
-        noindex();
-        return musicbrainz::supplement(&pool, requested, "recording", view.offset, Some(release))
-            .await;
-    }
     let agent = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let id = catalog::access::resolve_id(&pool, requested, operator() || !limits::crawler(agent))
-        .await
-        .map_err(ApiError::unavailable)?;
-    let (mut explained, mut nodes) = saved(&pool, id, lang).await?;
-    if !nodes.iter().any(|n| n.id == id)
-        && (operator() || !limits::crawler(agent) && limits::allow(&visitor(&req), "queue"))
-        && let Some(decision) = catalog::found::request(&pool, &jobs, Uuid::nil(), id, "en-US")
-            .await
-            .map_err(ApiError::unavailable)?
+    let may_ask = operator() || !limits::crawler(agent);
+    let mut found = item(&pool, requested).await?;
+    if found.uuid != requested {
+        return Ok(moved(found.uuid, &uri).into_response());
+    }
+    let id = requested;
+    // Seasons and episodes come whole with the answer for their series.
+    let asks = !matches!(found.kind.as_str(), "season" | "episode" | "collection");
+    if !found.published && asks && may_ask && (operator() || limits::allow(&visitor(&req), "queue"))
     {
-        // A search result without a record. Give its first fetch a moment.
+        let decision = catalog::lookup::select(&pool, &jobs, Uuid::nil(), id)
+            .await
+            .map_err(ApiError::unavailable)?;
+        // A name without a record. Give its first fetch a moment.
         for _ in 0..16 {
-            (explained, nodes) = saved(&pool, id, lang).await?;
-            if nodes.iter().any(|n| n.id == id) || decision.state != "pending" {
+            if found.published || decision.state != "pending" {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        if !nodes.iter().any(|n| n.id == id) {
-            noindex();
-            let text = if decision.state == "pending" {
-                "Fetching the details. Reload this page in a moment."
-            } else {
-                "The details are not available right now. Try again later."
-            };
-            let out = format!(
-                r#"<div class="empty">{}<h2>{text}</h2></div>"#,
-                icon("search")
-            );
-            return Ok(ui::page("Fetching details", "catalog", "", out).into_response());
+            found = item(&pool, id).await?;
         }
     }
-    if let Some(mbid) = nodes.iter().find(|n| n.id == id).and_then(music_id)
-        && mbid != requested
-    {
-        return Ok(redirect(mbid, &uri).into_response());
-    }
-    let Some(node) = nodes.iter().find(|n| n.id == id) else {
-        let redirect: Option<Uuid> =
-            sqlx::query_scalar("SELECT redirect FROM entity WHERE id=$1 AND redirect IS NOT NULL")
-                .bind(id)
-                .fetch_optional(&pool)
-                .await
-                .map_err(ApiError::unavailable)?;
-        if let Some(target) = redirect {
-            return Ok(moved(target, &uri).into_response());
-        }
-        // Records not saved yet stay out of search results until they are.
-        noindex();
-        if requested == id
-            && let Some(kind) = musicbrainz::unpublished_kind(&pool, requested).await?
-        {
-            return musicbrainz::supplement(&pool, id, &kind, view.offset, None).await;
-        }
-        return open::preview(&pool, id, &view)
+    if may_ask && found.published {
+        catalog::access::resolve_id(&pool, id, true)
             .await
-            .map(IntoResponse::into_response);
+            .map_err(ApiError::unavailable)?;
+        if let Err(error) = catalog::translations::request(&pool, &[id], lang).await {
+            tracing::warn!(%error, "could not request episode translations");
+        }
+    }
+    if !found.published {
+        noindex();
+    }
+    let wanted = [found.id];
+    let (records, nodes) = tokio::try_join!(
+        catalog::read::records(&pool, &wanted, lang),
+        data::family(&pool, id, view.from),
+    )
+    .map_err(ApiError::unavailable)?;
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
+    let stored = records.into_iter().next().ok_or_else(missing)?;
+    let node = nodes.iter().find(|n| n.depth == 0).ok_or_else(missing)?;
+    let links = stored.links;
+    let mut explained = Explanation {
+        result: Edition {
+            revision: stored.revision,
+            available_languages: stored.languages,
+            record: stored.record,
+        },
+        sources: Vec::new(),
     };
-    if let Some(item) = &explained
-        && !item.result.record.ids.contains_key("thexem_order")
-    {
-        view.range = mapped_range(&nodes, &item.result.record.detail, &view)?;
+    if operator() {
+        explained.sources = sources(&pool, found.id)
+            .await
+            .map_err(ApiError::unavailable)?;
+    }
+    if !explained.result.record.ids.contains_key("thexem_order") {
+        view.range = mapped_range(&nodes, &explained.result.record.detail, &view)?;
     }
     let current = match &view.range {
         Some(part) if node.kind == "anime_season" => format!("Season {}", part.season),
         _ => node.title.clone(),
     };
     let mut out = breadcrumb(&nodes, &node.kind, view.range.as_ref(), &current);
-    let Some(mut explained) = explained else {
-        noindex();
-        write!(out,r#"<article class="feature credited-only">{}<div class="info"><h1>{}</h1><p class="synopsis">Artist credit · No biography saved</p></div></article>"#,vinyl(&node.title),esc(&node.title)).unwrap();
-        out.push_str(&open::credit(&pool, id).await?);
-        let (shortcuts, sections, _) =
-            sections::connections(&pool, None, node, &view, &nodes).await?;
-        out.push_str(&sections);
-        // People known only from credits still have connections to explore.
-        let pages = if graph::has(&node.kind) {
-            format!(
-                r#"<nav class="dock-tabs" aria-label="Record pages"><a href="/catalog/{id}" aria-current="page">Overview</a><a href="/catalog/{id}/graph">Connections</a></nav>"#
-            )
-        } else {
-            String::new()
-        };
-        let bar = dock(&node.title, None, &node.kind, &pages, &shortcuts);
-        return Ok(ui::page_with_dock(&node.title, "catalog", "", &bar, out).into_response());
-    };
     // Keep the JSON tab and provider records at their original addresses.
     let tab = view.tab.as_deref().unwrap_or("overview");
     if !operator() && matches!(tab, "json" | "sources") {
@@ -1030,7 +997,7 @@ pub(super) async fn detail(
     let r = &explained.result.record;
     // A song gathers what other providers already know about it too.
     let song = if node.kind == "recording" {
-        Some(song::gather(&pool, id, view.from, &nodes, Some(r), None).await?)
+        Some(song::gather(&pool, id, view.from, &nodes, r).await?)
     } else {
         None
     };
@@ -1049,6 +1016,7 @@ pub(super) async fn detail(
                 lang,
                 &outlets::chosen(view.region.as_deref())
                     .unwrap_or_else(|| outlets::region(&headers)),
+                &links,
             )
             .await?,
         ),
@@ -1057,7 +1025,7 @@ pub(super) async fn detail(
         node.kind.as_str(),
         "episode" | "anime_episode" | "recording"
     ) {
-        out.push_str(&sequence(&pool, r.id, &r.language, view.from, view.range.as_ref()).await?);
+        out.push_str(&sequence(&pool, r.id, &node.kind, view.from, view.range.as_ref()).await?);
     }
     let mut from = view
         .from
@@ -1091,7 +1059,7 @@ pub(super) async fn detail(
     let portraits = if (tab == "artwork" || !has_art)
         && (r.counts.contains_key("cast") || r.counts.contains_key("guest_stars"))
     {
-        gallery::portraits(&pool, id, &r.language).await?
+        gallery::portraits(&pool, id).await?
     } else {
         vec![]
     };
@@ -1117,11 +1085,7 @@ pub(super) async fn detail(
         .unwrap();
     }
     if graph::has(&node.kind) {
-        write!(
-            pages,
-            r#"<a href="/catalog/{requested}/graph">Connections</a>"#
-        )
-        .unwrap();
+        write!(pages, r#"<a href="/catalog/{id}/graph">Connections</a>"#).unwrap();
     }
     pages.push_str("</nav>");
     // The open tab's section shortcuts join the record pages in the bar.
@@ -1133,9 +1097,10 @@ pub(super) async fn detail(
     let (shortcuts, body) = match tab {
         "overview" => {
             let (shortcuts, mut sections, providers) =
-                sections::connections(&pool, Some(r), node, &view, &nodes).await?;
+                sections::connections(&pool, r, node, &view, links).await?;
             if node.kind == "artist"
-                && let Some(mbid) = music_id(node)
+                && node.musicbrainz.is_some()
+                && let mbid = node.id
                 && (mbid == catalog::music::VARIOUS_ARTISTS
                     || r.metrics
                         .get("musicbrainz.release_groups.total")
@@ -1183,8 +1148,7 @@ pub(super) async fn detail(
             let mut body = evidence(&explained);
             if matches!(node.kind.as_str(), "release_group" | "release") {
                 body.push_str(
-                    &tracks::sources(&pool, node, &nodes, tracks::artist(&nodes, view.from))
-                        .await?,
+                    &tracks::sources(&pool, id, &links, tracks::artist(&nodes, view.from)).await?,
                 );
             }
             (String::new(), body)
@@ -1234,7 +1198,7 @@ pub(super) async fn detail(
     card.data = Some(data);
     // A provider can publish between the initial read and the end of rendering.
     // Avoid caching a partial or superseded revision even if the status check fails.
-    if !matches!(progress::snapshot(&pool,id,&r.language).await,Ok(p)
+    if !matches!(progress::snapshot(&pool,id).await,Ok(p)
         if !p.pending && p.revision==explained.result.revision)
     {
         changing();
@@ -1258,10 +1222,7 @@ fn trail(nodes: &[Node], kind: &str, title: &str, path: &str) -> Vec<(String, St
                 } else {
                     parent.title.clone()
                 };
-                out.push((
-                    name,
-                    format!("/catalog/{}", music_id(parent).unwrap_or(*id)),
-                ));
+                out.push((name, format!("/catalog/{id}")));
             }
         }
     }
@@ -1373,15 +1334,7 @@ fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
         .join(" · "),
     };
     ui::Card {
-        path: format!(
-            "/catalog/{}",
-            r.ids
-                .get("musicbrainz")
-                .filter(|_| kind == "artist"
-                    || kind == "release_group" && crate::musicbrainz::read_enabled())
-                .and_then(|v| v.parse::<Uuid>().ok())
-                .unwrap_or(r.id)
-        ),
+        path: format!("/catalog/{}", r.id),
         title: r.title.clone(),
         description,
         image: photo.map(str::to_owned),
@@ -1398,105 +1351,143 @@ fn card(r: &Record, kind: &str, photo: Option<&str>) -> ui::Card {
     }
 }
 
+/// One step of a season or a track list around the current record.
+#[derive(sqlx::FromRow)]
+struct Step {
+    parent: Uuid,
+    parent_title: String,
+    id: Uuid,
+    title: String,
+    medium: Option<i32>,
+    number: Option<String>,
+    position: i32,
+    total: i64,
+    current: bool,
+    provider: Option<String>,
+    url: Option<String>,
+    thumbnail_url: Option<String>,
+}
+
+/// $1 the episode, $2 and $3 the first and last number of a mapped part.
+const EPISODES: &str = "
+WITH own AS (SELECT e.season_id,e.number,e.item_id FROM items i
+    JOIN episodes e ON e.item_id=i.id WHERE i.uuid=$1),
+  list AS (
+    SELECT e.item_id,e.number,row_number() OVER (ORDER BY e.number) AS n,
+      count(*) OVER () AS total,e.item_id=own.item_id AS current,own.season_id
+    FROM own JOIN episodes e ON e.season_id=own.season_id
+    WHERE $2::int IS NULL OR e.number BETWEEN $2 AND $3),
+  at AS (SELECT n FROM list WHERE current)
+SELECT p.uuid AS parent,p.title AS parent_title,i.uuid AS id,i.title,NULL::int AS medium,
+  NULL::text AS number,l.number AS position,l.total,l.current,a.provider,a.url,a.thumbnail_url
+FROM at JOIN list l ON l.n BETWEEN at.n-1 AND at.n+1
+JOIN items i ON i.id=l.item_id JOIN items p ON p.id=l.season_id
+LEFT JOIN artwork a ON a.id=i.image_id ORDER BY l.n";
+
+/// $1 the song, $2 the release that the visitor came from.
+const TRACKS: &str = "
+WITH own AS (SELECT t.release_id,t.disc_id,t.part,t.position
+    FROM items i JOIN tracks t ON t.song_id=i.id WHERE i.uuid=$1
+    ORDER BY (t.release_id=(SELECT id FROM items WHERE uuid=$2)) DESC NULLS LAST,
+      t.release_id,t.disc_id,t.part,t.position LIMIT 1),
+  list AS (
+    SELECT t.release_id,t.song_id,t.title,d.position::int AS medium,t.number,
+      t.position::int AS position,
+      row_number() OVER (ORDER BY d.position,t.part,t.position) AS n,count(*) OVER () AS total,
+      (t.disc_id,t.part,t.position)=(own.disc_id,own.part,own.position) AS current
+    FROM own JOIN tracks t ON t.release_id=own.release_id
+    JOIN discs d ON d.id=t.disc_id),
+  at AS (SELECT n FROM list WHERE current)
+SELECT p.uuid AS parent,p.title AS parent_title,i.uuid AS id,
+  coalesce(l.title,i.title) AS title,l.medium,l.number,l.position,l.total,l.current,
+  a.provider,a.url,a.thumbnail_url
+FROM at JOIN list l ON l.n BETWEEN at.n-1 AND at.n+1
+JOIN items i ON i.id=l.song_id JOIN items p ON p.id=l.release_id
+LEFT JOIN artwork a ON a.id=coalesce(i.image_id,p.image_id) ORDER BY l.n";
+
 // A recording may occur on multiple editions. Prefer the actual track list
-// used to open it. A recording's own "appears on" links are not a track list.
+// used to open it.
 pub(super) async fn sequence(
     pool: &PgPool,
     id: Uuid,
-    language: &str,
+    kind: &str,
     from: Option<Uuid>,
     range: Option<&SeasonRange>,
 ) -> Result<String, ApiError> {
-    #[derive(sqlx::FromRow)]
-    struct Sequence {
-        parent: Uuid,
-        title: String,
-        items: sqlx::types::Json<Vec<Link>>,
+    let track = kind == "recording";
+    let query = sqlx::query_as(if track { TRACKS } else { EPISODES }).bind(id);
+    let rows: Vec<Step> = if track {
+        query.bind(from)
+    } else {
+        query
+            .bind(range.map(|part| part.first_episode))
+            .bind(range.map(|part| part.last_episode))
     }
-    let mut snapshot = crate::archive::catalog::family_scope(pool, id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let row:Option<Sequence>=sqlx::query_as(
-        "SELECT p.entity_id AS parent,p.body->>'title' AS title,
-            (SELECT jsonb_agg(l ORDER BY (l->>'medium')::int,(l->>'position')::int,ord)
-             FROM jsonb_array_elements(p.links) WITH ORDINALITY AS a(l,ord)
-             WHERE l->>'relation' IN ('episode','track','store_track')) AS items
-         FROM dependency d JOIN entity e ON e.id=d.source
-         JOIN projection p ON p.entity_id=d.source
-         WHERE d.target=$1 AND NOT e.retired AND e.kind IN ('season','anime_season','release')
-           AND EXISTS(SELECT FROM jsonb_array_elements(p.links) l
-                WHERE l->>'relation' IN ('episode','track','store_track') AND l->>'entity_id'=$1::text)
-         ORDER BY (p.body->'ids' ? 'thexem_order') DESC,(p.entity_id=$2) DESC,(p.language=$3) DESC,p.entity_id,p.language LIMIT 1")
-        .bind(id).bind(from).bind(language).fetch_optional(&mut *snapshot).await.map_err(ApiError::unavailable)?;
-    drop(snapshot);
-    let Some(mut row) = row else {
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let Some(at) = rows.iter().position(|r| r.current) else {
         return Ok(String::new());
     };
+    let row = &rows[at];
     let mut parent_url = format!("/catalog/{}", row.parent);
-    if let Some(part) = range
-        && part.entity_id != Some(row.parent)
-    {
-        row.items
-            .retain(|l| l.position.is_some_and(|n| part.contains(n)));
-        for link in &mut row.items.0 {
-            link.position = link.position.map(|n| n - part.first_episode + 1);
-        }
-        row.title = format!("Season {}", part.season);
+    let mut parent_title = row.parent_title.clone();
+    let mut shift = 0;
+    if let Some(part) = range.filter(|p| !track && p.entity_id != Some(row.parent)) {
+        parent_title = format!("Season {}", part.season);
+        shift = part.first_episode - 1;
         write!(parent_url, "?order=thexem&amp;season={}", part.season).unwrap();
     }
-    let Some(i) = row.items.iter().position(|l| l.entity_id == Some(id)) else {
-        return Ok(String::new());
-    };
-    let link = &row.items[i];
-    let track = link.relation != "episode";
     let name = if track { "Track" } else { "Episode" };
-    let disc = link
+    let disc = row
         .medium
         .filter(|d| *d > 1)
         .map(|d| format!("Disc {d} · "))
         .unwrap_or_default();
-    let number = |n: usize| {
-        let l = &row.items[n];
-        l.track_number
+    let number = |step: &Step| {
+        step.number
             .as_deref()
             .map(esc)
-            .unwrap_or_else(|| l.position.unwrap_or(n as i32 + 1).to_string())
+            .unwrap_or_else(|| (step.position - shift).to_string())
     };
     // Neighbours show their still or cover so the next step is recognisable.
-    let adjacent = |idx: Option<usize>, action: &str, arrow: &str| {
-        if let Some(n) = idx
-            && let Some(l) = row.items.get(n)
-            && let Some(id) = l.entity_id
-        {
-            let thumb = sections::link_image(l)
-                .map(|url| {
-                    format!(
-                        r#"<span class="art {}"><img src="{}" alt="" loading="lazy"></span>"#,
-                        if track { "square" } else { "still" },
-                        esc(&url)
-                    )
-                })
-                .unwrap_or_default();
+    let adjacent = |step: Option<&Step>, action: &str, arrow: &str| {
+        let Some(step) = step else {
+            return r#"<span class="step"></span>"#.into();
+        };
+        let thumb = sections::link_image(&Link {
+            relation: if track { "track" } else { "episode" }.into(),
+            source: step.provider.clone(),
+            image: step.url.clone(),
+            image_thumbnail: step.thumbnail_url.clone(),
+            ..Default::default()
+        })
+        .map(|url| {
             format!(
-                r#"<a class="step step-{}" href="/catalog/{id}?from={}" aria-label="{action}: {}">{}{thumb}<span><small>{action} · {name} {}</small><b>{}</b></span></a>"#,
-                action.to_lowercase(),
-                row.parent,
-                esc(&l.title),
-                icon(arrow),
-                number(n),
-                esc(&l.title)
+                r#"<span class="art {}"><img src="{}" alt="" loading="lazy"></span>"#,
+                if track { "square" } else { "still" },
+                esc(&url)
             )
-        } else {
-            r#"<span class="step"></span>"#.into()
-        }
+        })
+        .unwrap_or_default();
+        format!(
+            r#"<a class="step step-{}" href="/catalog/{}?from={}" aria-label="{action}: {}">{}{thumb}<span><small>{action} · {name} {}</small><b>{}</b></span></a>"#,
+            action.to_lowercase(),
+            step.id,
+            row.parent,
+            esc(&step.title),
+            icon(arrow),
+            number(step),
+            esc(&step.title)
+        )
     };
     Ok(format!(
         r#"<nav class="sequence" aria-label="{name} navigation">{}<a class="step-home" href="{parent_url}"><small>{}</small><b>{disc}{name} {} of {}</b></a>{}</nav>"#,
-        adjacent(i.checked_sub(1), "Previous", "left"),
-        esc(&row.title),
-        number(i),
-        row.items.len(),
-        adjacent(Some(i + 1), "Next", "right")
+        adjacent(at.checked_sub(1).map(|i| &rows[i]), "Previous", "left"),
+        esc(&parent_title),
+        number(row),
+        row.total,
+        adjacent(rows.get(at + 1), "Next", "right")
     ))
 }
 

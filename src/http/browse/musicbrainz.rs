@@ -1,7 +1,7 @@
 //! Browse published MusicBrainz records. Artist links use the shared catalogue.
 use super::*;
 use crate::{
-    catalog::screen::{list, names, text},
+    catalog::screen::text,
     musicbrainz::{Mirror, Relation, SearchHit},
 };
 use axum::response::IntoResponse;
@@ -232,142 +232,6 @@ fn title(doc: &Value) -> Option<String> {
     text(&doc["title"]).or_else(|| text(&doc["name"]))
 }
 
-fn reference(mirror: &Mirror, kind: &str, doc: &Value, name: &str) -> String {
-    let name = esc(name);
-    if mirror.has(kind)
-        && let Some(id) = mbid(doc)
-    {
-        format!(r#"<a href="{}">{name}</a>"#, address(kind, id))
-    } else {
-        name
-    }
-}
-
-fn credits(mirror: &Mirror, doc: &Value) -> String {
-    let mut out = String::new();
-    for credit in list(&doc["artist-credit"]) {
-        let artist = &credit["artist"];
-        if let Some(name) = text(&credit["name"]).or_else(|| title(artist)) {
-            out.push_str(&reference(mirror, "artist", artist, &name));
-            out.push_str(&esc(credit["joinphrase"].as_str().unwrap_or_default()));
-        }
-    }
-    out
-}
-
-fn facts(mirror: &Mirror, doc: &Value, id: Uuid) -> String {
-    let mut out = format!(
-        r#"<aside class="facts"><h2>{}Details</h2><dl>"#,
-        icon("docs")
-    );
-    let mut field = |key: &str, value: &str| {
-        if !value.is_empty() {
-            write!(out, "<div><dt>{key}</dt><dd>{value}</dd></div>").unwrap();
-        }
-    };
-    for (key, value) in [
-        ("Type", &doc["type"]),
-        ("Primary type", &doc["primary-type"]),
-        ("First release", &doc["first-release-date"]),
-        ("Date", &doc["date"]),
-        ("Status", &doc["status"]),
-        ("Area", &doc["area"]["name"]),
-        ("Country", &doc["country"]),
-        ("Began", &doc["life-span"]["begin"]),
-        ("Ended", &doc["life-span"]["end"]),
-        ("Language", &doc["language"]),
-        ("Barcode", &doc["barcode"]),
-    ] {
-        if let Some(value) = text(value) {
-            field(key, &esc(&value));
-        }
-    }
-    for (name, key) in [
-        ("Other types", "secondary-types"),
-        ("ISRC", "isrcs"),
-        ("ISWC", "iswcs"),
-    ] {
-        field(name, &esc(&catalog::music::strings(&doc[key]).join(", ")));
-    }
-    if let Some(ms) = doc["length"].as_i64() {
-        field("Duration", &duration(ms));
-    }
-    for label in list(&doc["label-info"]) {
-        if let Some(name) = title(&label["label"]) {
-            field("Label", &reference(mirror, "label", &label["label"], &name));
-        }
-        if let Some(number) = text(&label["catalog-number"]) {
-            field("Catalog no.", &esc(&number));
-        }
-    }
-    field("Genres", &esc(&names(&doc["genres"], "name").join(", ")));
-    write!(
-        out,
-        r#"<div class="wide"><dt>MusicBrainz ID</dt><dd>{id}</dd></div></dl>"#
-    )
-    .unwrap();
-    let aliases = names(&doc["aliases"], "name");
-    if !aliases.is_empty() {
-        write!(
-            out,
-            r#"<details><summary>Aliases <small>{}</small>{}</summary><ul>"#,
-            aliases.len(),
-            icon("right")
-        )
-        .unwrap();
-        for name in aliases {
-            write!(out, "<li>{}</li>", esc(&name)).unwrap();
-        }
-        out.push_str("</ul></details>");
-    }
-    out + "</aside>"
-}
-
-fn relationships(out: &mut String, mirror: &Mirror, doc: &Value) {
-    let mut rows = String::new();
-    for rel in list(&doc["relations"]) {
-        let target = KINDS.iter().find_map(|&(kind, label)| {
-            let item = &rel[kind];
-            let name = title(item)?;
-            Some((reference(mirror, kind, item, &name), label))
-        });
-        let (target, kind) = if let Some(target) = target {
-            target
-        } else if let Some(url) = rel["url"]["resource"].as_str().and_then(outlets::web)
-            && url.username().is_empty()
-            && url.password().is_none()
-        {
-            let (_, site) = sites::mark(&url);
-            let name = site.or_else(|| url.host_str()).unwrap_or("Website");
-            (
-                format!(
-                    r#"<a href="{}" rel="noopener noreferrer" target="_blank">{} {}</a>"#,
-                    esc(url.as_str()),
-                    esc(name),
-                    icon("launch")
-                ),
-                "Website",
-            )
-        } else {
-            continue;
-        };
-        let mut info = vec![kind.to_owned()];
-        info.extend(text(&rel["type"]));
-        info.extend(catalog::music::strings(&rel["attributes"]));
-        let dates = [text(&rel["begin"]), text(&rel["end"])]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        if !dates.is_empty() {
-            info.push(dates.join("–"));
-        }
-        write!(rows,r#"<li><div><span class="item-info"><b>{target}</b><small>{}</small></span></div></li>"#, esc(&info.join(" · "))).unwrap();
-    }
-    if !rows.is_empty() {
-        write!(out,r#"<section class="mb-relations"><h2>Relationships</h2><ul class="items pairs">{rows}</ul></section>"#).unwrap();
-    }
-}
-
 pub(super) async fn discography(
     out: &mut String,
     mirror: &Mirror,
@@ -453,69 +317,11 @@ pub(super) async fn discography(
     Ok(())
 }
 
-fn tracks(out: &mut String, mirror: &Mirror, release: &Value, id: Uuid) {
-    let media = list(&release["media"]);
-    if media.is_empty() {
-        out.push_str(r#"<p class="lead">No tracks are available for this release.</p>"#);
-        return;
-    }
-    for (i, disc) in media.iter().enumerate() {
-        let mut info = vec![format!(
-            "Disc {}",
-            disc["position"].as_u64().unwrap_or(i as u64 + 1)
-        )];
-        info.extend(text(&disc["format"]));
-        info.extend(text(&disc["title"]));
-        let tracks = list(&disc["tracks"]);
-        write!(
-            out,
-            r#"<section class="tracklist"><h2>{} <small>{}</small></h2><ol class="items tracks">"#,
-            esc(&info.join(" · ")),
-            plural(tracks.len(), "track")
-        )
-        .unwrap();
-        for (i, track) in tracks.iter().enumerate() {
-            let recording = &track["recording"];
-            let name = esc(&title(track)
-                .or_else(|| title(recording))
-                .unwrap_or_else(|| "Untitled".to_owned()));
-            let number = text(&track["number"]).unwrap_or_else(|| (i + 1).to_string());
-            let mut artists = credits(mirror, track);
-            if artists.is_empty() {
-                artists = credits(mirror, recording);
-            }
-            let name = if let Some(rid) = mbid(recording) {
-                format!(r#"<a href="/catalog/{rid}?release={id}">{name}</a>"#)
-            } else {
-                name
-            };
-            write!(out,r#"<li><div><span class="track-no">{}</span><span class="item-info"><b>{name}</b><small>{artists}</small></span>"#, esc(&number)).unwrap();
-            if let Some(ms) = track["length"]
-                .as_i64()
-                .or_else(|| recording["length"].as_i64())
-            {
-                write!(out, "<time>{}</time>", duration(ms)).unwrap();
-            }
-            out.push_str("</div></li>");
-        }
-        out.push_str("</ol></section>");
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct DetailQuery {
     offset: i64,
     release: Option<Uuid>,
-}
-
-// Some snapshots only have recordings inside releases. Check the exact
-// recording ID within the given release. A release track has its own ID.
-fn nested(release: &Value, id: Uuid) -> Option<&Value> {
-    list(&release["media"])
-        .iter()
-        .flat_map(|disc| list(&disc["tracks"]))
-        .find(|track| mbid(&track["recording"]) == Some(id))
 }
 
 pub(super) async fn page(
@@ -531,90 +337,4 @@ pub(super) async fn page(
         return Err(invalid());
     }
     Ok(record::redirect(id, &uri).into_response())
-}
-
-pub(super) async fn unpublished_kind(pool: &PgPool, id: Uuid) -> Result<Option<String>, ApiError> {
-    let Some(mirror) = Mirror::published(pool)
-        .await
-        .map_err(ApiError::unavailable)?
-    else {
-        return Ok(None);
-    };
-    mirror.kind(id).await.map_err(ApiError::unavailable)
-}
-
-pub(super) async fn supplement(
-    pool: &PgPool,
-    id: Uuid,
-    kind: &str,
-    offset: i64,
-    release: Option<Uuid>,
-) -> Result<Response, ApiError> {
-    let name = kind_name(kind).ok_or_else(missing)?;
-    super::noindex();
-    let query = DetailQuery { offset, release };
-    let mirror = published(pool).await?;
-    let release = if let Some(release) = query.release {
-        Some(
-            mirror
-                .get("release", release)
-                .await
-                .map_err(ApiError::unavailable)?
-                .ok_or_else(missing)?,
-        )
-    } else {
-        None
-    };
-    let track = release
-        .as_ref()
-        .map(|r| nested(r, id).ok_or_else(missing))
-        .transpose()?;
-    let full = if mirror.has(kind) {
-        mirror.get(kind, id).await.map_err(ApiError::unavailable)?
-    } else {
-        None
-    };
-    let doc = full
-        .as_ref()
-        .or_else(|| track.map(|t| &t["recording"]))
-        .ok_or_else(missing)?;
-    let heading = title(doc)
-        .or_else(|| track.and_then(title))
-        .unwrap_or_else(|| name.into());
-    let mut out = crumbs(&heading);
-    write!(out,r#"<article class="feature credited-only mb-header">{}<div class="info"><p class="eyebrow">MusicBrainz · {name}</p><h1>{}</h1>"#,vinyl(&heading), esc(&heading)).unwrap();
-    let mut artists = credits(&mirror, doc);
-    if artists.is_empty()
-        && let Some(track) = track
-    {
-        artists = credits(&mirror, track);
-    }
-    if !artists.is_empty() {
-        write!(out, r#"<p class="credited">{artists}</p>"#).unwrap();
-    }
-    if let Some(note) = text(&doc["disambiguation"]) {
-        write!(out, r#"<p class="synopsis">{}</p>"#, esc(&note)).unwrap();
-    }
-    if let Some(parent) = release.as_ref().or_else(|| doc.get("release-group")) {
-        let (parent_kind, fallback) = if kind == "recording" {
-            ("release", "Release")
-        } else {
-            ("release-group", "Release group")
-        };
-        let parent_name = title(parent).unwrap_or_else(|| fallback.into());
-        write!(
-            out,
-            r#"<p class="credited">{}</p>"#,
-            reference(&mirror, parent_kind, parent, &parent_name)
-        )
-        .unwrap();
-    }
-    out.push_str(r#"</div></article><div class="split mb-body"><div class="body">"#);
-    discography(&mut out, &mirror, id, kind, query.offset).await?;
-    if kind == "release" {
-        tracks(&mut out, &mirror, doc, id);
-    }
-    relationships(&mut out, &mirror, doc);
-    write!(out, "</div>{}</div>", facts(&mirror, doc, id)).unwrap();
-    Ok(ui::page(&heading, "catalog", "", out).into_response())
 }
