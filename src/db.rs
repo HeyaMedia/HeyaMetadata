@@ -152,6 +152,10 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
 /// and commits by itself. The rows of a step that starts with SELECT are printed.
 pub async fn run_file(pool: &PgPool, path: &std::path::Path) -> Result<()> {
     let text = tokio::fs::read_to_string(path).await?;
+    ensure!(
+        text.contains("-- step: "),
+        "the file has no `-- step: name`"
+    );
     let mut conn = pool.acquire().await?;
     for step in text.split("-- step: ").skip(1) {
         let (name, sql) = step.split_once('\n').context("step without SQL")?;
