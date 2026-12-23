@@ -89,7 +89,7 @@ async fn number(tx: &mut Tx<'_>, show: i32, links: &[Link]) -> Result<u64> {
             }
         }
     }
-    let changed: i64 = sqlx::query_scalar(
+    let changed: Vec<i32> = sqlx::query_scalar(
         "WITH want AS (
            SELECT * FROM unnest($2::int[],$3::text[],$4::int[],$5::text[])
              w(episode_id,ordering,season,number)
@@ -99,21 +99,24 @@ async fn number(tx: &mut Tx<'_>, show: i32, links: &[Link]) -> Result<u64> {
              AND n.provider='thexem' AND NOT EXISTS (SELECT FROM want w
                WHERE (w.episode_id,w.ordering,w.season,w.number)
                  =(n.episode_id,n.ordering,n.season,n.number))
-           RETURNING 1
+           RETURNING n.episode_id
          ), ins AS (
            INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
            SELECT episode_id,'thexem',ordering,season,number FROM want
-           ON CONFLICT DO NOTHING RETURNING 1
-         ) SELECT (SELECT count(*) FROM del)+(SELECT count(*) FROM ins)",
+           ON CONFLICT DO NOTHING RETURNING episode_id
+         ) SELECT episode_id FROM del UNION SELECT episode_id FROM ins",
     )
     .bind(show)
     .bind(episode)
     .bind(ordering)
     .bind(season)
     .bind(number)
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(changed as u64)
+    if !changed.is_empty() {
+        items::changed_many(tx, &changed).await?;
+    }
+    Ok(changed.len() as u64)
 }
 
 /// The TheXEM placements of the episodes of a show's first season, by episode.
@@ -205,6 +208,7 @@ async fn mapped(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
                 season
             }
         };
+        let before = changed;
         changed += sqlx::query(
             "UPDATE seasons SET episode_count=$2 WHERE item_id=$1
                AND episode_count IS DISTINCT FROM $2",
@@ -214,6 +218,9 @@ async fn mapped(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
         .execute(&mut **tx)
         .await?
         .rows_affected();
+        if changed > before {
+            items::changed(tx, season).await?;
+        }
         // Anime Lists names the AniDB entry that starts where the part does.
         let Some(start) = episodes
             .values()
@@ -238,7 +245,7 @@ async fn mapped(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
         if let Some(entry) = entries.next()
             && entries.all(|other| other == entry)
         {
-            changed += sqlx::query(
+            let added = sqlx::query(
                 "INSERT INTO external_ids(item_id,kind,provider,value)
                  VALUES($1,'season','anidb',$2) ON CONFLICT DO NOTHING",
             )
@@ -247,6 +254,10 @@ async fn mapped(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
             .execute(&mut **tx)
             .await?
             .rows_affected();
+            if added > 0 {
+                items::changed(tx, season).await?;
+                changed += added;
+            }
         }
     }
     Ok(changed)

@@ -1971,13 +1971,13 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
         }
     }
     if !values.is_empty() {
-        changed += sqlx::query(
+        let numbered: Vec<i32> = sqlx::query_scalar(
             "INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
              SELECT e.item_id,$1,w.o,w.s,w.n
              FROM unnest($2::text[],$3::text[],$4::text[],$5::int[],$6::text[]) w(p,v,o,s,n)
              JOIN external_ids x ON x.kind='episode' AND x.provider=w.p AND x.value=w.v
              JOIN episodes e ON e.item_id=x.item_id
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO NOTHING RETURNING episode_id",
         )
         .bind(item.provider)
         .bind(schemes)
@@ -1985,9 +1985,12 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
         .bind(orders)
         .bind(season)
         .bind(number)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut **tx)
+        .await?;
+        if !numbered.is_empty() {
+            items::changed_many(tx, &numbered).await?;
+        }
+        changed += numbered.len() as u64;
     }
     // An entry that is one whole season gives its IDs to that season.
     let mut parts = BTreeMap::<i32, Vec<&Link>>::new();
@@ -2011,17 +2014,20 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
                 values.push(value.as_str());
             }
         }
-        changed += sqlx::query(
+        let named: Vec<i32> = sqlx::query_scalar(
             "INSERT INTO external_ids(item_id,kind,provider,value)
              SELECT i,'season',p,v FROM unnest($1::int[],$2::text[],$3::text[]) w(i,p,v)
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO NOTHING RETURNING item_id",
         )
         .bind(owner)
         .bind(providers)
         .bind(values)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut **tx)
+        .await?;
+        if !named.is_empty() {
+            items::changed_many(tx, &named).await?;
+        }
+        changed += named.len() as u64;
     }
     Ok(changed)
 }

@@ -49,7 +49,7 @@ const CHECK_EVERY: usize = 2;
 const FORMAT: &str = "1";
 /// Beside each document: what links show of its items. Change the number with
 /// what that covers.
-const FACES: &str = ".faces1";
+const FACES: &str = ".faces3";
 
 /// What one document holds, without its records.
 #[derive(Clone)]
@@ -549,9 +549,9 @@ async fn previous(address: &DocumentAddress) -> Option<Previous> {
     }
     let (_, at) = newest?;
     let body = tokio::fs::read(&at).await.ok()?;
-    // Without them, everything that changed counts as showing something else.
+    // Without them it was made by an older version, which can lack fields.
     let beside = at.to_string_lossy().replace(".json.gz", FACES);
-    let faces = tokio::fs::read(beside).await.unwrap_or_default();
+    let faces = tokio::fs::read(beside).await.ok()?;
     tokio::task::block_in_place(|| {
         let mut text = String::new();
         GzDecoder::new(&body[..]).read_to_string(&mut text).ok()?;
@@ -723,7 +723,15 @@ fn difference(old: &Value, new: &Value, at: &str) -> Option<String> {
             .zip(b)
             .enumerate()
             .find_map(|(i, (a, b))| difference(a, b, &format!("{at}[{i}]"))),
-        _ => (old != new).then(|| at.trim_start_matches('.').to_owned()),
+        _ => (old != new).then(|| {
+            let short = |v: &Value| v.to_string().chars().take(60).collect::<String>();
+            format!(
+                "{} {} -> {}",
+                at.trim_start_matches('.'),
+                short(old),
+                short(new)
+            )
+        }),
     }
 }
 
@@ -749,10 +757,24 @@ async fn check(pool: PgPool, lang: String, plan: Plan, renewed: HashMap<Uuid, St
                     for link in record["links"].as_array_mut().into_iter().flatten() {
                         let to = link["entity_id"].as_str().and_then(|id| id.parse().ok());
                         if to.is_none_or(|id: Uuid| !held.contains(&id)) {
-                            for field in ["external_ids", "image", "date"] {
+                            for field in ["external_ids", "image", "image_likes", "date"] {
                                 link[field] = Value::Null;
                             }
                         }
+                    }
+                    // Links in the same position can come in any order.
+                    if let Some(links) = record["links"].as_array_mut() {
+                        links.sort_by_cached_key(|link| {
+                            [
+                                "relation",
+                                "entity_id",
+                                "position",
+                                "role",
+                                "character",
+                                "title",
+                            ]
+                            .map(|key| link[key].to_string())
+                        });
                     }
                     record
                 };
