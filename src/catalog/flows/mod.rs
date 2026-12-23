@@ -739,17 +739,38 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
         .bind(code.map_or_else(|| title.to_owned(), str::to_uppercase))
         .bind(items::kind(section))
         .bind(artist)
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
     let complete = rows.len() < LIMIT;
     if section == "recording" && wanted.is_some() {
         let count = rows.len() + usize::from(!complete);
-        let data = serde_json::json!({"count": count, "recordings": rows.iter().map(|r| {
+        let mut data = serde_json::json!({"count": count, "recordings": rows.iter().map(|r| {
             serde_json::json!({"id": r.uuid, "title": r.title, "length": r.length,
                 "disambiguation": r.disambiguation, "video": r.video,
                 "artist-credit": [{"name": r.credit}]})
         }).collect::<Vec<_>>()});
-        return Ok(store_search::parse_musicbrainz(key, &data).unwrap_or_default());
+        let mut choices = store_search::parse_musicbrainz(key, &data).unwrap_or_default();
+        if choices.len() > 1 && code.is_none() && wanted.is_some_and(|w| w.complete()) {
+            let ids: Vec<Uuid> = choices
+                .iter()
+                .filter_map(|c| c.ids.get("musicbrainz")?.parse().ok())
+                .collect();
+            let uses: std::collections::HashMap<Uuid, i64> = sqlx::query_as(
+                "SELECT i.uuid,(SELECT count(*) FROM tracks t WHERE t.song_id=i.id)
+                 FROM items i WHERE i.uuid=ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .collect();
+            for row in data["recordings"].as_array_mut().into_iter().flatten() {
+                let id = row["id"].as_str().and_then(|id| id.parse().ok());
+                row["uses"] = id.and_then(|id: Uuid| uses.get(&id).copied()).into();
+            }
+            store_search::settle(&mut choices, &data);
+        }
+        return Ok(choices);
     }
     let folded = artist.map(lookup::name_key).filter(|a| !a.is_empty());
     Ok(rows

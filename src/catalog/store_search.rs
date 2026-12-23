@@ -63,7 +63,7 @@ impl Wanted {
     }
 
     // Without both, a title can name many songs. Never bind one automatically.
-    fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         self.artist.is_some() && self.duration_ms.is_some()
     }
 }
@@ -663,6 +663,44 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
         only.bind = bind;
     }
     Some(choices)
+}
+
+/// MusicBrainz often has one recording twice. When all that agree have the same
+/// credit, version and length, any of them is our song: take the one that most
+/// releases use.
+pub(crate) fn settle(choices: &mut Vec<Choice>, data: &Value) {
+    let rows: Vec<&Value> = data["recordings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    if choices.len() < 2 || data["count"].as_u64() != Some(rows.len() as u64) {
+        return;
+    }
+    let found: Vec<(&Value, Entry)> = choices
+        .iter()
+        .filter_map(|choice| {
+            let id = choice.ids.get("musicbrainz")?;
+            let row = rows.iter().find(|r| r["id"].as_str() == Some(id))?;
+            Some((*row, musicbrainz_entry(row)))
+        })
+        .collect();
+    let equal = found.len() == choices.len()
+        && found.iter().enumerate().all(|(i, (_, a))| {
+            // A title in brackets or a note can tell two takes apart.
+            found[i + 1..].iter().all(|(_, b)| {
+                same_song(a, b) && a.disambiguation.eq_ignore_ascii_case(&b.disambiguation)
+            })
+        });
+    if !equal {
+        return;
+    }
+    let used = |i: &usize| (found[*i].0["uses"].as_i64(), std::cmp::Reverse(*i));
+    if let Some(best) = (0..found.len()).max_by_key(used) {
+        let mut best = choices.swap_remove(best);
+        best.bind = true;
+        *choices = vec![best];
+    }
 }
 
 fn musicbrainz_entry(row: &Value) -> Entry {
