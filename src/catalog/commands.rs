@@ -15,47 +15,6 @@ pub struct Catalog {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Refresh normalized search keys without changing any record revisions.
-    ReindexNames,
-    /// Count which fields the saved non-MusicBrainz documents fill, by relation and kind.
-    /// Reads only, and works before the fact tables exist.
-    LinkUsage {
-        /// Documents of each provider and kind, chosen at random.
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(1..))]
-        limit: i64,
-    },
-    /// Save a sample of documents to the fact tables, read them back and report the
-    /// differences. Nothing is kept.
-    CheckFacts {
-        /// How many documents, spread over every provider and kind.
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(i64).range(1..))]
-        limit: i64,
-    },
-    /// Fill the fact tables from all saved documents. It can be stopped and run again.
-    FillFacts {
-        /// Documents in one transaction.
-        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(i64).range(1..=1000))]
-        page: i64,
-        /// Continue after this source key, as printed in the progress lines.
-        #[arg(long, default_value_t = 0)]
-        after: i32,
-        /// Also read documents whose facts are saved, and write those that changed.
-        #[arg(long)]
-        refresh: bool,
-        /// Leave out a provider. Repeat for more than one.
-        #[arg(long)]
-        skip_provider: Vec<String>,
-    },
-    /// Build records from the fact tables and `mb`, and report how they differ from
-    /// the saved documents. Reads only.
-    CompareBuild {
-        /// Records of each kind, chosen at random.
-        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(1..=10000))]
-        limit: i64,
-    },
-    /// Fill the typed columns of every record row from composed records, keeping
-    /// each revision. Run it once, after the pages have been switched.
-    FillEditions,
     /// Publish one reviewed book edition or audiobook recording from a local JSON extract.
     ImportBook { file: std::path::PathBuf },
     /// Fetch AniDB's daily title list once, or import a local XML or XML.gz file.
@@ -105,7 +64,7 @@ enum Action {
         #[arg(required = true)]
         ids: Vec<Uuid>,
     },
-    /// List failed generations without disclosing search terms or fingerprints.
+    /// List failed sources without disclosing search terms or fingerprints.
     Failures {
         #[arg(long, default_value_t = 25)]
         limit: i64,
@@ -113,7 +72,7 @@ enum Action {
         offset: i64,
     },
     /// Permit one resubmission for a failed search or fingerprint after fixing the provider.
-    AllowResubmit { generation: Uuid },
+    AllowResubmit { source: i32 },
     /// Read duration and compressed Chromaprint JSON from standard input.
     Fingerprint {
         #[arg(long)]
@@ -132,7 +91,7 @@ enum Action {
     },
     /// Rotate the stream ID after restoring an older backup.
     ResetStream,
-    /// Retry a failed initial lookup by primary ID, before an entity exists.
+    /// Retry a failed initial lookup by primary ID, before an item exists.
     RetrySource { evidence: String },
     /// Apply a reviewed orders, anidb or anime_lists extract to one series.
     Import {
@@ -140,22 +99,25 @@ enum Action {
         source: String,
         path: std::path::PathBuf,
     },
-    /// Audit a merge, rejection or retirement. ID is the original, target is the survivor.
+    /// Merge one record into another, or retire it.
     Correct {
+        #[arg(value_parser=["merge","retire"])]
         action: String,
         id: Uuid,
         #[arg(long)]
         target: Option<Uuid>,
-        #[arg(long)]
-        actor: String,
-        #[arg(long)]
-        reason: String,
     },
     /// Page a relationship without fetching the referenced titles.
     Links {
         id: Uuid,
-        #[command(flatten)]
-        filter: super::relations::Filter,
+        #[arg(long)]
+        relation: Option<String>,
+        #[arg(long)]
+        order: Option<String>,
+        #[arg(long)]
+        season: Option<i32>,
+        #[arg(long)]
+        number: Option<String>,
         #[arg(long, default_value_t = 0)]
         offset: i64,
         #[arg(long, default_value_t = 25)]
@@ -189,8 +151,6 @@ enum Action {
         #[arg(long)]
         reason: String,
     },
-    /// Show source checks, errors and field choices.
-    Explain { id: Uuid },
     /// Fetch one missing or expired section.
     Ensure {
         id: Uuid,
@@ -203,51 +163,21 @@ enum Action {
         #[arg(long, default_value = "detail")]
         section: String,
     },
-    /// Recompute an entity entirely from its saved inputs.
-    Rebuild { id: Uuid },
 }
 
 impl Catalog {
-    /// Whether this command runs on a database with migrations still pending.
-    pub fn before_migrations(&self) -> bool {
-        matches!(
-            self.command,
-            Action::LinkUsage { .. } | Action::CompareBuild { .. }
-        )
-    }
-
     pub async fn run(self, pool: &PgPool) -> Result<()> {
         let lang = match self.command {
             Action::Search { .. }
             | Action::Links { .. }
             | Action::Batch { .. }
-            | Action::Get { .. }
-            | Action::Explain { .. } => lookup::read_locale(Some(&self.language)),
+            | Action::Get { .. } => lookup::read_locale(Some(&self.language)),
             _ => lookup::locale(Some(&self.language)),
         }
         .context("unsupported language")?;
         let jobs = Client::builder(pool.clone()).build()?;
         let retry = matches!(self.command, Action::Retry { .. });
         match self.command {
-            Action::ReindexNames => json(&super::reindex_names(pool).await?),
-            Action::LinkUsage { limit } => super::facts::usage::link_usage(pool, limit).await,
-            Action::CheckFacts { limit } => super::facts::check::check(pool, limit).await,
-            Action::FillFacts {
-                page,
-                after,
-                refresh,
-                skip_provider,
-            } => {
-                let options = super::facts::check::Fill {
-                    page,
-                    after,
-                    refresh,
-                    skip: skip_provider,
-                };
-                super::facts::check::fill(pool, options).await
-            }
-            Action::CompareBuild { limit } => super::compare::build(pool, limit).await,
-            Action::FillEditions => json(&super::served::backfill(pool).await?),
             Action::ImportBook { file } => json(&super::books::import(pool, &file).await?),
             Action::SyncAnimeTitles { file } => {
                 json(&super::anime::titles::sync(pool, file.as_deref()).await?)
@@ -276,24 +206,27 @@ impl Catalog {
             }
             Action::Failures { limit, offset } => {
                 anyhow::ensure!((1..=100).contains(&limit) && offset >= 0, "invalid page");
-                let failures:Vec<sqlx::types::Json<serde_json::Value>>=sqlx::query_scalar(
-                    "SELECT to_jsonb(f) FROM (SELECT provider,kind,generation,entity_id,attempts,error_code,deadline
-                     FROM source_record WHERE state='failed' ORDER BY deadline,generation OFFSET $1 LIMIT $2) f")
-                    .bind(offset).bind(limit).fetch_all(pool).await?;
+                let failures: Vec<sqlx::types::Json<serde_json::Value>> = sqlx::query_scalar(
+                    "SELECT to_jsonb(f) FROM (SELECT s.id AS source,s.provider,s.section,
+                       i.uuid AS entity_id,s.attempts,s.error,s.checked_at
+                     FROM sources s LEFT JOIN items i ON i.id=s.item_id
+                     WHERE s.state='failed' ORDER BY s.checked_at,s.id OFFSET $1 LIMIT $2) f",
+                )
+                .bind(offset)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?;
                 json(&failures)
             }
-            Action::AllowResubmit { generation } => {
+            Action::AllowResubmit { source } => {
                 let changed = sqlx::query(
-                    "UPDATE source_record SET state='missing',fresh_until=now()
-                    WHERE generation=$1 AND state='failed' AND starts_with(kind,'search_')",
+                    "UPDATE sources SET state='missing',checked_at=now()-interval '1 year'
+                     WHERE id=$1 AND state='failed' AND starts_with(section,'search_')",
                 )
-                .bind(generation)
+                .bind(source)
                 .execute(pool)
                 .await?;
-                anyhow::ensure!(
-                    changed.rows_affected() == 1,
-                    "expected one failed search generation"
-                );
+                anyhow::ensure!(changed.rows_affected() == 1, "expected one failed search");
                 Ok(())
             }
             Action::Fingerprint { retry } => {
@@ -309,16 +242,10 @@ impl Catalog {
                 json(&lookup::request(pool, &jobs, Uuid::nil(), &key, None, true).await?)
             }
             Action::ResetStream => {
-                let mut tx = pool.begin().await?;
-                let id = sqlx::query_scalar::<_, Uuid>(
-                    "UPDATE stream SET id=gen_random_uuid() RETURNING id",
-                )
-                .fetch_one(&mut *tx)
-                .await?;
-                sqlx::query("UPDATE completion_stream SET id=gen_random_uuid()")
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
+                let id: Uuid =
+                    sqlx::query_scalar("UPDATE service SET uuid=gen_random_uuid() RETURNING uuid")
+                        .fetch_one(pool)
+                        .await?;
                 json(&id)
             }
             Action::Changes {
@@ -352,32 +279,48 @@ impl Catalog {
                 );
                 super::anime::import(pool, id, &source, &std::fs::read(path)?).await
             }
-            Action::Correct {
-                action,
-                id,
-                target,
-                actor,
-                reason,
-            } => super::relations::correct(pool, &action, id, target, &actor, &reason).await,
+            Action::Correct { action, id, target } => correct(pool, &action, id, target).await,
             Action::Links {
                 id,
-                filter,
+                relation,
+                order,
+                season,
+                number,
                 offset,
                 limit,
-            } => json(
-                &super::relations::page(
-                    pool,
-                    super::access::open_id(pool, id).await?,
-                    lang,
-                    &filter,
-                    offset,
-                    limit,
-                )
-                .await?
-                .context("not cached")?,
-            ),
+            } => {
+                anyhow::ensure!(
+                    (1..=100).contains(&limit) && (0..=100_000).contains(&offset),
+                    "invalid page"
+                );
+                let id = super::access::open_id(pool, id).await?;
+                let item: Option<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?;
+                let found = super::read::records(pool, item.as_slice(), lang)
+                    .await?
+                    .pop()
+                    .context("not cached")?;
+                let links: Vec<_> = found
+                    .links
+                    .into_iter()
+                    .filter(|link| relation.as_ref().is_none_or(|r| &link.relation == r))
+                    .filter(|link| {
+                        (order.is_none() && season.is_none() && number.is_none())
+                            || link.placements.iter().any(|p| {
+                                order.as_ref().is_none_or(|o| &p.scheme == o)
+                                    && season.is_none_or(|s| p.season == s)
+                                    && number.as_ref().is_none_or(|n| &p.episode == n)
+                            })
+                    })
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .collect();
+                json(&links)
+            }
             Action::Select { candidate } => {
-                json(&super::candidates::select(pool, &jobs, Uuid::nil(), candidate).await?)
+                json(&lookup::select(pool, &jobs, Uuid::nil(), candidate).await?)
             }
             Action::Discover { evidence } => {
                 let mut d: lookup::Discovery = serde_json::from_str(&evidence)?;
@@ -385,7 +328,7 @@ impl Catalog {
                 json(&lookup::discover(pool, &jobs, Uuid::nil(), &d).await?)
             }
             Action::Search { query, kind, year } => {
-                json(&super::search::all(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
+                json(&lookup::search(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
             Action::Get { id } => {
                 use super::access::Detail;
@@ -417,19 +360,44 @@ impl Catalog {
                         .context("unknown artist")?,
                 )
             }
-            Action::Explain { id } => json(
-                &super::explain(pool, super::access::open_id(pool, id).await?, lang)
-                    .await?
-                    .context("not cached")?,
-            ),
             Action::Ensure { id, section } | Action::Retry { id, section } => json(
                 &lookup::ensure_section(pool, &jobs, Uuid::nil(), id, lang, &section, retry)
                     .await?,
             ),
-            Action::Rebuild { id } => {
-                super::rebuild(pool, id).await?;
-                json(&super::read(pool, id, lang).await?.context("not cached")?)
-            }
         }
     }
+}
+
+async fn correct(pool: &PgPool, action: &str, id: Uuid, target: Option<Uuid>) -> Result<()> {
+    anyhow::ensure!(
+        (action == "retire") == target.is_none() && target != Some(id),
+        "invalid correction"
+    );
+    let mut tx = pool.begin().await?;
+    let found = "SELECT id,kind::text FROM items WHERE uuid=$1 FOR UPDATE";
+    let (from, kind): (i32, String) = sqlx::query_as(found)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("unknown record")?;
+    if let Some(target) = target {
+        let (into, other): (i32, String) = sqlx::query_as(found)
+            .bind(target)
+            .fetch_optional(&mut *tx)
+            .await?
+            .context("unknown target")?;
+        anyhow::ensure!(kind == other, "target must be of the same kind");
+        crate::items::merge(&mut tx, from, into).await?;
+    } else {
+        sqlx::query("INSERT INTO pending_change(item_uuid,action) VALUES($1,'removed')")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM items WHERE id=$1")
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

@@ -22,6 +22,7 @@ pub mod model;
 pub mod music;
 pub mod optional;
 mod orders;
+mod proof;
 pub(crate) mod read;
 pub mod recordings;
 pub(crate) mod save;

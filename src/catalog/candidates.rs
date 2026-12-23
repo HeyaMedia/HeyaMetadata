@@ -1,16 +1,10 @@
 use super::{
-    lookup::{self, Decision},
     model::Claims,
     screen::{list, text},
 };
-use crate::movies::SourceKey;
-use anyhow::Result;
 use heya_metadata_api::{FingerprintRecording, StoreRecording};
-use riverqueue::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Choice {
@@ -36,15 +30,7 @@ pub struct Choice {
     pub bind: bool,
 }
 
-impl Choice {
-    /// Drop everything that can be read again by the identity.
-    pub(crate) fn keep_identity(&mut self) {
-        self.title.clear();
-        self.date = None;
-        self.artist = None;
-        self.duration_ms = None;
-    }
-}
+impl Choice {}
 
 #[derive(Serialize, Deserialize)]
 pub struct Query {
@@ -103,21 +89,6 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
             .take(20)
             .collect(),
     )
-}
-
-/// Continue with a candidate that the client picked: the record it named.
-pub async fn select(pool: &PgPool, jobs: &Client, actor: Uuid, token: Uuid) -> Result<Decision> {
-    let mut conn = pool.acquire().await?;
-    let Some(found) = lookup::record(&mut conn, token).await? else {
-        return Ok(Decision::state("not_found"));
-    };
-    let evidence = lookup::Discovery {
-        kind: found.api_kind,
-        ids: found.ids,
-        language: Some("en-US".into()),
-        ..Default::default()
-    };
-    lookup::discover(pool, jobs, actor, &evidence).await
 }
 
 pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {

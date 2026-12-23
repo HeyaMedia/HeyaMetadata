@@ -144,7 +144,7 @@
         const newer = latest.revision > Number(revision);
         if (!background && !newer) return;
         // Never interrupt a filter, a review or a player. Only replace this
-        // record once, after all providers and the ClickHouse delivery settle.
+        // record once, after all providers and enrichment settle.
         const apply = () => go(path, {mode:'replace', scroll:scrollY, fresh:true, recordRevision:latest.revision});
         if (!background && !alreadyUpdated && !travel && !document.hidden && !location.hash &&
             scrollY < 40 && !document.querySelector('dialog[open], input:focus, select:focus, .synopsis[open]')) {

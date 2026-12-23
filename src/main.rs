@@ -48,12 +48,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if matches!(&cli.command, Command::Catalog(args) if args.before_migrations())
-        && let Command::Catalog(args) = cli.command
-    {
-        return args.run(&pool).await;
-    }
-
     db::ready(&pool)
         .await
         .context("check the database and run `migrate`")?;

@@ -2,10 +2,10 @@
 //! A match never creates a claim, edits a recording or changes a disc number.
 use super::{
     discography::{eastern, track_name},
-    model::Link,
+    model::{Credit, Link, Reference},
     recordings::codes,
 };
-use sqlx::{PgPool, types::Json};
+use sqlx::{FromRow, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -159,6 +159,98 @@ pub async fn read(pool: &PgPool, selected: Uuid, albums: &[Uuid]) -> sqlx::Resul
     read_groups(pool, selected, &[albums]).await
 }
 
+/// The tracks of releases, in the order of their discs. Pregaps and data
+/// tracks are left out.
+const TRACKS: &str = "
+SELECT release.uuid AS album,song.uuid AS recording,coalesce(t.title,song.title) AS title,
+  d.position::int AS medium,t.position::int AS position,t.number,
+  nullif(coalesce(t.length_ms,s.length_ms),-1) AS length_ms,s.isrcs,
+  from_source.provider,from_source.value,
+  credit.names,credit.join_phrases,credit.artists
+FROM items release
+JOIN tracks t ON t.release_id=release.id AND t.part=1
+JOIN discs d ON d.id=t.disc_id
+JOIN songs s ON s.item_id=t.song_id
+JOIN items song ON song.id=s.item_id
+LEFT JOIN LATERAL (
+  SELECT 'musicbrainz' AS provider,song.uuid::text AS value
+  FROM musicbrainz_records m WHERE m.item_id=song.id
+  UNION ALL
+  (SELECT x.provider,x.value FROM external_ids x
+    WHERE x.item_id=song.id AND x.provider<>'isrc' ORDER BY x.provider LIMIT 1)
+  LIMIT 1
+) from_source ON true
+LEFT JOIN LATERAL (
+  SELECT array_agg(n.name ORDER BY n.position) AS names,
+    array_agg(coalesce(n.join_phrase,'') ORDER BY n.position) AS join_phrases,
+    array_agg(a.uuid ORDER BY n.position) AS artists
+  FROM artist_credit_names n JOIN items a ON a.id=n.artist_id
+  WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)
+) credit ON true
+WHERE release.uuid=ANY($1)
+ORDER BY release.uuid,d.position,t.position";
+
+#[derive(FromRow)]
+struct Track {
+    album: Uuid,
+    recording: Uuid,
+    title: String,
+    medium: i32,
+    position: i32,
+    number: Option<String>,
+    length_ms: Option<i32>,
+    isrcs: Option<Vec<String>>,
+    provider: Option<String>,
+    value: Option<String>,
+    names: Option<Vec<String>>,
+    join_phrases: Option<Vec<String>>,
+    artists: Option<Vec<Uuid>>,
+}
+
+impl Track {
+    fn entry(self) -> Entry {
+        let artists = self.artists.unwrap_or_default();
+        let source = self.provider.unwrap_or_else(|| "catalog".into());
+        let mb = source == "musicbrainz";
+        let credits = self
+            .names
+            .unwrap_or_default()
+            .into_iter()
+            .zip(self.join_phrases.unwrap_or_default())
+            .zip(&artists)
+            .map(|((name, join_phrase), artist)| Credit {
+                name,
+                join_phrase,
+                id: mb.then(|| artist.to_string()),
+            })
+            .collect();
+        let isrcs = self.isrcs.unwrap_or_default();
+        let link = Link {
+            entity_id: Some(self.recording),
+            relation: if mb { "track" } else { "store_track" }.into(),
+            title: self.title,
+            medium: Some(self.medium),
+            position: Some(self.position),
+            track_number: self.number,
+            duration_ms: self.length_ms.map(i64::from),
+            target: self.value.map(|value| Reference {
+                kind: "recording".into(),
+                scheme: source.clone(),
+                value,
+            }),
+            source: Some(source),
+            credits,
+            ..Default::default()
+        };
+        Entry {
+            album: self.album,
+            artist: artists.first().copied(),
+            link,
+            codes: codes(&isrcs),
+        }
+    }
+}
+
 /// One indexed read for the whole artist. Combine each group separately.
 pub async fn read_groups(
     pool: &PgPool,
@@ -172,47 +264,11 @@ pub async fn read_groups(
         }
     }
     let albums = positions.keys().copied().collect::<Vec<_>>();
-    let mut ids = albums.clone();
-    if crate::archive::catalog_enabled() {
-        let recordings: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT d.target FROM dependency d JOIN entity e ON e.id=d.target
-             WHERE d.source=ANY($1) AND e.kind='recording'",
-        )
-        .bind(&albums)
-        .fetch_all(pool)
-        .await?;
-        ids.extend(recordings);
-    }
-    let mut tx = crate::archive::catalog::scope(pool, &ids).await?;
-    type TrackRow = (Uuid, Json<Link>, Option<Json<Vec<String>>>, Option<Uuid>);
-    let tracks: Vec<TrackRow> = sqlx::query_as(
-        "SELECT a.entity_id, l, r.body#>'{detail,data,isrcs}',artist.id
-         FROM projection a JOIN entity e ON e.id=a.entity_id AND NOT e.retired
-         CROSS JOIN LATERAL jsonb_array_elements(a.links) WITH ORDINALITY t(l,n)
-         LEFT JOIN projection r ON r.entity_id=(l->>'entity_id')::uuid AND r.language='und'
-         LEFT JOIN claim c ON l->>'source'='musicbrainz' AND c.kind='artist'
-           AND c.scheme='musicbrainz' AND c.value=l#>>'{credits,0,id}'
-         LEFT JOIN entity artist ON artist.id=c.entity_id AND NOT artist.retired
-         WHERE a.entity_id=ANY($1) AND a.language='und' AND e.kind='release'
-           AND l->>'relation' IN ('track','store_track')
-         ORDER BY a.entity_id, coalesce((l->>'medium')::int,1), (l->>'position')::int, n",
-    )
-    .bind(albums)
-    .fetch_all(&mut *tx)
-    .await?;
-    drop(tx);
+    let tracks: Vec<Track> = sqlx::query_as(TRACKS).bind(albums).fetch_all(pool).await?;
     let mut by_release = BTreeMap::<_, Vec<Entry>>::new();
-    for (album, Json(link), recording, artist) in tracks {
-        let mut ids = recording.map(|r| r.0).unwrap_or_default();
-        if let Some(value) = link.external_ids.get("isrc") {
-            ids.extend(value.split(',').map(str::to_owned));
-        }
-        let entry = Entry {
-            album,
-            artist,
-            link,
-            codes: codes(&ids),
-        };
+    for track in tracks {
+        let album = track.album;
+        let entry = track.entry();
         by_release
             .entry((album, entry.provider().to_owned()))
             .or_default()

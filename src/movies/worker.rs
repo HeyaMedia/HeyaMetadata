@@ -441,7 +441,13 @@ async fn apply(
         .execute(&mut **tx)
         .await?;
     crate::catalog::save::save(tx, claim.id, item, &claim.provider, &claim.language, facts).await?;
-    Ok(item)
+    // A store's record can turn out to be a MusicBrainz one and move into it.
+    Ok(
+        sqlx::query_scalar("SELECT item_id FROM sources WHERE id=$1")
+            .bind(claim.id)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
 }
 
 /// Keep what a TMDB search found as named items, so that a later search finds

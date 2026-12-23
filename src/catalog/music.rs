@@ -24,8 +24,6 @@ pub fn mbid(value: &str) -> Option<String> {
 // Artist detail embeds only a short list. Each explicit browse page has
 // its own source key and 24-hour cache, without replacing artist detail.
 pub(crate) const PAGE_SIZE: u64 = 100;
-// Includes translated release names and the primary format in artist links.
-pub(crate) const ARTIST_ADAPTER: i32 = 4;
 pub(crate) const MAX_GROUPS: u64 = 2000;
 // This MusicBrainz credit collects compilations. Treating it as a performer
 // would copy hundreds of thousands of unrelated groups into one profile.

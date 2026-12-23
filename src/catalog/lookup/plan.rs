@@ -20,8 +20,13 @@ pub(in crate::catalog) async fn local_hits(
     d: &Discovery,
     lang: &str,
 ) -> Result<Vec<Hit>> {
+    // Editions of a book are for the reader to choose from. A year filter would
+    // hide similar ones.
     if books::is_book(&d.kind) {
-        return books::shortlist(pool, d, lang).await;
+        let Some(title) = d.query.as_deref() else {
+            return Ok(Vec::new());
+        };
+        return super::search(pool, title, Some(&d.kind), lang, None, 20, 0).await;
     }
     let Some(q) = d.query.as_deref().filter(|_| d.ids.is_empty()) else {
         return Ok(Vec::new());

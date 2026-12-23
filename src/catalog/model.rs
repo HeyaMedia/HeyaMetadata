@@ -31,24 +31,4 @@ pub struct Facts {
     pub detail: Option<Detail>,
 }
 
-impl Facts {
-    // Without an explicit removal marker, an omitted section is not a deletion.
-    // Reject destructive partial refreshes rather than inventing a mixed snapshot.
-    pub fn loses_sections(&self, old: &Self) -> bool {
-        (old.detail.is_some() && self.detail.is_none())
-            || (old.title.is_some() && self.title.is_none())
-            || (old.date.is_some() && self.date.is_none())
-            || (old.original_title.is_some() && self.original_title.is_none())
-            || (!old.descriptions.is_empty() && self.descriptions.is_empty())
-            || (!old.genres.is_empty() && self.genres.is_empty())
-            || (!old.artwork.is_empty() && self.artwork.is_empty())
-            || (old.watch.is_some() && self.watch.is_none())
-            || (!old.album_covers.is_empty() && self.album_covers.is_empty())
-            || (!old.ratings.is_empty() && self.ratings.is_empty())
-            || {
-                let present: std::collections::BTreeSet<_> =
-                    self.links.iter().map(|l| &l.relation).collect();
-                old.links.iter().any(|l| !present.contains(&l.relation))
-            }
-    }
-}
+impl Facts {}

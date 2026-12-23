@@ -118,11 +118,12 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
            ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
            s.pending,s.deferred,s.failed
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
-         CROSS JOIN LATERAL (
-           SELECT count(*) FILTER(WHERE state IN ('waiting','running')) AS pending,
-             count(*) FILTER(WHERE state='waiting' AND retry_at>now()) AS deferred,
-             count(*) FILTER(WHERE state='failed') AS failed
-           FROM sources WHERE provider=p.provider AND state IN ('waiting','running','failed')
+         CROSS JOIN LATERAL (SELECT
+           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting')
+             +(SELECT count(*) FROM sources WHERE provider=p.provider AND state='running') AS pending,
+           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting'
+             AND retry_at>now()) AS deferred,
+           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='failed') AS failed
          ) s ORDER BY p.provider",
         crate::budget::USAGE
     )))

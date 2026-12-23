@@ -1,11 +1,10 @@
 //! Read one bounded slice of the published hierarchy. Never walk artist
 //! credits or reciprocal links back to a parent, or queue unrequested stubs.
-use super::{enrichment, store};
-use crate::archive::{self, ClickHouse, catalog::Row};
-use anyhow::{Result, ensure};
-use heya_metadata_api::{CatalogBulk, CatalogBulkPage, CatalogBundle, Edition};
+use super::{enrichment, model::Edition, read, translations};
+use anyhow::Result;
+use heya_metadata_api::{CatalogBulk, CatalogBulkPage, CatalogBundle};
 use sqlx::PgPool;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use uuid::Uuid;
 
 const MAX_RECORDS: usize = 96;
@@ -27,55 +26,30 @@ fn follows(item: &CatalogBundle, relation: &str) -> bool {
 }
 
 pub(crate) fn tag(item: &Edition, language: &str) -> String {
-    // The stored revision does not change when only the title rule does.
-    let kept = item
-        .record
-        .evidence
-        .get("title")
-        .is_some_and(|proof| proof.rule == super::store::KEPT_NAME);
     format!(
-        "\"{}-{}-{}-{}{}\"",
-        item.record.id,
-        item.record.language,
-        language,
-        item.revision,
-        if kept { "-n" } else { "" }
+        "\"{}-{}-{}-{}\"",
+        item.record.id, item.record.language, language, item.revision
     )
 }
 
-async fn rows(pool: &PgPool, keys: &[Uuid], language: &str) -> Result<BTreeMap<Uuid, Row>> {
-    let rows = if archive::catalog_enabled() {
-        archive::catalog::documents(&ClickHouse::connect()?, keys).await?
-    } else {
-        sqlx::query_as::<_, Row>(
-            "SELECT entity_id,language,revision,body::text,links::text,localized::text,names
-             FROM projection p JOIN entity e ON e.id=p.entity_id
-             WHERE entity_id=ANY($1) AND NOT e.retired AND e.redirect IS NULL",
-        )
+async fn records(pool: &PgPool, keys: &[Uuid], lang: &str) -> Result<HashMap<Uuid, read::Stored>> {
+    let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=ANY($1)")
         .bind(keys)
         .fetch_all(pool)
+        .await?;
+    Ok(read::records(pool, &ids, lang)
         .await?
-    };
-    let rank = |lang: &str| (lang != language, lang != "und", lang != "en-US");
-    let mut selected = BTreeMap::<Uuid, Row>::new();
-    for row in rows {
-        if selected.get(&row.entity_id).is_none_or(|old| {
-            (rank(&row.language), &row.language) < (rank(&old.language), &old.language)
-        }) {
-            selected.insert(row.entity_id, row);
-        }
-    }
-    Ok(selected)
+        .into_iter()
+        .map(|found| (found.record.id, found))
+        .collect())
 }
 
 pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Result<CatalogBulkPage> {
-    if input.queue_missing {
-        super::tvdb::materialize(pool, &input.ids).await?;
-        if let Err(error) = super::translations::request(pool, &input.ids, lang).await {
-            tracing::warn!(%error, "could not request episode translations");
-        }
+    if input.queue_missing
+        && let Err(error) = translations::request(pool, &input.ids, lang).await
+    {
+        tracing::warn!(%error, "could not request episode translations");
     }
-    archive::catalog::drain(pool).await?;
     let mut page = CatalogBulkPage {
         items: Vec::new(),
         pending: BTreeMap::new(),
@@ -95,26 +69,22 @@ pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Resul
     while !pending.is_empty() && checked < MAX_RECORDS && bytes < MAX_BYTES {
         let count = pending.len().min(32).min(MAX_RECORDS - checked);
         let keys: Vec<_> = pending.iter().take(count).map(|p| p.0).collect();
-        let mut selected = rows(pool, &keys, lang).await?;
+        let mut selected = records(pool, &keys, lang).await?;
         for (id, level) in pending.drain(..count).collect::<Vec<_>>() {
             checked += 1;
-            let Some(row) = selected.remove(&id) else {
+            let Some(found) = selected.remove(&id) else {
                 page.unavailable.push(id);
                 continue;
             };
-            if row.body.len() + row.links.len() > MAX_BYTES - bytes {
-                page.deferred.push(id);
-                continue;
-            }
-            let edition = store::decode_edition(&row, lang)?;
-            ensure!(
-                edition.record.id == id && edition.revision > 0,
-                "invalid catalogue row"
-            );
+            let edition = Edition {
+                revision: found.revision,
+                available_languages: found.languages,
+                record: found.record,
+            };
             let item = CatalogBundle {
                 etag: tag(&edition, lang),
                 edition,
-                links: serde_json::from_str(&row.links)?,
+                links: found.links,
             };
             let size = serde_json::to_vec(&item)?.len();
             if size > MAX_BYTES - bytes {
@@ -134,7 +104,7 @@ pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Resul
                 }
             }
             if level == 0 {
-                enrichment::on_read(pool, id).await;
+                enrichment::on_read_item(pool, found.item_id).await;
             }
             page.items.push(item);
         }

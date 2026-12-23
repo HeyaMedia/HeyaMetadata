@@ -148,6 +148,7 @@ pub(crate) async fn save(
     if provider == "musicbrainz" {
         return Ok(false);
     }
+    let item_id = super::proof::musicbrainz(tx, item_id, facts).await?;
     let (kind, music, better): (String, bool, bool) = sqlx::query_as(
         "SELECT kind::text,
             EXISTS (SELECT FROM musicbrainz_records WHERE item_id=$1),
