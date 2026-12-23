@@ -3,28 +3,30 @@ use std::{env, time::Duration};
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
-    PgPool,
+    AssertSqlSafe, PgPool,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
+static MIGRATIONS: Migrator = sqlx::migrate!("./schema");
+
+/// The schema with every table of the service. Nothing else is on the path.
+const SCHEMA: &str = "heya";
 
 // Change-feed entries wait in a table of the session until commit. A deferred
-// trigger then numbers them under the stream row lock, which lasts until the
-// commit is done. A reader that saw a position can never later miss a smaller
-// one. The objects are temporary, so other releases never see them.
+// trigger then numbers them under the row lock of `service`, which lasts until
+// the commit is done. A reader that saw a position can never later miss a
+// smaller one. The objects are temporary, so other releases never see them.
 const PENDING_CHANGES: &str = "
 CREATE TEMPORARY TABLE pending_change(
-    entity_id uuid NOT NULL, language text NOT NULL, revision bigint NOT NULL,
-    action text NOT NULL, target uuid
+    item_uuid uuid NOT NULL, action text NOT NULL, merged_into uuid
 ) ON COMMIT DELETE ROWS;
 CREATE FUNCTION pg_temp.number_change() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE position bigint;
 BEGIN
-    UPDATE stream SET head=head+1 RETURNING head INTO position;
-    INSERT INTO catalog_change(seq,entity_id,language,revision,action,target)
-        VALUES (position,NEW.entity_id,NEW.language,NEW.revision,NEW.action,NEW.target);
+    UPDATE service SET last_change=last_change+1 RETURNING last_change INTO position;
+    INSERT INTO changes(id,item_uuid,action,merged_into)
+        VALUES (position,NEW.item_uuid,NEW.action,NEW.merged_into);
     RETURN NULL;
 END $$;
 CREATE CONSTRAINT TRIGGER number_change AFTER INSERT ON pending_change
@@ -48,7 +50,8 @@ pub async fn connect() -> Result<PgPool> {
         .connect_with(
             // Statements are short and have many parts. Compiling them takes
             // longer than running them.
-            url.parse::<PgConnectOptions>()?.options([("jit", "off")]),
+            url.parse::<PgConnectOptions>()?
+                .options([("jit", "off"), ("search_path", SCHEMA)]),
         )
         .await
         .context("connect to PostgreSQL")
@@ -56,13 +59,18 @@ pub async fn connect() -> Result<PgPool> {
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     // SQLx checks migration checksums before River touches a different service's database.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS {SCHEMA}"
+    )))
+    .execute(pool)
+    .await?;
     MIGRATIONS.run(pool).await?;
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
     ready(pool).await
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
-    let owner: String = sqlx::query_scalar("SELECT service FROM service_identity")
+    let owner: String = sqlx::query_scalar("SELECT name FROM service")
         .fetch_one(pool)
         .await?;
     ensure!(owner == crate::NAME, "wrong service database");
@@ -81,5 +89,40 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
     );
     let river = PostgresMigrator::new(pool.clone()).validate(None).await?;
     ensure!(river.is_valid(), "River migrations pending");
+    Ok(())
+}
+
+/// Run a file of SQL, one step at a time. A step starts with `-- step: name`
+/// and commits by itself. The rows of a step that starts with SELECT are printed.
+pub async fn run_file(pool: &PgPool, path: &std::path::Path) -> Result<()> {
+    let text = tokio::fs::read_to_string(path).await?;
+    let mut conn = pool.acquire().await?;
+    for step in text.split("-- step: ").skip(1) {
+        let (name, sql) = step.split_once('\n').context("step without SQL")?;
+        let sql = sql.trim().trim_end_matches(';');
+        let started = std::time::Instant::now();
+        let mut count = 0;
+        if sql.starts_with("SELECT") {
+            let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT row_to_json(x)::text FROM ({sql}) x"
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .with_context(|| name.to_owned())?;
+            for row in rows {
+                println!("  {row}");
+            }
+        } else {
+            count = sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+                .execute(&mut *conn)
+                .await
+                .with_context(|| name.to_owned())?
+                .rows_affected();
+        }
+        println!(
+            "{name} · {count} rows · {:.1} s",
+            started.elapsed().as_secs_f32()
+        );
+    }
     Ok(())
 }

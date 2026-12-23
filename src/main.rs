@@ -37,6 +37,9 @@ async fn main() -> Result<()> {
     }
 
     let pool = db::connect().await?;
+    if let Command::Sql { file } = &cli.command {
+        return db::run_file(&db::connect().await?, file).await;
+    }
     if let Command::Migrate = cli.command {
         db::migrate(&pool).await?;
         println!("{TITLE} · database up to date");
@@ -115,7 +118,7 @@ async fn main() -> Result<()> {
                 stats.print();
             }
         }
-        Command::Migrate | Command::Openapi => unreachable!(),
+        Command::Migrate | Command::Sql { .. } | Command::Openapi => unreachable!(),
     }
     archive::catalog::drain(&pool).await?;
     tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;

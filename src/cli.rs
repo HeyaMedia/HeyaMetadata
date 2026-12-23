@@ -68,6 +68,8 @@ pub enum Command {
     Archive(crate::archive::Command),
     /// Apply embedded database and River migrations.
     Migrate,
+    /// Run a file of SQL steps against the database of the service.
+    Sql { file: std::path::PathBuf },
     /// Inspect service and queue counts.
     Stats {
         /// Print machine-readable results.
