@@ -486,6 +486,14 @@ fn reference(target: &Target, kind: &str, provider: Option<&str>) -> Option<Refe
         {
             ("musicbrainz".to_owned(), target.uuid.to_string())
         }
+        // A provider can list seasons and episodes without IDs of their own.
+        None if matches!(
+            kind,
+            "season" | "anime_season" | "episode" | "anime_episode"
+        ) =>
+        {
+            ("heya".to_owned(), target.uuid.to_string())
+        }
         None => return None,
     };
     Some(Reference {
