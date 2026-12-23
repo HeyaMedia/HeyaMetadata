@@ -926,12 +926,8 @@ pub(super) async fn detail(
         }
     }
     if may_ask && found.published {
-        catalog::access::resolve_id(&pool, id, true)
-            .await
-            .map_err(ApiError::unavailable)?;
-        if let Err(error) = catalog::translations::request(&pool, &[id], lang).await {
-            tracing::warn!(%error, "could not request episode translations");
-        }
+        catalog::enrichment::on_read_item(&pool, found.id);
+        catalog::translations::request_later(&pool, &[id], lang);
     }
     if !found.published {
         noindex();

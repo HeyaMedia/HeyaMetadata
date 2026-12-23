@@ -85,7 +85,20 @@ pub(super) fn parse(key: &SourceKey, data: &Value) -> Option<Facts> {
 
 /// Ask for the translated names of the series behind these episodes and
 /// seasons. Episodes that have an answer of their own are left out.
-pub(crate) async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
+/// Ask for them after the answer to the reader.
+pub(crate) fn request_later(pool: &PgPool, ids: &[Uuid], language: &str) {
+    if code(language).is_none() {
+        return;
+    }
+    let (pool, ids, language) = (pool.clone(), ids.to_vec(), language.to_owned());
+    tokio::spawn(async move {
+        if let Err(error) = request(&pool, &ids, &language).await {
+            tracing::warn!(%error, "could not request episode translations");
+        }
+    });
+}
+
+async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
     let Some(code) = code(language) else {
         return Ok(());
     };

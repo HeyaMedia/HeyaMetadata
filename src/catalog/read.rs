@@ -1,15 +1,21 @@
 //! The API's record and links of items, read from the tables in one language.
 //! The number of statements does not depend on the number of items.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool, postgres::PgRow};
+use sqlx::{AssertSqlSafe, FromRow, PgPool, types::Json};
 use uuid::Uuid;
 
 use super::anime::{absolute, order, seasons};
 use super::{model::*, save::TRUST};
+use crate::db;
 
 /// Release groups of one artist in a record. A page of links shows fewer.
 const LISTED: i64 = 10_000;
@@ -120,7 +126,7 @@ fn claims<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -> Claims {
     ids
 }
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Head {
     id: i32,
     uuid: Uuid,
@@ -238,7 +244,7 @@ LEFT JOIN terms script ON script.id=r.script_id
 LEFT JOIN terms wtype ON wtype.id=w.type_id
 WHERE i.id=ANY($1)";
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Title {
     item_id: i32,
     language: Option<String>,
@@ -247,7 +253,7 @@ struct Title {
     provider: String,
 }
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Text {
     item_id: i32,
     language: Option<String>,
@@ -256,7 +262,7 @@ struct Text {
     provider: String,
 }
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Score {
     item_id: i32,
     provider: String,
@@ -266,7 +272,7 @@ struct Score {
     votes: Option<i32>,
 }
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Picture {
     item_id: i32,
     provider: String,
@@ -279,7 +285,7 @@ struct Picture {
     likes: Option<i32>,
 }
 
-#[derive(FromRow)]
+#[derive(Deserialize)]
 struct Offer {
     item_id: i32,
     region: String,
@@ -476,108 +482,87 @@ fn group<T>(rows: Vec<T>, item: impl Fn(&T) -> i32) -> HashMap<i32, Vec<T>> {
     grouped
 }
 
-async fn all<T>(pool: &PgPool, sql: &'static str, ids: &[i32]) -> sqlx::Result<Vec<T>>
-where
-    T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
-{
-    sqlx::query_as(sql).bind(ids).fetch_all(pool).await
+/// The rows of one part as a JSON array, for a statement that reads them all.
+fn part(name: &str, sql: &str) -> String {
+    format!("'{name}',(SELECT coalesce(json_agg(x),'[]') FROM ({sql}) x)")
 }
 
-/// The records of these items in one language, in the order asked. Unknown
-/// items are left out.
-pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Result<Vec<Stored>> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (heads, external, titles, texts, scores, pictures) = tokio::try_join!(
-        all::<Head>(pool, HEADS, items),
-        all::<(i32, String, String)>(
-            pool,
-            "SELECT item_id,provider,value FROM external_ids WHERE item_id=ANY($1)
-             ORDER BY item_id,provider,value",
-            items,
+/// Everything of an item but its links. One statement and so one trip: the
+/// database can be far away, and a trip takes longer than any of these parts.
+static FACTS: LazyLock<String> = LazyLock::new(|| {
+    let parts = [
+        part("heads", HEADS),
+        part(
+            "external",
+            "SELECT json_build_array(item_id,provider,value) AS row FROM external_ids
+             WHERE item_id=ANY($1) ORDER BY item_id,provider,value",
         ),
-        all::<Title>(
-            pool,
+        part(
+            "titles",
             "SELECT t.item_id,l.code AS language,t.type,t.title,t.provider FROM titles t
              LEFT JOIN terms l ON l.id=t.language_id WHERE t.item_id=ANY($1)
              ORDER BY t.item_id,t.position,t.id",
-            items,
         ),
-        all::<Text>(
-            pool,
+        part(
+            "texts",
             "SELECT d.item_id,l.code AS language,d.type,d.text,d.provider FROM descriptions d
              LEFT JOIN terms l ON l.id=d.language_id WHERE d.item_id=ANY($1)
              ORDER BY d.item_id,d.id",
-            items,
         ),
-        all::<Score>(
-            pool,
+        part(
+            "scores",
             "SELECT item_id,provider,site,value,scale,votes FROM ratings WHERE item_id=ANY($1)
              ORDER BY item_id,provider,site",
-            items,
         ),
-        all::<Picture>(
-            pool,
+        part(
+            "pictures",
             "SELECT a.item_id,a.provider,a.type,a.url,a.thumbnail_url,l.code AS language,a.width,
                a.height,a.likes FROM artwork a LEFT JOIN terms l ON l.id=a.language_id
              WHERE a.item_id=ANY($1) ORDER BY a.item_id,a.type,a.position,a.id",
-            items,
         ),
-    )?;
-    let edges = async {
-        sqlx::query_as::<_, Edge>(EDGES)
-            .bind(items)
-            .bind(LISTED)
-            .fetch_all(pool)
-            .await
-    };
-    let (genres, websites, videos, lyrics, releases, offers, numbers, edges) = tokio::try_join!(
-        all::<(i32, String, String)>(
-            pool,
-            "SELECT i.item_id,g.type,g.name FROM item_genres i JOIN genres g ON g.id=i.genre_id
+        part(
+            "genres",
+            "SELECT json_build_array(i.item_id,g.type,g.name) AS row
+             FROM item_genres i JOIN genres g ON g.id=i.genre_id
              WHERE i.item_id=ANY($1) ORDER BY i.item_id,i.votes DESC NULLS LAST,i.position,g.name",
-            items,
         ),
-        all::<(i32, String, String, String)>(
-            pool,
-            "SELECT item_id,type,url,provider FROM websites WHERE item_id=ANY($1) AND NOT ended
-             ORDER BY item_id,type,url",
-            items,
+        part(
+            "websites",
+            "SELECT json_build_array(item_id,type,url,provider) AS row FROM websites
+             WHERE item_id=ANY($1) AND NOT ended ORDER BY item_id,type,url",
         ),
-        all::<(i32, String, String, String, Option<String>, String)>(
-            pool,
-            "SELECT item_id,site,key,type,title,provider FROM videos WHERE item_id=ANY($1)
-             ORDER BY item_id,position,key",
-            items,
+        part(
+            "videos",
+            "SELECT json_build_array(item_id,site,key,type,title,provider) AS row FROM videos
+             WHERE item_id=ANY($1) ORDER BY item_id,position,key",
         ),
-        all::<(i32, String, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(
-            pool,
-            "SELECT DISTINCT ON (item_id) item_id,key,instrumental,plain_checksum,synced_checksum
+        part(
+            "lyrics",
+            "SELECT DISTINCT ON (item_id) item_id,json_build_array(item_id,key,instrumental,
+               encode(plain_checksum,'hex'),encode(synced_checksum,'hex')) AS row
              FROM lyrics WHERE item_id=ANY($1) ORDER BY item_id,provider,key",
-            items,
         ),
-        all::<(i32, String, Option<String>, Option<String>, Option<String>)>(
-            pool,
-            "SELECT c.item_id,t.code,c.date,c.certification,f.code FROM country_releases c
+        part(
+            "releases",
+            "SELECT json_build_array(c.item_id,t.code,c.date,c.certification,f.code) AS row
+             FROM country_releases c
              JOIN terms t ON t.id=c.country_id LEFT JOIN terms f ON f.id=c.format_id
              WHERE c.item_id=ANY($1) ORDER BY c.item_id,t.code,c.date",
-            items,
         ),
-        all::<Offer>(
-            pool,
+        part(
+            "offers",
             "SELECT o.item_id,t.code AS region,o.type,x.value AS service,i.title AS name,o.url,
                a.url AS logo
              FROM watch_offers o JOIN terms t ON t.id=o.country_id JOIN items i ON i.id=o.company_id
              JOIN external_ids x ON x.item_id=o.company_id AND x.provider='tmdb_watch'
              LEFT JOIN artwork a ON a.id=i.image_id
              WHERE o.item_id=ANY($1) ORDER BY o.item_id,t.code,o.type,o.position",
-            items,
         ),
         // Of the episodes themselves and of the episodes of shows.
-        all::<(i32, String, i32, String, String)>(
-            pool,
-            "SELECT n.episode_id,n.ordering,n.season,n.number,n.provider FROM episode_numbers n
+        part(
+            "numbers",
+            "SELECT json_build_array(n.episode_id,n.ordering,n.season,n.number,n.provider) AS row
+             FROM episode_numbers n
              WHERE n.episode_id = ANY(ARRAY(
                SELECT unnest($1::int[])
                UNION SELECT e.item_id FROM seasons s JOIN episodes e ON e.season_id=s.item_id
@@ -586,11 +571,128 @@ pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Res
                  JOIN seasons o ON o.show_id=m.show_id AND o.number=1
                  JOIN episodes e ON e.season_id=o.item_id
                  WHERE m.item_id=ANY($1) AND m.number<0))
-             ORDER BY 1,2,3,4",
-            items,
+             ORDER BY n.episode_id,n.ordering,n.season,n.number",
         ),
-        edges,
-    )?;
+    ];
+    format!("SELECT json_build_object({})", parts.join(","))
+});
+
+/// A row of a part that has no names for its columns.
+#[derive(Deserialize)]
+struct Row<T> {
+    row: T,
+}
+
+#[derive(Deserialize)]
+struct Facts {
+    heads: Vec<Head>,
+    external: Vec<Row<(i32, String, String)>>,
+    titles: Vec<Title>,
+    texts: Vec<Text>,
+    scores: Vec<Score>,
+    pictures: Vec<Picture>,
+    genres: Vec<Row<(i32, String, String)>>,
+    websites: Vec<Row<(i32, String, String, String)>>,
+    videos: Vec<Row<(i32, String, String, String, Option<String>, String)>>,
+    lyrics: Vec<Row<(i32, String, bool, Option<String>, Option<String>)>>,
+    releases: Vec<Row<(i32, String, Option<String>, Option<String>, Option<String>)>>,
+    offers: Vec<Offer>,
+    numbers: Vec<Row<(i32, String, i32, String, String)>>,
+}
+
+fn rows<T>(part: Vec<Row<T>>) -> Vec<T> {
+    part.into_iter().map(|r| r.row).collect()
+}
+
+/// Records read lately, the newest first, while their item stays the same.
+static RECENT: LazyLock<Mutex<VecDeque<Recent>>> = LazyLock::new(Mutex::default);
+/// Links in all of them together.
+const RECENT_LINKS: usize = 100_000;
+const RECENT_FOR: Duration = Duration::from_secs(300);
+
+struct Recent {
+    language: String,
+    read: Instant,
+    found: Arc<Stored>,
+}
+
+/// The record of an item that is at `revision`. A list that is read page by
+/// page, or one relation after another, is loaded once.
+pub(crate) async fn recent(
+    pool: &PgPool,
+    item: i32,
+    revision: i64,
+    language: &str,
+) -> Result<Option<Arc<Stored>>> {
+    let lock = || RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut kept = lock();
+        kept.retain(|r| r.read.elapsed() < RECENT_FOR);
+        if let Some(r) = kept.iter().find(|r| {
+            r.found.item_id == item && r.found.revision == revision && r.language == language
+        }) {
+            return Ok(Some(r.found.clone()));
+        }
+    }
+    let Some(found) = records(pool, &[item], language).await?.pop().map(Arc::new) else {
+        return Ok(None);
+    };
+    let mut kept = lock();
+    kept.retain(|r| r.found.item_id != item || r.language != language);
+    kept.push_front(Recent {
+        language: language.to_owned(),
+        read: Instant::now(),
+        found: found.clone(),
+    });
+    // Even a record without links takes some room.
+    let mut room = RECENT_LINKS;
+    kept.retain(|r| {
+        let size = r.found.links.len() + 50;
+        let fits = size <= room;
+        room = room.saturating_sub(size);
+        fits
+    });
+    Ok(Some(found))
+}
+
+/// The records of these items in one language, in the order asked. Unknown
+/// items are left out.
+pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Result<Vec<Stored>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let facts = db::first(|| {
+        sqlx::query_scalar::<_, Json<Facts>>(AssertSqlSafe(FACTS.as_str()))
+            .bind(items)
+            .fetch_one(pool)
+    });
+    let edges = db::first(|| {
+        sqlx::query_as::<_, Edge>(EDGES)
+            .bind(items)
+            .bind(LISTED)
+            .fetch_all(pool)
+    });
+    let (Json(facts), edges) = tokio::try_join!(facts, edges)?;
+    let Facts {
+        heads,
+        titles,
+        texts,
+        scores,
+        pictures,
+        offers,
+        ..
+    } = facts;
+    let (external, genres, websites, videos) = (
+        rows(facts.external),
+        rows(facts.genres),
+        rows(facts.websites),
+        rows(facts.videos),
+    );
+    let (lyrics, releases, numbers) = (
+        rows(facts.lyrics),
+        rows(facts.releases),
+        rows(facts.numbers),
+    );
 
     // Targets of links, and the shows that seasons and episodes belong to.
     let pointed: Vec<i32> = edges
@@ -600,16 +702,18 @@ pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Res
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let targets: HashMap<i32, Target> = sqlx::query_as::<_, Target>(TARGETS)
-        .bind(&pointed)
-        .bind(language)
-        .bind(language.split('-').next().unwrap_or_default())
-        .bind(TRUST)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|t| (t.id, t))
-        .collect();
+    let targets: HashMap<i32, Target> = db::first(|| {
+        sqlx::query_as::<_, Target>(TARGETS)
+            .bind(&pointed)
+            .bind(language)
+            .bind(language.split('-').next().unwrap_or_default())
+            .bind(TRUST)
+            .fetch_all(pool)
+    })
+    .await?
+    .into_iter()
+    .map(|t| (t.id, t))
+    .collect();
 
     let external = group(external, |r| r.0);
     let mut titles = group(titles, |r| r.item_id);
@@ -1262,8 +1366,8 @@ pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Res
                 |(_, key, instrumental, plain, synced)| Lyrics {
                     id: key,
                     instrumental,
-                    plain_sha256: plain.map(hex::encode),
-                    synced_sha256: synced.map(hex::encode),
+                    plain_sha256: plain,
+                    synced_sha256: synced,
                 },
             ),
             metrics: BTreeMap::new(),

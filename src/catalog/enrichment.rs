@@ -3,7 +3,14 @@
 use super::lookup::{self, Item};
 use crate::{movies::SourceKey, sources};
 use anyhow::Result;
+use lru::LruCache;
 use sqlx::{PgPool, Postgres, Transaction};
+use std::{
+    num::NonZeroUsize,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub(crate) async fn on_read(pool: &PgPool, id: Uuid) {
@@ -23,10 +30,30 @@ pub(crate) async fn on_read(pool: &PgPool, id: Uuid) {
     }
 }
 
-pub(crate) async fn on_read_item(pool: &PgPool, item: i32) {
-    if let Err(error) = schedule(pool, item).await {
-        tracing::warn!(item,%error,"could not schedule provider enrichment");
+/// Items looked at lately. Their gaps were queued, so a list that is read page
+/// by page asks once.
+const REMEMBERED: Duration = Duration::from_secs(600);
+static SEEN: LazyLock<Mutex<LruCache<i32, Instant>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(50_000).unwrap())));
+/// Readers never wait for this, and it leaves the connections to them.
+static WORKERS: Semaphore = Semaphore::const_new(4);
+
+/// Queue what is missing of an item, after the answer to the reader.
+pub(crate) fn on_read_item(pool: &PgPool, item: i32) {
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.get(&item).is_some_and(|at| at.elapsed() < REMEMBERED) {
+            return;
+        }
+        seen.put(item, Instant::now());
     }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let _turn = WORKERS.acquire().await;
+        if let Err(error) = schedule(&pool, item).await {
+            tracing::warn!(item,%error,"could not schedule provider enrichment");
+        }
+    });
 }
 
 async fn schedule(pool: &PgPool, item: i32) -> Result<u64> {

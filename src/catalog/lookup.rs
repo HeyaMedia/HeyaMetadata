@@ -112,65 +112,94 @@ pub(crate) struct Item {
     pub ids: Claims,
     /// It has facts of its own, not only a name that something else mentions.
     pub published: bool,
+    /// Grows with every change of the item.
+    pub revision: i64,
+}
+
+/// The columns of `ItemRow`: all of an item in one trip to the database.
+macro_rules! item_columns {
+    () => {
+        concat!(
+            "SELECT i.id,i.uuid,i.kind::text AS kind,",
+            api_kind!(),
+            " AS api_kind,
+             (extract(epoch from i.changed_at)*1000000)::bigint AS revision,
+             EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready') AS answered,
+             EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id) AS mirrored,
+             ARRAY(SELECT x.provider FROM external_ids x WHERE x.item_id=i.id
+                 ORDER BY x.value DESC,x.provider) AS providers,
+             ARRAY(SELECT x.value FROM external_ids x WHERE x.item_id=i.id
+                 ORDER BY x.value DESC,x.provider) AS values
+             FROM items i"
+        )
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct ItemRow {
+    id: i32,
+    uuid: Uuid,
+    kind: String,
+    api_kind: String,
+    revision: i64,
+    answered: bool,
+    mirrored: bool,
+    providers: Vec<String>,
+    values: Vec<String>,
+}
+
+impl From<ItemRow> for Item {
+    fn from(row: ItemRow) -> Self {
+        let mut ids: Claims = row.providers.into_iter().zip(row.values).collect();
+        if row.mirrored && super::music::endpoint(&row.api_kind).is_some() {
+            ids.insert("musicbrainz".into(), row.uuid.to_string());
+        }
+        Self {
+            id: row.id,
+            uuid: row.uuid,
+            kind: row.kind,
+            api_kind: row.api_kind,
+            ids,
+            published: row.answered || row.mirrored,
+            revision: row.revision,
+        }
+    }
 }
 
 pub(crate) async fn item(conn: &mut PgConnection, id: i32) -> Result<Item> {
-    let (uuid, kind, api_kind, published): (Uuid, String, String, bool) = sqlx::query_as(concat!(
-        "SELECT i.uuid,i.kind::text,",
-        api_kind!(),
-        ",EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
-              OR EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
-             FROM items i WHERE i.id=$1"
-    ))
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let mut ids: Claims = sqlx::query_as::<_, (String, String)>(
-        "SELECT provider,value FROM external_ids WHERE item_id=$1 ORDER BY value DESC",
-    )
-    .bind(id)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    if published && super::music::endpoint(&api_kind).is_some() {
-        let mirrored: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT FROM musicbrainz_records WHERE item_id=$1)")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await?;
-        if mirrored {
-            ids.insert("musicbrainz".into(), uuid.to_string());
-        }
-    }
-    Ok(Item {
-        id,
-        uuid,
-        kind,
-        api_kind,
-        ids,
-        published,
-    })
+    let found: ItemRow = sqlx::query_as(concat!(item_columns!(), " WHERE i.id=$1"))
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(found.into())
 }
 
-/// The item with a public ID, or the one that it became part of.
+/// The item with `$1` as its public ID, or the one that it became part of.
+const RECORD: &str = concat!(
+    "WITH RECURSIVE moved(uuid,depth) AS (
+        SELECT $1::uuid,0
+        UNION ALL
+        SELECT c.merged_into,m.depth+1 FROM moved m
+        JOIN changes c ON c.item_uuid=m.uuid AND c.action='merged' WHERE m.depth<8
+     ) ",
+    item_columns!(),
+    " WHERE i.id=(SELECT x.id FROM moved m JOIN items x ON x.uuid=m.uuid
+         ORDER BY m.depth LIMIT 1)"
+);
+
 pub(crate) async fn record(conn: &mut PgConnection, uuid: Uuid) -> Result<Option<Item>> {
-    let id: Option<i32> = sqlx::query_scalar(
-        "WITH RECURSIVE moved(uuid,depth) AS (
-            SELECT $1::uuid,0
-            UNION ALL
-            SELECT c.merged_into,m.depth+1 FROM moved m
-            JOIN changes c ON c.item_uuid=m.uuid AND c.action='merged' WHERE m.depth<8
-         )
-         SELECT i.id FROM moved m JOIN items i ON i.uuid=m.uuid ORDER BY m.depth LIMIT 1",
-    )
-    .bind(uuid)
-    .fetch_optional(&mut *conn)
-    .await?;
-    match id {
-        Some(id) => Ok(Some(item(conn, id).await?)),
-        None => Ok(None),
-    }
+    let found: Option<ItemRow> = sqlx::query_as(RECORD)
+        .bind(uuid)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(found.map(Item::from))
+}
+
+/// The same for a reader who waits for it.
+pub(crate) async fn find(pool: &PgPool, uuid: Uuid) -> Result<Option<Item>> {
+    let found: Option<ItemRow> =
+        crate::db::first(|| sqlx::query_as(RECORD).bind(uuid).fetch_optional(pool)).await?;
+    Ok(found.map(Item::from))
 }
 
 // Only inspect the fixed local shortlist. A strong score still requires selection.

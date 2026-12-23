@@ -27,12 +27,8 @@ pub async fn detail(
     requested: Uuid,
     lang: &str,
 ) -> Result<Detail> {
-    let item: Option<(i32, String)> =
-        sqlx::query_as("SELECT id,kind::text FROM items WHERE uuid=$1")
-            .bind(requested)
-            .fetch_optional(pool)
-            .await?;
-    let Some((id, kind)) = item else {
+    let item = lookup::find(pool, requested).await?;
+    let Some(item) = item.filter(|item| item.uuid == requested) else {
         let gone: Option<(String, Option<Uuid>)> = sqlx::query_as(
             "SELECT action,merged_into FROM changes WHERE item_uuid=$1 AND action<>'changed'
              ORDER BY id DESC LIMIT 1",
@@ -45,16 +41,13 @@ pub async fn detail(
             None => Detail::Unknown,
         });
     };
-    if let Err(error) = translations::request(pool, &[requested], lang).await {
-        tracing::warn!(%error, "could not request episode translations");
+    if matches!(item.kind.as_str(), "season" | "episode") {
+        translations::request_later(pool, &[requested], lang);
     }
-    let published = lookup::record(&mut *pool.acquire().await?, requested)
-        .await?
-        .is_some_and(|found| found.published);
     // Seasons and episodes come whole with the answer for their series.
-    if published {
-        enrichment::on_read_item(pool, id).await;
-    } else if !matches!(kind.as_str(), "season" | "episode" | "collection") {
+    if item.published {
+        enrichment::on_read_item(pool, item.id);
+    } else if !matches!(item.kind.as_str(), "season" | "episode" | "collection") {
         let decision = lookup::select(pool, jobs, actor, requested).await?;
         if matches!(
             decision.state.as_str(),
@@ -63,7 +56,7 @@ pub async fn detail(
             return Ok(Detail::Lookup(decision));
         }
     }
-    Ok(match read::records(pool, &[id], lang).await?.pop() {
+    Ok(match read::records(pool, &[item.id], lang).await?.pop() {
         Some(found) => Detail::Saved(Box::new(Edition {
             revision: found.revision,
             available_languages: found.languages,
@@ -82,15 +75,23 @@ pub async fn open_id(pool: &PgPool, requested: Uuid) -> Result<Uuid> {
 /// A crawler may follow an existing record, but cannot start enrichment just by
 /// walking the public catalogue.
 pub(crate) async fn resolve_id(pool: &PgPool, requested: Uuid, enrich: bool) -> Result<Uuid> {
+    Ok(find(pool, requested, enrich)
+        .await?
+        .map_or(requested, |found| found.uuid))
+}
+
+/// The item with a public ID, or its successor.
+pub(crate) async fn find(
+    pool: &PgPool,
+    requested: Uuid,
+    enrich: bool,
+) -> Result<Option<lookup::Item>> {
     if requested.is_nil() {
-        return Ok(requested);
+        return Ok(None);
     }
-    let found = lookup::record(&mut *pool.acquire().await?, requested).await?;
-    let Some(found) = found else {
-        return Ok(requested);
-    };
-    if enrich {
-        enrichment::on_read_item(pool, found.id).await;
+    let found = lookup::find(pool, requested).await?;
+    if enrich && let Some(found) = &found {
+        enrichment::on_read_item(pool, found.id);
     }
-    Ok(found.uuid)
+    Ok(found)
 }

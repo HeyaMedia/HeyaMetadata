@@ -406,19 +406,18 @@ async fn credits(
 }
 
 /// The record of a public ID in one language.
-async fn stored(pool: &PgPool, id: Uuid, lang: &str) -> Result<catalog::read::Stored, ApiError> {
-    let id = catalog::access::open_id(pool, id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let item: Option<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(ApiError::unavailable)?;
-    catalog::read::records(pool, item.as_slice(), lang)
+async fn stored(
+    pool: &PgPool,
+    id: Uuid,
+    lang: &str,
+) -> Result<std::sync::Arc<catalog::read::Stored>, ApiError> {
+    let item = catalog::access::find(pool, id, true)
         .await
         .map_err(ApiError::unavailable)?
-        .pop()
+        .ok_or_else(absent)?;
+    catalog::read::recent(pool, item.id, item.revision, lang)
+        .await
+        .map_err(ApiError::unavailable)?
         .ok_or_else(absent)
 }
 
@@ -450,8 +449,8 @@ async fn sources(
     Ok(Json(Explanation {
         result: Edition {
             revision: found.revision,
-            available_languages: found.languages,
-            record: found.record,
+            available_languages: found.languages.clone(),
+            record: found.record.clone(),
         },
         sources,
     }))
@@ -522,10 +521,11 @@ async fn links(
     let found = stored(&pool, p.id, lang).await?;
     let mut links: Vec<Link> = found
         .links
-        .into_iter()
+        .iter()
         .filter(|l| q.relation.as_ref().is_none_or(|r| &l.relation == r) && placed(l, &q))
         .skip(offset as usize)
         .take(limit as usize + 1)
+        .cloned()
         .collect();
     let next = (links.len() > limit as usize).then_some(offset + limit);
     links.truncate(limit as usize);

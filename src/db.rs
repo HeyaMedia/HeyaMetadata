@@ -41,6 +41,18 @@ pub async fn connect() -> Result<PgPool> {
         // two dozen requests of one client.
         .max_connections(40)
         .acquire_timeout(Duration::from_secs(5))
+        // SQLx asks each connection whether it lives before it hands it out.
+        // That trip doubles the wait of a short statement, so only ask after
+        // a pause.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                if meta.idle_for > Duration::from_secs(30) {
+                    sqlx::Connection::ping(conn).await?;
+                }
+                Ok(true)
+            })
+        })
         .after_connect(|conn, _| {
             Box::pin(async move {
                 sqlx::raw_sql(PENDING_CHANGES).execute(conn).await?;
@@ -60,6 +72,28 @@ pub async fn connect() -> Result<PgPool> {
         )
         .await
         .context("connect to PostgreSQL")
+}
+
+/// How long a small read may take before it is asked again.
+const PATIENCE: Duration = Duration::from_millis(80);
+
+/// The first answer to a small read. A lost packet holds up one connection for
+/// 200 ms and more, so a second one asks the same when the first is late. Only
+/// for statements that read a few pages: a slow one would then run twice.
+pub(crate) async fn first<T, F>(ask: impl Fn() -> F) -> sqlx::Result<T>
+where
+    F: Future<Output = sqlx::Result<T>>,
+{
+    let one = ask();
+    tokio::pin!(one);
+    tokio::select! {
+        answer = &mut one => return answer,
+        () = tokio::time::sleep(PATIENCE) => {}
+    }
+    tokio::select! {
+        answer = &mut one => answer,
+        answer = ask() => answer,
+    }
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {

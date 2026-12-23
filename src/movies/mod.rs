@@ -63,7 +63,7 @@ pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
         return Ok(None);
     };
     if let Some(item) = status.item_id {
-        crate::catalog::enrichment::on_read_item(pool, item).await;
+        crate::catalog::enrichment::on_read_item(pool, item);
     }
     Ok(Some((
         Snapshot {

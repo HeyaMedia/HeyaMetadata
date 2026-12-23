@@ -1,6 +1,11 @@
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 fn hash(token: &str) -> Vec<u8> {
@@ -38,9 +43,28 @@ pub async fn revoke(pool: &PgPool, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Clients seen lately, by the hash of their token. A revoked one can go on
+/// for this long.
+const REMEMBERED: Duration = Duration::from_secs(30);
+static SEEN: LazyLock<Mutex<HashMap<Vec<u8>, (Uuid, Instant)>>> = LazyLock::new(Mutex::default);
+
 pub async fn identify(pool: &PgPool, token: &str) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT id FROM clients WHERE token_hash = $1")
-        .bind(hash(token))
+    let key = hash(token).to_vec();
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|_, (_, at)| at.elapsed() < REMEMBERED);
+        if let Some((id, _)) = seen.get(&key) {
+            return Ok(Some(*id));
+        }
+    }
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM clients WHERE token_hash = $1")
+        .bind(&key)
         .fetch_optional(pool)
-        .await
+        .await?;
+    if let Some(id) = id {
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, (id, Instant::now()));
+    }
+    Ok(id)
 }

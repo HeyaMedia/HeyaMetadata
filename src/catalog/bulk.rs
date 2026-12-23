@@ -45,10 +45,8 @@ async fn records(pool: &PgPool, keys: &[Uuid], lang: &str) -> Result<HashMap<Uui
 }
 
 pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Result<CatalogBulkPage> {
-    if input.queue_missing
-        && let Err(error) = translations::request(pool, &input.ids, lang).await
-    {
-        tracing::warn!(%error, "could not request episode translations");
+    if input.queue_missing {
+        translations::request_later(pool, &input.ids, lang);
     }
     let mut page = CatalogBulkPage {
         items: Vec::new(),
@@ -104,7 +102,7 @@ pub(crate) async fn read(pool: &PgPool, input: CatalogBulk, lang: &str) -> Resul
                 }
             }
             if level == 0 {
-                enrichment::on_read_item(pool, found.item_id).await;
+                enrichment::on_read_item(pool, found.item_id);
             }
             page.items.push(item);
         }
