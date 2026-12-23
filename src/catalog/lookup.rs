@@ -222,8 +222,10 @@ pub(crate) async fn record(conn: &mut PgConnection, uuid: Uuid) -> Result<Option
 
 /// The same for a reader who waits for it.
 pub(crate) async fn find(pool: &PgPool, uuid: Uuid) -> Result<Option<Item>> {
-    let found: Option<ItemRow> =
-        crate::db::first(|| sqlx::query_as(RECORD).bind(uuid).fetch_optional(pool)).await?;
+    let found: Option<ItemRow> = sqlx::query_as(RECORD)
+        .bind(uuid)
+        .fetch_optional(pool)
+        .await?;
     Ok(found.map(Item::from))
 }
 

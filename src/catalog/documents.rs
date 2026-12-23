@@ -4,16 +4,22 @@
 //!
 //! The version of a document comes from the IDs and revisions of everything in
 //! it. Its address never holds other bytes, so any cache can keep it forever.
-use super::{bulk, model::Edition, read};
+use super::{
+    bulk,
+    model::Edition,
+    read::{self, Faces},
+};
 use anyhow::{Context, Result};
-use flate2::{Compression, write::GzEncoder};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use heya_metadata_api::{CatalogBundle, DocumentAddress};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{
-    collections::HashMap,
-    io::Write,
+    collections::{HashMap, HashSet},
+    io::{Read, Write},
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -34,7 +40,10 @@ const KNOWN: usize = 4_000;
 const STEP: usize = 100;
 const STEPS: usize = 5;
 /// Changes with the format, so that old files are not served.
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
+/// Beside each document: what links show of its items. Change the number with
+/// what that covers.
+const FACES: &str = ".faces2";
 
 /// What one document holds, without its records.
 struct Plan {
@@ -45,6 +54,16 @@ struct Plan {
     /// Too much for one document, so this one holds only the root.
     split: bool,
     made: Instant,
+    seen: Seen,
+}
+
+/// How far the change feed was when a plan was made. A MusicBrainz packet can
+/// change items that no media server knows, which the feed leaves out.
+#[derive(Clone, Copy, sqlx::FromRow)]
+struct Seen {
+    change: i64,
+    oldest: i64,
+    packet: Option<i64>,
 }
 
 impl Plan {
@@ -122,6 +141,19 @@ async fn revisions(pool: &PgPool, ids: &[i32]) -> Result<Vec<(i32, Uuid, i64)>> 
     Ok(steps.concat())
 }
 
+/// The items that changed after this place in the feed, or nothing when they
+/// are too many to be worth it.
+async fn changed_since(pool: &PgPool, change: i64) -> Result<Option<HashSet<Uuid>>> {
+    const MANY: usize = 20_000;
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT item_uuid FROM changes WHERE id>$1 ORDER BY id LIMIT $2")
+            .bind(change)
+            .bind(MANY as i64)
+            .fetch_all(pool)
+            .await?;
+    Ok((ids.len() < MANY).then(|| ids.into_iter().collect()))
+}
+
 async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> Result<Arc<Plan>> {
     if !newer && let Some(plan) = plans().get(&root).filter(|p| p.made.elapsed() < KNOWN_FOR) {
         return Ok(plan.clone());
@@ -146,7 +178,37 @@ async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> 
     if split {
         ids = vec![root];
     }
-    let items = revisions(pool, &ids).await?;
+    let seen: Seen = sqlx::query_as(
+        "SELECT last_change AS change,oldest_change AS oldest,
+            (SELECT (extract(epoch from max(applied_at))*1000000)::bigint
+             FROM musicbrainz_updates) AS packet
+         FROM service",
+    )
+    .fetch_one(pool)
+    .await?;
+    // Most of what an earlier plan holds is as it was. The feed says what not.
+    let before = plans().get(&root).cloned();
+    let changed = match &before {
+        Some(old) if old.seen.packet == seen.packet && old.seen.change >= seen.oldest => {
+            changed_since(pool, old.seen.change).await?
+        }
+        _ => None,
+    };
+    let items = match (&before, changed) {
+        (Some(old), Some(changed)) => {
+            let (mut items, mut unknown) = (Vec::with_capacity(ids.len()), Vec::new());
+            for id in ids {
+                match old.items.binary_search_by_key(&id, |i| i.0) {
+                    Ok(at) if !changed.contains(&old.items[at].1) => items.push(old.items[at]),
+                    _ => unknown.push(id),
+                }
+            }
+            items.extend(revisions(pool, &unknown).await?);
+            items.sort_unstable_by_key(|item| item.0);
+            items
+        }
+        _ => revisions(pool, &ids).await?,
+    };
     let mut hash = Sha256::new();
     hash.update(FORMAT);
     for (_, id, revision) in &items {
@@ -165,13 +227,15 @@ async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> 
         items,
         split,
         made: Instant::now(),
+        seen,
     });
     let mut plans = plans();
     if plans.len() >= KNOWN {
-        plans.retain(|_, p| p.made.elapsed() < KNOWN_FOR);
-        if plans.len() >= KNOWN {
-            plans.clear();
-        }
+        // An old one still saves most of the work of its next version.
+        let mut ages: Vec<_> = plans.values().map(|p| p.made).collect();
+        let (_, middle, _) = ages.select_nth_unstable(KNOWN / 2);
+        let middle = *middle;
+        plans.retain(|_, p| p.made > middle);
     }
     plans.insert(root, plan.clone());
     Ok(plan)
@@ -333,11 +397,18 @@ pub(crate) async fn open(pool: &PgPool, address: &DocumentAddress) -> Result<Opt
         }
         let _room = ROOM.acquire().await?;
         let started = Instant::now();
-        let body = build(pool, address, &plan).await?;
+        let (body, faces, read) = build(pool, address, &plan).await?;
+        let faces: Vec<u8> = faces
+            .into_iter()
+            .flat_map(|(id, face)| [&id.into_bytes()[..], &face.to_le_bytes()].concat())
+            .collect();
         keep(&path, &body).await?;
+        let beside = path.to_string_lossy().replace(".json.gz", FACES);
+        tokio::fs::write(beside, faces).await?;
         tracing::info!(
             id=%address.id,
             records = plan.items.len(),
+            read,
             bytes = body.len(),
             duration_ms = started.elapsed().as_millis() as u64,
             "built a document"
@@ -349,24 +420,96 @@ pub(crate) async fn open(pool: &PgPool, address: &DocumentAddress) -> Result<Opt
     built.map(Some)
 }
 
-async fn build(pool: &PgPool, address: &DocumentAddress, plan: &Plan) -> Result<Vec<u8>> {
-    let lang = &address.language;
-    let mut out = GzEncoder::new(Vec::new(), Compression::new(6));
-    write!(
-        out,
-        "{{\"id\":\"{}\",\"language\":{},\"version\":\"{}\",\"items\":[",
-        address.id,
-        serde_json::to_string(lang)?,
-        address.version
-    )?;
-    let ids: Vec<i32> = plan.items.iter().map(|item| item.0).collect();
-    let mut steps = stream::iter(ids.chunks(STEP).map(<[i32]>::to_vec))
-        .map(|step| async move { read::records(pool, &step, lang).await })
-        .buffered(STEPS);
-    let mut first = true;
-    while let Some(records) = steps.try_next().await? {
-        out = tokio::task::block_in_place(|| -> Result<_> {
-            for found in records {
+/// The document before this one, and what links showed of its items.
+struct Previous {
+    text: String,
+    faces: Faces,
+}
+
+#[derive(Deserialize)]
+struct Items<'a> {
+    #[serde(borrow)]
+    items: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    edition: HeadEdition,
+}
+
+#[derive(Deserialize)]
+struct HeadEdition {
+    revision: i64,
+    record: HeadRecord,
+}
+
+#[derive(Deserialize)]
+struct HeadRecord {
+    id: Uuid,
+}
+
+async fn previous(address: &DocumentAddress) -> Option<Previous> {
+    let path = file(address);
+    let own = path.file_name()?.to_str()?;
+    let same = own.rsplit_once('-')?.0;
+    let mut files = tokio::fs::read_dir(path.parent()?).await.ok()?;
+    let mut newest = None;
+    while let Ok(Some(entry)) = files.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| n.ends_with(FACES)) else {
+            continue;
+        };
+        if name.rsplit_once('-').is_none_or(|(n, _)| n != same) {
+            continue;
+        }
+        let Some(made) = entry.metadata().await.ok().and_then(|m| m.modified().ok()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(at, _)| *at < made) {
+            newest = Some((made, entry.path()));
+        }
+    }
+    let (_, at) = newest?;
+    let faces = tokio::fs::read(&at).await.ok()?;
+    let body = tokio::fs::read(at.with_extension("json.gz")).await.ok()?;
+    tokio::task::block_in_place(|| {
+        let mut text = String::new();
+        GzDecoder::new(&body[..]).read_to_string(&mut text).ok()?;
+        let faces = faces
+            .chunks_exact(24)
+            .filter_map(|row| {
+                let (id, face) = row.split_at(16);
+                Some((
+                    Uuid::from_slice(id).ok()?,
+                    u64::from_le_bytes(face.try_into().ok()?),
+                ))
+            })
+            .collect();
+        Some(Previous { text, faces })
+    })
+}
+
+/// The IDs that a record's JSON names.
+fn mentioned(json: &str) -> impl Iterator<Item = Uuid> {
+    json.match_indices('"').filter_map(|(at, _)| {
+        let id = json.as_bytes().get(at + 1..at + 38)?;
+        (id[8] == b'-' && id[36] == b'"')
+            .then(|| Uuid::try_parse_ascii(&id[..36]).ok())
+            .flatten()
+    })
+}
+
+/// Records as a document holds them, in the order asked.
+async fn read_records(
+    pool: &PgPool,
+    ids: &[i32],
+    lang: &str,
+) -> Result<(Vec<(Uuid, String)>, Faces)> {
+    let (records, faces) = read::records_and_faces(pool, ids, lang).await?;
+    let made = tokio::task::block_in_place(|| {
+        records
+            .into_iter()
+            .map(|found| {
                 let edition = Edition {
                     revision: found.revision,
                     available_languages: found.languages,
@@ -377,16 +520,166 @@ async fn build(pool: &PgPool, address: &DocumentAddress, plan: &Plan) -> Result<
                     edition,
                     links: found.links,
                 };
-                if !std::mem::take(&mut first) {
-                    out.write_all(b",")?;
-                }
-                serde_json::to_writer(&mut out, &bundle)?;
+                Ok((bundle.edition.record.id, serde_json::to_string(&bundle)?))
+            })
+            .collect::<Result<_>>()
+    })?;
+    Ok((made, faces))
+}
+
+/// The same, for any number of records.
+fn read_all<'a>(
+    pool: &'a PgPool,
+    ids: &'a [i32],
+    lang: &'a str,
+) -> impl futures_util::Stream<Item = Result<(Vec<(Uuid, String)>, Faces)>> + 'a {
+    stream::iter(ids.chunks(STEP).map(<[i32]>::to_vec))
+        .map(move |step| async move { read_records(pool, &step, lang).await })
+        .buffered(STEPS)
+}
+
+/// Read only what is new, what changed, and what shows something of these.
+/// Everything else is as it was in the document before. Nothing is returned
+/// when that would be most of it.
+async fn renew(
+    pool: &PgPool,
+    lang: &str,
+    plan: &Plan,
+    old: &Previous,
+) -> Result<Option<(HashMap<Uuid, String>, Faces, usize)>> {
+    let mut before = tokio::task::block_in_place(|| -> Result<_> {
+        let mut before = HashMap::new();
+        for raw in serde_json::from_str::<Items>(&old.text)?.items {
+            let head: Head = serde_json::from_str(raw.get())?;
+            before.insert(head.edition.record.id, (head.edition.revision, raw.get()));
+        }
+        Ok(before)
+    })?;
+    let most = plan.items.len() / 2;
+    let mut kept = HashMap::new();
+    let (mut fresh, mut new) = (Vec::new(), HashSet::new());
+    for (item, id, revision) in &plan.items {
+        match before.remove(id) {
+            Some((r, raw)) if r == *revision => {
+                kept.insert(*id, (*item, raw));
             }
-            Ok(out)
-        })?;
+            Some(_) => fresh.push(*item),
+            None => {
+                new.insert(*id);
+                fresh.push(*item);
+            }
+        }
     }
+    if fresh.len() > most {
+        return Ok(None);
+    }
+    let mut made = HashMap::new();
+    let mut faces = old.faces.clone();
+    // The root is in most links. Its IDs can grow without a new revision.
+    let root = plan.items.iter().find(|item| item.1 == plan.root);
+    let looked_at: Vec<i32> = fresh.iter().copied().chain(root.map(|r| r.0)).collect();
+    let shown = read::faces(pool, &looked_at, lang).await?;
+    let mut steps = std::pin::pin!(read_all(pool, &fresh, lang));
+    while let Some((records, seen)) = steps.try_next().await? {
+        made.extend(records);
+        faces.extend(seen);
+    }
+    // Links to these show something else now. The rest of `before` is gone.
+    let mut moved: HashSet<Uuid> = before.into_keys().collect();
+    let lists_differ = !moved.is_empty() || !new.is_empty();
+    moved.extend(
+        shown
+            .iter()
+            .filter(|(id, face)| old.faces.get(*id) != Some(*face))
+            .map(|(id, _)| *id),
+    );
+    let stale: Vec<i32> = tokio::task::block_in_place(|| {
+        // An album lists a new edition, which only the edition itself names.
+        let mut parents: HashSet<Uuid> = made
+            .iter()
+            .filter(|(id, _)| new.contains(id))
+            .flat_map(|(_, json)| mentioned(json))
+            .collect();
+        if lists_differ {
+            parents.insert(plan.root);
+        }
+        kept.iter()
+            .filter(|(id, (_, raw))| {
+                parents.contains(id) || mentioned(raw).any(|other| moved.contains(&other))
+            })
+            .map(|(_, (item, _))| *item)
+            .collect()
+    });
+    if fresh.len() + stale.len() > most {
+        return Ok(None);
+    }
+    faces.extend(shown);
+    let mut steps = std::pin::pin!(read_all(pool, &stale, lang));
+    while let Some((records, seen)) = steps.try_next().await? {
+        made.extend(records);
+        faces.extend(seen);
+    }
+    let read = made.len();
+    for (id, (_, raw)) in kept {
+        made.entry(id).or_insert_with(|| raw.to_owned());
+    }
+    Ok(Some((made, faces, read)))
+}
+
+/// The compressed document, what its links show, and how many records were read.
+async fn build(
+    pool: &PgPool,
+    address: &DocumentAddress,
+    plan: &Plan,
+) -> Result<(Vec<u8>, Faces, usize)> {
+    let lang = &address.language;
+    let mut out = GzEncoder::new(Vec::new(), Compression::new(6));
+    write!(
+        out,
+        "{{\"id\":\"{}\",\"language\":{},\"version\":\"{}\",\"items\":[",
+        address.id,
+        serde_json::to_string(lang)?,
+        address.version
+    )?;
+    let mut first = true;
+    let mut write = |out: &mut GzEncoder<Vec<u8>>, json: &str| -> std::io::Result<()> {
+        if !std::mem::take(&mut first) {
+            out.write_all(b",")?;
+        }
+        out.write_all(json.as_bytes())
+    };
+    let renewed = match previous(address).await {
+        Some(old) => renew(pool, lang, plan, &old).await?,
+        None => None,
+    };
+    let mut read = plan.items.len();
+    let mut faces = if let Some((records, faces, count)) = renewed {
+        read = count;
+        tokio::task::block_in_place(|| {
+            plan.items
+                .iter()
+                .filter_map(|(_, id, _)| records.get(id))
+                .try_for_each(|json| write(&mut out, json))
+        })?;
+        faces
+    } else {
+        let ids: Vec<i32> = plan.items.iter().map(|item| item.0).collect();
+        let mut faces = Faces::new();
+        let mut steps = std::pin::pin!(read_all(pool, &ids, lang));
+        while let Some((records, seen)) = steps.try_next().await? {
+            faces.extend(seen);
+            tokio::task::block_in_place(|| {
+                records
+                    .iter()
+                    .try_for_each(|(_, json)| write(&mut out, json))
+            })?;
+        }
+        faces
+    };
+    let held: HashSet<Uuid> = plan.items.iter().map(|item| item.1).collect();
+    faces.retain(|id, _| held.contains(id));
     out.write_all(b"]}")?;
-    Ok(out.finish()?)
+    Ok((out.finish()?, faces, read))
 }
 
 /// Write the file whole, then remove the versions that it replaces.

@@ -16,7 +16,7 @@ riverqueue = { version = "=0.6.0", default-features = false, features = ["postgr
 scalar_api_reference = { version = "0.2.40", features = ["axum"] }
 schemars = { version = "1", features = ["uuid1"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time"] }
 tower = { version = "0.5", features = ["util"] }

@@ -1122,8 +1122,8 @@ async fn book_people(
 }
 
 /// Find or add the items that links point to, and give those that nobody has
-/// looked up the date and picture of the mention. Links without a target are
-/// left out.
+/// looked up the date, picture and length of the mention. Links without a
+/// target are left out.
 async fn mention<'a>(
     tx: &mut Tx<'_>,
     provider: &str,
@@ -1153,11 +1153,19 @@ async fn mention<'a>(
         .map(|(l, ids)| (l.title.as_str(), ids.as_slice()))
         .collect();
     let found = items::find_or_create_many(tx, kind, &wanted).await?;
-    let with: Vec<(i32, Option<String>, Option<&str>)> = named
+    let with: Vec<(i32, Option<String>, Option<&str>, Option<i32>)> = named
         .iter()
         .zip(&found)
-        .map(|(l, id)| (*id, day(l.date.as_deref()), l.image.as_deref()))
-        .filter(|w| w.1.is_some() || w.2.is_some())
+        .map(|(l, id)| {
+            let length = l.duration_ms.filter(|ms| *ms > 0 && kind == "song");
+            (
+                *id,
+                day(l.date.as_deref()),
+                l.image.as_deref(),
+                length.and_then(|ms| i32::try_from(ms).ok()),
+            )
+        })
+        .filter(|w| w.1.is_some() || w.2.is_some() || w.3.is_some())
         .collect();
     if !with.is_empty() {
         let picture = match items::kind(kind) {
@@ -1166,28 +1174,43 @@ async fn mention<'a>(
             "album" | "release" | "song" => "cover",
             _ => "poster",
         };
-        sqlx::query(
+        // Only an item with a record of its own can be known as it was.
+        let filled: Vec<i32> = sqlx::query_scalar(
             "WITH want AS (
-               SELECT DISTINCT ON (id) * FROM unnest($1::int[],$2::text[],$3::text[]) w(id,date,url)
+               SELECT DISTINCT ON (id) *
+               FROM unnest($1::int[],$2::text[],$3::text[],$6::int[]) w(id,date,url,length)
                ORDER BY id
-             ), dated AS (
-               UPDATE items i SET date=w.date FROM want w
-               WHERE i.id=w.id AND i.date IS NULL AND w.date IS NOT NULL
              ), added AS (
                INSERT INTO artwork(item_id,provider,type,url)
                SELECT w.id,$4,$5,w.url FROM want w JOIN items i ON i.id=w.id
                WHERE w.url IS NOT NULL AND i.image_id IS NULL
                ON CONFLICT (item_id,provider,type,url) DO NOTHING RETURNING id,item_id
+             ), timed AS (
+               UPDATE songs s SET length_ms=w.length FROM want w
+               WHERE s.item_id=w.id AND s.length_ms IS NULL AND w.length IS NOT NULL
+               RETURNING s.item_id AS id
+             ), shown AS (
+               UPDATE items i SET date=coalesce(i.date,w.date),image_id=coalesce(i.image_id,a.id)
+               FROM want w LEFT JOIN added a ON a.item_id=w.id
+               WHERE i.id=w.id AND (i.date IS NULL AND w.date IS NOT NULL
+                 OR i.image_id IS NULL AND a.id IS NOT NULL)
+               RETURNING i.id
              )
-             UPDATE items i SET image_id=a.id FROM added a WHERE i.id=a.item_id AND i.image_id IS NULL",
+             SELECT f.id FROM (SELECT id FROM timed UNION SELECT id FROM shown) f
+             WHERE EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=f.id)
+                OR EXISTS (SELECT FROM sources s WHERE s.item_id=f.id AND s.state='ready')",
         )
         .bind(with.iter().map(|w| w.0).collect::<Vec<_>>())
         .bind(with.iter().map(|w| w.1.as_deref()).collect::<Vec<_>>())
         .bind(with.iter().map(|w| w.2).collect::<Vec<_>>())
         .bind(provider)
         .bind(picture)
-        .execute(&mut **tx)
+        .bind(with.iter().map(|w| w.3).collect::<Vec<_>>())
+        .fetch_all(&mut **tx)
         .await?;
+        if !filled.is_empty() {
+            items::changed_many(tx, &filled).await?;
+        }
     }
     Ok(named.into_iter().zip(found).collect())
 }

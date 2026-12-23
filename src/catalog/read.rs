@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    hash::{Hash, Hasher},
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -15,7 +16,6 @@ use uuid::Uuid;
 
 use super::anime::{absolute, order, seasons};
 use super::{model::*, save::TRUST};
-use crate::db;
 
 /// Release groups of one artist in a record. A page of links shows fewer.
 const LISTED: i64 = 10_000;
@@ -342,7 +342,8 @@ edges AS (
   UNION ALL
   SELECT item_id,other_id,CASE WHEN type LIKE 'related:%' THEN 'related_anime' ELSE type END,
     provider,position,score,CASE WHEN type LIKE 'related:%' THEN substr(type,9) END,
-    NULL,NULL,NULL,NULL,NULL
+    NULL,NULL,NULL,CASE WHEN type='store_track' THEN
+      (SELECT nullif(s.length_ms,-1) FROM songs s WHERE s.item_id=other_id) END,NULL
   FROM relations WHERE item_id=ANY($1)
   UNION ALL
   SELECT show_id,item_id,'season',NULL,number,NULL,NULL,NULL,NULL,NULL,NULL,NULL
@@ -413,7 +414,7 @@ edges AS (
 SELECT * FROM edges ORDER BY item_id,relation,medium,position,other_id";
 
 /// What a link shows of the item it points to.
-#[derive(FromRow)]
+#[derive(FromRow, Hash)]
 struct Target {
     id: i32,
     uuid: Uuid,
@@ -430,6 +431,12 @@ struct Target {
 }
 
 impl Target {
+    fn face(&self) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish()
+    }
+
     fn ids(&self) -> Claims {
         claims(
             self.providers
@@ -668,23 +675,61 @@ pub(crate) async fn recent(
     Ok(Some(found))
 }
 
+async fn targets(pool: &PgPool, ids: &[i32], language: &str) -> Result<HashMap<i32, Target>> {
+    Ok(sqlx::query_as::<_, Target>(TARGETS)
+        .bind(ids)
+        .bind(language)
+        .bind(language.split('-').next().unwrap_or_default())
+        .bind(TRUST)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect())
+}
+
+/// What links show of an item, as a number that changes with it.
+pub(super) type Faces = HashMap<Uuid, u64>;
+
+/// What links show of these items now.
+pub(super) async fn faces(pool: &PgPool, ids: &[i32], language: &str) -> Result<Faces> {
+    let found = targets(pool, ids, language).await?;
+    Ok(found.values().map(|t| (t.uuid, t.face())).collect())
+}
+
 /// The records of these items in one language, in the order asked. Unknown
 /// items are left out.
 pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Result<Vec<Stored>> {
+    read(pool, items, language, None).await
+}
+
+/// The same, with what the links in them show of the items they point to.
+pub(super) async fn records_and_faces(
+    pool: &PgPool,
+    items: &[i32],
+    language: &str,
+) -> Result<(Vec<Stored>, Faces)> {
+    let mut faces = Faces::new();
+    let records = read(pool, items, language, Some(&mut faces)).await?;
+    Ok((records, faces))
+}
+
+async fn read(
+    pool: &PgPool,
+    items: &[i32],
+    language: &str,
+    faces: Option<&mut Faces>,
+) -> Result<Vec<Stored>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let facts = db::first(|| {
-        sqlx::query_scalar::<_, Json<Facts>>(AssertSqlSafe(FACTS.as_str()))
-            .bind(items)
-            .fetch_one(pool)
-    });
-    let edges = db::first(|| {
-        sqlx::query_as::<_, Edge>(EDGES)
-            .bind(items)
-            .bind(LISTED)
-            .fetch_all(pool)
-    });
+    let facts = sqlx::query_scalar::<_, Json<Facts>>(AssertSqlSafe(FACTS.as_str()))
+        .bind(items)
+        .fetch_one(pool);
+    let edges = sqlx::query_as::<_, Edge>(EDGES)
+        .bind(items)
+        .bind(LISTED)
+        .fetch_all(pool);
     let (Json(facts), edges) = tokio::try_join!(facts, edges)?;
     let Facts {
         heads,
@@ -715,18 +760,10 @@ pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Res
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let targets: HashMap<i32, Target> = db::first(|| {
-        sqlx::query_as::<_, Target>(TARGETS)
-            .bind(&pointed)
-            .bind(language)
-            .bind(language.split('-').next().unwrap_or_default())
-            .bind(TRUST)
-            .fetch_all(pool)
-    })
-    .await?
-    .into_iter()
-    .map(|t| (t.id, t))
-    .collect();
+    let targets = targets(pool, &pointed, language).await?;
+    if let Some(faces) = faces {
+        faces.extend(targets.values().map(|target| (target.uuid, target.face())));
+    }
 
     let external = group(external, |r| r.0);
     let mut titles = group(titles, |r| r.item_id);
@@ -1275,6 +1312,13 @@ pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Res
                 }),
                 None => reference(target, target_kind, provider),
             };
+            // The ID that names the target is one of its IDs, whether or not a
+            // row says so yet.
+            if let Some(named) = pointed.as_ref().filter(|p| p.scheme == "musicbrainz") {
+                external_ids
+                    .entry("musicbrainz".into())
+                    .or_insert_with(|| named.value.clone());
+            }
             links.push(Link {
                 title: match part {
                     Some(number) => format!("Season {number}"),

@@ -111,28 +111,6 @@ pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// How long a small read may take before it is asked again.
-const PATIENCE: Duration = Duration::from_millis(80);
-
-/// The first answer to a small read. A lost packet holds up one connection for
-/// 200 ms and more, so a second one asks the same when the first is late. Only
-/// for statements that read a few pages: a slow one would then run twice.
-pub(crate) async fn first<T, F>(ask: impl Fn() -> F) -> sqlx::Result<T>
-where
-    F: Future<Output = sqlx::Result<T>>,
-{
-    let one = ask();
-    tokio::pin!(one);
-    tokio::select! {
-        answer = &mut one => return answer,
-        () = tokio::time::sleep(PATIENCE) => {}
-    }
-    tokio::select! {
-        answer = &mut one => answer,
-        answer = ask() => answer,
-    }
-}
-
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     // SQLx checks migration checksums before River touches a different service's database.
     sqlx::raw_sql(AssertSqlSafe(format!(
