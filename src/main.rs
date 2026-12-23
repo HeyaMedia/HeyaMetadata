@@ -141,6 +141,7 @@ async fn roles(
             .await
             .context("bind HTTP listener")?;
         let router = http::router(pool.clone())?;
+        tokio::spawn(http::warm(pool.clone()));
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
         let done = stop.clone().cancelled_owned();
         tasks.spawn(async move {

@@ -21,7 +21,10 @@ use axum::{
 };
 use serde::Serialize;
 use sqlx::AssertSqlSafe;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// How many neighbours of each kind of evidence a view returns.
 const SHOWN: usize = 15;
@@ -682,11 +685,19 @@ async fn ranked(pool: PgPool, found: &'static str, limit: i64) -> sqlx::Result<R
     .await
 }
 
+/// Artists with the most similar artists, and bands.
+pub(super) async fn suggested(pool: &PgPool) -> sqlx::Result<(Arc<Ranked>, Arc<Ranked>)> {
+    static SUGGESTED: kept::Kept<Ranked> = kept::Kept::new();
+    static MEMBERS: kept::Kept<Ranked> = kept::Kept::new();
+    tokio::try_join!(
+        SUGGESTED.get(ranked(pool.clone(), SIMILAR, 12)),
+        MEMBERS.get(ranked(pool.clone(), BANDS, 8)),
+    )
+}
+
 /// Where to start: a search, the artists with the most similar artists, and
 /// bands with their members.
 pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
-    static SUGGESTED: kept::Kept<Ranked> = kept::Kept::new();
-    static MEMBERS: kept::Kept<Ranked> = kept::Kept::new();
     let starts = |rows: &Ranked, what: &str| -> Vec<Start> {
         rows.iter()
             .map(|(id, name, url, thumbnail, n)| Start {
@@ -700,11 +711,7 @@ pub(super) async fn explore(State(pool): State<PgPool>) -> Result<Html<String>, 
             })
             .collect()
     };
-    let (similar, bands) = tokio::try_join!(
-        SUGGESTED.get(ranked(pool.clone(), SIMILAR, 12)),
-        MEMBERS.get(ranked(pool.clone(), BANDS, 8)),
-    )
-    .map_err(ApiError::unavailable)?;
+    let (similar, bands) = suggested(&pool).await.map_err(ApiError::unavailable)?;
     let similar = starts(&similar, "similar artists");
     let bands = starts(&bands, "members and bands");
     let mut out = format!(

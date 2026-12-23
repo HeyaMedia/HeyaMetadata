@@ -64,15 +64,17 @@ pub(super) async fn landing(
         let path = &url.as_str()["http://localhost".len()..];
         return Ok(Redirect::permanent(path).into_response());
     }
-    let art = posters(&pool).await.map_err(ApiError::unavailable)?;
-    let counts = data::totals(&pool).await.map_err(ApiError::unavailable)?;
+    let (art, counts, providers) = tokio::join!(
+        posters(&pool),
+        data::totals(&pool),
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM providers").fetch_one(&pool),
+    );
+    let art = art.map_err(ApiError::unavailable)?;
+    let counts = counts.map_err(ApiError::unavailable)?;
+    let providers = providers.map_err(ApiError::unavailable)?;
     let count = |kinds: &[&str]| -> i64 { kinds.iter().filter_map(|k| counts.get(*k)).sum() };
     let music = count(&["artist", "release_group", "release", "recording", "work"]);
     let (movies, tv, anime) = (count(&["movie"]), count(&["tv"]), count(&["anime"]));
-    let providers: i64 = sqlx::query_scalar("SELECT count(*) FROM providers")
-        .fetch_one(&pool)
-        .await
-        .map_err(ApiError::unavailable)?;
     let mut wall = String::new();
     for (i, url) in art
         .iter()

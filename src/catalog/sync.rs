@@ -32,7 +32,8 @@ pub async fn changes(pool: &PgPool, cursor: &Cursor) -> sqlx::Result<Option<Chan
     let changes: Vec<Change> = sqlx::query_as(concat!(
         "SELECT c.id AS seq,c.item_uuid AS entity_id,'und' AS language,",
         revision!("coalesce(i.changed_at,c.changed_at)"),
-        " AS revision,c.action,c.merged_into AS target
+        " AS revision,CASE c.action WHEN 'changed' THEN 'upsert' WHEN 'merged' THEN 'redirect'
+             ELSE 'delete' END AS action,c.merged_into AS target
          FROM changes c LEFT JOIN items i ON i.uuid=c.item_uuid
          WHERE c.id>$1 ORDER BY c.id LIMIT $2"
     ))

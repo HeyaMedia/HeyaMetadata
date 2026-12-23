@@ -132,6 +132,8 @@ macro_rules! asset {
     };
 }
 
+pub use browse::warm;
+
 pub fn router(pool: PgPool) -> anyhow::Result<Router> {
     let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();

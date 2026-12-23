@@ -90,7 +90,7 @@ async fn pages(pool: &PgPool, items: &[i32]) -> sqlx::Result<Vec<Company>> {
 }
 
 /// Every studio and network, the most credited first.
-async fn ranking(pool: &PgPool) -> Result<std::sync::Arc<Vec<Company>>, ApiError> {
+pub(super) async fn ranking(pool: &PgPool) -> Result<std::sync::Arc<Vec<Company>>, ApiError> {
     static RANKING: kept::Kept<Vec<Company>> = kept::Kept::new();
     let pool = pool.clone();
     RANKING

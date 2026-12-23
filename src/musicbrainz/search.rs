@@ -367,7 +367,8 @@ impl Mirror {
         let mut missing = Vec::new();
         {
             let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
-            for &id in artists {
+            // Half a million albums credit them, and none is theirs.
+            for &id in artists.iter().filter(|id| **id != music::VARIOUS_ARTISTS) {
                 if let Some(&hint) = recent.get(&key(id)) {
                     found.insert(id, hint);
                 } else {

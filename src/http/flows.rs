@@ -59,8 +59,12 @@ async fn submit(
     Json(input): Json<Lookup>,
 ) -> Result<Response, ApiError> {
     let queue = headers.get("heya-queue").is_none_or(|v| v != "none");
-    let answer = reply(flows::submit(&pool, &jobs, client, input, queue).await);
-    Ok(with_queue(&pool, client, answer).await)
+    // The headers can be one behind, which saves the client a trip.
+    let (answer, room) = tokio::join!(
+        flows::submit(&pool, &jobs, client, input, queue),
+        crate::limits::queue(&pool, client),
+    );
+    Ok(with_queue(room, reply(answer)))
 }
 
 async fn fingerprint(
@@ -70,18 +74,21 @@ async fn fingerprint(
     Json(input): Json<heya_metadata_api::FingerprintLookup>,
 ) -> Result<Response, ApiError> {
     let answer = reply(flows::fingerprint(&pool, &jobs, client, input).await);
-    Ok(with_queue(&pool, client, answer).await)
+    Ok(with_queue(
+        crate::limits::queue(&pool, client).await,
+        answer,
+    ))
 }
 
 /// Every lookup answer, refusals included, says how full the queue is.
-async fn with_queue(pool: &PgPool, client: Uuid, answer: Result<Response, ApiError>) -> Response {
+fn with_queue(room: anyhow::Result<(u32, u32)>, answer: Result<Response, ApiError>) -> Response {
     let mut response = answer.unwrap_or_else(IntoResponse::into_response);
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
     }
-    if let Ok((open, limit)) = crate::limits::queue(pool, client).await {
+    if let Ok((open, limit)) = room {
         let headers = response.headers_mut();
         headers.insert("heya-queue-open", open.into());
         headers.insert("heya-queue-limit", limit.into());

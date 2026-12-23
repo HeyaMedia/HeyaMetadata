@@ -136,6 +136,23 @@ fn visitor(req: &Request) -> String {
         .unwrap_or_default()
 }
 
+/// Rank the lists that read whole tables before the first visitor asks for
+/// them. They refresh in the background from then on.
+pub async fn warm(pool: PgPool) {
+    use genres::Scope;
+    let checks = [
+        genres::cards(&pool, Scope::Screen).await.err(),
+        genres::cards(&pool, Scope::Music).await.err(),
+        graph::suggested(&pool).await.err().map(Into::into),
+    ];
+    for error in checks.into_iter().flatten() {
+        tracing::warn!(%error, "could not prepare a list");
+    }
+    if companies::ranking(&pool).await.is_err() {
+        tracing::warn!("could not prepare the studios");
+    }
+}
+
 pub fn routes() -> Router<PgPool> {
     let pages = Router::new()
         .route("/", get(home::landing))

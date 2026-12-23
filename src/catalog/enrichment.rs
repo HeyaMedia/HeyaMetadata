@@ -13,20 +13,16 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+/// The same for a public ID.
 pub(crate) async fn on_read(pool: &PgPool, id: Uuid) {
-    let result = async {
-        let item: Option<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-        match item {
-            Some(item) => schedule(pool, item).await,
-            None => Ok(0),
-        }
-    }
-    .await;
-    if let Err(error) = result {
-        tracing::warn!(%id,%error,"could not schedule provider enrichment");
+    let item: sqlx::Result<Option<i32>> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await;
+    match item {
+        Ok(Some(item)) => on_read_item(pool, item),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%id,%error,"could not schedule provider enrichment"),
     }
 }
 

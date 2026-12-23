@@ -61,7 +61,7 @@ impl Scope {
     }
 }
 
-struct Genre {
+pub(super) struct Genre {
     name: String,
     titles: i64,
     art: Vec<Vec<Image>>,
@@ -129,7 +129,7 @@ async fn ranked(pool: PgPool, scope: Scope) -> anyhow::Result<Vec<Genre>> {
         .collect())
 }
 
-async fn cards(pool: &PgPool, scope: Scope) -> anyhow::Result<Arc<Vec<Genre>>> {
+pub(super) async fn cards(pool: &PgPool, scope: Scope) -> anyhow::Result<Arc<Vec<Genre>>> {
     static SCREEN: kept::Kept<Vec<Genre>> = kept::Kept::new();
     static MUSIC: kept::Kept<Vec<Genre>> = kept::Kept::new();
     let slot = if scope == Scope::Music {
