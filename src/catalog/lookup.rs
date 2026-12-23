@@ -605,6 +605,20 @@ pub(crate) async fn enqueue_missing(
         .copied()
         .filter(|id| roots.contains(id))
         .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // Most of these are IDs that we do not have at all. One statement drops
+    // them; `ensure_section` would ask about each.
+    let missing: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT w.id FROM unnest($1::uuid[]) WITH ORDINALITY w(id,n)
+         WHERE EXISTS(SELECT FROM items i WHERE i.uuid=w.id)
+            OR EXISTS(SELECT FROM changes c WHERE c.item_uuid=w.id AND c.action='merged')
+         ORDER BY w.n",
+    )
+    .bind(&missing)
+    .fetch_all(pool)
+    .await?;
     for id in missing {
         let decision = ensure_section(pool, jobs, actor, id, "en-US", "detail", false).await?;
         match (decision.state.as_str(), decision.request_id) {

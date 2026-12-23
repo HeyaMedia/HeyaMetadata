@@ -1,7 +1,11 @@
 //! What is asked of providers: one row for each part of one thing at one
 //! provider, with the newest answer beside it. The rows are also the queue.
 
-use std::io::{Read, Write};
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    sync::{LazyLock, RwLock},
+};
 
 use anyhow::Result;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -119,14 +123,7 @@ pub(crate) async fn request(
         return Ok(found.id);
     }
     let language = self::language(tx, language).await?;
-    // A provider that the schema does not list gets the careful default.
-    sqlx::query(
-        "INSERT INTO providers(provider,interval_ms,slots) SELECT $1,1100,1
-         WHERE NOT EXISTS(SELECT FROM providers WHERE provider=$1) ON CONFLICT DO NOTHING",
-    )
-    .bind(provider)
-    .execute(&mut **tx)
-    .await?;
+    known_provider(tx, provider).await?;
     Ok(sqlx::query_scalar(AssertSqlSafe(concat!(
         "INSERT INTO sources AS s(item_id,provider,section,key,language_id,state,retry_at)
          VALUES($1,$2,$3,$4,$5,'waiting',now())
@@ -150,6 +147,105 @@ pub(crate) async fn request(
     .bind(language)
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// Providers whose row is committed.
+static PROVIDERS: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// A provider that the schema does not list gets the careful default.
+async fn known_provider(conn: &mut PgConnection, provider: &str) -> Result<()> {
+    if PROVIDERS.read().expect("providers").contains(provider) {
+        return Ok(());
+    }
+    let committed: Option<bool> = sqlx::query_scalar(
+        "SELECT coalesce(xmin::text::bigint<>pg_current_xact_id_if_assigned()::text::bigint
+           % 4294967296,true) FROM providers WHERE provider=$1",
+    )
+    .bind(provider)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match committed {
+        Some(true) => {
+            PROVIDERS
+                .write()
+                .expect("providers")
+                .insert(provider.to_owned());
+        }
+        // Added by this transaction, which can still be rolled back.
+        Some(false) => {}
+        None => {
+            sqlx::query(
+                "INSERT INTO providers(provider,interval_ms,slots) VALUES($1,1100,1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(provider)
+            .execute(conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The addresses that have no source yet, at providers that a worker asks, by
+/// their place in `keys`. One statement for all of them.
+pub(crate) async fn unasked(conn: &mut PgConnection, keys: &[&SourceKey]) -> Result<Vec<usize>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut languages = Vec::with_capacity(keys.len());
+    for key in keys {
+        languages.push(language(conn, &key.language).await?);
+    }
+    let found: Vec<i64> = sqlx::query_scalar(
+        "SELECT w.n FROM unnest($1::text[],$2::text[],$3::text[],$4::smallint[])
+           WITH ORDINALITY w(provider,section,key,language_id,n)
+         WHERE NOT EXISTS(SELECT FROM sources s
+             WHERE s.provider=w.provider AND s.section=w.section AND s.key=w.key
+               AND s.language_id IS NOT DISTINCT FROM w.language_id)
+           AND coalesce((SELECT NOT paused AND blocked_until IS DISTINCT FROM 'infinity'
+               FROM providers p WHERE p.provider=w.provider),true)
+         ORDER BY w.n",
+    )
+    .bind(keys.iter().map(|k| k.provider.as_str()).collect::<Vec<_>>())
+    .bind(keys.iter().map(|k| k.kind.as_str()).collect::<Vec<_>>())
+    .bind(keys.iter().map(|k| k.external.as_str()).collect::<Vec<_>>())
+    .bind(languages)
+    .fetch_all(conn)
+    .await?;
+    Ok(found.into_iter().map(|n| n as usize - 1).collect())
+}
+
+/// Queue addresses that `unasked` found, with one insert. One that another
+/// transaction added meanwhile keeps its state.
+pub(crate) async fn queue(
+    tx: &mut Transaction<'_, Postgres>,
+    item_id: i32,
+    keys: &[&SourceKey],
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut languages = Vec::with_capacity(keys.len());
+    for key in keys {
+        known_provider(tx, &key.provider).await?;
+        languages.push(language(tx, &key.language).await?);
+    }
+    sqlx::query(
+        "INSERT INTO sources AS s(item_id,provider,section,key,language_id,state,retry_at)
+         SELECT DISTINCT $1,w.provider,w.section,w.key,w.language_id,'waiting',now()
+         FROM unnest($2::text[],$3::text[],$4::text[],$5::smallint[])
+           w(provider,section,key,language_id)
+         ON CONFLICT(provider,section,key,language_id) DO UPDATE SET
+           item_id=coalesce(s.item_id,excluded.item_id)",
+    )
+    .bind(item_id)
+    .bind(keys.iter().map(|k| k.provider.as_str()).collect::<Vec<_>>())
+    .bind(keys.iter().map(|k| k.kind.as_str()).collect::<Vec<_>>())
+    .bind(keys.iter().map(|k| k.external.as_str()).collect::<Vec<_>>())
+    .bind(languages)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Put a waiting source before all background work, because somebody waits.

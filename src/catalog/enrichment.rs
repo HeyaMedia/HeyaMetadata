@@ -93,33 +93,24 @@ async fn gaps(tx: &mut Transaction<'_, Postgres>, item: &Item) -> Result<Vec<(St
             }
         }
     }
-    let mut gaps = Vec::new();
-    for (section, key) in wanted {
-        if sources::status(tx, &key).await?.is_none() && sources::enabled(tx, &key.provider).await?
-        {
-            gaps.push((section, key));
-        }
-    }
-    Ok(gaps)
+    let keys: Vec<&SourceKey> = wanted.iter().map(|w| &w.1).collect();
+    let open = sources::unasked(tx, &keys).await?;
+    let mut open = open.into_iter().peekable();
+    Ok(wanted
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| open.next_if_eq(i).is_some())
+        .map(|(_, gap)| gap)
+        .collect())
 }
 
 /// Queue the gaps of an item behind everything that somebody waits for.
 pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Result<u64> {
     let item = lookup::item(tx, item).await?;
-    let mut queued = 0;
-    for (_, key) in gaps(tx, &item).await? {
-        sources::request(
-            tx,
-            Some(item.id),
-            &key.provider,
-            &key.kind,
-            &key.external,
-            &key.language,
-        )
-        .await?;
-        queued += 1;
-    }
-    Ok(queued)
+    let gaps = gaps(tx, &item).await?;
+    let keys: Vec<&SourceKey> = gaps.iter().map(|g| &g.1).collect();
+    sources::queue(tx, item.id, &keys).await?;
+    Ok(keys.len() as u64)
 }
 
 /// Walk the items that have answers, in stable batches. A name that is only

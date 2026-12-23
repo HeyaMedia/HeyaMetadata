@@ -1,6 +1,7 @@
 //! Read one bounded slice of the published hierarchy. Never walk artist
 //! credits or reciprocal links back to a parent, or queue unrequested stubs.
 use super::{enrichment, model::Edition, read, translations};
+use crate::db;
 use anyhow::Result;
 use heya_metadata_api::{CatalogBulk, CatalogBulkPage, CatalogBundle};
 use sqlx::PgPool;
@@ -33,10 +34,12 @@ pub(crate) fn tag(item: &Edition, language: &str) -> String {
 }
 
 async fn records(pool: &PgPool, keys: &[Uuid], lang: &str) -> Result<HashMap<Uuid, read::Stored>> {
-    let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM items WHERE uuid=ANY($1)")
-        .bind(keys)
-        .fetch_all(pool)
-        .await?;
+    let ids: Vec<i32> = db::first(|| {
+        sqlx::query_scalar("SELECT id FROM items WHERE uuid=ANY($1)")
+            .bind(keys)
+            .fetch_all(pool)
+    })
+    .await?;
     Ok(read::records(pool, &ids, lang)
         .await?
         .into_iter()
