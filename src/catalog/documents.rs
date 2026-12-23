@@ -29,8 +29,8 @@ const KNOWN_FOR: Duration = Duration::from_secs(300);
 pub(crate) const SETTLES: Duration = Duration::from_secs(20);
 const KNOWN: usize = 4_000;
 /// Records that are read in one step, and steps at the same time.
-const STEP: usize = 200;
-const STEPS: usize = 3;
+const STEP: usize = 100;
+const STEPS: usize = 5;
 /// Changes with the format, so that old files are not served.
 const FORMAT: &str = "1";
 
@@ -67,8 +67,7 @@ macro_rules! published {
     };
 }
 
-const ARTIST: &str = concat!(
-    "WITH credit AS MATERIALIZED (
+const ARTIST: &str = "WITH credit AS MATERIALIZED (
         SELECT DISTINCT artist_credit_id FROM artist_credit_names WHERE artist_id=$1),
      album AS MATERIALIZED (
         SELECT a.item_id FROM credit JOIN albums a USING(artist_credit_id) LIMIT $2),
@@ -78,66 +77,74 @@ const ARTIST: &str = concat!(
      song AS MATERIALIZED (
         SELECT t.song_id FROM edition JOIN tracks t ON t.release_id=edition.item_id
         UNION SELECT s.item_id FROM credit JOIN songs s USING(artist_credit_id) LIMIT $2)
-     SELECT i.id,i.uuid,(extract(epoch from i.changed_at)*1000000)::bigint
-     FROM (SELECT $1 AS id UNION SELECT item_id FROM album
-           UNION SELECT item_id FROM edition UNION SELECT song_id FROM song) x
-     JOIN items i ON i.id=x.id WHERE ",
-    published!(),
-    " ORDER BY i.id LIMIT $2"
-);
+     SELECT id FROM (SELECT $1 AS id UNION SELECT item_id FROM album
+         UNION SELECT item_id FROM edition UNION SELECT song_id FROM song) x
+     ORDER BY id LIMIT $2";
 
-const ALBUM: &str = concat!(
-    "WITH edition AS MATERIALIZED (
+const ALBUM: &str = "WITH edition AS MATERIALIZED (
         SELECT item_id FROM releases WHERE album_id=$1 OR item_id=$1 LIMIT $2),
      song AS MATERIALIZED (
         SELECT DISTINCT t.song_id FROM edition JOIN tracks t ON t.release_id=edition.item_id
         LIMIT $2)
-     SELECT i.id,i.uuid,(extract(epoch from i.changed_at)*1000000)::bigint
-     FROM (SELECT $1 AS id UNION SELECT item_id FROM edition UNION SELECT song_id FROM song) x
-     JOIN items i ON i.id=x.id WHERE ",
-    published!(),
-    " ORDER BY i.id LIMIT $2"
-);
+     SELECT id FROM (SELECT $1 AS id UNION SELECT item_id FROM edition
+         UNION SELECT song_id FROM song) x
+     ORDER BY id LIMIT $2";
 
-const SHOW: &str = concat!(
-    "SELECT i.id,i.uuid,(extract(epoch from i.changed_at)*1000000)::bigint
-     FROM (SELECT $1 AS id UNION SELECT item_id FROM seasons WHERE show_id=$1
-           UNION SELECT e.item_id FROM seasons n JOIN episodes e ON e.season_id=n.item_id
+const SHOW: &str = "SELECT id FROM (SELECT $1 AS id
+         UNION SELECT item_id FROM seasons WHERE show_id=$1
+         UNION SELECT e.item_id FROM seasons n JOIN episodes e ON e.season_id=n.item_id
              WHERE n.show_id=$1) x
-     JOIN items i ON i.id=x.id WHERE ",
-    published!(),
-    " ORDER BY i.id LIMIT $2"
-);
+     ORDER BY id LIMIT $2";
 
-const ALONE: &str = concat!(
-    "SELECT i.id,i.uuid,(extract(epoch from i.changed_at)*1000000)::bigint
-     FROM items i WHERE i.id=$1 AND ",
-    published!(),
-    " LIMIT $2"
-);
+/// The public IDs and revisions of these items, in their order. Reading them
+/// is mostly waiting for the disk, so many small steps run at the same time.
+async fn revisions(pool: &PgPool, ids: &[i32]) -> Result<Vec<(i32, Uuid, i64)>> {
+    static STEPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let steps: Vec<Vec<(i32, Uuid, i64)>> = stream::iter(ids.chunks(100).map(<[i32]>::to_vec))
+        .map(|ids| async move {
+            let _turn = STEPS.acquire().await?;
+            let rows = sqlx::query_as(concat!(
+                "SELECT i.id,i.uuid,(extract(epoch from i.changed_at)*1000000)::bigint
+                 FROM items i WHERE i.id=ANY($1) AND ",
+                published!(),
+                " ORDER BY i.id"
+            ))
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+            anyhow::Ok(rows)
+        })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    Ok(steps.concat())
+}
 
 async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> Result<Arc<Plan>> {
     if !newer && let Some(plan) = plans().get(&root).filter(|p| p.made.elapsed() < KNOWN_FOR) {
         return Ok(plan.clone());
     }
     let sql = match kind {
-        "artist" => ARTIST,
-        "album" | "release" => ALBUM,
-        "show" => SHOW,
-        _ => ALONE,
+        "artist" => Some(ARTIST),
+        "album" | "release" => Some(ALBUM),
+        "show" => Some(SHOW),
+        _ => None,
     };
-    let list = async |sql: &'static str| -> sqlx::Result<Vec<(i32, Uuid, i64)>> {
-        sqlx::query_as(sql)
-            .bind(root)
-            .bind(MOST as i64 + 1)
-            .fetch_all(pool)
-            .await
+    let mut ids: Vec<i32> = match sql {
+        Some(sql) => {
+            sqlx::query_scalar(sql)
+                .bind(root)
+                .bind(MOST as i64 + 1)
+                .fetch_all(pool)
+                .await?
+        }
+        None => vec![root],
     };
-    let mut items = list(sql).await?;
-    let split = items.len() > MOST;
+    let split = ids.len() > MOST;
     if split {
-        items = list(ALONE).await?;
+        ids = vec![root];
     }
+    let items = revisions(pool, &ids).await?;
     let mut hash = Sha256::new();
     hash.update(FORMAT);
     for (_, id, revision) in &items {
