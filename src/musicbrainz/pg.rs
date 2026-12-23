@@ -457,14 +457,15 @@ fn item_query(kind: &str, condition: &str, links: bool) -> Result<String> {
 fn links_column(only: &str) -> String {
     let attributes = |column: &str, value: &str| {
         format!(
-            "coalesce((SELECT jsonb_agg({value} ORDER BY n.n) FROM unnest({column})
-             WITH ORDINALITY n(id,n) JOIN mb.term t ON t.id=n.id),'[]')"
+            "CASE WHEN {column} IS NULL THEN '[]'::json ELSE
+             coalesce((SELECT json_agg({value} ORDER BY n.n) FROM unnest({column})
+             WITH ORDINALITY n(id,n) JOIN mb.term t ON t.id=n.id),'[]') END"
         )
     };
     let side = |own: &str, other: &str, direction: &str, kind: &str, mine: &str, theirs: &str| {
         let only = only.replace("other_kind", &format!("y.{kind}"));
         format!(
-            "SELECT l.ord_{own} AS ord, jsonb_build_object(
+            "SELECT l.ord_{own} AS ord, json_build_object(
                 'source',i.mbid,'type',y.name,'type_id',coalesce(y.mbid::text,''),
                 'direction','{direction}','target_kind',k.name,
                 'target',coalesce(o.mbid,u.mbid),
@@ -472,8 +473,8 @@ fn links_column(only: &str) -> String {
                 'begin',coalesce(d.begin_date,''),'end',coalesce(d.end_date,''),
                 'ended',coalesce(d.ended,false),
                 'attributes',{}, 'attribute_ids',{},
-                'value_names',{}, 'value_texts',coalesce(to_jsonb(d.value_texts),'[]'),
-                'credit_attributes',{}, 'credit_texts',coalesce(to_jsonb(d.credit_texts),'[]'),
+                'value_names',{}, 'value_texts',coalesce(to_json(d.value_texts),'[]'),
+                'credit_attributes',{}, 'credit_texts',coalesce(to_json(d.credit_texts),'[]'),
                 'ordering_key',d.ordering_key,
                 'source_credit',coalesce(d.{mine},''),'target_credit',coalesce(d.{theirs},'')
              ) AS link
@@ -491,7 +492,7 @@ fn links_column(only: &str) -> String {
         )
     };
     format!(
-        "(SELECT jsonb_agg(x.link ORDER BY x.ord)::text FROM ({} UNION ALL {}) x)",
+        "(SELECT json_agg(x.link ORDER BY x.ord)::text FROM ({} UNION ALL {}) x)",
         side("a", "b", "forward", "kind1", "credit_a", "credit_b"),
         side("b", "a", "backward", "kind0", "credit_b", "credit_a"),
     )
@@ -762,7 +763,31 @@ impl Mirror {
 
     /// Artist records, for joining their provider IDs.
     pub(super) async fn artists(&self, ids: &[Uuid]) -> Result<Vec<Value>> {
-        Ok(self.records("artist", ids).await?.into_values().collect())
+        // Only addresses join artists. A popular one has thousands of others.
+        let sql = format!(
+            "SELECT i.mbid,{} FROM mb.item i
+             WHERE i.mbid=ANY($1) AND i.kind={} AND i.sequence IS NOT NULL",
+            links_column("AND other_kind=12"),
+            kind_id("artist")?
+        );
+        let (rows, links) = tokio::try_join!(self.items("artist", ids), async {
+            Ok(
+                sqlx::query_as::<_, (Uuid, Option<String>)>(AssertSqlSafe(sql))
+                    .bind(ids)
+                    .fetch_all(&self.pool)
+                    .await?,
+            )
+        })?;
+        let mut links: HashMap<Uuid, Option<String>> = links.into_iter().collect();
+        rows.into_iter()
+            .map(|(id, row)| {
+                let links = parse_links(links.remove(&id).flatten())?
+                    .into_iter()
+                    .map(record::relation)
+                    .collect();
+                Ok(record::assemble("artist", &row, links))
+            })
+            .collect()
     }
 
     /// The release groups of an artist, or the releases of a group, newest
@@ -790,9 +815,9 @@ impl Mirror {
                  WHERE g.mbid=$1 AND g.kind=9"
             }
         };
-        let rows = item_query(kind, "i.id IN (SELECT id FROM page)", false)?;
+        let rows = item_query(kind, "i.id=ANY(ARRAY(SELECT id FROM page))", false)?;
         let sql = format!(
-            "WITH page AS (
+            "WITH page AS MATERIALIZED (
                  SELECT id,mbid,count(*) OVER () AS total,
                      row_number() OVER (ORDER BY date DESC NULLS LAST,mbid) AS place
                  FROM ({from}) found ORDER BY place LIMIT $2 OFFSET $3)
@@ -834,9 +859,9 @@ impl Mirror {
                  WHERE g.mbid=ANY($1) AND g.kind=9"
             }
         };
-        let rows = item_query(kind, "i.id IN (SELECT id FROM page)", false)?;
+        let rows = item_query(kind, "i.id=ANY(ARRAY(SELECT id FROM page))", false)?;
         let sql = format!(
-            "WITH page AS (
+            "WITH page AS MATERIALIZED (
                  SELECT owner,id,mbid,total,place FROM (
                      SELECT owner,id,mbid,count(*) OVER (PARTITION BY owner) AS total,
                          row_number() OVER (PARTITION BY owner ORDER BY date DESC NULLS LAST,mbid)

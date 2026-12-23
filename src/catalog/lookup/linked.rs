@@ -73,20 +73,44 @@ async fn find_many(pool: &PgPool, parent: Option<Uuid>, ids: &[Uuid]) -> Result<
     // Only the child and its immediate parents can verify this edge. Loading
     // siblings or a three-hop graph can exceed the relationship scope on a
     // single prolific artist or a long-running series.
-    let mut owners: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT d.source FROM dependency d JOIN entity e ON e.id=d.source
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT d.source FROM dependency d JOIN entity e ON e.id=d.source
          WHERE d.target=ANY($1) AND ($2::uuid IS NULL OR d.source=$2)
-           AND NOT e.retired AND e.redirect IS NULL ORDER BY d.source
+           AND NOT e.retired AND e.redirect IS NULL
+         GROUP BY d.source,e.kind ORDER BY e.kind IN ('artist','person'),d.source
          LIMIT CASE WHEN cardinality($1)>1 THEN 257 END",
     )
     .bind(ids)
     .bind(parent)
     .fetch_all(pool)
     .await?;
-    if owners.is_empty() || (ids.len() > 1 && owners.len() > 256) {
+    if ids.len() > 1 && owners.len() > 256 {
         return Ok(Vec::new());
     }
-    owners.extend(ids);
+    // One parent that still has the link is enough. A known artist has hundreds
+    // of parents, and each is a whole record to build.
+    let mut found: Vec<Reference> = Vec::new();
+    for owners in owners.chunks(4) {
+        let missing: Vec<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|id| !found.iter().any(|link| link.id == *id))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        found.extend(verified(pool, parent, owners, &missing).await?);
+    }
+    Ok(found)
+}
+
+async fn verified(
+    pool: &PgPool,
+    parent: Option<Uuid>,
+    owners: &[Uuid],
+    ids: &[Uuid],
+) -> Result<Vec<Reference>> {
+    let mut owners: Vec<Uuid> = owners.iter().chain(ids).copied().collect();
     owners.sort_unstable();
     owners.dedup();
     let mut snapshot = crate::archive::catalog::linked_scope(pool, &owners, ids).await?;

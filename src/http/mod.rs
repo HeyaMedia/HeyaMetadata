@@ -15,7 +15,7 @@ mod shared;
 mod subtitles;
 mod ui;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aide::{
     axum::{ApiRouter, routing::get_with},
@@ -30,7 +30,7 @@ use axum::{
     routing::get,
 };
 use sqlx::PgPool;
-use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
+use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
@@ -175,10 +175,6 @@ pub fn router(pool: PgPool) -> anyhow::Result<Router> {
         .layer(middleware::from_fn(browse::errors))
         .layer(middleware::from_fn(browse::identify))
         .layer(middleware::from_fn(crate::limits::gate))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(10),
-        ))
         .layer(middleware::from_fn(access_log))
         // Brotli or gzip for every client, local or behind the proxy.
         .layer(CompressionLayer::new());
