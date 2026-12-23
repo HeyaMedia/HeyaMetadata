@@ -316,6 +316,10 @@ struct Edge {
 /// Every list that points from an item to another one, in one statement.
 const EDGES: &str = "
 WITH wanted AS (SELECT unnest($1::int[]) AS id),
+crowded AS MATERIALIZED (
+  SELECT id FROM wanted w WHERE (SELECT count(*) FROM (
+    SELECT FROM artist_credit_names n JOIN albums a USING(artist_credit_id)
+    WHERE n.artist_id=w.id LIMIT 20000) x)=20000),
 edges AS (
   SELECT c.item_id,c.person_id AS other_id,
     CASE WHEN j.code='creator' THEN 'creator' WHEN j.code<>'actor' THEN 'crew'
@@ -373,7 +377,16 @@ edges AS (
   FROM wanted k JOIN LATERAL (
     SELECT a.item_id FROM artist_credit_names n JOIN albums a USING(artist_credit_id)
       JOIN items i ON i.id=a.item_id
-    WHERE n.artist_id=k.id ORDER BY i.date DESC NULLS LAST,a.item_id LIMIT $2
+    WHERE n.artist_id=k.id ORDER BY i.date DESC NULLS LAST,i.uuid LIMIT $2
+  ) found ON true WHERE k.id<>ALL(ARRAY(SELECT id FROM crowded))
+  UNION ALL
+  -- The hundreds of thousands of a compiler are walked by date, not sorted.
+  SELECT k.id,found.id,'release_group',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM crowded k JOIN LATERAL (
+    SELECT i.id FROM items i WHERE i.kind='album' AND (
+      SELECT true FROM albums a JOIN artist_credit_names n USING(artist_credit_id)
+      WHERE a.item_id=i.id AND n.artist_id=k.id LIMIT 1)
+    ORDER BY i.date DESC NULLS LAST,i.uuid LIMIT least($2,48)
   ) found ON true
   UNION ALL
   -- A release that only a store knows belongs to no release group.
