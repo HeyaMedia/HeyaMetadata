@@ -101,6 +101,35 @@ async fn lock(conn: &mut PgConnection, keys: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The item of each external ID.
+type Holders = HashMap<(String, String), i32>;
+
+async fn holders(
+    conn: &mut PgConnection,
+    kind: &str,
+    providers: &[&str],
+    values: &[&str],
+    mbids: &[Uuid],
+) -> Result<Holders> {
+    let rows: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT e.provider,e.value,e.item_id FROM unnest($2::text[],$3::text[]) w(p,v)
+           JOIN external_ids e ON e.kind=$1::item_kind AND e.provider=w.p AND e.value=w.v
+         UNION ALL
+         SELECT 'musicbrainz',uuid::text,id FROM items
+           WHERE uuid=ANY($4) AND kind=$1::item_kind",
+    )
+    .bind(kind)
+    .bind(providers)
+    .bind(values)
+    .bind(mbids)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(provider, value, id)| ((provider, value), id))
+        .collect())
+}
+
 /// The item with one of these IDs, added when there is none. IDs that no item
 /// has yet are given to it. A season, an episode or a book also needs its row
 /// in the table of its kind, which the caller writes.
@@ -126,15 +155,6 @@ pub(crate) async fn find_or_create_many(
     }
     let anime = kind == "anime";
     let kind = self::kind(kind);
-    let keys: Vec<String> = wanted
-        .iter()
-        .flat_map(|(_, ids)| {
-            ids.iter()
-                .map(|(provider, value)| format!("{kind}\u{1f}{provider}\u{1f}{value}"))
-        })
-        .collect();
-    lock(tx, &keys).await?;
-
     let (mut providers, mut values) = (Vec::new(), Vec::new());
     let mut mbids = Vec::new();
     for (provider, value) in wanted.iter().flat_map(|w| w.1) {
@@ -147,23 +167,25 @@ pub(crate) async fn find_or_create_many(
             mbids.push(id);
         }
     }
-    let rows: Vec<(String, String, i32)> = sqlx::query_as(
-        "SELECT e.provider,e.value,e.item_id FROM unnest($2::text[],$3::text[]) w(p,v)
-           JOIN external_ids e ON e.kind=$1::item_kind AND e.provider=w.p AND e.value=w.v
-         UNION ALL
-         SELECT 'musicbrainz',uuid::text,id FROM items
-           WHERE uuid=ANY($4) AND kind=$1::item_kind",
-    )
-    .bind(kind)
-    .bind(&providers)
-    .bind(&values)
-    .bind(&mbids)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut known: HashMap<(String, String), i32> = rows
-        .into_iter()
-        .map(|(provider, value, id)| ((provider, value), id))
+    let mut known = holders(tx, kind, &providers, &values, &mbids).await?;
+    // Only new things need the locks. Most cast members are known, and answers
+    // that share them would wait for each other.
+    let has = |known: &Holders, id: &(&str, &str)| {
+        known.contains_key(&(id.0.to_owned(), id.1.to_owned()))
+    };
+    let keys: Vec<String> = wanted
+        .iter()
+        .filter(|(_, ids)| !ids.iter().any(|id| has(&known, id)))
+        .flat_map(|(_, ids)| {
+            ids.iter()
+                .map(|(provider, value)| format!("{kind}\u{1f}{provider}\u{1f}{value}"))
+        })
         .collect();
+    if !keys.is_empty() {
+        lock(tx, &keys).await?;
+        // Someone else may have added them while this waited.
+        known = holders(tx, kind, &providers, &values, &mbids).await?;
+    }
 
     // Each new item is identified by the first wanted thing that needs it.
     let mut result: Vec<Option<i32>> = Vec::with_capacity(wanted.len());

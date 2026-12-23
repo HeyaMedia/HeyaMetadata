@@ -1,6 +1,7 @@
 //! Send what waits in `sources`: admission by each provider's speed, slots and
 //! budget, then the request, then the answer and everything that follows it.
 
+use std::hash::{Hash, Hasher};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -290,6 +291,9 @@ async fn throttle(pool: &PgPool, provider: &str, reply: &Reply) -> Result<()> {
 
 async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
     let Reply { outcome, raw, .. } = reply;
+    if let Outcome::Found(payload) = &outcome {
+        crate::catalog::save::prepare(pool, &claim.provider, &payload.facts).await?;
+    }
     let mut tx = pool.begin().await?;
     // A lease that ran out means another worker owns the source now.
     let owned: Option<i16> = sqlx::query_scalar(
@@ -555,8 +559,8 @@ const PASSES: [&str; 4] = [
 
 /// Parse the kept answers again and save them. No provider is asked.
 pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) -> Result<()> {
-    const BATCH: i64 = 200;
-    const AT_ONCE: usize = 8;
+    const BATCH: i64 = 1000;
+    const AT_ONCE: usize = 16;
     let started = Instant::now();
     let mut left = limit.unwrap_or(i64::MAX);
     let [mut saved, mut skipped, mut failed] = [0u64; 3];
@@ -585,7 +589,14 @@ pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) 
                 let (pool, rows) = (pool.clone(), rows.clone());
                 tasks.spawn(async move {
                     let mut counts = [0u64; 3];
-                    for row in rows.iter().skip(worker).step_by(AT_ONCE) {
+                    // One worker takes all parts of a series, which share rows.
+                    let mine = |row: &&Kept| {
+                        let mut hash = std::hash::DefaultHasher::new();
+                        let key = &row.claim.key;
+                        key.split('/').next().unwrap_or(key).hash(&mut hash);
+                        hash.finish() as usize % AT_ONCE == worker
+                    };
+                    for row in rows.iter().filter(mine) {
                         match again(&pool, row).await {
                             Ok(true) => counts[0] += 1,
                             Ok(false) => counts[1] += 1,
@@ -623,10 +634,11 @@ async fn again(pool: &PgPool, row: &Kept) -> Result<bool> {
     let Outcome::Found(payload) = super::answered(&body, &key) else {
         return Ok(false);
     };
-    // Two answers about one new thing can collide. The second try finds it.
+    // Two answers about one new thing can collide. The next try finds it.
     let mut tries = 0;
     loop {
         let result = async {
+            crate::catalog::save::prepare(pool, &row.claim.provider, &payload.facts).await?;
             let mut tx = pool.begin().await?;
             apply(&mut tx, &row.claim, &payload.facts, true).await?;
             sqlx::query(
@@ -643,7 +655,10 @@ async fn again(pool: &PgPool, row: &Kept) -> Result<bool> {
         .await;
         match result {
             Ok(()) => return Ok(true),
-            Err(_) if tries < 2 => tries += 1,
+            Err(_) if tries < 4 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100 * tries)).await;
+            }
             Err(error) => return Err(error),
         }
     }

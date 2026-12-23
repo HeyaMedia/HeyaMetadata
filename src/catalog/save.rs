@@ -539,39 +539,85 @@ async fn album_covers(
     Ok(albums.len() as u64)
 }
 
-async fn genres(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {
+/// Genres and keywords of an answer, each once, by type and name.
+fn genre_names(facts: &Facts) -> (Vec<&str>, Vec<&str>) {
     let keywords = match &facts.detail {
         Some(Detail::Movie(f)) => f.keywords.as_slice(),
         Some(Detail::Tv(s) | Detail::Anime(s)) => s.keywords.as_slice(),
         _ => &[],
     };
-    let mut wanted = Vec::<(&str, &str)>::new();
     let mut seen = BTreeSet::new();
-    for pair in facts
+    facts
         .genres
         .iter()
         .map(|g| ("genre", g.as_str()))
         .chain(keywords.iter().map(|k| ("keyword", k.as_str())))
-    {
-        if !pair.1.trim().is_empty() && seen.insert(pair) {
-            wanted.push(pair);
-        }
-    }
-    if wanted.is_empty() {
-        return Ok(0);
-    }
-    let types: Vec<&str> = wanted.iter().map(|w| w.0).collect();
-    let names: Vec<&str> = wanted.iter().map(|w| w.1).collect();
+        .filter(|pair| !pair.1.trim().is_empty() && seen.insert(*pair))
+        .unzip()
+}
+
+async fn new_genres(conn: impl sqlx::PgExecutor<'_>, types: &[&str], names: &[&str]) -> Result<()> {
     sqlx::query(
         "INSERT INTO genres(type,name)
          SELECT w.t,w.n FROM unnest($1::text[],$2::text[]) w(t,n)
          WHERE NOT EXISTS (SELECT FROM genre_names g WHERE g.type=w.t AND g.name=w.n)
-         ON CONFLICT DO NOTHING",
+           AND NOT EXISTS (SELECT FROM genres g WHERE g.type=w.t AND g.name=w.n AND g.note IS NULL)
+         ORDER BY 1,2 ON CONFLICT DO NOTHING",
     )
-    .bind(&types)
-    .bind(&names)
-    .execute(&mut **tx)
+    .bind(types)
+    .bind(names)
+    .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Add what many answers share, before the transaction of `save`: genres, jobs,
+/// people, companies, collections and movies. Inside it, answers saved at the
+/// same time would wait for each other until the whole record is written.
+pub(crate) async fn prepare(pool: &sqlx::PgPool, provider: &str, facts: &Facts) -> Result<()> {
+    if provider == "musicbrainz" {
+        return Ok(());
+    }
+    let (types, names) = genre_names(facts);
+    if !types.is_empty() {
+        new_genres(pool, &types, &names).await?;
+    }
+    let jobs: BTreeSet<&str> = facts
+        .links
+        .iter()
+        .filter(|l| l.target.as_ref().is_some_and(|t| t.kind == "person"))
+        .filter_map(|l| l.role.as_deref())
+        .collect();
+    let mut conn = pool.acquire().await?;
+    for job in jobs {
+        term(&mut conn, "job", job).await?;
+    }
+    drop(conn);
+    for kind in ["person", "company", "collection", "movie"] {
+        let links: Vec<&Link> = facts
+            .links
+            .iter()
+            .filter(|l| {
+                l.target
+                    .as_ref()
+                    .is_some_and(|t| items::kind(&t.kind) == kind)
+            })
+            .collect();
+        if !links.is_empty() {
+            let mut tx = pool.begin().await?;
+            mention(&mut tx, provider, kind, &links).await?;
+            tx.commit().await?;
+        }
+    }
+    Ok(())
+}
+
+async fn genres(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {
+    let (types, names) = genre_names(facts);
+    if types.is_empty() {
+        return Ok(0);
+    }
+    new_genres(&mut **tx, &types, &names).await?;
     let changed: i64 = sqlx::query_scalar(
         "WITH want AS (
            SELECT coalesce(a.genre_id,g.id) AS genre_id,min(w.n) AS n
