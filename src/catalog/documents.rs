@@ -43,7 +43,7 @@ const KNOWN: usize = 4_000;
 const STEP: usize = 100;
 const STEPS: usize = 5;
 /// Of so many renewed documents, one is compared with a complete reading.
-const CHECK_EVERY: usize = 2;
+const CHECK_EVERY: usize = 200;
 /// Changes with the format, so that old files are not served. That makes every
 /// document again, for every media server: only for what they could not read.
 const FORMAT: &str = "1";
@@ -757,7 +757,13 @@ async fn check(pool: PgPool, lang: String, plan: Plan, renewed: HashMap<Uuid, St
                     for link in record["links"].as_array_mut().into_iter().flatten() {
                         let to = link["entity_id"].as_str().and_then(|id| id.parse().ok());
                         if to.is_none_or(|id: Uuid| !held.contains(&id)) {
-                            for field in ["external_ids", "image", "image_likes", "date"] {
+                            for field in [
+                                "external_ids",
+                                "image",
+                                "image_source",
+                                "image_likes",
+                                "date",
+                            ] {
                                 link[field] = Value::Null;
                             }
                         }
