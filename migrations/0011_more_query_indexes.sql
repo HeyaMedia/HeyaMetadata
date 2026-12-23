@@ -8,3 +8,7 @@ CREATE INDEX IF NOT EXISTS idx_genres_name ON genres (lower(name));
 -- release that credits the artist is read to find the few.
 CREATE INDEX IF NOT EXISTS idx_releases_loose ON releases (artist_credit_id) INCLUDE (item_id)
     WHERE album_id IS NULL;
+
+-- A word search over works, without reading the kind's part of idx_items_fold.
+CREATE INDEX IF NOT EXISTS idx_items_words_work ON items USING gin (words(title))
+    WHERE kind = 'work';

@@ -192,9 +192,23 @@ impl Mirror {
             if !worded.is_empty() {
                 let of = list(&worded);
                 let rank = "CASE WHEN lower(x.name) LIKE $4 THEN 2 ELSE 3 END";
+                // One kind after the other, so that each can use its own index.
+                // Without the materialized matches the planner walks every
+                // item of the kind, to stop at the limit.
+                let kinds = worded
+                    .iter()
+                    .map(|k| {
+                        format!(
+                            "(WITH m AS MATERIALIZED (SELECT i.id,i.title AS name FROM items i
+                               WHERE words(i.title) @@ {PHRASE} AND i.kind='{}')
+                              SELECT id,name FROM m LIMIT {CAP})",
+                            kinds::item_kind(k)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
                 hits.push(format!(
-                    "SELECT x.id,{rank} FROM (SELECT i.id,i.title AS name FROM items i
-                     WHERE words(i.title) @@ {PHRASE} AND i.kind IN ({of}) LIMIT {CAP}) x"
+                    "SELECT x.id,{rank} FROM (SELECT * FROM ({kinds}) y LIMIT {CAP}) x"
                 ));
                 hits.push(format!(
                     "SELECT x.id,{rank} FROM (SELECT a.item_id AS id,a.title AS name FROM titles a
