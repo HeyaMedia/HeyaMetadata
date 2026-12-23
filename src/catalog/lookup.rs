@@ -255,7 +255,8 @@ pub async fn search(
             (SELECT i.id,0 AS rank FROM items i,q
              WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=q.name AND q.name<>'' LIMIT 500)
             UNION ALL
-            (SELECT t.item_id,1 FROM titles t,q WHERE fold(t.title)=q.name AND q.name<>'' LIMIT 500)
+            (SELECT t.item_id,1 FROM titles t JOIN items i ON i.id=t.item_id,q WHERE fold(t.title)=q.name
+             AND q.name<>'' AND i.kind=ANY($2::text[]::item_kind[]) LIMIT 500)
             UNION ALL
             (SELECT e.item_id,0 FROM external_ids e,q WHERE e.kind=ANY($2::text[]::item_kind[])
              AND e.provider=ANY($7) AND e.value=q.text LIMIT 20)
@@ -264,8 +265,7 @@ pub async fn search(
              WHERE words(i.title) @@ q.words AND i.kind=ANY($2::text[]::item_kind[]) LIMIT 500)
          )
          SELECT i.id,min(f.rank) FROM found f JOIN items i ON i.id=f.id
-         WHERE i.kind=ANY($2::text[]::item_kind[])
-           AND ($3::text IS NULL OR left(i.date,4)=$3)
+         WHERE ($3::text IS NULL OR left(i.date,4)=$3)
            AND ($4::text IS NULL OR $4=(",
         api_kind!(),
         "))

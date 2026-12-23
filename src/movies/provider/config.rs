@@ -120,6 +120,7 @@ impl Provider {
         let enabled = |name: &str| self.enabled.iter().any(|s| s == name);
         let configured = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
         let mut providers = Vec::new();
+        let mut all = Vec::new();
         for (name, available) in [
             ("tmdb", self.token.is_some()),
             ("tvdb", self.tvdb_key.is_some() || self.tvdb.is_some()),
@@ -129,6 +130,11 @@ impl Provider {
             ("mal", self.mal_client.is_some()),
             ("discogs", self.discogs.is_some()),
             ("lastfm", self.lastfm.is_some()),
+            (
+                "acoustid",
+                self.acoustid.is_some() && self.acoustid_user.is_some(),
+            ),
+            ("youtube", self.youtube.is_some()),
             (
                 "spotify",
                 self.spotify_id.is_some() == self.spotify_secret.is_some(),
@@ -164,18 +170,20 @@ impl Provider {
             } else {
                 available
             };
+            all.push(name);
             if automatic {
                 providers.push(name);
             }
         }
-        // A provider that no worker can ask must not leave a page pending.
+        // A provider that no worker can ask must not leave a page pending. One
+        // without a row would count as usable.
         sqlx::query(
             "INSERT INTO providers(provider,interval_ms,slots) SELECT name,1100,1
              FROM unnest($1::text[]) name
              WHERE NOT EXISTS(SELECT FROM providers p WHERE p.provider=name)
              ON CONFLICT DO NOTHING",
         )
-        .bind(&providers)
+        .bind(&all)
         .execute(pool)
         .await?;
         sqlx::query(

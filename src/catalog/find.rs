@@ -7,8 +7,6 @@ use crate::items;
 
 /// Matches of each way of searching that are ranked.
 const POOL: i64 = 500;
-/// Names in other languages that are read before their kind is known.
-const NAMES: i64 = 5000;
 
 /// The kind as a literal, so that the partial indexes can be used. It comes
 /// from this list and never from the request.
@@ -57,9 +55,11 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
             .replace('_', "\\_")
     );
     let anime = matches!(wanted.kind, "anime" | "anime_season" | "anime_episode");
-    // What every match has to agree with.
+    // What every match has to agree with, before any limit. Shows are anime or
+    // not; other kinds pass.
     let strict = format!(
         "i.kind='{kind}'
+         AND NOT EXISTS (SELECT FROM shows s WHERE s.item_id=i.id AND s.anime<>$2)
          AND ($6::text IS NULL OR left(i.date,4)=$6)
          AND ($7::text IS NULL OR EXISTS (
            SELECT FROM (SELECT artist_credit_id FROM songs WHERE item_id=i.id
@@ -73,8 +73,8 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
         format!(
             "(SELECT i.id,{tier} AS tier FROM items i,q WHERE {before} {item} AND {strict} LIMIT $5)
              UNION ALL
-             (SELECT i.id,{tier} FROM (SELECT t.item_id FROM titles t,q WHERE {before} {title}
-                LIMIT $8) n JOIN items i ON i.id=n.item_id WHERE {strict} LIMIT $5)"
+             (SELECT i.id,{tier} FROM q, titles t JOIN items i ON i.id=t.item_id
+                WHERE {before} {title} AND {strict} LIMIT $5)"
         )
     };
     let exact = branch("0", "", "fold(i.title)=q.folded", "fold(t.title)=q.folded");
@@ -109,8 +109,6 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
              SELECT * FROM exact UNION ALL SELECT * FROM word {part}) f GROUP BY id
          )
          SELECT m.id FROM matched m JOIN items i ON i.id=m.id
-         LEFT JOIN shows s ON s.item_id=i.id
-         WHERE s.anime IS NULL OR s.anime=$2
          ORDER BY m.tier,i.popularity DESC NULLS LAST,i.votes DESC NULLS LAST,i.id LIMIT $4"
     );
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
@@ -121,7 +119,6 @@ pub(crate) async fn search(pool: &PgPool, wanted: &Search<'_>, limit: i64) -> Re
         .bind(POOL)
         .bind(wanted.year.map(|year| year.to_string()))
         .bind(wanted.artist.map(str::trim).filter(|a| !a.is_empty()))
-        .bind(NAMES)
         .fetch_all(pool)
         .await?)
 }

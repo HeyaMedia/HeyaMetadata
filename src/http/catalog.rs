@@ -345,7 +345,7 @@ async fn detail(
     // What only MusicBrainz knows is as fresh as our copy.
     let fresh: bool = sqlx::query_scalar(
         "SELECT coalesce(
-            (SELECT bool_and(s.state='ready' AND s.checked_at>now()-interval '24 hours')
+            (SELECT bool_and(s.state IN ('ready','missing') AND s.checked_at>now()-interval '24 hours')
              FROM sources s WHERE s.item_id=i.id AND (s.language_id IS NULL OR s.language_id=
                 (SELECT id FROM terms WHERE family='language' AND code=$2))),
             EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id))

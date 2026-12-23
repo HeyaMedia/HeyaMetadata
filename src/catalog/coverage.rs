@@ -127,7 +127,9 @@ pub(super) async fn report(
     .bind(offset)
     .fetch_one(pool)
     .await?;
-    Ok(json!({"gaps": rows.0, "next": offset + limit}))
+    // A short page is the last one.
+    let full = rows.0.as_array().is_some_and(|r| r.len() as i64 == limit);
+    Ok(json!({"gaps": rows.0, "next": full.then_some(offset + limit)}))
 }
 
 /// The sections of an item that no source covers.

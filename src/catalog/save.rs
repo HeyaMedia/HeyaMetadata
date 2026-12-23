@@ -896,10 +896,12 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
             let format = serde_json::to_value(book.format)?;
             let changed = sqlx::query(
                 "INSERT INTO books(item_id,language_id,format,edition) VALUES($1,$2,$3,$4)
-                 ON CONFLICT (item_id) DO UPDATE SET language_id=excluded.language_id,
-                   format=excluded.format,edition=excluded.edition
-                 WHERE (books.language_id,books.format,books.edition)
-                   IS DISTINCT FROM (excluded.language_id,excluded.format,excluded.edition)",
+                 ON CONFLICT (item_id) DO UPDATE
+                   SET language_id=coalesce(excluded.language_id,books.language_id),
+                     format=excluded.format,edition=coalesce(excluded.edition,books.edition)
+                 WHERE (books.language_id,books.format,books.edition) IS DISTINCT FROM
+                   (coalesce(excluded.language_id,books.language_id),excluded.format,
+                    coalesce(excluded.edition,books.edition))",
             )
             .bind(item.id)
             .bind(language)
@@ -962,6 +964,9 @@ async fn releases(tx: &mut Tx<'_>, item: &Subject<'_>, events: &[ReleaseEvent]) 
         formats.push(optional(tx, "release format", format.as_deref()).await?);
         dates.push(date);
         certifications.push(certification);
+    }
+    if countries.is_empty() {
+        return Ok(0);
     }
     let changed: i64 = sqlx::query_scalar(
         "WITH want AS (
@@ -1103,6 +1108,14 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
         return Ok(0);
     }
     let people = mention(tx, item.provider, "person", links).await?;
+    if people.is_empty() {
+        return Ok(0);
+    }
+    // Jobs that are a relation of their own. All others are the crew.
+    let mut own = Vec::new();
+    for job in ["actor", "creator", "author", "narrator"] {
+        own.push(term(tx, "job", job).await?);
+    }
     let mut jobs = Vec::with_capacity(people.len());
     for (link, _) in &people {
         let job = match link.relation.as_str() {
@@ -1122,6 +1135,9 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
            ORDER BY person_id,job_id,character,position
          ), del AS (
            DELETE FROM credits c WHERE $8 AND c.item_id=$1 AND c.provider=$2
+             -- Guests, each job of its own and the crew are replaced apart.
+             AND CASE WHEN c.guest THEN -1 WHEN c.job_id=ANY($9) THEN c.job_id ELSE 0 END IN (
+               SELECT CASE WHEN guest THEN -1 WHEN job_id=ANY($9) THEN job_id ELSE 0 END FROM want)
              AND NOT EXISTS (SELECT FROM want w WHERE w.person_id=c.person_id AND w.job_id=c.job_id
                AND w.character IS NOT DISTINCT FROM c.character)
            RETURNING 1
@@ -1147,6 +1163,7 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
             .collect::<Vec<_>>(),
     )
     .bind(item.full)
+    .bind(own)
     .fetch_one(&mut **tx)
     .await?;
     Ok(changed as u64)
@@ -1268,6 +1285,9 @@ async fn relate(
     reverse: bool,
     complete: bool,
 ) -> Result<u64> {
+    if links.is_empty() {
+        return Ok(0);
+    }
     let others: Vec<i32> = links.iter().map(|l| l.1).collect();
     let (from, to): (Vec<i32>, Vec<i32>) = others
         .iter()
@@ -1461,6 +1481,9 @@ async fn track_list(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Res
             )
         })
         .collect();
+    if rows.is_empty() {
+        return Ok(0);
+    }
     rows.sort_by_key(|r| (r.0, r.1));
     rows.dedup_by_key(|r| (r.0, r.1));
     let same: bool = sqlx::query_scalar(
@@ -2155,7 +2178,9 @@ async fn watch_offers(
             }
         }
     }
-    // An empty answer means that no service has it.
+    if country.is_empty() {
+        return Ok(0);
+    }
     let changed: i64 = sqlx::query_scalar(
         "WITH want AS (
            SELECT * FROM unnest($3::int2[],$4::int[],$5::text[],$6::int2[],$7::text[])

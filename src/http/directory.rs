@@ -170,8 +170,8 @@ pub(super) async fn genre_counts(
     let (limit, offset) = page.map_or((None, 0), |(limit, offset)| (Some(limit), offset));
     sqlx::query_as(
         "SELECT min(t.name) AS name,count(DISTINCT g.item_id) AS titles
-         FROM terms t JOIN item_genres g ON g.genre_id=t.id JOIN items i ON i.id=g.item_id
-         WHERE t.family='genre' AND i.kind=ANY($1::item_kind[])
+         FROM genres t JOIN item_genres g ON g.genre_id=t.id JOIN items i ON i.id=g.item_id
+         WHERE t.type='genre' AND i.kind=ANY($1::item_kind[])
            AND (i.kind<>'show' OR EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime=ANY($2)))
          GROUP BY lower(t.name) ORDER BY lower(t.name) LIMIT $3 OFFSET $4",
     )
@@ -304,8 +304,8 @@ async fn titles(
         "SELECT i.uuid AS id,",
         api_kind!(),
         " AS kind,i.title,i.date FROM items i
-         WHERE i.id IN (SELECT g.item_id FROM terms t JOIN item_genres g ON g.genre_id=t.id
-             WHERE t.family='genre' AND lower(t.name)=lower($3))
+         WHERE i.id IN (SELECT g.item_id FROM genres t JOIN item_genres g ON g.genre_id=t.id
+             WHERE t.type='genre' AND lower(t.name)=lower($3))
            AND i.kind=ANY($1::item_kind[])
            AND (i.kind<>'show' OR EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime=ANY($2)))
          ORDER BY i.date DESC NULLS LAST,lower(i.title),i.id LIMIT $4 OFFSET $5"

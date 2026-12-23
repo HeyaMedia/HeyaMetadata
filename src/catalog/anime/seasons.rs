@@ -70,6 +70,9 @@ async fn number(tx: &mut Tx<'_>, show: i32, links: &[Link]) -> Result<u64> {
     .bind(absolutes)
     .fetch_all(&mut **tx)
     .await?;
+    if found.is_empty() {
+        return Ok(0);
+    }
     let (mut episode, mut ordering, mut season, mut number) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (row, id) in found {

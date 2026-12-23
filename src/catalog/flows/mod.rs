@@ -39,16 +39,6 @@ pub enum Submission {
     NeedsPlace,
 }
 
-fn pending(id: Uuid) -> LookupResult {
-    LookupResult {
-        request_id: id,
-        state: State::Pending,
-        entity_id: None,
-        candidates: vec![],
-        error_code: None,
-    }
-}
-
 /// The same question of the same client always has this ID.
 fn id_for(client: Uuid, key: &[u8]) -> Uuid {
     let digest = Sha256::new()
