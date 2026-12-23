@@ -103,6 +103,8 @@ async fn exchange(
         input.searches.len(),
         input.records.len(),
     ];
+    let conditional = input.records.iter().filter(|r| r.etag.is_some()).count();
+    let saved = input.records.iter().filter(|r| r.saved).count();
     let (lookups, receipts, searches, records) = tokio::join!(
         stream::iter(input.lookups)
             .map(|ask| submit(&pool, &jobs, actor, ask))
@@ -165,6 +167,14 @@ async fn exchange(
         receipts = counts[1],
         searches = counts[2],
         records = counts[3],
+        conditional,
+        saved,
+        references = page
+            .records
+            .iter()
+            .filter(|r| r.reference.is_some())
+            .count(),
+        missing = page.records.iter().filter(|r| r.status == 404).count(),
         duration_ms = started.elapsed().as_millis() as u64,
         "exchange"
     );
