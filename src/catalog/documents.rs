@@ -20,6 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
+/// A document with more records than this is not made again for each new one.
+const LARGE: usize = 300;
 /// An artist with more than this is split: each album is its own document.
 const MOST: usize = 8_000;
 /// What a document holds is looked up again after this.
@@ -259,7 +261,10 @@ pub(crate) async fn places(
                 let held = found.revision(row.id);
                 // It is new in there, or the caller waits for its change.
                 let wait = match held {
-                    None if !found.split => Duration::from_secs(1),
+                    None if found.split => Duration::MAX,
+                    // Until then the new record has a small document.
+                    None if found.items.len() > LARGE => Duration::from_secs(60),
+                    None => Duration::from_secs(1),
                     Some(r) if r < row.revision => settles(row.uuid),
                     _ => Duration::MAX,
                 };
