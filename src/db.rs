@@ -50,8 +50,13 @@ pub async fn connect() -> Result<PgPool> {
         .connect_with(
             // Statements are short and have many parts. Compiling them takes
             // longer than running them.
-            url.parse::<PgConnectOptions>()?
-                .options([("jit", "off"), ("search_path", SCHEMA)]),
+            url.parse::<PgConnectOptions>()?.options([
+                ("jit", "off"),
+                // The data is on NVMe, where a random read costs hardly more.
+                ("random_page_cost", "1.1"),
+                ("effective_cache_size", "20GB"),
+                ("search_path", SCHEMA),
+            ]),
         )
         .await
         .context("connect to PostgreSQL")

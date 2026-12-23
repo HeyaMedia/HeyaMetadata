@@ -285,9 +285,10 @@ async fn resolve(
             );
         }
     }
-    // Areas first: the others point at them.
+    // Only new items lack the row of their kind. Areas first: the others point
+    // at them.
     let mut tables: BTreeMap<(bool, &str), Vec<i32>> = BTreeMap::new();
-    for ((kind, mbid), _) in &wanted {
+    for ((kind, mbid), _) in &missing {
         let of = kinds::of_item(kind).unwrap_or(kind);
         if let Some((table, _)) = kinds::table(of) {
             let id = found
@@ -1383,10 +1384,7 @@ impl Writer {
         .bind(&checksums)
         .execute(&mut *tx)
         .await?;
-        let mut artists: HashSet<i32> = artists.into_iter().collect();
-        artists.extend(credited(&mut tx, &scope).await?);
-        artists.extend(of_table.remove("artists").unwrap_or_default());
-        latest_releases(&mut tx, &artists.into_iter().collect::<Vec<_>>()).await?;
+        newer_releases(&mut tx, &scope).await?;
         notify(&mut tx, &changed.into_iter().collect::<Vec<_>>()).await?;
         if let Some(packet) = packet {
             sqlx::query(
@@ -1637,6 +1635,33 @@ async fn credited(conn: &mut PgConnection, ids: &[i32]) -> Result<Vec<i32>> {
     .bind(ids)
     .fetch_all(conn)
     .await?)
+}
+
+/// Raise the newest date of the artists of these albums and editions. Going
+/// through complete discographies for each packet would take minutes, so a date
+/// that moves back is only noticed when a record is removed.
+async fn newer_releases(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
+    sqlx::query(
+        "UPDATE artists a SET latest_release=x.latest FROM (
+             SELECT n.artist_id,max(d.date COLLATE \"C\") AS latest FROM (
+                 SELECT al.artist_credit_id AS credit,i.date FROM albums al
+                   JOIN items i ON i.id=al.item_id WHERE al.item_id=ANY($1)
+                 UNION ALL
+                 SELECT al.artist_credit_id,i.date FROM releases r
+                   JOIN albums al ON al.item_id=r.album_id
+                   JOIN items i ON i.id=r.item_id WHERE r.item_id=ANY($1)
+             ) d JOIN artist_credit_names n ON n.artist_credit_id=d.credit
+             WHERE d.date<=to_char(now(),'YYYY-MM-DD')
+               AND NOT EXISTS (SELECT 1 FROM items v WHERE v.id=n.artist_id AND v.uuid=$2::uuid)
+             GROUP BY 1
+         ) x WHERE a.item_id=x.artist_id
+           AND (a.latest_release IS NULL OR a.latest_release COLLATE \"C\"<x.latest)",
+    )
+    .bind(ids)
+    .bind(VARIOUS_ARTISTS)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The newest date, not in the future, of an album of each artist or of one of
