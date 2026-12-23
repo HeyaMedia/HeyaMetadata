@@ -14,14 +14,17 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use heya_metadata_api::{CatalogBundle, DocumentAddress};
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -39,6 +42,8 @@ const KNOWN: usize = 4_000;
 /// Records that are read in one step, and steps at the same time.
 const STEP: usize = 100;
 const STEPS: usize = 5;
+/// Of so many renewed documents, one is compared with a complete reading.
+const CHECK_EVERY: usize = 2;
 /// Changes with the format, so that old files are not served. That makes every
 /// document again, for every media server: only for what they could not read.
 const FORMAT: &str = "1";
@@ -47,6 +52,7 @@ const FORMAT: &str = "1";
 const FACES: &str = ".faces1";
 
 /// What one document holds, without its records.
+#[derive(Clone)]
 struct Plan {
     root: Uuid,
     version: String,
@@ -705,6 +711,69 @@ async fn renew(
     Ok(Some((made, faces, read)))
 }
 
+/// Where two records differ first.
+fn difference(old: &Value, new: &Value, at: &str) -> Option<String> {
+    match (old, new) {
+        (Value::Object(a), Value::Object(b)) => a
+            .keys()
+            .chain(b.keys().filter(|k| !a.contains_key(*k)))
+            .find_map(|k| difference(&old[k], &new[k], &format!("{at}.{k}"))),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find_map(|(i, (a, b))| difference(a, b, &format!("{at}[{i}]"))),
+        _ => (old != new).then(|| at.trim_start_matches('.').to_owned()),
+    }
+}
+
+/// Read a renewed document whole and compare. Only a mistake in `renew`, or a
+/// change that was not marked, makes a difference.
+async fn check(pool: PgPool, lang: String, plan: Plan, renewed: HashMap<Uuid, String>) {
+    let ids: Vec<i32> = plan.items.iter().map(|item| item.0).collect();
+    let held: HashSet<Uuid> = plan.items.iter().map(|item| item.1).collect();
+    let mut differ = 0;
+    let mut steps = std::pin::pin!(read_all(&pool, &ids, &lang));
+    loop {
+        let records = match steps.try_next().await {
+            Ok(Some((records, _))) => records,
+            Ok(None) => break,
+            Err(error) => return tracing::warn!(root=%plan.root, %error, "could not check"),
+        };
+        tokio::task::block_in_place(|| {
+            for (id, now) in records {
+                let parse = |json: &str| {
+                    let mut record: Value = serde_json::from_str(json).unwrap_or_default();
+                    // Whoever is not in the document has a record that tells
+                    // of its own changes.
+                    for link in record["links"].as_array_mut().into_iter().flatten() {
+                        let to = link["entity_id"].as_str().and_then(|id| id.parse().ok());
+                        if to.is_none_or(|id: Uuid| !held.contains(&id)) {
+                            for field in ["external_ids", "image", "date"] {
+                                link[field] = Value::Null;
+                            }
+                        }
+                    }
+                    record
+                };
+                let old = renewed.get(&id).map(|json| parse(json)).unwrap_or_default();
+                let now = parse(&now);
+                // It changed again since.
+                if old["edition"]["revision"] != now["edition"]["revision"] {
+                    continue;
+                }
+                if let Some(field) = difference(&old, &now, "") {
+                    differ += 1;
+                    if differ <= 3 {
+                        tracing::warn!(root=%plan.root, %id, field, "a renewed record is not up to date");
+                    }
+                }
+            }
+        });
+    }
+    tracing::info!(root=%plan.root, records = ids.len(), differ, "checked a renewed document");
+}
+
 /// The compressed document, what its links show, and how many records were read.
 async fn build(
     pool: &PgPool,
@@ -740,6 +809,10 @@ async fn build(
                 .filter_map(|(_, id, _)| records.get(id))
                 .try_for_each(|json| write(&mut out, json))
         })?;
+        static RENEWED: AtomicUsize = AtomicUsize::new(0);
+        if RENEWED.fetch_add(1, Ordering::Relaxed) % CHECK_EVERY == 0 {
+            tokio::spawn(check(pool.clone(), lang.clone(), plan.clone(), records));
+        }
         faces
     } else {
         let ids: Vec<i32> = plan.items.iter().map(|item| item.0).collect();

@@ -411,7 +411,8 @@ edges AS (
   SELECT release_id,label_id,'label',NULL,position::int,NULL,NULL,NULL,NULL,catalog_number,NULL,NULL
   FROM release_labels WHERE release_id=ANY($1) AND label_id IS NOT NULL
 )
-SELECT * FROM edges ORDER BY item_id,relation,medium,position,other_id";
+SELECT * FROM edges
+ORDER BY item_id,relation,medium,position,other_id,provider,role,character,title,track_number";
 
 /// What a link shows of the item it points to.
 #[derive(FromRow, Hash)]

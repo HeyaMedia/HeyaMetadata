@@ -1196,7 +1196,12 @@ async fn mention<'a>(
                  OR i.image_id IS NULL AND a.id IS NOT NULL)
                RETURNING i.id
              )
-             SELECT f.id FROM (SELECT id FROM timed UNION SELECT id FROM shown) f
+             SELECT f.id FROM (
+               SELECT id FROM timed UNION SELECT id FROM shown
+               -- A track list shows the lengths.
+               UNION SELECT r.item_id FROM relations r JOIN timed t ON t.id=r.other_id
+                 WHERE r.type='store_track'
+             ) f
              WHERE EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=f.id)
                 OR EXISTS (SELECT FROM sources s WHERE s.item_id=f.id AND s.state='ready')",
         )
