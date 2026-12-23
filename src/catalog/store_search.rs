@@ -779,13 +779,14 @@ async fn enabled<'a>(db: impl sqlx::PgExecutor<'a>, provider: &str) -> Result<bo
     if provider == "deezer" && !deezer_search() {
         return Ok(false);
     }
-    Ok(
-        sqlx::query_scalar("SELECT automatic FROM provider_gate WHERE provider=$1")
-            .bind(provider)
-            .fetch_optional(db)
-            .await?
-            .unwrap_or(false),
+    Ok(sqlx::query_scalar(
+        // One that no worker can ask is blocked for good.
+        "SELECT blocked_until IS DISTINCT FROM 'infinity' FROM providers WHERE provider=$1",
     )
+    .bind(provider)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(false))
 }
 
 /// The request that follows a finished search, or None if its choices are the
@@ -859,24 +860,6 @@ pub(crate) async fn follow(
         }
     }
     Ok(None)
-}
-
-/// Follow a search that an immediate discovery found already settled.
-pub(crate) async fn after(pool: &PgPool, key: &SourceKey) -> Result<Option<SourceKey>> {
-    let choices: Option<Json<Vec<Choice>>> = sqlx::query_scalar(
-        "SELECT document FROM source_record WHERE (provider,kind,external,language)=($1,$2,$3,$4)
-         AND state='ready' AND fresh_until>now()",
-    )
-    .bind(&key.provider)
-    .bind(&key.kind)
-    .bind(&key.external)
-    .bind(&key.language)
-    .fetch_optional(pool)
-    .await?;
-    let Some(Json(choices)) = choices else {
-        return Ok(None);
-    };
-    follow(&mut *pool.acquire().await?, key, &choices).await
 }
 
 #[cfg(test)]
