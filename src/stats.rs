@@ -71,31 +71,29 @@ pub struct Provider {
     pub next_credit_seconds: Option<i64>,
 }
 pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
-    let queue = sqlx::query_as(
+    // Small reads that do not depend on each other, asked at the same time.
+    let queue = sqlx::query_as::<_, Queue>(
         "SELECT (SELECT count(*) FROM sources WHERE state='waiting') AS waiting,
             (SELECT count(*) FROM sources WHERE state='running') AS running,
             (SELECT count(*) FROM river_job WHERE state='discarded') AS discarded",
     )
-    .fetch_one(pool)
-    .await?;
-    let movies = sqlx::query_as(
+    .fetch_one(pool);
+    let movies = sqlx::query_as::<_, Movies>(
         "SELECT count(*) FILTER (WHERE changed_at IS NOT NULL) AS cached,
                 count(*) FILTER (WHERE state='ready' AND checked_at>now()-interval '24 hours') AS fresh,
                 count(*) FILTER (WHERE state='missing' AND checked_at>now()-interval '24 hours') AS missing,
                 count(*) FILTER (WHERE state='failed') AS failed
          FROM sources WHERE provider='tmdb' AND section='movie'",
     )
-    .fetch_one(pool)
-    .await?;
-    let (provider_paused, cooldown_seconds) = sqlx::query_as(
+    .fetch_one(pool);
+    let tmdb = sqlx::query_as::<_, (bool, i64)>(
         "SELECT paused,greatest(floor(extract(epoch FROM next_start_at-now())),0)::bigint
          FROM providers WHERE provider='tmdb'",
     )
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
     // The planner's row counts. Counting millions of rows for a status page
     // would cost more than the numbers are worth.
-    let catalog = sqlx::query_as(
+    let catalog = sqlx::query_as::<_, Catalog>(
         "WITH size AS (SELECT c.relname,greatest(c.reltuples,0)::bigint AS n FROM pg_class c
             WHERE c.relnamespace='heya'::regnamespace AND c.relkind='r'),
          shows AS (SELECT count(*) FILTER (WHERE NOT anime) AS tv,
@@ -107,9 +105,8 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
             FROM size)
          SELECT movies,tv,anime,music,movies+tv+anime+music AS total FROM sums,shows",
     )
-    .fetch_one(pool)
-    .await?;
-    let providers = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    .fetch_one(pool);
+    let providers = sqlx::query_as::<_, Provider>(sqlx::AssertSqlSafe(format!(
         "SELECT p.provider,p.paused,p.interval_ms,p.slots,
            coalesce(greatest(ceil(extract(epoch FROM greatest(p.next_start_at,
              nullif(p.blocked_until,'infinity'))-now())),0),0)::bigint AS cooldown_seconds,
@@ -127,11 +124,18 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
          ) s ORDER BY p.provider",
         crate::budget::USAGE
     )))
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
+    let (queue, movies, (provider_paused, cooldown_seconds), catalog, providers, schedules) = tokio::try_join!(
+        queue,
+        movies,
+        tmdb,
+        catalog,
+        providers,
+        crate::scheduler::schedules(pool)
+    )?;
     Ok(Stats {
         image_cache: None,
-        schedules: crate::scheduler::schedules(pool).await?,
+        schedules,
         catalog,
         providers,
         movies,

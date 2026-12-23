@@ -109,14 +109,16 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
-    let owner: String = sqlx::query_scalar("SELECT name FROM service")
-        .fetch_one(pool)
-        .await?;
-    ensure!(owner == crate::NAME, "wrong service database");
-    let installed: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(pool)
-            .await?;
+    let owner = sqlx::query_scalar::<_, String>("SELECT name FROM service").fetch_one(pool);
+    let installed = sqlx::query_as::<_, (i64, Vec<u8>, bool)>(
+        "SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(pool);
+    let migrator = PostgresMigrator::new(pool.clone());
+    let (owner, installed, river) = tokio::join!(owner, installed, migrator.validate(None));
+    // In this order, so that another service's database is named first.
+    ensure!(owner? == crate::NAME, "wrong service database");
+    let installed = installed?;
     ensure!(
         MIGRATIONS
             .iter()
@@ -126,7 +128,7 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
                 .map(|(id, hash, ok)| (*id, hash.as_slice(), *ok))),
         "database migrations differ from this binary"
     );
-    let river = PostgresMigrator::new(pool.clone()).validate(None).await?;
+    let river = river?;
     ensure!(river.is_valid(), "River migrations pending");
     Ok(())
 }
