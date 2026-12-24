@@ -94,4 +94,5 @@ Run `git hook run pre-commit` with Git 2.36 or later to check the staged files a
 | [Providers](docs/providers.md) | Worker credentials, request spacing, quotas and throttling |
 | [MusicBrainz mirror](docs/musicbrainz.md) | Signed snapshots, hourly updates, reconciliation and storage requirements |
 | [Database schema](migrations/README.md) | Migrations and the rules for code that uses the tables |
+| [Viewing orders](viewing-orders/README.md) | Our own release and story orders of franchises |
 | [Documentation style](docs/STYLE.md) | Writing rules for guides, README files, and agent instructions |

@@ -35,6 +35,9 @@ pub mod tracklist;
 pub(crate) mod translations;
 mod tvdb;
 pub mod tvmaze;
+// Not stored or served yet: the tables wait for approval.
+#[allow(dead_code, unused_imports)]
+mod viewing_orders;
 pub mod watch;
 
 pub(crate) type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;

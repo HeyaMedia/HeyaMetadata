@@ -28,6 +28,7 @@ COPY --from=planner /src/recipe.json ./
 RUN cargo chef cook --release --locked --bin heya-metadata --recipe-path recipe.json
 COPY --from=planner /src/ ./
 COPY migrations/ migrations/
+COPY viewing-orders/ viewing-orders/
 RUN cargo build --locked --release --bin heya-metadata \
     && install -m 0755 target/release/heya-metadata /usr/local/bin/heya-metadata
 
