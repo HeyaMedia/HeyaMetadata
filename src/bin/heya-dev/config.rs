@@ -306,21 +306,23 @@ async fn kube_fields(
         template.push_str(&format!("{{{{index .{section} \"{key}\"}}}}\n"));
     }
     let mut kubectl = Command::new("kubectl");
-    kubectl
-        .kill_on_drop(true)
-        .arg("--kubeconfig")
-        .arg(kubeconfig)
-        .args([
-            "--context",
-            CONTEXT,
-            "--namespace",
-            "heya",
-            "get",
-            resource,
-            name,
-            "-o",
-            &template,
-        ]);
+    // Away from home the cluster has another address. The files named here give
+    // it, in the form of KUBECONFIG, which the option would override.
+    match env::var_os("HEYA_KUBECONFIG") {
+        Some(files) => kubectl.env("KUBECONFIG", files),
+        None => kubectl.arg("--kubeconfig").arg(kubeconfig),
+    };
+    kubectl.kill_on_drop(true).args([
+        "--context",
+        CONTEXT,
+        "--namespace",
+        "heya",
+        "get",
+        resource,
+        name,
+        "-o",
+        &template,
+    ]);
     let output = timeout(Duration::from_secs(15), kubectl.output()).await??;
     ensure!(
         output.status.success(),
