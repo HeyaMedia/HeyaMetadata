@@ -65,6 +65,8 @@ A document holds everything below its record, with all links: an artist with all
 
 The version changes when anything in the document changes, and that address never holds other bytes. Its answer is the same for every media server, needs no token and says `Cache-Control: public, max-age=31536000, immutable`, so any cache can keep it. A version that is gone leads to the current one with `307`. `GET /v1/documents/{language}/{id}` is the fixed address of any public ID and always leads to the current version. For music, the public ID is the MusicBrainz ID.
 
+A page of `GET /v1/changes` holds at most 500 rows. There is more while `next` is below `head`: read on from `next`.
+
 After `GET /v1/changes` names a record, send its ETag in `records`. The answer is `304`, or the address of the new document, which can be read at that moment.
 
 `heya-metadata-client` does this by itself for a client in `background` mode.
