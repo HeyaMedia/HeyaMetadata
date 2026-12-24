@@ -10,6 +10,8 @@ mod api_contract;
 mod availability;
 #[path = "service/catalog.rs"]
 mod catalog;
+#[path = "service/changes.rs"]
+mod changes;
 #[path = "service/coverage.rs"]
 mod coverage;
 #[path = "service/edition_songs.rs"]
