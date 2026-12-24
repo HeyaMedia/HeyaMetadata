@@ -84,7 +84,7 @@ async fn idle_activity() {
             .sql("SELECT xact_commit+xact_rollback FROM pg_stat_database WHERE datname='metadata'")
             .await;
         let jobs = db.sql("SELECT count(*) FILTER(WHERE state IN ('running','available','scheduled')),
-            (SELECT head FROM stream), (SELECT count(*) FROM source_record WHERE state IN ('queued','running'))
+            (SELECT last_change FROM service), (SELECT count(*) FROM sources WHERE state IN ('waiting','running'))
             FROM river_job").await;
         let elapsed = start.elapsed();
         let calls: usize = fixture.paths().values().sum();
