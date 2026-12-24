@@ -12,7 +12,7 @@ use std::{collections::HashSet, path::PathBuf, time::Instant};
 use uuid::Uuid;
 
 /// Pairs of one run. The task comes round every two minutes.
-const AT_MOST: usize = 50;
+const AT_MOST: usize = 20;
 
 /// Jobs that wait, above which a run leaves the database to them.
 const BUSY: i64 = 20;
