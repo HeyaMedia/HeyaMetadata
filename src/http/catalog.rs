@@ -560,9 +560,22 @@ async fn select(
 }
 
 /// True if a link has a placement that agrees with every given filter.
+/// A release that something only mentioned has no tracks until it is read. A
+/// request for its tracks queues that read, at its provider's pace.
+async fn read_release(pool: &PgPool, jobs: &Client, actor: Uuid, id: Uuid) -> anyhow::Result<()> {
+    if let Some(item) = lookup::find(pool, id).await?
+        && item.kind == "release"
+        && !item.published
+    {
+        lookup::select(pool, jobs, actor, id).await?;
+    }
+    Ok(())
+}
+
 async fn links(
-    _: Actor,
+    Actor(actor): Actor,
     State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(q): Query<LinkQuery>,
 ) -> Result<Json<LinkPage>, ApiError> {
@@ -589,6 +602,14 @@ async fn links(
         .collect();
     let next = (links.len() > limit as usize).then_some(offset + limit);
     links.truncate(limit as usize);
+    let tracks = matches!(q.relation.as_deref(), Some("track" | "store_track"));
+    if tracks
+        && offset == 0
+        && links.is_empty()
+        && let Err(error) = read_release(&pool, &jobs, actor, p.id).await
+    {
+        tracing::warn!(id=%p.id, %error, "could not queue the read of a release");
+    }
     Ok(Json(LinkPage {
         revision: found.revision,
         links,
