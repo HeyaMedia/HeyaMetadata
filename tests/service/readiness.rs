@@ -98,7 +98,7 @@ async fn quota(check: &Check<'_>) {
         ..
     } = check;
     service.cli(&["budget", "omdb", "1"]).await;
-    db.sql("UPDATE provider_gate SET interval_ms=5 WHERE provider IN ('omdb','tmdb','musicbrainz','lastfm','deezer','anidb')").await;
+    db.sql("UPDATE providers SET interval_ms=5 WHERE provider IN ('omdb','tmdb','musicbrainz','lastfm','deezer','anidb')").await;
     let worker = service.start("worker").await;
     let mut paths = Vec::new();
     for id in [801, 802, 803] {
@@ -302,7 +302,7 @@ async fn throttling(
         .post(&format!("{path}/ensure?section=lastfm"), 202)
         .await;
     eventually("Last.fm applied backoff", async || {
-        (db.sql("SELECT next_start>now()+interval '250 seconds' FROM provider_gate WHERE provider='lastfm'").await == "t").then_some(())
+        (db.sql("SELECT next_start_at>now()+interval '250 seconds' FROM providers WHERE provider='lastfm'").await == "t").then_some(())
     }).await;
     assert_eq!(fixture.count("/2.0/"), 1);
     db.sql("UPDATE source_record SET deadline=now()-interval '1 second' WHERE provider='lastfm' AND state='queued'").await;
@@ -319,7 +319,7 @@ async fn throttling(
     check
         .ensure(&format!("{path}/ensure?section=discogs"), "ready")
         .await;
-    assert_eq!(db.sql("SELECT next_start>now()+interval '85 seconds' FROM provider_gate WHERE provider='discogs'").await, "t");
+    assert_eq!(db.sql("SELECT next_start_at>now()+interval '85 seconds' FROM providers WHERE provider='discogs'").await, "t");
     let mut headers = header::HeaderMap::new();
     headers.insert(header::RETRY_AFTER, "100000".parse().unwrap());
     fixture.route(
@@ -335,7 +335,7 @@ async fn throttling(
         check.wait("lookups", &ticket, "failed").await["error_code"],
         "rate_limited"
     );
-    assert_eq!(db.sql("SELECT next_start>now()+interval '99000 seconds' FROM provider_gate WHERE provider='musicbrainz'").await, "t");
+    assert_eq!(db.sql("SELECT next_start_at>now()+interval '99000 seconds' FROM providers WHERE provider='musicbrainz'").await, "t");
     check
         .lookup(json!({"kind":"artist","ids":{"musicbrainz":mbid(82)}}), 503)
         .await;
@@ -375,7 +375,7 @@ async fn anime(check: &Check<'_>) {
         .ensure(&format!("{path}/ensure?section=anidb:16000"), "missing")
         .await;
     assert_eq!(
-        db.sql("SELECT blocked_until IS NULL FROM provider_gate WHERE provider='anidb'")
+        db.sql("SELECT blocked_until IS NULL FROM providers WHERE provider='anidb'")
             .await,
         "t"
     );
@@ -389,7 +389,13 @@ async fn anime(check: &Check<'_>) {
         .await;
     assert_eq!(failure["error_code"], "anidb_banned");
     assert_eq!(failure["attempts"], 1);
-    assert_eq!(db.sql("SELECT next_start>now()+interval '55 minutes' FROM provider_gate WHERE provider='anidb'").await, "t");
+    assert_eq!(
+        db.sql(
+            "SELECT next_start_at>now()+interval '55 minutes' FROM providers WHERE provider='anidb'"
+        )
+        .await,
+        "t"
+    );
     assert_eq!(check.get(&path, 200).await, saved);
     assert_eq!(fixture.count("/httpapi"), 2);
     worker.stop().await;

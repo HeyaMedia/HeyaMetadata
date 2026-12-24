@@ -264,7 +264,7 @@ fn artist_routes(stub: &Movies) {
 async fn private_flow(metadata: &Metadata<'_>, a: &Installation, b: &Installation) {
     let Metadata { service, db, stub } = metadata;
     let stream = validate_cursor(a, b).await;
-    db.sql("UPDATE provider_gate SET next_start=now()+interval '20 minutes' WHERE provider='musicbrainz'").await;
+    db.sql("UPDATE providers SET next_start_at=now()+interval '20 minutes' WHERE provider='musicbrainz'").await;
     artist_routes(stub);
     let evidence = json!({"kind":"artist","ids":{"deezer":"1234"}});
     let request = intent(evidence.clone(), &["musicbrainz", "apple"]);
@@ -306,7 +306,7 @@ async fn private_flow(metadata: &Metadata<'_>, a: &Installation, b: &Installatio
     assert_eq!(memo.headers[header::LOCATION].to_str().unwrap(), url);
     assert_eq!(stub.count("/ws/2/url"), 0);
     assert_eq!(a.get("/v1/changes", 200).await["head"], 1);
-    db.sql("UPDATE provider_gate SET next_start=now(),interval_ms=10 WHERE provider='musicbrainz'; UPDATE lookup_extra SET due=now() WHERE generation IS NULL").await;
+    db.sql("UPDATE providers SET next_start_at=now(),interval_ms=10 WHERE provider='musicbrainz'; UPDATE lookup_extra SET due=now() WHERE generation IS NULL").await;
     eventually("artist sections caught up", async || {
         (a.get(&url, 200).await["revision"] == 3).then_some(())
     })

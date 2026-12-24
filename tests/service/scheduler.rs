@@ -24,7 +24,10 @@ async fn scheduler_roles_and_refresh() {
         .filter(|row| !row["next_run"].is_null())
         .map(|row| row["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(scheduled, ["cleanup"]);
+    assert_eq!(
+        scheduled,
+        ["anime_collections", "cleanup", "viewing_orders"]
+    );
     service
         .cli_result(&["cron", "set", "refresh", "not a schedule"], false)
         .await;
@@ -33,7 +36,7 @@ async fn scheduler_roles_and_refresh() {
     assert_eq!(
         db.sql("SELECT count(*) FROM tasks WHERE isfinite(next_run_at)")
             .await,
-        "1"
+        "3"
     );
     let once = || service.cli(&["cron", "once"]);
     tokio::join!(once(), once(), once(), once());

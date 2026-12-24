@@ -19,7 +19,7 @@ async fn recommendations_keep_provider_identity() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone());
     service.cli(&["migrate"]).await;
-    db.sql("UPDATE provider_gate SET interval_ms=10").await;
+    db.sql("UPDATE providers SET interval_ms=10").await;
     let token = service.cli(&["client", "add", "recommendations"]).await;
     let [first, second, suggested, other] = std::array::from_fn(|_| Uuid::new_v4().to_string());
     for id in [&first, &second] {

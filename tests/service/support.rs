@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
+const EVERY_PROVIDER: &str = "acoustid,anidb,anilist,anime_lists,apple,apple_music,coverart,deezer,\
+    discogs,fanart,kitsu,lastfm,listenbrainz,lrclib,mal,musicbrainz,omdb,openopus,spotify,thexem,\
+    tidal,tmdb,trakt,tvdb,tvmaze,wikidata,youtube";
 
 pub async fn eventually<T>(description: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
     timeout(WAIT, async {
@@ -236,6 +239,9 @@ impl Database<'_> {
                     "-XqAt",
                     "-v",
                     "ON_ERROR_STOP=1",
+                    // The service keeps its tables in its own schema.
+                    "-c",
+                    "SET search_path=heya,public",
                     "-c",
                     sql,
                 ],
@@ -284,7 +290,16 @@ impl Service {
             .env("HEYA_DATA_DIR", data)
             .env("HEYA_METADATA_DATA_DIR", data)
             .envs(&self.settings)
-            .env(self.database_variable, &self.url)
+            .env(self.database_variable, &self.url);
+        // With fixtures the service asks only the providers that are listed.
+        // A test that lists none of its own gets all of them. Without
+        // fixtures nothing is added, so that no real provider is enabled.
+        if self.settings.contains_key("HEYA_METADATA_FIXTURE_ORIGIN")
+            && !self.settings.contains_key("HEYA_METADATA_ENABLED")
+        {
+            command.env("HEYA_METADATA_ENABLED", EVERY_PROVIDER);
+        }
+        command
             .current_dir(data)
             .kill_on_drop(true)
             .stdin(Stdio::null());

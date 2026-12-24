@@ -229,7 +229,7 @@ async fn replay(api: &Caller, stub: &Movies, db: &Database<'_>) {
 }
 
 async fn fairness(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Service) {
-    db.sql("UPDATE provider_gate SET interval_ms=1 WHERE provider='musicbrainz'")
+    db.sql("UPDATE providers SET interval_ms=1 WHERE provider='musicbrainz'")
         .await;
     for n in 1..=26 {
         let id = mbid(n);
@@ -253,7 +253,7 @@ async fn fairness(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Serv
         .cli(&["provider", "resume", "--source", "musicbrainz"])
         .await;
     db.sql(
-        "UPDATE provider_gate SET next_start=now()+interval '1 hour' WHERE provider='musicbrainz'",
+        "UPDATE providers SET next_start_at=now()+interval '1 hour' WHERE provider='musicbrainz'",
     )
     .await;
     stub.document(
@@ -273,7 +273,7 @@ async fn fairness(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Serv
     let count = db.sql("SELECT count(*) FROM river_job").await;
     sleep(Duration::from_millis(3200)).await;
     assert_eq!(db.sql("SELECT count(*) FROM river_job").await, count);
-    db.sql("UPDATE provider_gate SET next_start=now() WHERE provider='musicbrainz'")
+    db.sql("UPDATE providers SET next_start_at=now() WHERE provider='musicbrainz'")
         .await;
     api.wait(&waiting, "ready").await;
     for n in 1..=27 {
@@ -427,7 +427,7 @@ async fn limits(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Servic
 async fn crashes(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Service) {
     stub.document("/3/tv/901", json!({"id":901,"name":"Before call"}));
     stub.document("/3/tv/902", json!({"id":902,"name":"During commit"}));
-    db.sql("UPDATE provider_gate SET next_start=now()+interval '1 hour' WHERE provider='tmdb'")
+    db.sql("UPDATE providers SET next_start_at=now()+interval '1 hour' WHERE provider='tmdb'")
         .await;
     let count = db.sql("SELECT count(*) FROM river_job").await;
     let worker = service.start("worker").await;
@@ -435,7 +435,7 @@ async fn crashes(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Servi
     assert_eq!(db.sql("SELECT count(*) FROM river_job").await, count);
     worker.crash().await;
     assert_eq!(api.request(&job, 200).await["attempts"], 0);
-    db.sql("UPDATE provider_gate SET next_start=now() WHERE provider='tmdb'")
+    db.sql("UPDATE providers SET next_start_at=now() WHERE provider='tmdb'")
         .await;
     let worker = service.start("worker").await;
     api.wait(&job, "ready").await;
@@ -500,7 +500,7 @@ async fn crashes(api: &Caller, stub: &Movies, db: &Database<'_>, service: &Servi
 }
 
 async fn quotas(clients: &[Caller], db: &Database<'_>) {
-    db.sql("UPDATE provider_gate SET next_start=now()+interval '1 hour' WHERE provider='tmdb'")
+    db.sql("UPDATE providers SET next_start_at=now()+interval '1 hour' WHERE provider='tmdb'")
         .await;
     let count = db.sql("SELECT count(*) FROM river_job").await;
     let handles: Arc<[_]> = clients.to_vec().into();

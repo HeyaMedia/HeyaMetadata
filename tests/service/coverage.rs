@@ -649,12 +649,16 @@ async fn provider_report(
         check.plan(video.tv, &["tvdb"], "100").await["entries"][0]["source"]["external"],
         "441"
     );
-    check.fixtures.db.sql("UPDATE provider_gate SET blocked_until=now()+interval '10 minutes' WHERE provider='tvdb'").await;
+    check
+        .fixtures
+        .db
+        .sql("UPDATE providers SET blocked_until=now()+interval '10 minutes' WHERE provider='tvdb'")
+        .await;
     assert!(rows(&check.plan(video.tv, &["tvdb"], "100").await["entries"]).is_empty());
     check
         .fixtures
         .db
-        .sql("UPDATE provider_gate SET blocked_until=NULL WHERE provider='tvdb'")
+        .sql("UPDATE providers SET blocked_until=NULL WHERE provider='tvdb'")
         .await;
     let paused = check.plan(video.tv, &["fanart"], "100").await;
     let observed = check.plan(video.anime, &["fanart"], "100").await;
@@ -667,7 +671,7 @@ async fn provider_report(
     check
         .fixtures
         .db
-        .sql("UPDATE provider_gate SET paused=true WHERE provider='fanart'")
+        .sql("UPDATE providers SET paused=true WHERE provider='fanart'")
         .await;
     assert!(rows(&check.plan(video.tv, &["fanart"], "100").await["entries"]).is_empty());
     assert_eq!(

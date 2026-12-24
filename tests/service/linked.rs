@@ -141,12 +141,12 @@ impl Check<'_> {
             assert_eq!(self.get(&link, 200).await, "unknown");
             if child.kind == "movie" {
                 self.db
-                    .sql("UPDATE provider_gate SET paused=true WHERE provider='tmdb'")
+                    .sql("UPDATE providers SET paused=true WHERE provider='tmdb'")
                     .await;
                 assert_eq!(self.get(&path, 503).await["code"], "provider_paused");
                 assert_eq!(self.browser_lookup(&link).await, "paused");
                 self.db
-                    .sql("UPDATE provider_gate SET paused=false WHERE provider='tmdb'")
+                    .sql("UPDATE providers SET paused=false WHERE provider='tmdb'")
                     .await;
             }
             assert_eq!(self.browser_lookup(&link).await, "pending");

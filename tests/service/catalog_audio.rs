@@ -128,7 +128,7 @@ async fn record(check: &Check<'_>, id: &str) -> Value {
 async fn music(check: &Check<'_>) -> (String, String) {
     check
         .db
-        .sql("UPDATE provider_gate SET interval_ms=15 WHERE provider='musicbrainz'")
+        .sql("UPDATE providers SET interval_ms=15 WHERE provider='musicbrainz'")
         .await;
     music_routes(check.stub);
     let fetch = async |kind: &str, id| check.fetch(kind, json!({"musicbrainz":mbid(id)})).await;
@@ -569,7 +569,7 @@ fn storefront_routes(stub: &Movies, deezer: u32, apple: u32, id: usize) {
 async fn storefront_first(check: &Check<'_>) {
     check
         .db
-        .sql("UPDATE provider_gate SET interval_ms=15 WHERE provider IN ('apple','deezer')")
+        .sql("UPDATE providers SET interval_ms=15 WHERE provider IN ('apple','deezer')")
         .await;
     storefront_routes(check.stub, 7701, 7702, 7703);
     let original = check.fetch("artist", json!({"apple":"7702"})).await;

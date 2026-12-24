@@ -66,7 +66,7 @@ async fn movie(api: &Api, token: &str, fixture: &Movies, db: &Database<'_>, serv
     assert_eq!(english["record"]["title"], "Flower");
     assert_eq!(
         english["available_languages"],
-        json!(["da-DK", "en-US", "fr-FR", "ja-JP", "zh-TW"])
+        json!(["da-DK", "en-US", "fr-FR", "ja", "ja-JP", "zh-TW"])
     );
     let localized = api
         .send(

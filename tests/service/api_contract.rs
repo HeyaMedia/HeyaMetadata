@@ -823,7 +823,7 @@ async fn generated_openapi_examples_match_real_http_responses() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    db.sql("UPDATE provider_gate SET interval_ms=15").await;
+    db.sql("UPDATE providers SET interval_ms=15").await;
     let spec = service.json(&["openapi"]).await;
     let examples = &spec["paths"]["/v1/discoveries"]["post"]["requestBody"]["content"]["application/json"]
         ["examples"];

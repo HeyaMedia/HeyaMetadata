@@ -32,7 +32,7 @@ async fn verified_enrichment() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone());
     service.cli(&["migrate"]).await;
-    db.sql("UPDATE provider_gate SET interval_ms=10").await;
+    db.sql("UPDATE providers SET interval_ms=10").await;
     let token = service.cli(&["client", "add", "enrichment"]).await;
 
     for (path, body) in [
@@ -184,7 +184,7 @@ async fn verified_enrichment() {
     worker.stop().await;
 
     // New credentials can make a saved title eligible. Many page reads create one plan.
-    db.sql("UPDATE provider_gate SET automatic=true WHERE provider='tvdb'")
+    db.sql("UPDATE providers SET blocked_until=NULL WHERE provider='tvdb'")
         .await;
     let mut readers = JoinSet::new();
     for _ in 0..8 {
@@ -242,7 +242,6 @@ async fn verified_enrichment() {
         FROM generate_series(1,501) i",
     )
     .await;
-    db.sql("INSERT INTO provider_gate(provider,automatic,interval_ms,slots) VALUES('trakt',true,1100,1)").await;
     assert_eq!(
         service.json(&["catalog", "enrich", &uid]).await["queued"],
         1

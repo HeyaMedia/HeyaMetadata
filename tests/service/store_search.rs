@@ -211,7 +211,7 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     let worker = service.start("worker").await;
     eventually("enabled stores", async || {
         let enabled = db
-            .sql("SELECT count(*) FROM provider_gate WHERE automatic AND provider IN ('deezer','apple')")
+            .sql("SELECT count(*) FROM providers WHERE blocked_until IS DISTINCT FROM 'infinity' AND provider IN ('deezer','apple')")
             .await;
         (enabled == "2").then_some(())
     })
@@ -302,7 +302,7 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     assert_eq!(row["candidates"].as_array().unwrap().len(), 2);
 
     // A text search waits behind a later lookup by ID at MusicBrainz.
-    db.sql("UPDATE provider_gate SET next_start=now()+interval '4 seconds',interval_ms=4000 WHERE provider='musicbrainz'")
+    db.sql("UPDATE providers SET next_start_at=now()+interval '4 seconds',interval_ms=4000 WHERE provider='musicbrainz'")
         .await;
     let before = check.calls();
     let text = json!({"key":Uuid::new_v4(),"evidence":evidence("Upsilon"),"sections":[]});
@@ -313,7 +313,7 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     assert_eq!(check.calls(), before);
     let row = check.settle(&text).await;
     assert_eq!(row["state"], "no_match", "{row}");
-    db.sql("UPDATE provider_gate SET interval_ms=10 WHERE provider='musicbrainz'")
+    db.sql("UPDATE providers SET interval_ms=10 WHERE provider='musicbrainz'")
         .await;
 
     // A failed MusicBrainz search is not a miss.
@@ -351,7 +351,7 @@ async fn store_search_follows_only_an_empty_musicbrainz_answer() {
     // A paused store is not a miss, and Apple does not stand in for it.
     check
         .db
-        .sql("UPDATE provider_gate SET paused=true WHERE provider='deezer'")
+        .sql("UPDATE providers SET paused=true WHERE provider='deezer'")
         .await;
     let before = check.calls();
     let failed = check.lookup("Kappa", "failed").await;

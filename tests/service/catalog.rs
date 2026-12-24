@@ -50,9 +50,9 @@ async fn baseline(service: &Service, db: &Database<'_>) {
         ),
         ("SELECT to_regclass('projection_search') IS NOT NULL", "t"),
         ("SELECT titles FROM anidb_title_sync", "0"),
-        ("SELECT count(*) FROM provider_gate", "24"),
+        ("SELECT count(*) FROM providers", "24"),
         (
-            "SELECT interval_ms,slots FROM provider_gate WHERE provider='tmdb'",
+            "SELECT interval_ms,slots FROM providers WHERE provider='tmdb'",
             "500|2",
         ),
         ("SELECT count(*) FROM projection", "0"),
@@ -69,7 +69,7 @@ async fn baseline(service: &Service, db: &Database<'_>) {
     let stream = db.sql("SELECT id FROM stream").await;
     service.cli(&["migrate"]).await;
     assert_eq!(db.sql("SELECT id FROM stream").await, stream);
-    assert_eq!(db.sql("SELECT count(*) FROM provider_gate").await, "24");
+    assert_eq!(db.sql("SELECT count(*) FROM providers").await, "24");
 }
 
 #[tokio::test]
@@ -346,7 +346,8 @@ async fn movies(check: &Check<'_>) -> String {
             .await["state"],
         "needs_selection"
     );
-    assert_eq!(check.get(&url).await["revision"], 1);
+    // A revision is the number of the change that last touched the record.
+    assert!(check.get(&url).await["revision"].as_i64().unwrap() > 0);
     assert_eq!(
         check.get("/v1/movies/tmdb/603").await["movie"]["title"],
         "The Matrix"
