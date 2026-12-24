@@ -16,8 +16,8 @@ use std::{
 /// Where the packs are kept, among the other answers of providers.
 const SECTION: &str = "viewing_orders";
 const KEY: &str = "packs";
-/// Titles that are asked for in one run. The rest wait for the next.
-const REQUESTS: usize = 25;
+/// How soon to look again while asked titles are waiting.
+const SOON_MINUTES: i32 = 3;
 const LANGUAGE: &str = "en-US";
 
 /// Titles that have been logged as left out.
@@ -224,34 +224,46 @@ async fn items_of(tx: &mut Transaction<'_, Postgres>, order: i32, rows: &[Row]) 
     Ok(true)
 }
 
+/// What became of asking for a title.
+#[derive(PartialEq)]
+enum Asked {
+    /// Queued now.
+    Queued,
+    /// Still in the queue.
+    Waiting,
+    /// Read, not found, failed lately, or not to be asked for.
+    Settled,
+}
+
 /// Ask for a title like any other lookup, but behind everything that waits.
-/// Returns whether it was queued now.
-async fn ask(pool: &PgPool, title: &NotRead) -> Result<bool> {
+async fn ask(pool: &PgPool, title: &NotRead) -> Result<Asked> {
     let claims = title
         .ids
         .iter()
         .map(|(provider, id)| ((*provider).to_owned(), id.clone()))
         .collect();
     let Some(key) = lookup::primary(title.kind, &claims, LANGUAGE) else {
-        return Ok(false);
+        return Ok(Asked::Settled);
     };
     queue(pool, &key).await
 }
 
-async fn queue(pool: &PgPool, key: &SourceKey) -> Result<bool> {
+async fn queue(pool: &PgPool, key: &SourceKey) -> Result<Asked> {
     let mut tx = pool.begin().await?;
-    // Read, waiting, not found or failed lately: nothing to add.
     if let Some(source) = sources::status(&mut tx, key).await?
         && !source.stale
     {
-        return Ok(false);
+        return Ok(match source.state.as_str() {
+            "waiting" | "running" => Asked::Waiting,
+            _ => Asked::Settled,
+        });
     }
     if !sources::enabled(&mut tx, &key.provider).await? {
-        return Ok(false);
+        return Ok(Asked::Settled);
     }
     let (open, _) = crate::limits::open(&mut tx, uuid::Uuid::nil()).await?;
     if open >= crate::limits::ALL_QUEUE {
-        return Ok(false);
+        return Ok(Asked::Settled);
     }
     sources::request(
         &mut tx,
@@ -263,7 +275,19 @@ async fn queue(pool: &PgPool, key: &SourceKey) -> Result<bool> {
     )
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Asked::Queued)
+}
+
+/// Run again soon, unless the task is paused.
+async fn look_again(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        "UPDATE tasks SET next_run_at=least(next_run_at,now()+make_interval(mins=>$1))
+         WHERE name='viewing_orders' AND isfinite(next_run_at)",
+    )
+    .bind(SOON_MINUTES)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Bring the stored orders up to the files and to what has been read. Returns
@@ -313,25 +337,28 @@ pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
             }
         }
     }
-    let mut queued = 0;
+    let (mut queued, mut waiting) = (0, 0);
     for (kind, ids) in &unread {
-        if queued == REQUESTS {
-            break;
-        }
         let title = NotRead {
             kind,
             ids: ids.clone(),
             season: None,
         };
-        if ask(pool, &title).await.context("asking for a title")? {
-            queued += 1;
+        match ask(pool, &title).await.context("asking for a title")? {
+            Asked::Queued => queued += 1,
+            Asked::Waiting => waiting += 1,
+            Asked::Settled => {}
         }
+    }
+    if queued + waiting > 0 {
+        look_again(pool).await?;
     }
     tracing::info!(
         franchises = franchises.len(),
         changed,
         unread = unread.len(),
         asked = queued,
+        waiting,
         "viewing orders"
     );
     match failed {
