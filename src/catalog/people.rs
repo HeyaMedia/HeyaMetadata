@@ -69,28 +69,27 @@ pub(crate) async fn claim(
 /// proof holds. It can run again at any time: it covers a TVmaze cast that was
 /// saved before the TMDB one. One run takes as many as fit its task.
 pub(crate) async fn join(pool: &PgPool) -> Result<u64> {
-    const AT_MOST: i64 = 1500;
+    const AT_MOST: i64 = 50;
     let pairs: Vec<(i32, i32)> = sqlx::query_as(concat!(
-        "WITH only AS (
+        // Names are compared as the index folds them, which drops accents and
+        // punctuation, so each is looked up instead of folding every cast.
+        "WITH lone AS MATERIALIZED (
            SELECT x.item_id AS id FROM external_ids x
            WHERE x.kind='person' AND x.provider='tvmaze' AND NOT EXISTS (SELECT FROM external_ids y
                WHERE y.item_id=x.item_id AND y.provider<>'tvmaze')
-         ), here AS (
-           SELECT DISTINCT c.item_id AS title,c.person_id,",
-        name!("p.title"),
-        " AS name FROM only JOIN credits c ON c.person_id=only.id AND c.provider='tvmaze'
+         ), here AS MATERIALIZED (
+           SELECT DISTINCT c.item_id AS title,c.person_id,fold(p.title) AS name FROM lone
+           JOIN credits c ON c.person_id=lone.id AND c.provider='tvmaze'
            JOIN terms j ON j.id=c.job_id AND j.code='actor' JOIN items p ON p.id=c.person_id
-         ), there AS (
-           SELECT DISTINCT c.item_id AS title,c.person_id,",
-        name!("p.title"),
-        " AS name FROM credits c
-           JOIN terms j ON j.id=c.job_id AND j.code='actor' JOIN items p ON p.id=c.person_id
-           WHERE c.provider='tmdb' AND c.item_id IN (SELECT title FROM here)
+         ), said AS (
+           SELECT title,name,min(person_id) AS old FROM here WHERE name<>''
+           GROUP BY title,name HAVING count(DISTINCT person_id)=1
          ), proven AS (
-           SELECT min(here.person_id) AS old,min(there.person_id) AS new
-           FROM here JOIN there USING (title,name) WHERE name<>''
-           GROUP BY title,name
-           HAVING count(DISTINCT here.person_id)=1 AND count(DISTINCT there.person_id)=1
+           SELECT s.old,min(t.id) AS new FROM said s
+           JOIN items t ON t.kind='person' AND fold(t.title)=s.name
+           WHERE EXISTS (SELECT FROM credits c JOIN terms j ON j.id=c.job_id AND j.code='actor'
+               WHERE c.item_id=s.title AND c.person_id=t.id AND c.provider='tmdb')
+           GROUP BY s.title,s.old HAVING count(*)=1
          ), single AS (
            SELECT old,min(new) AS new FROM proven GROUP BY old HAVING count(DISTINCT new)=1
          ), fair AS (

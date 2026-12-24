@@ -70,7 +70,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
             .execute(pool)
             .await?;
             crate::catalog::documents::cleanup().await?;
-            // Held while the Mac sleeps: call `catalog::people::join` here.
+            // Held until the first 50 joins are approved: `catalog::people::join`.
             crate::db::tidy(pool).await?;
             Ok(Some(result.rows_affected() as i64))
         }
