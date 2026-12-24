@@ -129,6 +129,8 @@ pub fn detail(key: &SourceKey, v: &Value) -> Option<Facts> {
         f.links.push(Link {
             relation: "cast".into(),
             title: name,
+            // The birthday, which also tells two people of a name apart.
+            date: text(&entry["person"]["birthday"]),
             target,
             character: text(&entry["character"]["name"]),
             ..Default::default()

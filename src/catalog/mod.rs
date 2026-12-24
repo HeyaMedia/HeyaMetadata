@@ -23,6 +23,7 @@ pub mod model;
 pub mod music;
 pub mod optional;
 mod orders;
+pub(crate) mod people;
 mod proof;
 pub(crate) mod read;
 pub mod recordings;

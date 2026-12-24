@@ -204,8 +204,8 @@ const RECORD: &str = concat!(
     "WITH RECURSIVE moved(uuid,depth) AS (
         SELECT $1::uuid,0
         UNION ALL
-        SELECT c.merged_into,m.depth+1 FROM moved m
-        JOIN changes c ON c.item_uuid=m.uuid AND c.action='merged' WHERE m.depth<8
+        SELECT c.new_uuid,m.depth+1 FROM moved m
+        JOIN item_merges c ON c.old_uuid=m.uuid WHERE m.depth<8
      ) ",
     item_columns!(),
     " WHERE i.id=(SELECT x.id FROM moved m JOIN items x ON x.uuid=m.uuid

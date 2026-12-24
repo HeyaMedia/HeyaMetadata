@@ -1228,6 +1228,9 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
     if links.is_empty() {
         return Ok(0);
     }
+    if item.provider == "tvmaze" {
+        super::people::claim(tx, item.id, links).await?;
+    }
     let people = mention(tx, item.provider, "person", links).await?;
     if people.is_empty() {
         return Ok(0);

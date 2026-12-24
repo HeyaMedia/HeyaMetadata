@@ -325,13 +325,22 @@ edges AS (
     CASE WHEN j.code='creator' THEN 'creator' WHEN j.code<>'actor' THEN 'crew'
          WHEN c.guest THEN 'guest_stars' ELSE 'cast' END AS relation,
     c.provider,c.position,NULL::real AS score,CASE WHEN j.code<>'actor' THEN j.name END AS role,
-    c.character,NULL::int AS medium,NULL::text AS track_number,NULL::int AS duration_ms,
+    coalesce(c.character,CASE WHEN c.provider='tmdb' THEN (SELECT m.character FROM credits m
+      WHERE m.item_id=c.item_id AND m.person_id=c.person_id AND m.job_id=c.job_id
+      AND m.provider='tvmaze' AND m.character IS NOT NULL LIMIT 1) END) AS character,NULL::int AS medium,NULL::text AS track_number,NULL::int AS duration_ms,
     NULL::text AS title
   FROM credits c JOIN terms j ON j.id=c.job_id WHERE c.item_id=ANY($1)
+    AND NOT (c.provider='tvmaze' AND EXISTS (SELECT FROM credits t WHERE t.item_id=c.item_id
+      AND t.person_id=c.person_id AND t.job_id=c.job_id AND t.provider='tmdb'))
   UNION ALL
   SELECT c.person_id,c.item_id,'filmography',c.provider,c.position,NULL,
-    CASE WHEN j.code<>'actor' THEN j.name END,c.character,NULL,NULL,NULL,NULL
+    CASE WHEN j.code<>'actor' THEN j.name END,
+    coalesce(c.character,CASE WHEN c.provider='tmdb' THEN (SELECT m.character FROM credits m
+      WHERE m.item_id=c.item_id AND m.person_id=c.person_id AND m.job_id=c.job_id
+      AND m.provider='tvmaze' AND m.character IS NOT NULL LIMIT 1) END),NULL,NULL,NULL,NULL
   FROM credits c JOIN terms j ON j.id=c.job_id WHERE c.person_id=ANY($1)
+    AND NOT (c.provider='tvmaze' AND EXISTS (SELECT FROM credits t WHERE t.item_id=c.item_id
+      AND t.person_id=c.person_id AND t.job_id=c.job_id AND t.provider='tmdb'))
   UNION ALL
   SELECT item_id,company_id,role,provider,position,NULL,NULL,NULL,NULL,NULL,NULL,NULL
   FROM item_companies WHERE item_id=ANY($1)

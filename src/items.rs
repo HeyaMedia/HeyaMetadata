@@ -554,6 +554,14 @@ pub(crate) async fn merge(tx: &mut Transaction<'_, Postgres>, from: i32, into: i
         .bind(from)
         .execute(&mut **tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO item_merges(old_uuid,new_uuid) VALUES($1,$2)
+         ON CONFLICT (old_uuid) DO UPDATE SET new_uuid=excluded.new_uuid,merged_at=now()",
+    )
+    .bind(old.1)
+    .bind(new.1)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("INSERT INTO pending_change(item_uuid,action,merged_into) VALUES($1,'merged',$2)")
         .bind(old.1)
         .bind(new.1)
