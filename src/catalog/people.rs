@@ -69,7 +69,8 @@ pub(crate) async fn claim(
 /// proof holds. It can run again at any time: it covers a TVmaze cast that was
 /// saved before the TMDB one. One run takes as many as fit its task.
 pub(crate) async fn join(pool: &PgPool) -> Result<u64> {
-    const AT_MOST: i64 = 50;
+    const AT_MOST: i64 = 1000;
+    const GROUP: usize = 100;
     let pairs: Vec<(i32, i32)> = sqlx::query_as(concat!(
         // Names are compared as the index folds them, which drops accents and
         // punctuation, so each is looked up instead of folding every cast.
@@ -104,15 +105,92 @@ pub(crate) async fn join(pool: &PgPool) -> Result<u64> {
     .bind(AT_MOST)
     .fetch_all(pool)
     .await?;
+    let started = std::time::Instant::now();
     let mut joined = 0;
-    for (old, new) in pairs {
+    for group in pairs.chunks(GROUP) {
         let mut tx = pool.begin().await?;
-        items::merge(&mut tx, old, new).await?;
+        joined += merge_group(&mut tx, group).await?;
         tx.commit().await?;
-        joined += 1;
     }
     if joined > 0 {
-        tracing::info!(joined, "joined TVmaze people to their TMDB records");
+        let ms = started.elapsed().as_millis() as u64;
+        tracing::info!(joined, ms, "joined TVmaze people to their TMDB records");
     }
     Ok(joined)
+}
+
+/// Merge a group of people at once. A person whom only TVmaze knows has rows in
+/// `people`, `external_ids` and `credits`; a pair with anything else goes through
+/// [`items::merge`] by itself, which knows every table. Sent one statement per
+/// table and person, the same work takes seconds for each.
+async fn merge_group(tx: &mut Transaction<'_, Postgres>, pairs: &[(i32, i32)]) -> Result<u64> {
+    let olds: Vec<i32> = pairs.iter().map(|pair| pair.0).collect();
+    let news: Vec<i32> = pairs.iter().map(|pair| pair.1).collect();
+    sqlx::query("SELECT id FROM items WHERE id=ANY($1) OR id=ANY($2) ORDER BY id FOR UPDATE")
+        .bind(&olds)
+        .bind(&news)
+        .execute(&mut **tx)
+        .await?;
+    // Pairs whose records are still people, split by what the old one has.
+    let found: Vec<(i32, i32, bool)> = sqlx::query_as(
+        "SELECT p.old,p.new,EXISTS(SELECT FROM titles x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM descriptions x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM ratings x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM artwork x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM item_genres x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM videos x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM websites x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM relations x WHERE x.item_id=p.old OR x.other_id=p.old)
+             OR EXISTS(SELECT FROM links x WHERE x.from_id=p.old OR x.to_id=p.old)
+             OR EXISTS(SELECT FROM sources x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM lookups x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM lookup_candidates x WHERE x.item_id=p.old)
+             OR EXISTS(SELECT FROM match_decisions x WHERE x.item_id=p.old OR x.other_id=p.old)
+         FROM unnest($1::int[],$2::int[]) p(old,new)
+         JOIN items a ON a.id=p.old AND a.kind='person'
+         JOIN items b ON b.id=p.new AND b.kind='person'",
+    )
+    .bind(&olds)
+    .bind(&news)
+    .fetch_all(&mut **tx)
+    .await?;
+    for &(old, new, _) in found.iter().filter(|pair| pair.2) {
+        items::merge(tx, old, new).await?;
+    }
+    let olds: Vec<i32> = found.iter().filter(|p| !p.2).map(|p| p.0).collect();
+    let news: Vec<i32> = found.iter().filter(|p| !p.2).map(|p| p.1).collect();
+    for sql in [
+        "INSERT INTO people SELECT r.* FROM unnest($1::int[],$2::int[]) p(old,new)
+         JOIN people o ON o.item_id=p.old,
+             jsonb_populate_record(NULL::people,
+                 to_jsonb(o)||jsonb_build_object('item_id',p.new)) r
+         ON CONFLICT DO NOTHING",
+        "UPDATE external_ids x SET item_id=p.new
+         FROM unnest($1::int[],$2::int[]) p(old,new) WHERE x.item_id=p.old",
+        "DELETE FROM credits a USING unnest($1::int[],$2::int[]) p(old,new), credits b
+         WHERE a.person_id=p.old AND b.person_id=p.new AND a.item_id=b.item_id
+           AND a.job_id=b.job_id AND a.provider=b.provider
+           AND a.character IS NOT DISTINCT FROM b.character",
+        "UPDATE credits c SET person_id=p.new
+         FROM unnest($1::int[],$2::int[]) p(old,new) WHERE c.person_id=p.old",
+        "INSERT INTO item_merges(old_uuid,new_uuid)
+         SELECT a.uuid,b.uuid FROM unnest($1::int[],$2::int[]) p(old,new)
+         JOIN items a ON a.id=p.old JOIN items b ON b.id=p.new
+         ON CONFLICT (old_uuid) DO UPDATE SET new_uuid=excluded.new_uuid,merged_at=now()",
+        "INSERT INTO pending_change(item_uuid,action,merged_into)
+         SELECT a.uuid,'merged',b.uuid FROM unnest($1::int[],$2::int[]) p(old,new)
+         JOIN items a ON a.id=p.old JOIN items b ON b.id=p.new",
+    ] {
+        sqlx::query(sql)
+            .bind(&olds)
+            .bind(&news)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM items WHERE id=ANY($1)")
+        .bind(&olds)
+        .execute(&mut **tx)
+        .await?;
+    items::changed_many(tx, &news).await?;
+    Ok(found.len() as u64)
 }
