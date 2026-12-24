@@ -23,7 +23,7 @@ pub(crate) struct Task {
 }
 
 /// The tasks there are, with their first schedule and whether it runs at once.
-const TASKS: [(&str, &str, bool); 7] = [
+const TASKS: [(&str, &str, bool); 8] = [
     ("cleanup", "17 * * * *", true),
     ("refresh", "*/15 * * * *", false),
     ("anidb_titles", "10 17 * * *", false),
@@ -33,6 +33,8 @@ const TASKS: [(&str, &str, bool); 7] = [
     ("anime_collections", "50 * * * *", true),
     ("musicbrainz_sync", "25 * * * *", false),
     ("musicbrainz_snapshot", "40 2 * * 0", false),
+    // Does nothing without its list of pairs.
+    ("artist_join", "*/2 * * * *", true),
 ];
 
 /// A paused task is due never.

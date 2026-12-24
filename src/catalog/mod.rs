@@ -2,6 +2,7 @@
 pub mod access;
 pub mod anime;
 pub mod anime_sources;
+pub(crate) mod artist_join;
 mod books;
 pub(crate) mod bulk;
 pub mod candidates;

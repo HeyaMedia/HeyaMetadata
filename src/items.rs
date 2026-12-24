@@ -452,6 +452,62 @@ async fn update(conn: &mut PgConnection, sql: String, from: i32, into: i32) -> R
     Ok(())
 }
 
+/// The rows that [`merge`] of an artist destroys or moves, as they are before:
+/// both items, and by table the rows that name `from` and those that name
+/// `into`. Columns that hold an area cannot name an artist.
+pub(crate) async fn rows_of(
+    tx: &mut Transaction<'_, Postgres>,
+    from: i32,
+    into: i32,
+) -> Result<serde_json::Value> {
+    let mut tables = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let named = KEYED
+        .iter()
+        .map(|k| (k.0, k.1))
+        .chain(PLAIN.iter().copied())
+        .chain(KINDS.iter().map(|&name| (name, "item_id")));
+    for (table, column) in named.filter(|(_, column)| !column.ends_with("area_id")) {
+        let columns = tables.entry(table).or_default();
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    let mut found = serde_json::Map::new();
+    for (table, columns) in tables {
+        let of = columns
+            .iter()
+            .map(|column| format!("t.{column}=$1"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM {table} t WHERE {of}");
+        let mut rows = Vec::new();
+        for id in [from, into] {
+            let row: serde_json::Value = sqlx::query_scalar(AssertSqlSafe(sql.clone()))
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+            rows.push(row);
+        }
+        if rows[0].as_array().is_some_and(|moved| !moved.is_empty()) {
+            found.insert(
+                table.to_owned(),
+                serde_json::json!({"columns":columns,"moved":rows[0],"kept":rows[1]}),
+            );
+        }
+    }
+    let mut pair = serde_json::Map::new();
+    for (name, id) in [("from", from), ("into", into)] {
+        let item: serde_json::Value =
+            sqlx::query_scalar("SELECT to_jsonb(t) FROM items t WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+        pair.insert(name.to_owned(), item);
+    }
+    pair.insert("tables".to_owned(), found.into());
+    Ok(pair.into())
+}
+
 /// Two items are one thing: move every row of `from` to `into`, record it and
 /// delete `from`. Seasons and episodes with the same number become one too.
 pub(crate) async fn merge(tx: &mut Transaction<'_, Postgres>, from: i32, into: i32) -> Result<()> {

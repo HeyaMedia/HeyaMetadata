@@ -85,6 +85,7 @@ async fn execute(pool: &PgPool, name: &str) -> Result<Option<i64>> {
                 0
             }))
         }
+        "artist_join" => Ok(Some(crate::catalog::artist_join::join(pool).await? as i64)),
         "viewing_orders" => Ok(Some(crate::catalog::viewing_orders::sync(pool).await?)),
         "anime_collections" => Ok(Some(crate::catalog::anime::collections::sync(pool).await?)),
         "refresh" => Ok(Some(refresh(pool).await?)),
