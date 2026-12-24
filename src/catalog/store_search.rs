@@ -13,6 +13,7 @@ use heya_metadata_api::{StoreClue, StoreRecording};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const KIND: &str = "search_recording";
 /// Stores list editions. MusicBrainz groups them.
@@ -56,6 +57,12 @@ pub struct Wanted {
     /// The Deezer number from the files. It is asked instead of a first search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clue: Option<StoreClue>,
+    /// The lengths of an album's songs, where we have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seconds: Vec<u32>,
+    /// A store album that a search found, now read to compare its lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 impl Wanted {
@@ -606,35 +613,132 @@ pub(crate) fn fits(wanted: &Wanted, listing: &Listing) -> bool {
         tracks: 0,
         date: None,
     };
-    let named = std::iter::once(&wanted.title)
-        .chain(&wanted.readings)
-        .any(|title| same_album(wanted, title, &album));
+    let named = |wanted: &Wanted, album: &Album| {
+        std::iter::once(&wanted.title)
+            .chain(&wanted.readings)
+            .any(|title| same_album(wanted, title, album))
+    };
     let theirs = listing.seconds.len();
     // As many songs, or more when we have several of them.
     let counted = wanted
         .tracks
         .and_then(|n| usize::try_from(n).ok())
         .is_some_and(|ours| ours == theirs || ours > 1 && theirs > ours);
-    named && counted && lengths_agree(&clue.track_seconds, &listing.seconds)
+    let slack = u32::try_from(DURATION_MS / 1000).unwrap_or(0);
+    if !counted || !lengths_agree(&wanted.seconds, &listing.seconds, |_| slack) {
+        return false;
+    }
+    // With every length agreeing, an artist written with other accents, or
+    // with "æ" for "ae", is the same one.
+    named(wanted, &album)
+        || named(
+            &Wanted {
+                artist: wanted.artist.as_deref().map(unaccented),
+                ..wanted.clone()
+            },
+            &Album {
+                artist: unaccented(&album.artist),
+                title: album.title.clone(),
+                ..album
+            },
+        )
 }
 
-/// Every one of our lengths has a song of its own on the other side.
-fn lengths_agree(ours: &[u32], theirs: &[u32]) -> bool {
+fn unaccented(name: &str) -> String {
+    name.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .fold(String::new(), |mut plain, c| {
+            match c {
+                'æ' => plain.push_str("ae"),
+                c => plain.push(c),
+            }
+            plain
+        })
+}
+
+/// Every one of our lengths has a song of its own on the other side, no
+/// further off than `slack` allows.
+fn lengths_agree(ours: &[u32], theirs: &[u32], slack: impl Fn(u32) -> u32) -> bool {
     if ours.is_empty() {
         return false;
     }
     let (mut ours, mut theirs) = (ours.to_vec(), theirs.to_vec());
     ours.sort_unstable();
     theirs.sort_unstable();
-    let slack = u32::try_from(DURATION_MS / 1000).unwrap_or(0);
     let mut others = theirs.into_iter().filter(|&n| n > 0);
     // Both are sorted, so the first one that is near enough is the best.
     ours.into_iter().all(|length| {
+        let slack = slack(length);
         others
             .by_ref()
             .find(|&other| other + slack >= length)
             .is_some_and(|other| other <= length + slack)
     })
+}
+
+/// The store's record of an album that its search found. It binds when our
+/// songs are no more than a tenth off, and is offered for review otherwise.
+fn parse_check(provider: &str, ours: &[u32], data: &Value) -> Vec<Choice> {
+    let apple = provider == "apple";
+    let (record, tracks) = if apple {
+        let Some(rows) = data["results"].as_array() else {
+            return Vec::new();
+        };
+        let Some(record) = rows.iter().find(|r| r["wrapperType"] == "collection") else {
+            return Vec::new();
+        };
+        let tracks: Vec<&Value> = rows.iter().filter(|r| r["kind"] == "song").collect();
+        (record, tracks)
+    } else {
+        let tracks = data["tracks"]["data"].as_array();
+        (data, tracks.into_iter().flatten().collect())
+    };
+    let Some((id, title, artist, count)) = record[if apple { "collectionId" } else { "id" }]
+        .as_u64()
+        .and_then(|id| {
+            Some((
+                id,
+                text(&record[if apple { "collectionName" } else { "title" }])?,
+                text(if apple {
+                    &record["artistName"]
+                } else {
+                    &record["artist"]["name"]
+                })?,
+                record[if apple { "trackCount" } else { "nb_tracks" }].as_u64()?,
+            ))
+        })
+    else {
+        return Vec::new();
+    };
+    let theirs: Vec<u32> = tracks
+        .iter()
+        .map(|track| {
+            let seconds = if apple {
+                track["trackTimeMillis"]
+                    .as_u64()
+                    .map(|ms| (ms + 500) / 1000)
+            } else {
+                track["duration"].as_u64()
+            };
+            seconds.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+        })
+        .collect();
+    let part = u32::try_from(LEEWAY).unwrap_or(10);
+    let bind = theirs.len() as u64 == count && lengths_agree(ours, &theirs, |n| n / part);
+    vec![Choice {
+        kind: "release".into(),
+        ids: [(provider.to_owned(), id.to_string())].into(),
+        title,
+        date: text(&record[if apple { "releaseDate" } else { "release_date" }])
+            .and_then(|v| v.split('T').next().map(str::to_owned)),
+        recording: None,
+        artist: Some(artist),
+        duration_ms: None,
+        store: None,
+        barcode: None,
+        bind,
+    }]
 }
 
 /// Deezer's answer for the number that the files gave. Nothing is offered for
@@ -730,6 +834,9 @@ pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
         return Some(parse_clue(&wanted, key.kind == ALBUM_KIND, data));
     }
     if let Some((_, wanted)) = album(key) {
+        if wanted.check.is_some() {
+            return Some(parse_check(&key.provider, &wanted.seconds, data));
+        }
         if !data["error"].is_null() || !data["errorMessage"].is_null() {
             return None;
         }
@@ -871,6 +978,19 @@ pub(crate) fn request(
                 .header(reqwest::header::USER_AGENT, CLIENT),
         );
     }
+    // The same requests as for the record itself.
+    if let Some(id) = &wanted.check {
+        let request = match key.provider.as_str() {
+            "deezer" => client.get(format!("{origin}/album/{id}")),
+            "apple" => client.get(format!("{origin}/lookup")).query(&[
+                ("id", id.as_str()),
+                ("entity", "song"),
+                ("limit", "200"),
+            ]),
+            _ => return None,
+        };
+        return Some(request.header(reqwest::header::USER_AGENT, CLIENT));
+    }
     // The shortest reading finds the most. Results are compared with each one.
     let asked = wanted.readings.last().unwrap_or(&wanted.title);
     let title = split_featured(asked).0.replace('"', " ");
@@ -934,14 +1054,16 @@ fn detail(provider: &str, kind: &str, id: &str) -> SourceKey {
     SourceKey::new(provider, kind, id, "und")
 }
 
-/// The record that a fitting clue answer is: the request for it would get the
+/// The record that an answer by number is: the request for it would get the
 /// same answer.
 pub(crate) fn record(key: &SourceKey, choices: &[Choice]) -> Option<SourceKey> {
-    if key.provider != "deezer" {
+    if !matches!(key.provider.as_str(), "deezer" | "apple") {
         return None;
     }
     let (_, wanted) = album(key).or_else(|| wanted(key))?;
-    wanted.clue?;
+    if wanted.clue.is_none() && wanted.check.is_none() {
+        return None;
+    }
     let [only] = choices else {
         return None;
     };
@@ -950,7 +1072,7 @@ pub(crate) fn record(key: &SourceKey, choices: &[Choice]) -> Option<SourceKey> {
     } else {
         "release"
     };
-    Some(detail("deezer", kind, only.ids.get("deezer")?))
+    Some(detail(&key.provider, kind, only.ids.get(&key.provider)?))
 }
 
 // A record by its number is no search, so the search switch does not count.
@@ -1066,7 +1188,22 @@ pub(crate) async fn follow(
             if key.kind == ALBUM_KIND
                 && let Some(id) = bound.and_then(|c| c.ids.get(provider))
             {
+                // With our own lengths, the record is read and compared first.
+                if wanted.check.is_none() && !wanted.seconds.is_empty() {
+                    wanted.check = Some(id.clone());
+                    return Ok(Some(search_key(
+                        provider,
+                        ALBUM_KIND,
+                        query.query,
+                        query.year,
+                        wanted,
+                    )?));
+                }
                 return Ok(Some(detail(provider, kind, id)));
+            }
+            // Its lengths disagree: a person decides.
+            if wanted.check.is_some() {
+                return Ok(None);
             }
             if let Some(store) = bound.and_then(|c| c.store.as_ref()) {
                 let Some(code) = store.isrc.clone() else {
