@@ -178,6 +178,10 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
 
 pub async fn run(pool: PgPool, stop: CancellationToken) -> Result<()> {
     seed(&pool).await?;
+    // Our viewing order files are part of the build, so a new one has not run.
+    if let Err(error) = crate::catalog::viewing_orders::wake(&pool).await {
+        tracing::warn!("could not check the viewing order files: {error:#}");
+    }
     let jobs = Client::builder(pool.clone()).build()?;
     let mut timer = tokio::time::interval(Duration::from_secs(10));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

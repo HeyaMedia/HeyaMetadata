@@ -9,4 +9,4 @@ mod source;
 mod store;
 
 pub(crate) use read::all;
-pub(crate) use store::sync;
+pub(crate) use store::{sync, wake};

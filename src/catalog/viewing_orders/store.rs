@@ -9,15 +9,32 @@ use crate::{catalog::lookup, items, movies::SourceKey, sources};
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 /// Where the packs are kept, among the other answers of providers.
 const SECTION: &str = "viewing_orders";
 const KEY: &str = "packs";
+/// Where the checksum of our own files is kept, to tell when they change.
+const OWN_KEY: &str = "own";
 /// How soon to look again while asked titles are waiting.
-const SOON_MINUTES: i32 = 3;
+const SOON_MINUTES: i32 = 1;
+/// A run this long after the last full one is full again.
+const FULL: Duration = Duration::from_secs(50 * 60);
+/// Runs without anything waiting before a franchise is left to the next full
+/// run: a title can be read between its resolving and the look at its request.
+const GRACE: u8 = 2;
+
+/// The franchises with asked titles that are waiting, and when all were last
+/// done. A new process starts with a full run.
+#[derive(Default)]
+struct Waiting {
+    franchises: HashMap<String, u8>,
+    full: Option<Instant>,
+}
+static WAITING: LazyLock<Mutex<Waiting>> = LazyLock::new(Default::default);
 const LANGUAGE: &str = "en-US";
 
 /// Titles that have been logged as left out.
@@ -279,29 +296,81 @@ async fn queue(pool: &PgPool, key: &SourceKey) -> Result<Asked> {
 }
 
 /// Run again soon, unless the task is paused.
-async fn look_again(pool: &PgPool) -> Result<()> {
+async fn look_again(pool: &PgPool, minutes: i32) -> Result<()> {
     sqlx::query(
         "UPDATE tasks SET next_run_at=least(next_run_at,now()+make_interval(mins=>$1))
          WHERE name='viewing_orders' AND isfinite(next_run_at)",
     )
-    .bind(SOON_MINUTES)
+    .bind(minutes)
     .execute(pool)
     .await?;
     Ok(())
 }
 
+/// The kept source of the given key, and whether its answer is `body`.
+async fn same(pool: &PgPool, key: &str, body: &[u8]) -> Result<bool> {
+    let kept: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT a.body FROM sources s JOIN answers a ON a.source_id=s.id
+         WHERE s.provider='github' AND s.section=$1 AND s.key=$2",
+    )
+    .bind(SECTION)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(kept
+        .map(|kept| sources::unpack(&kept))
+        .transpose()?
+        .as_deref()
+        == Some(body))
+}
+
+/// Make the task due when our own files are not the ones last stored.
+pub(crate) async fn wake(pool: &PgPool) -> Result<()> {
+    if !same(pool, OWN_KEY, &source::own_checksum()).await? {
+        look_again(pool, 0).await?;
+    }
+    Ok(())
+}
+
+async fn keep_own(pool: &PgPool) -> Result<()> {
+    let checksum = source::own_checksum();
+    if same(pool, OWN_KEY, &checksum).await? {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    let id = sources::request(&mut tx, None, "github", SECTION, OWN_KEY, "und").await?;
+    sources::answer(&mut tx, id, &checksum).await?;
+    sources::finish(&mut tx, id, sources::Finish::Ready).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Bring the stored orders up to the files and to what has been read. Returns
 /// how many franchises changed. Nothing is deleted for a source that is gone.
+///
+/// Between the full runs only the franchises with waiting titles are done.
 pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
+    let (only, full) = {
+        let waiting = WAITING.lock().expect("waiting titles");
+        let full =
+            waiting.franchises.is_empty() || waiting.full.is_none_or(|last| last.elapsed() >= FULL);
+        (waiting.franchises.clone(), full)
+    };
     let packs = packs(pool).await?;
     let franchises = source::merge(
         packs.map_or_else(Vec::new, |packs| packs.franchises()),
         source::own(),
     );
+    let started = Instant::now();
     let mut changed = 0;
-    let mut unread = BTreeSet::new();
+    let mut unread = 0;
+    let (mut queued, mut pending) = (0, 0);
+    let mut waiting = HashMap::new();
     let mut failed = None;
     for franchise in &franchises {
+        if !full && !only.contains_key(&franchise.key) {
+            continue;
+        }
         let done = async {
             let resolved = resolve::resolve(pool, franchise).await?;
             let changed = store(pool, &resolved).await?;
@@ -331,34 +400,64 @@ pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
                 );
             }
         }
-        for entry in resolved.orders.iter().flat_map(|order| &order.entries) {
-            if let Target::NotRead(title) = &entry.item {
-                unread.insert((title.kind, title.ids.clone()));
+        let titles: HashSet<_> = resolved
+            .orders
+            .iter()
+            .flat_map(|order| &order.entries)
+            .filter_map(|entry| match &entry.item {
+                Target::NotRead(title) => Some((title.kind, title.ids.clone())),
+                Target::Item(_) => None,
+            })
+            .collect();
+        unread += titles.len();
+        let mut any = false;
+        for (kind, ids) in titles {
+            let title = NotRead {
+                kind,
+                ids,
+                season: None,
+            };
+            match ask(pool, &title).await.context("asking for a title")? {
+                Asked::Queued => {
+                    queued += 1;
+                    any = true;
+                }
+                Asked::Waiting => {
+                    pending += 1;
+                    any = true;
+                }
+                Asked::Settled => {}
             }
         }
-    }
-    let (mut queued, mut waiting) = (0, 0);
-    for (kind, ids) in &unread {
-        let title = NotRead {
-            kind,
-            ids: ids.clone(),
-            season: None,
+        let left = if any {
+            GRACE
+        } else {
+            only.get(&franchise.key).map_or(0, |left| left - 1)
         };
-        match ask(pool, &title).await.context("asking for a title")? {
-            Asked::Queued => queued += 1,
-            Asked::Waiting => waiting += 1,
-            Asked::Settled => {}
+        if left > 0 {
+            waiting.insert(franchise.key.clone(), left);
         }
     }
-    if queued + waiting > 0 {
-        look_again(pool).await?;
+    let soon = !waiting.is_empty();
+    {
+        let mut state = WAITING.lock().expect("waiting titles");
+        state.franchises = waiting;
+        if full {
+            state.full = Some(started);
+        }
+    }
+    if soon {
+        look_again(pool, SOON_MINUTES).await?;
+    }
+    if failed.is_none() && full {
+        keep_own(pool).await?;
     }
     tracing::info!(
-        franchises = franchises.len(),
+        full,
         changed,
-        unread = unread.len(),
+        unread,
         asked = queued,
-        waiting,
+        waiting = pending,
         "viewing orders"
     );
     match failed {

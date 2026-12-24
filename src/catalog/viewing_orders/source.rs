@@ -4,6 +4,7 @@ use super::pack::{self, Franchise};
 use crate::response_body;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const REPOSITORY: &str = "tjklint/jellyfin-doomsday";
 const CLIENT: &str = "MetadataClient/1.0";
@@ -20,6 +21,18 @@ pub fn own() -> Vec<Franchise> {
                 .ok()
         })
         .collect()
+}
+
+/// Changes whenever one of our own files does.
+pub fn own_checksum() -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for (file, body) in OWN {
+        for part in [file, body] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
+    hash.finalize().to_vec()
 }
 
 /// The packs as they were at one commit, which is also how they are kept.
