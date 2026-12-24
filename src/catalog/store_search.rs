@@ -534,6 +534,20 @@ fn albums(provider: &str, data: &Value) -> Option<Vec<Album>> {
     )
 }
 
+/// Whether a release by this title and credit is the album that is wanted.
+pub(crate) fn release_names(wanted: &Wanted, title: &str, artist: &str) -> bool {
+    let album = Album {
+        title: title.to_lowercase(),
+        artist: artist.to_lowercase(),
+        id: String::new(),
+        tracks: 0,
+        date: None,
+    };
+    std::iter::once(&wanted.title)
+        .chain(&wanted.readings)
+        .any(|ours| same_album(wanted, ours, &album))
+}
+
 fn same_album(wanted: &Wanted, title: &str, album: &Album) -> bool {
     let ours = reading(title, "", wanted.artist.as_deref().unwrap_or_default());
     let theirs = reading(&album.title, "", &album.artist);

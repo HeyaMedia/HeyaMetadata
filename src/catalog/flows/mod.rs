@@ -409,7 +409,13 @@ async fn answer(
         Some(_) => Vec::new(),
     };
     let mut conn = pool.acquire().await?;
-    let mut key = if let Some(uuid) = item {
+    let barcoded = match item {
+        None => released(&mut conn, d).await?,
+        Some(_) => None,
+    };
+    let mut key = if let Some(key) = barcoded {
+        key
+    } else if let Some(uuid) = item {
         // A search result or candidate that the client picked.
         let Some(found) = lookup::record(&mut conn, uuid).await? else {
             return Ok(Answer::Expired);
@@ -809,6 +815,105 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
 
 /// The MusicBrainz release with a store album's barcode. It is checked like the
 /// store's own record. Releases of two albums say nothing.
+/// The MusicBrainz record that an album's barcode proves. A release with the
+/// code must have our artist and our title, its own and not only its group's.
+/// Several releases of one group answer with the group.
+///
+/// Without a code, a release title that is exactly ours leads to its group,
+/// when the group has another title and the year agrees.
+async fn released(conn: &mut PgConnection, d: &lookup::Discovery) -> Result<Option<SourceKey>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        uuid: Uuid,
+        group_uuid: Option<Uuid>,
+        title: String,
+        credit: Option<String>,
+        date: Option<String>,
+        group_title: Option<String>,
+    }
+    let hints = d.hints.as_ref();
+    let code = hints.and_then(|h| h.barcode.as_deref());
+    let (Some(artist), Some(title)) = (hints.and_then(|h| h.artist.as_deref()), d.query.as_deref())
+    else {
+        return Ok(None);
+    };
+    if d.kind != "release_group" || !d.ids.is_empty() {
+        return Ok(None);
+    }
+    const FOUND: &str = "SELECT i.uuid,g.uuid AS group_uuid,i.title,c.credit,i.date,
+            g.title AS group_title
+         FROM releases r JOIN items i ON i.id=r.item_id
+         LEFT JOIN items g ON g.id=r.album_id
+         LEFT JOIN LATERAL (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position) AS credit
+             FROM artist_credit_names n WHERE n.artist_credit_id=r.artist_credit_id) c ON true
+         WHERE EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id) AND ";
+    let rows: Vec<Row> = if let Some(code) = code {
+        // One code is written with and without its leading zeros.
+        let short = code.trim_start_matches('0');
+        let mut codes = vec![code.to_owned(), short.to_owned()];
+        codes.extend([12, 13, 14].map(|width| format!("{short:0>width$}")));
+        let sql = format!("{FOUND}r.barcode=ANY($1) ORDER BY i.uuid LIMIT 100");
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(codes)
+            .fetch_all(conn)
+            .await?
+    } else if d.year.is_some() {
+        let sql = format!(
+            "{FOUND}i.kind='release' AND fold(i.title)=fold($1) ORDER BY i.uuid LIMIT 1000"
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(title)
+            .fetch_all(conn)
+            .await?
+    } else {
+        return Ok(None);
+    };
+    // A cut list can hide another group of the same title.
+    if rows.len() == 1000 {
+        return Ok(None);
+    }
+    let mut wanted = store_search::Wanted::new(title, Some(artist), None);
+    wanted.readings = store_search::untagged(title);
+    let fitting: Vec<&Row> = rows
+        .iter()
+        .filter(|row| {
+            row.credit
+                .as_deref()
+                .is_some_and(|credit| store_search::release_names(&wanted, &row.title, credit))
+        })
+        .collect();
+    let Some(first) = fitting.first() else {
+        return Ok(None);
+    };
+    if fitting.iter().any(|row| row.group_uuid != first.group_uuid) {
+        return Ok(None);
+    }
+    if code.is_none() {
+        let year = |date: &Option<String>| date.as_deref()?.get(..4)?.parse::<i32>().ok();
+        let apart = first
+            .group_title
+            .as_deref()
+            .is_some_and(|group| group.to_lowercase() != wanted.title);
+        if !apart || !fitting.iter().any(|row| year(&row.date) == d.year) {
+            return Ok(None);
+        }
+        return Ok(first.group_uuid.map(|group| {
+            SourceKey::new("musicbrainz", "release_group", &group.to_string(), "und")
+        }));
+    }
+    let (kind, uuid) = match (fitting.len(), first.group_uuid) {
+        (1, _) => ("release", first.uuid),
+        (_, Some(group)) => ("release_group", group),
+        (_, None) => return Ok(None),
+    };
+    Ok(Some(SourceKey::new(
+        "musicbrainz",
+        kind,
+        &uuid.to_string(),
+        "und",
+    )))
+}
+
 async fn barcoded(
     conn: &mut PgConnection,
     code: &str,
