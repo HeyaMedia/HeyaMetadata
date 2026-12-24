@@ -137,6 +137,8 @@ impl Picture {
             width: size(self.width),
             height: size(self.height),
             likes: size(self.likes),
+            votes: None,
+            score: None,
         }
     }
 }

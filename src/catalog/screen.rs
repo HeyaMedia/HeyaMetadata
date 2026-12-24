@@ -57,7 +57,18 @@ pub fn image(source: &str, category: &str, path: String, meta: &Value) -> Image 
         } else {
             None
         },
+        votes: voted(source, meta).map(|v| v.0),
+        score: voted(source, meta).map(|v| v.1),
     }
+}
+
+/// The votes for a TMDB picture and their average. It says 0 where nobody voted.
+pub(crate) fn voted(source: &str, meta: &Value) -> Option<(u32, f64)> {
+    let votes = unsigned(&meta["vote_count"]).filter(|&v| v > 0)?;
+    let score = meta["vote_average"]
+        .as_f64()
+        .filter(|&v| (0.0..=10.0).contains(&v))?;
+    (source == "tmdb").then_some((votes, score))
 }
 
 pub fn common(v: &Value, lang: &str, person: bool) -> Facts {

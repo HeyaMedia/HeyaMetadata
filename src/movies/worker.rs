@@ -753,6 +753,76 @@ pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) 
     Ok(())
 }
 
+/// Give the saved pictures the votes that their kept TMDB answers hold. An
+/// item whose pictures gained any is named in the change list once per answer.
+pub async fn picture_votes(pool: &PgPool, limit: Option<i64>, per_minute: u32) -> Result<()> {
+    let mut left = limit.unwrap_or(i64::MAX);
+    let (mut after, mut read, mut changed) = (0, 0u64, 0u64);
+    while left > 0 {
+        let rows: Vec<(i32, i32, Vec<u8>)> = sqlx::query_as(
+            "SELECT s.id,s.item_id,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+             WHERE s.id>$1 AND s.provider='tmdb' AND s.item_id IS NOT NULL
+               AND s.section IN ('movie','tv','anime','season','anime_season')
+             ORDER BY s.id LIMIT $2",
+        )
+        .bind(after)
+        .bind(left.min(50))
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.0;
+        left -= rows.len() as i64;
+        for (source, item, body) in &rows {
+            read += 1;
+            let body = sources::unpack(body)?;
+            let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                tracing::warn!(source, "a kept answer is not JSON");
+                continue;
+            };
+            let (mut urls, mut votes, mut scores) = (Vec::new(), Vec::new(), Vec::new());
+            for kind in ["posters", "backdrops", "logos"] {
+                for entry in answer["images"][kind].as_array().into_iter().flatten() {
+                    if let (Some(path), Some((count, score))) = (
+                        entry["file_path"].as_str(),
+                        crate::catalog::screen::voted("tmdb", entry),
+                    ) {
+                        urls.push(path.to_owned());
+                        votes.push(count.min(i32::MAX as u32) as i32);
+                        scores.push(score as f32);
+                    }
+                }
+            }
+            if urls.is_empty() {
+                continue;
+            }
+            let mut tx = pool.begin().await?;
+            let gained = sqlx::query(
+                "UPDATE artwork a SET votes=v.votes,score=v.score
+                 FROM unnest($2::text[],$3::int[],$4::real[]) v(url,votes,score)
+                 WHERE a.item_id=$1 AND a.provider='tmdb' AND a.url=v.url
+                   AND (a.votes,a.score) IS DISTINCT FROM (v.votes,v.score)",
+            )
+            .bind(item)
+            .bind(&urls)
+            .bind(&votes)
+            .bind(&scores)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if gained > 0 {
+                crate::items::changed_many(&mut tx, &[*item]).await?;
+                changed += 1;
+            }
+            tx.commit().await?;
+            if gained > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(60) / per_minute).await;
+            }
+        }
+        println!("through source {after} · {read} read · {changed} items changed");
+    }
+    Ok(())
+}
+
 /// One kept answer. False when its adapter cannot read it.
 async fn again(pool: &PgPool, row: &Kept) -> Result<bool> {
     let key = row.claim.address();

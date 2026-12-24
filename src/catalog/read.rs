@@ -283,6 +283,8 @@ struct Picture {
     width: Option<i32>,
     height: Option<i32>,
     likes: Option<i32>,
+    votes: Option<i32>,
+    score: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -565,7 +567,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
         part(
             "pictures",
             "SELECT a.item_id,a.provider,a.type,a.url,a.thumbnail_url,l.code AS language,a.width,
-               a.height,a.likes FROM artwork a LEFT JOIN terms l ON l.id=a.language_id
+               a.height,a.likes,a.votes,a.score::float8 AS score FROM artwork a LEFT JOIN terms l ON l.id=a.language_id
              WHERE a.item_id=ANY($1) ORDER BY a.item_id,a.type,a.position,a.id",
         ),
         part(
@@ -901,6 +903,8 @@ async fn read(
                     width: size(p.width),
                     height: size(p.height),
                     likes: size(p.likes),
+                    votes: size(p.votes),
+                    score: p.score,
                 };
                 (rank, image)
             })

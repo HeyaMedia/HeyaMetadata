@@ -15,7 +15,7 @@ use uuid::Uuid;
 pub use crate::sources::SourceKey;
 pub use provider::Provider;
 pub(crate) use provider::{Outcome, answered};
-pub use worker::{fingerprint, park_abandoned, reparse, run};
+pub use worker::{fingerprint, park_abandoned, picture_votes, reparse, run};
 
 use crate::sources;
 

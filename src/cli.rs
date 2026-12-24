@@ -66,6 +66,16 @@ pub enum Command {
         #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
         limit: Option<i64>,
     },
+    /// Read the votes for pictures from the kept TMDB answers of films, series,
+    /// anime and seasons. Nothing else is changed and no provider is asked.
+    PictureVotes {
+        /// Stop after this many answers.
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
+        limit: Option<i64>,
+        /// The most items that change in a minute.
+        #[arg(long, default_value_t = 300, value_parser=clap::value_parser!(u32).range(1..))]
+        per_minute: u32,
+    },
     /// Apply embedded database and River migrations.
     Migrate,
     /// Run a file of SQL steps against the database of the service.

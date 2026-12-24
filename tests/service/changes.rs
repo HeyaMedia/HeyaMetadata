@@ -297,3 +297,61 @@ async fn an_item_has_one_row_and_a_reader_misses_nothing() {
     );
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn pictures_carry_the_votes_of_the_kept_answer() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let stub = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "voter"]).await;
+    let running = service.start("serve").await;
+    let worker = service.start("worker").await;
+    let api = running.api();
+    let picture = |path: &str, votes: u32| {
+        json!({"file_path":path,"iso_639_1":"en","width":500,"height":750,
+            "vote_count":votes,"vote_average":6.5})
+    };
+    stub.reply(
+        77,
+        200,
+        json!({"title":"Voted","images":{"posters":[picture("/liked.jpg",12),picture("/other.jpg",0)]}}),
+    );
+    let film = api.discover(&token, "movie", "77").await;
+    let votes =
+        "SELECT string_agg(url||'='||coalesce(votes::text,'-'),',' ORDER BY url) FROM artwork
+                 WHERE url IN ('/liked.jpg','/other.jpg')";
+    eventually("the pictures are saved", async || {
+        (db.sql(votes).await == "/liked.jpg=12,/other.jpg=-").then_some(())
+    })
+    .await;
+    let before = document(&api, &token, json!({"id": film})).await;
+    worker.stop().await;
+
+    // As saved before votes were kept.
+    db.sql("UPDATE artwork SET votes=NULL,score=NULL").await;
+    let changes = "SELECT last_change FROM service";
+    let at = db.sql(changes).await;
+    service.cli(&["picture-votes"]).await;
+    assert_eq!(db.sql(votes).await, "/liked.jpg=12,/other.jpg=-");
+    assert_ne!(db.sql(changes).await, at, "the media server hears of it");
+    // A second run finds nothing to do.
+    let at = db.sql(changes).await;
+    service.cli(&["picture-votes"]).await;
+    assert_eq!(db.sql(changes).await, at);
+    let after = document(&api, &token, json!({"id": film})).await;
+    let pictures = api.authenticated(&token, &address(&after), 200).await;
+    let text = pictures.to_string();
+    assert!(
+        text.contains("\"votes\":12") && text.contains("\"score\":6.5"),
+        "{text}"
+    );
+    // The same votes came back, so it is the same document as before.
+    assert_eq!(before["version"], after["version"]);
+    running.stop().await;
+}

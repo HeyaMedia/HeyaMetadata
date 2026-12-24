@@ -478,25 +478,31 @@ async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Resul
     let size = |v: Option<u32>| v.map(|v| v.min(i32::MAX as u32) as i32);
     let changed: i64 = sqlx::query_scalar(
         "WITH want AS (
-           SELECT * FROM unnest($3::text[],$4::text[],$5::text[],$6::int2[],$7::int[],$8::int[],$9::int[])
-             WITH ORDINALITY w(type,url,thumbnail,language_id,width,height,likes,n)
+           SELECT * FROM unnest($3::text[],$4::text[],$5::text[],$6::int2[],$7::int[],$8::int[],$9::int[],
+               $11::int[],$12::real[])
+             WITH ORDINALITY w(type,url,thumbnail,language_id,width,height,likes,votes,score,n)
          ), del AS (
            DELETE FROM artwork a WHERE $10 AND a.item_id=$1 AND a.provider=$2
              AND a.type IN (SELECT type FROM want)
              AND NOT EXISTS (SELECT FROM want w WHERE w.type=a.type AND w.url=a.url) RETURNING 1
          ), up AS (
-           INSERT INTO artwork(item_id,provider,type,url,thumbnail_url,language_id,width,height,likes,position)
-           SELECT $1,$2,type,url,thumbnail,language_id,width,height,likes,n FROM want w
+           INSERT INTO artwork(item_id,provider,type,url,thumbnail_url,language_id,width,height,likes,votes,score,position)
+           SELECT $1,$2,type,url,thumbnail,language_id,width,height,likes,votes,score,n FROM want w
            WHERE NOT EXISTS (SELECT FROM artwork a WHERE a.item_id=$1 AND a.provider=$2
              AND a.type=w.type AND a.url=w.url
              AND (a.thumbnail_url,a.language_id,a.width,a.height,a.likes)
-               IS NOT DISTINCT FROM (w.thumbnail,w.language_id,w.width,w.height,w.likes))
+               IS NOT DISTINCT FROM (w.thumbnail,w.language_id,w.width,w.height,w.likes)
+             AND (w.votes IS NULL OR (a.votes,a.score) IS NOT DISTINCT FROM (w.votes,w.score)))
            ON CONFLICT (item_id,provider,type,url) DO UPDATE SET
              thumbnail_url=excluded.thumbnail_url,language_id=excluded.language_id,
-             width=excluded.width,height=excluded.height,likes=excluded.likes,position=excluded.position
+             width=excluded.width,height=excluded.height,likes=excluded.likes,position=excluded.position,
+             -- An answer that names a picture without its votes keeps them.
+             votes=coalesce(excluded.votes,artwork.votes),score=coalesce(excluded.score,artwork.score)
              WHERE (artwork.thumbnail_url,artwork.language_id,artwork.width,artwork.height,artwork.likes)
                IS DISTINCT FROM (excluded.thumbnail_url,excluded.language_id,excluded.width,
                  excluded.height,excluded.likes)
+               OR excluded.votes IS NOT NULL
+                 AND (artwork.votes,artwork.score) IS DISTINCT FROM (excluded.votes,excluded.score)
            RETURNING 1
          ) SELECT (SELECT count(*) FROM del)+(SELECT count(*) FROM up)",
     )
@@ -520,6 +526,13 @@ async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Resul
     .bind(wanted.iter().map(|i| size(i.height)).collect::<Vec<_>>())
     .bind(wanted.iter().map(|i| size(i.likes)).collect::<Vec<_>>())
     .bind(item.full)
+    .bind(wanted.iter().map(|i| size(i.votes)).collect::<Vec<_>>())
+    .bind(
+        wanted
+            .iter()
+            .map(|i| i.score.map(|s| s as f32))
+            .collect::<Vec<_>>(),
+    )
     .fetch_one(&mut **tx)
     .await?;
     Ok(changed as u64)

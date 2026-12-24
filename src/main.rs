@@ -84,6 +84,9 @@ async fn start() -> Result<()> {
         Command::Reparse { provider, limit } => {
             movies::reparse(&pool, provider.as_deref(), limit).await?;
         }
+        Command::PictureVotes { limit, per_minute } => {
+            movies::picture_votes(&pool, limit, per_minute).await?;
+        }
         Command::QueuePing => {
             let id = jobs::ping(pool.clone()).await?;
             println!("Queued probe {id}");
