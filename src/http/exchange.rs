@@ -19,10 +19,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use heya_metadata_api::{
-    Document, DocumentAddress, Exchange, ExchangeLookup, ExchangePage, ExchangeRecord,
-    LookupAnswer, LookupResult, LookupState, RecordAnswer, Search, SearchAnswer,
+    Document, DocumentAddress, EditionsSearch, Exchange, ExchangeLookup, ExchangePage,
+    ExchangeRecord, LookupAnswer, LookupResult, LookupState, RecordAnswer, Search, SearchAnswer,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
@@ -84,13 +84,15 @@ async fn exchange(
         + input.receipts.len()
         + input.searches.len()
         + input.records.len()
-        + input.editions.len();
+        + input.editions.len()
+        + input.store_searches.len();
     if asked == 0
         || input.lookups.len() > 64
         || input.receipts.len() > 64
         || input.searches.len() > 32
         || input.records.len() > 64
         || input.editions.len() > 50
+        || input.store_searches.len() > 50
     {
         return Err(catalog::invalid());
     }
@@ -110,7 +112,8 @@ async fn exchange(
     let conditional = input.records.iter().filter(|r| r.etag.is_some()).count();
     let saved = input.records.iter().filter(|r| r.saved).count();
     let albums = input.editions.len();
-    let (lookups, receipts, searches, records, found_editions) = tokio::join!(
+    let sought = input.store_searches.len();
+    let (lookups, receipts, searches, records, found_editions, store_searches) = tokio::join!(
         stream::iter(input.lookups)
             .map(|ask| submit(&pool, &jobs, actor, ask))
             .buffered(AT_ONCE)
@@ -125,6 +128,10 @@ async fn exchange(
             .collect::<Vec<_>>(),
         records(&pool, &jobs, actor, &input.records),
         editions::exchange(&pool, &input.editions),
+        stream::iter(input.store_searches)
+            .map(|id| editions::search(&pool, &jobs, id))
+            .buffered(AT_ONCE)
+            .try_collect::<Vec<_>>(),
     );
     let mut page = ExchangePage {
         lookups,
@@ -132,6 +139,11 @@ async fn exchange(
         searches,
         records: records?,
         editions: found_editions.map_err(ApiError::unavailable)?,
+        store_searches: store_searches
+            .map_err(ApiError::unavailable)?
+            .into_iter()
+            .map(|state| EditionsSearch { state })
+            .collect(),
     };
     // Say at once where the records that were found can be read. A receipt
     // that is done changed its record.
@@ -177,6 +189,7 @@ async fn exchange(
         conditional,
         saved,
         albums,
+        sought,
         references = page
             .records
             .iter()
