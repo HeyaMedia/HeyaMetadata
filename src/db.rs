@@ -17,21 +17,7 @@ const SCHEMA: &str = "heya";
 // trigger then numbers them under the row lock of `service`, which lasts until
 // the commit is done. A reader that saw a position can never later miss a
 // smaller one. The objects are temporary, so other releases never see them.
-const PENDING_CHANGES: &str = "
-CREATE TEMPORARY TABLE pending_change(
-    item_uuid uuid NOT NULL, action text NOT NULL, merged_into uuid
-) ON COMMIT DELETE ROWS;
-CREATE FUNCTION pg_temp.number_change() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE position bigint;
-BEGIN
-    UPDATE service SET last_change=last_change+1 RETURNING last_change INTO position;
-    INSERT INTO changes(id,item_uuid,action,merged_into)
-        VALUES (position,NEW.item_uuid,NEW.action,NEW.merged_into);
-    RETURN NULL;
-END $$;
-CREATE CONSTRAINT TRIGGER number_change AFTER INSERT ON pending_change
-    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.number_change();
-";
+const PENDING_CHANGES: &str = include_str!("pending_changes.sql");
 
 pub async fn connect() -> Result<PgPool> {
     let url = env::var("HEYA_METADATA_DATABASE_URL")

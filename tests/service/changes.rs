@@ -223,3 +223,77 @@ async fn changes_documents_merges_and_retirements() {
     worker.stop().await;
     running.stop().await;
 }
+
+/// The trigger that the service gives every connection of its own.
+const PENDING: &str = include_str!("../../src/pending_changes.sql");
+
+/// Changes for these items, numbered by one commit after a short wait.
+fn commit(items: &[&str]) -> String {
+    let rows = items
+        .iter()
+        .map(|item| format!("INSERT INTO pending_change VALUES('{item}','changed',NULL);"))
+        .collect::<String>();
+    format!("BEGIN; {rows} SELECT pg_sleep(0.3); COMMIT;")
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_item_has_one_row_and_a_reader_misses_nothing() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "reader"]).await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let [a, b, c] = [
+        "00000000-0000-4000-8000-00000000000a",
+        "00000000-0000-4000-8000-00000000000b",
+        "00000000-0000-4000-8000-00000000000c",
+    ];
+    for item in [a, b, c] {
+        db.sql(&format!("{PENDING} {}", commit(&[item]))).await;
+    }
+    let first = changes(&api, &token, "?limit=1").await;
+    assert_eq!(first["changes"][0]["entity_id"], a, "{first}");
+    let stream = first["stream_id"].as_str().unwrap();
+    // The row that the reader would read next goes further on.
+    db.sql(&format!("{PENDING} {}", commit(&[b]))).await;
+    let mut after = first["next"].as_i64().unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let query = format!("?stream_id={stream}&after={after}&limit=1");
+        let page = changes(&api, &token, &query).await;
+        seen.extend(page["changes"].as_array().unwrap().iter().cloned());
+        after = page["next"].as_i64().unwrap();
+        if page["next"] == page["head"] {
+            break;
+        }
+    }
+    let named: Vec<_> = seen.iter().map(|e| e["entity_id"].clone()).collect();
+    assert_eq!(named, [c, b], "{seen:?}");
+    assert_eq!(db.sql("SELECT count(*) FROM changes").await, "3");
+
+    // Two commits with the same items in the other order both go through.
+    for _ in 0..5 {
+        let one = format!("{PENDING} {}", commit(&[a, b]));
+        let other = format!("{PENDING} {}", commit(&[b, a]));
+        tokio::join!(db.sql(&one), db.sql(&other));
+    }
+    assert_eq!(db.sql("SELECT count(*) FROM changes").await, "3");
+
+    // A merge stays when the item that was merged away is named again.
+    db.sql(&format!(
+        "{PENDING} BEGIN; INSERT INTO pending_change VALUES('{c}','merged','{a}'); COMMIT; {}",
+        commit(&[c])
+    ))
+    .await;
+    assert_eq!(
+        db.sql(&format!(
+            "SELECT string_agg(action,',' ORDER BY id) FROM changes WHERE item_uuid='{c}'"
+        ))
+        .await,
+        "merged,changed"
+    );
+    running.stop().await;
+}

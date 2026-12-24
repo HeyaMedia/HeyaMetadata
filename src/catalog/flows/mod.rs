@@ -1553,6 +1553,12 @@ pub(crate) async fn cleanup(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
     // Only a prefix goes, so that a reader knows what it can no longer see.
+    // Whoever numbers a change locks the row of `service` first and deletes
+    // rows of the list after it. This takes them in the same order.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT FROM service FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "WITH prefix AS (
             SELECT id,max(changed_at) OVER (ORDER BY id) AS newest FROM changes ORDER BY id LIMIT 1000
@@ -1562,8 +1568,9 @@ pub(crate) async fn cleanup(pool: &PgPool) -> Result<()> {
          )
          UPDATE service SET oldest_change=(SELECT max(id) FROM removed) WHERE EXISTS(SELECT FROM removed)",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     sqlx::query(
         "DELETE FROM provider_charges c USING provider_budgets b WHERE b.provider=c.provider
          AND c.started_at<CASE b.period WHEN 'rolling_day' THEN now()-interval '24 hours'
