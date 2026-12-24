@@ -9,7 +9,7 @@ use crate::{
 use anyhow::Result;
 use heya_metadata_api::{
     BarcodeRelease, BarcodeReleases, EDITIONS, EditionSong, EditionsAnswer, EditionsAsk,
-    EditionsSearchState, ReleaseEdition, ReleaseEditions,
+    EditionsSearchState, RecordingVersion, RecordingVersions, ReleaseEdition, ReleaseEditions,
 };
 use riverqueue::Client;
 use sha2::{Digest, Sha256};
@@ -311,6 +311,52 @@ pub(crate) async fn barcode(pool: &PgPool, code: &str) -> Result<BarcodeReleases
                 title,
                 artists,
             })
+            .collect(),
+    })
+}
+
+/// Other recordings of a recording's artists with one of two titles, from saved
+/// data, with the albums that hold each.
+pub(crate) async fn versions(
+    pool: &PgPool,
+    id: Uuid,
+    title: &str,
+    also: &str,
+) -> Result<RecordingVersions> {
+    let rows: Vec<(Uuid, String, Option<String>, Option<i64>, Vec<String>)> = sqlx::query_as(
+        "WITH here AS (
+            SELECT s.item_id,n.artist_id FROM items i JOIN songs s ON s.item_id=i.id
+            JOIN artist_credit_names n ON n.artist_credit_id=s.artist_credit_id
+            WHERE i.uuid=$1
+         )
+         SELECT i.uuid,i.title,i.disambiguation,s.length_ms::bigint,
+            array(SELECT DISTINCT g.title FROM tracks t JOIN releases r ON r.item_id=t.release_id
+                  JOIN items g ON g.id=r.album_id WHERE t.song_id=i.id LIMIT 50)
+         FROM items i JOIN songs s ON s.item_id=i.id
+         WHERE i.kind='song' AND (fold(i.title)=fold($2) OR fold(i.title)=fold($3))
+           AND i.id NOT IN (SELECT item_id FROM here)
+           AND EXISTS (SELECT 1 FROM artist_credit_names n
+               WHERE n.artist_credit_id=s.artist_credit_id
+                 AND n.artist_id IN (SELECT artist_id FROM here))
+         ORDER BY i.uuid LIMIT 100",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(also)
+    .fetch_all(pool)
+    .await?;
+    Ok(RecordingVersions {
+        recordings: rows
+            .into_iter()
+            .map(
+                |(id, title, disambiguation, length_ms, albums)| RecordingVersion {
+                    id,
+                    title,
+                    disambiguation,
+                    length_ms,
+                    albums,
+                },
+            )
             .collect(),
     })
 }

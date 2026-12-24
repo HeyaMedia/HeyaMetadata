@@ -23,7 +23,7 @@ use axum::{
 };
 use heya_metadata_api::{
     AnimeTitle, BarcodeReleases, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery,
-    RecordingMatch, ReleaseEditions, Search, Selection,
+    RecordingMatch, RecordingVersions, ReleaseEditions, Search, Selection,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
@@ -123,6 +123,14 @@ pub fn routes() -> ApiRouter<PgPool> {
                 auth(op).id("barcodeReleases").summary("Find releases by barcode")
                     .description("The saved MusicBrainz releases with a barcode of 8 to 14 digits, written with or without leading zeros, with their release group and credited names. At most 25. Nothing is queued or fetched.")
                     .response::<200, Json<BarcodeReleases>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/versions",
+            get_with(recording_versions, |op| {
+                auth(op).id("recordingVersions").summary("Find other versions of a recording")
+                    .description("Other saved recordings by an artist of this recording whose title is `title` or `also`, with length, disambiguation and the albums that hold them. At most 100. Nothing is queued or fetched.")
+                    .response::<200, Json<RecordingVersions>>()
             }),
         )
         .api_route(
@@ -607,6 +615,27 @@ async fn editions(
     let body = serde_json::to_vec(&found).map_err(ApiError::unavailable)?;
     let tag = format!("\"{}\"", hex::encode(Sha256::digest(body)));
     shared::conditional(headers, tag, found, true)
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
+struct VersionQuery {
+    title: String,
+    also: String,
+}
+
+async fn recording_versions(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<VersionQuery>,
+) -> Result<Json<RecordingVersions>, ApiError> {
+    if q.title.len() > 500 || q.also.len() > 500 {
+        return Err(invalid());
+    }
+    catalog::editions::versions(&pool, id, &q.title, &q.also)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn barcode_releases(
