@@ -39,7 +39,7 @@ fn sources(directory: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
             sources(&path, snapshot)?;
         } else if matches!(
             path.extension().and_then(|ext| ext.to_str()),
-            Some("rs" | "sql" | "html")
+            Some("rs" | "sql" | "html" | "yaml" | "yml")
         ) {
             remember(&path, snapshot)?;
         }
@@ -56,7 +56,8 @@ fn snapshot(launch: &Launch) -> io::Result<Snapshot> {
         for name in ["Cargo.toml", "build.rs"] {
             remember(&package.join(name), &mut snapshot)?;
         }
-        for name in ["src", "migrations"] {
+        // The viewing order files are compiled in.
+        for name in ["src", "migrations", "viewing-orders"] {
             sources(&package.join(name), &mut snapshot)?;
         }
     }
