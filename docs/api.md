@@ -217,6 +217,8 @@ One agreeing song resolves without selection. `POST /v1/discoveries` returns `re
 
 A number also chooses between several recordings of one song that MusicBrainz cannot tell apart, such as the explicit and the clean one. The service asks Deezer for the number and keeps the one recording with its ISRC. When the ISRC fits none or several, the answer offers the same recordings as without the number.
 
+Some albums are entered twice. Two release groups with the same artist, title and date that share a barcode or a list of songs are offered once.
+
 For an album, send `hints.barcode` when its files name one: 8 to 14 digits. A MusicBrainz release with that code answers the lookup when its artist and its own title agree too, even where its release group has another title. When several releases of one group agree, the group answers. A code without an agreeing artist and title is ignored. Without a barcode, a release whose title is exactly yours leads to its group, when the group has another title, one of its releases has your year and no other group has such a release.
 
 For an album, send `hints.track_seconds` with up to 200 song lengths. An album that a store search finds then binds only when every one of your songs has one there that is at most a tenth longer or shorter. Otherwise it returns `needs_selection` with that album. A song search allows the same tenth.

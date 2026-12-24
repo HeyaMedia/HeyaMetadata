@@ -435,6 +435,7 @@ async fn answer(
         match lookup::plan(&mut conn, d, language, local).await? {
             Plan::Ready(item) => return Ok(Answer::Ready(item)),
             Plan::Select(mut hits) => {
+                once(&mut conn, &d.kind, &mut hits).await?;
                 for hit in &mut hits {
                     hit.exact = false;
                 }
@@ -481,6 +482,7 @@ async fn answer(
         let ids = items::by_uuid(&mut conn, &wanted).await?;
         let ids: Vec<i32> = wanted.iter().filter_map(|u| ids.get(u).copied()).collect();
         let mut hits = lookup::hits(&mut conn, &ids).await?;
+        once(&mut conn, &d.kind, &mut hits).await?;
         for hit in &mut hits {
             hit.candidate = hit.id;
         }
@@ -815,6 +817,82 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
 
 /// The MusicBrainz release with a store album's barcode. It is checked like the
 /// store's own record. Releases of two albums say nothing.
+/// Offer an album that was entered twice only once. Two release groups are one
+/// album when artist, title and date agree and they share a barcode or a list of
+/// songs. The one with MusicBrainz and song lengths stays, then the one with
+/// more editions, then the older one.
+async fn once(conn: &mut PgConnection, kind: &str, hits: &mut Vec<Hit>) -> Result<()> {
+    if kind != "release_group" || hits.len() < 2 {
+        return Ok(());
+    }
+    #[derive(sqlx::FromRow)]
+    struct Group {
+        uuid: Uuid,
+        id: i32,
+        musicbrainz: bool,
+        measured: bool,
+        editions: i64,
+        codes: Vec<String>,
+        lists: Vec<String>,
+    }
+    fn plain(text: &str) -> String {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let name = |hit: &Hit| {
+        Some((
+            plain(&hit.title),
+            plain(hit.artist.as_deref()?),
+            hit.date.clone().filter(|date| !date.is_empty())?,
+        ))
+    };
+    let ids: Vec<Uuid> = hits.iter().filter_map(|hit| hit.id).collect();
+    let found: Vec<Group> = sqlx::query_as(
+        "SELECT i.uuid,i.id,
+            EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id) AS musicbrainz,
+            EXISTS (SELECT FROM releases r JOIN tracks t ON t.release_id=r.item_id
+                    LEFT JOIN songs s ON s.item_id=t.song_id
+                    WHERE r.album_id=i.id AND coalesce(t.length_ms,s.length_ms)>0) AS measured,
+            (SELECT count(*) FROM releases r WHERE r.album_id=i.id) AS editions,
+            array(SELECT DISTINCT ltrim(r.barcode,'0') FROM releases r
+                  WHERE r.album_id=i.id AND ltrim(r.barcode,'0')<>'') AS codes,
+            array(SELECT string_agg(fold(coalesce(t.title,n.title,'')),chr(10)
+                      ORDER BY t.disc_id,t.position)
+                  FROM releases r JOIN tracks t ON t.release_id=r.item_id
+                  LEFT JOIN items n ON n.id=t.song_id
+                  WHERE r.album_id=i.id GROUP BY r.item_id LIMIT 50) AS lists
+         FROM items i WHERE i.uuid=ANY($1) AND i.kind='album'",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await?;
+    let better = |a: &Group, b: &Group| {
+        (a.musicbrainz, a.measured, a.editions, -a.id)
+            > (b.musicbrainz, b.measured, b.editions, -b.id)
+    };
+    let mut dropped: Vec<Uuid> = Vec::new();
+    for (at, hit) in hits.iter().enumerate() {
+        for other in &hits[at + 1..] {
+            if name(hit).is_none() || name(hit) != name(other) {
+                continue;
+            }
+            let group = |hit: &Hit| found.iter().find(|group| Some(group.uuid) == hit.id);
+            let (Some(a), Some(b)) = (group(hit), group(other)) else {
+                continue;
+            };
+            let same = a.codes.iter().any(|code| b.codes.contains(code))
+                || a.lists.iter().any(|list| b.lists.contains(list));
+            if same {
+                dropped.push(if better(a, b) { b.uuid } else { a.uuid });
+            }
+        }
+    }
+    hits.retain(|hit| hit.id.is_none_or(|id| !dropped.contains(&id)));
+    Ok(())
+}
+
 /// The MusicBrainz record that an album's barcode proves. A release with the
 /// code must have our artist and our title, its own and not only its group's.
 /// Several releases of one group answer with the group.
