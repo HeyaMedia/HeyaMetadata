@@ -1,3 +1,4 @@
+use heya_metadata_api::StoppedProvider;
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
@@ -76,6 +77,37 @@ pub struct Provider {
     pub quota_remaining: Option<i64>,
     pub next_credit_seconds: Option<i64>,
 }
+
+/// Whether the provider `p` is not asked now. The gap between two ordinary
+/// requests does not count.
+const STOP: &str = "SELECT p.paused OR p.next_start_at>now()+interval '5 seconds'
+           OR (p.blocked_until>now() AND p.blocked_until<>'infinity') AS now";
+
+/// The providers that are not asked now, for the installations.
+pub async fn stopped(pool: &PgPool) -> sqlx::Result<Vec<StoppedProvider>> {
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT p.provider,p.reason,to_char(p.reason_since AT TIME ZONE 'UTC',{RFC3339}),
+               CASE WHEN NOT p.paused THEN to_char(greatest(p.next_start_at,
+                 nullif(p.blocked_until,'infinity')) AT TIME ZONE 'UTC',{RFC3339}) END
+             FROM providers p CROSS JOIN LATERAL ({STOP}) stop
+             WHERE stop.now ORDER BY p.provider"
+        )))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(provider, reason, since, until)| StoppedProvider {
+            provider,
+            reason,
+            since,
+            until,
+        })
+        .collect())
+}
+
+const RFC3339: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS"Z"'"#;
+
 pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
     // Small reads that do not depend on each other, asked at the same time.
     let queue = sqlx::query_as::<_, Queue>(
@@ -117,14 +149,13 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
            coalesce(greatest(ceil(extract(epoch FROM greatest(p.next_start_at,
              nullif(p.blocked_until,'infinity'))-now())),0),0)::bigint AS cooldown_seconds,
            CASE WHEN stop.now THEN p.reason END AS reason,
-           CASE WHEN stop.now THEN to_char(p.reason_since AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END AS since,
+           CASE WHEN stop.now THEN to_char(p.reason_since AT TIME ZONE 'UTC',{RFC3339}) END AS since,
            q.period AS quota_period,q.allowance AS quota_limit,q.used::bigint AS quota_used,
            q.remaining::bigint AS quota_remaining,
            ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
            s.pending,s.deferred,s.failed
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
-         CROSS JOIN LATERAL (SELECT p.paused OR p.next_start_at>now()+interval '5 seconds'
-           OR (p.blocked_until>now() AND p.blocked_until<>'infinity') AS now) stop
+         CROSS JOIN LATERAL ({STOP}) stop
          CROSS JOIN LATERAL (SELECT
            (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting')
              +(SELECT count(*) FROM sources WHERE provider=p.provider AND state='running') AS pending,

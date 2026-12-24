@@ -13,7 +13,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use heya_metadata_api::{ClientLimits, CompletionPage, Cursor, Lookup, LookupResult, LookupState};
+use heya_metadata_api::{
+    ClientLimits, CompletionPage, Cursor, Lookup, LookupResult, LookupState, StoppedProvider,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -40,6 +42,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("clientLimits").summary("Read this installation's limits")
             .description("The queue limit counts lookups waiting on providers. The request limit counts requests in progress. Pace lookups by both; a 429 names the one that was hit (queue_full or too_many_requests) and carries Retry-After.")
             .response::<200,Json<ClientLimits>>()))
+        .api_route("/v1/providers/stopped",get_with(stopped,|op|authenticated("Requests",op)
+            .id("stoppedProviders").summary("Read the providers that are not asked now")
+            .description("Empty while everything runs. Items that need a stopped provider wait and go on by themselves.")
+            .response::<200,Json<Vec<StoppedProvider>>>()))
         .api_route("/v1/completions",get_with(completions,|op|authenticated("Requests",op)
             .id("lookupCompletions").summary("Read private lookup completions")
             .description("Read lookups that finished after returning pending. Immediate outcomes remain available by ID. Use this installation's own stream_id and after=next. On 409, reconcile outstanding lookups by ID. Catalogue revisions use a separate cursor on /v1/changes.")
@@ -113,6 +119,16 @@ async fn limits(
         requests_open: crate::limits::requests_open(&request),
         request_limit: crate::limits::CLIENT_REQUESTS,
     }))
+}
+
+async fn stopped(
+    _: Actor,
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<StoppedProvider>>, ApiError> {
+    crate::stats::stopped(&pool)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 fn reply(result: anyhow::Result<Submission>) -> Result<Response, ApiError> {
