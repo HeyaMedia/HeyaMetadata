@@ -323,7 +323,14 @@ async fn kube_fields(
         "-o",
         &template,
     ]);
-    let output = timeout(Duration::from_secs(15), kubectl.output()).await??;
+    let output = timeout(Duration::from_secs(15), kubectl.output())
+        .await
+        .with_context(|| {
+            format!(
+                "No answer from Kubernetes within 15 s while reading {name}. \
+                 Away from home, name the other address in HEYA_KUBECONFIG."
+            )
+        })??;
     ensure!(
         output.status.success(),
         "Could not read {name} from Kubernetes ({})",
