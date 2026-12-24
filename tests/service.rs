@@ -26,6 +26,8 @@ mod fixtures;
 mod flows;
 #[path = "service/languages.rs"]
 mod languages;
+#[path = "service/limits.rs"]
+mod limits;
 #[path = "service/linked.rs"]
 mod linked;
 #[path = "service/lookups.rs"]
