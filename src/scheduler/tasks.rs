@@ -70,7 +70,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
             .execute(pool)
             .await?;
             crate::catalog::documents::cleanup().await?;
-            // Held until the run looks only at what changed: `catalog::people::join`.
+            crate::catalog::people::join(pool).await?;
             crate::db::tidy(pool).await?;
             Ok(Some(result.rows_affected() as i64))
         }

@@ -2,6 +2,9 @@
 //! of another source, so only proof joins it to the TMDB person: the same title
 //! with the same name in both casts, once in each. A name alone never does, and
 //! a birthday that differs rules it out. The TMDB record is the one kept.
+//!
+//! The hourly run reads the titles whose casts were saved since the last one,
+//! and once a week all TVmaze people.
 
 use super::model::Link;
 use crate::items;
@@ -65,46 +68,137 @@ pub(crate) async fn claim(
     Ok(())
 }
 
+/// Note titles whose casts changed, for the next run of [`join`].
+pub(crate) async fn due(tx: &mut Transaction<'_, Postgres>, titles: &[i32]) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO people_join_due(title_id)
+         SELECT DISTINCT title FROM unnest($1::int[]) t(title) ORDER BY title
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(titles)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Join the records that only TVmaze knows to their TMDB person, where the
 /// proof holds. It can run again at any time: it covers a TVmaze cast that was
 /// saved before the TMDB one. One run takes as many as fit its task.
 pub(crate) async fn join(pool: &PgPool) -> Result<u64> {
+    let all: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM people_join_read
+             WHERE read_at>now()-interval '7 days')",
+    )
+    .fetch_one(pool)
+    .await?;
+    // Taken before they are read: a cast that is saved meanwhile is noted anew.
+    let titles: Vec<i32> = sqlx::query_scalar("DELETE FROM people_join_due RETURNING title_id")
+        .fetch_all(pool)
+        .await?;
+    if !all && titles.is_empty() {
+        return Ok(0);
+    }
+    let joined = found(pool, (!all).then_some(&titles[..])).await;
+    let joined = match joined {
+        Ok(joined) => joined,
+        Err(error) => {
+            let mut tx = pool.begin().await?;
+            due(&mut tx, &titles).await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+    };
+    if all {
+        sqlx::query(
+            "INSERT INTO people_join_read(read_at) VALUES(now())
+             ON CONFLICT(one) DO UPDATE SET read_at=excluded.read_at",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(joined)
+}
+
+/// The people whom only TVmaze knows: all of them, or those in these titles.
+macro_rules! lone {
+    ($from:literal) => {
+        concat!(
+            "WITH lone AS MATERIALIZED (
+               SELECT x.item_id AS id FROM ",
+            $from,
+            " WHERE x.kind='person' AND x.provider='tvmaze' AND NOT EXISTS (
+                   SELECT FROM external_ids y
+                   WHERE y.item_id=x.item_id AND y.provider<>'tvmaze')
+             )"
+        )
+    };
+}
+
+/// The pairs that the casts prove, joined.
+async fn found(pool: &PgPool, titles: Option<&[i32]>) -> Result<u64> {
     const AT_MOST: i64 = 10_000;
     const GROUP: usize = 100;
-    let pairs: Vec<(i32, i32)> = sqlx::query_as(concat!(
-        // Names are compared as the index folds them, which drops accents and
-        // punctuation, so each is looked up instead of folding every cast.
-        "WITH lone AS MATERIALIZED (
-           SELECT x.item_id AS id FROM external_ids x
-           WHERE x.kind='person' AND x.provider='tvmaze' AND NOT EXISTS (SELECT FROM external_ids y
-               WHERE y.item_id=x.item_id AND y.provider<>'tvmaze')
-         ), here AS MATERIALIZED (
-           SELECT DISTINCT c.item_id AS title,c.person_id,fold(p.title) AS name FROM lone
-           JOIN credits c ON c.person_id=lone.id AND c.provider='tvmaze'
-           JOIN terms j ON j.id=c.job_id AND j.code='actor' JOIN items p ON p.id=c.person_id
-         ), said AS (
-           SELECT title,name,min(person_id) AS old FROM here WHERE name<>''
-           GROUP BY title,name HAVING count(DISTINCT person_id)=1
-         ), proven AS (
-           SELECT s.old,min(t.id) AS new FROM said s
-           JOIN items t ON t.kind='person' AND fold(t.title)=s.name
-           WHERE EXISTS (SELECT FROM credits c JOIN terms j ON j.id=c.job_id AND j.code='actor'
-               WHERE c.item_id=s.title AND c.person_id=t.id AND c.provider='tmdb')
-           GROUP BY s.title,s.old HAVING count(*)=1
-         ), single AS (
-           SELECT old,min(new) AS new FROM proven GROUP BY old HAVING count(DISTINCT new)=1
-         ), fair AS (
-           SELECT old,new,count(*) OVER (PARTITION BY new) AS claims FROM single
-         )
-         SELECT f.old,f.new FROM fair f JOIN items a ON a.id=f.old JOIN items b ON b.id=f.new
-         WHERE f.claims=1 AND (a.date IS NULL OR b.date IS NULL OR a.date=b.date)
-           AND NOT EXISTS (SELECT FROM external_ids x
-               WHERE x.item_id=f.new AND x.provider='tvmaze')
-         ORDER BY f.old LIMIT $1"
-    ))
-    .bind(AT_MOST)
-    .fetch_all(pool)
-    .await?;
+    macro_rules! proven {
+        ($from:literal) => {
+            concat!(
+                lone!($from),
+                ", here AS MATERIALIZED (
+                   SELECT DISTINCT c.item_id AS title,c.person_id,fold(p.title) AS name FROM lone
+                   JOIN credits c ON c.person_id=lone.id AND c.provider='tvmaze'
+                   JOIN terms j ON j.id=c.job_id AND j.code='actor' JOIN items p ON p.id=c.person_id
+                 ), said AS (
+                   SELECT title,name,min(person_id) AS old FROM here WHERE name<>''
+                   GROUP BY title,name HAVING count(DISTINCT person_id)=1
+                 ), proven AS (
+                   SELECT s.old,min(t.id) AS new FROM said s
+                   JOIN items t ON t.kind='person' AND fold(t.title)=s.name
+                   WHERE EXISTS (SELECT FROM credits c JOIN terms j ON j.id=c.job_id AND j.code='actor'
+                       WHERE c.item_id=s.title AND c.person_id=t.id AND c.provider='tmdb')
+                   GROUP BY s.title,s.old HAVING count(*)=1
+                 ), single AS (
+                   SELECT old,min(new) AS new FROM proven GROUP BY old HAVING count(DISTINCT new)=1
+                 ), fair AS (
+                   SELECT old,new,count(*) OVER (PARTITION BY new) AS claims FROM single
+                 )
+                 SELECT f.old,f.new FROM fair f JOIN items a ON a.id=f.old JOIN items b ON b.id=f.new
+                 WHERE f.claims=1 AND (a.date IS NULL OR b.date IS NULL OR a.date=b.date)
+                   AND NOT EXISTS (SELECT FROM external_ids x
+                       WHERE x.item_id=f.new AND x.provider='tvmaze')
+                   -- Nobody else of the name may be in a cast of theirs: a run
+                   -- over some titles does not see the whole claim.
+                   AND NOT EXISTS (SELECT FROM items o
+                       JOIN external_ids t ON t.item_id=o.id AND t.kind='person' AND t.provider='tvmaze'
+                       WHERE o.kind='person' AND fold(o.title)=fold(b.title) AND o.id<>f.old
+                         AND NOT EXISTS (SELECT FROM external_ids y
+                             WHERE y.item_id=o.id AND y.provider<>'tvmaze')
+                         AND EXISTS (SELECT FROM credits c JOIN credits m ON m.item_id=c.item_id
+                             AND m.person_id=f.new AND m.provider='tmdb'
+                             WHERE c.person_id=o.id AND c.provider='tvmaze'))
+                 ORDER BY f.old LIMIT $1"
+            )
+        };
+    }
+    // Names are compared as the index folds them, which drops accents and
+    // punctuation, so each is looked up instead of folding every cast.
+    let pairs: Vec<(i32, i32)> = match titles {
+        None => {
+            sqlx::query_as(proven!("external_ids x"))
+                .bind(AT_MOST)
+                .fetch_all(pool)
+                .await?
+        }
+        Some(titles) => {
+            sqlx::query_as(proven!(
+                "(SELECT DISTINCT c.person_id FROM unnest($2::int[]) d(id)
+                    JOIN credits c ON c.item_id=d.id AND c.provider='tvmaze') d
+                  JOIN external_ids x ON x.item_id=d.person_id"
+            ))
+            .bind(AT_MOST)
+            .bind(titles)
+            .fetch_all(pool)
+            .await?
+        }
+    };
     let started = std::time::Instant::now();
     let mut joined = 0;
     for group in pairs.chunks(GROUP) {

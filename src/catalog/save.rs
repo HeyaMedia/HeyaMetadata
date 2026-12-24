@@ -1294,6 +1294,9 @@ async fn credits(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Result
     .bind(own)
     .fetch_one(&mut **tx)
     .await?;
+    if changed > 0 && matches!(item.provider, "tmdb" | "tvmaze") {
+        super::people::due(tx, &[item.id]).await?;
+    }
     Ok(changed as u64)
 }
 
@@ -1320,7 +1323,7 @@ async fn filmography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Re
             };
             jobs.push(term(tx, "job", job).await?);
         }
-        changed += sqlx::query(
+        let added = sqlx::query(
             "INSERT INTO credits(item_id,person_id,provider,job_id,character)
              SELECT w.title,$1,$2,w.job,w.character
              FROM unnest($3::int[],$4::int2[],$5::text[]) w(title,job,character)
@@ -1339,6 +1342,11 @@ async fn filmography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[&Link]) -> Re
         .execute(&mut **tx)
         .await?
         .rows_affected();
+        if added > 0 && matches!(item.provider, "tmdb" | "tvmaze") {
+            let titles: Vec<i32> = found.iter().map(|f| f.1).collect();
+            super::people::due(tx, &titles).await?;
+        }
+        changed += added;
     }
     Ok(changed)
 }

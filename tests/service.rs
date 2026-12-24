@@ -30,6 +30,8 @@ mod mirror;
 mod opt_in;
 #[path = "service/optional.rs"]
 mod optional;
+#[path = "service/people_join.rs"]
+mod people_join;
 #[path = "service/previews.rs"]
 mod previews;
 #[path = "service/readiness.rs"]
