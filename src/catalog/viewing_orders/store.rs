@@ -37,9 +37,8 @@ struct Waiting {
 static WAITING: LazyLock<Mutex<Waiting>> = LazyLock::new(Default::default);
 const LANGUAGE: &str = "en-US";
 
-/// Titles that have been logged as left out.
-static REFUSED: LazyLock<Mutex<HashSet<(String, String, String)>>> =
-    LazyLock::new(Default::default);
+/// Titles that have been logged, as left out or as taken on their IDs.
+static LOGGED: LazyLock<Mutex<HashSet<(String, String, String)>>> = LazyLock::new(Default::default);
 
 /// The kept packs, and whether it is time to look for newer ones.
 async fn kept(pool: &PgPool) -> Result<(Option<Packs>, bool)> {
@@ -391,12 +390,23 @@ pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
                 refusal.title.clone(),
                 refusal.reason.clone(),
             );
-            if REFUSED.lock().expect("refused titles").insert(entry) {
+            if LOGGED.lock().expect("logged titles").insert(entry) {
                 tracing::warn!(
                     franchise = resolved.key,
                     title = refusal.title,
                     "viewing order title left out: {}",
                     refusal.reason
+                );
+            }
+        }
+        for (title, ours) in &resolved.vouched {
+            let entry = (resolved.key.clone(), title.clone(), ours.clone());
+            if LOGGED.lock().expect("logged titles").insert(entry) {
+                tracing::info!(
+                    franchise = resolved.key,
+                    title,
+                    ours,
+                    "viewing order title taken on its IDs"
                 );
             }
         }

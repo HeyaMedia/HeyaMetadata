@@ -109,6 +109,9 @@ pub struct Resolved {
     pub orders: Vec<ResolvedOrder>,
     /// Each title once, however many orders list it.
     pub refused: Vec<Refusal>,
+    /// Titles that two IDs vouch for although we name them otherwise, as the
+    /// file's name and ours. Each once.
+    pub vouched: Vec<(String, String)>,
 }
 
 fn kind(medium: Medium) -> (&'static str, &'static str) {
@@ -154,29 +157,48 @@ fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
 }
 
-/// Whether the item found by an ID is the title the file means.
+/// Whether the file's TMDB ID and one more of its IDs name this item. Two
+/// that agree leave no doubt about the item, whatever it is called here.
+fn vouched(title: &Title, row: &Row, rows: &HashMap<(&str, &str, &str), &Row>) -> bool {
+    let (stored, _) = kind(title.medium);
+    let held: Vec<&str> = ids(title)
+        .iter()
+        .filter(|(provider, id)| {
+            rows.get(&(stored, *provider, id.as_str()))
+                .is_some_and(|other| other.uuid == row.uuid)
+        })
+        .map(|(provider, _)| *provider)
+        .collect();
+    held.contains(&"tmdb") && held.len() > 1
+}
+
+/// Whether the item found by an ID is the title the file means. True when only
+/// the second ID vouches for it, and not its name.
 fn fits(
     title: &Title,
     row: &Row,
     seasons: &[Season],
     folded: &HashMap<String, String>,
-) -> Result<(), String> {
+    vouched: bool,
+) -> Result<bool, String> {
     let named = names(title)
         .iter()
         .filter_map(|name| folded.get(*name))
         .any(|name| !name.is_empty() && row.names.contains(name));
     // A part of a show is dated by its own season or first episode.
     let mut years: Vec<i32> = year(row.date.as_deref()).into_iter().collect();
+    let mut part = Vec::new();
     if let Some(season) = title
         .seasons
         .first()
         .and_then(|number| seasons.iter().find(|s| s.number == *number))
     {
-        years.extend(year(season.date.as_deref()));
+        part.extend(year(season.date.as_deref()));
         if let Some(range) = title.episodes {
-            years.extend(season.episodes.get(&range.from));
+            part.extend(season.episodes.get(&range.from));
         }
     }
+    years.extend(&part);
     // A show that has not been read has no date, or none for the season a
     // title is about. Nothing is bound to it until it is read and dated.
     let unread = !row.has_seasons
@@ -184,7 +206,17 @@ fn fits(
         && (years.is_empty() || !title.seasons.is_empty());
     let dated = unread || years.iter().any(|y| (y - title.year).abs() <= 1);
     if named && dated {
-        return Ok(());
+        return Ok(false);
+    }
+    // Another name is taken on two IDs, when the year of what the title is
+    // about fits: the season's own, not the show's first.
+    let own = if title.seasons.is_empty() {
+        &years
+    } else {
+        &part
+    };
+    if vouched && own.iter().any(|y| (y - title.year).abs() <= 1) {
+        return Ok(true);
     }
     Err(format!(
         "{}: file says {:?} ({}), we have {:?} ({})",
@@ -200,12 +232,18 @@ fn fits(
     ))
 }
 
+struct Found {
+    entries: Vec<(Target, Option<Episodes>)>,
+    /// Our name for it, when two IDs vouch for another one than the file's.
+    vouched: Option<String>,
+}
+
 /// What one title becomes: its entries, or why it is left out.
 fn entries(
     title: &Title,
     rows: &HashMap<(&str, &str, &str), &Row>,
     folded: &HashMap<String, String>,
-) -> Result<Vec<(Target, Option<Episodes>)>, String> {
+) -> Result<Found, String> {
     let (stored, asked) = kind(title.medium);
     let ids = ids(title);
     let not_read = || {
@@ -229,28 +267,44 @@ fn entries(
         .iter()
         .find_map(|(provider, id)| rows.get(&(stored, *provider, id.as_str())))
     else {
-        return Ok(not_read());
+        return Ok(Found {
+            entries: not_read(),
+            vouched: None,
+        });
     };
     let seasons: Vec<Season> =
         serde_json::from_str(&row.seasons).map_err(|error| format!("bad season list: {error}"))?;
-    match fits(title, row, &seasons, folded) {
+    let ids_agree = self::vouched(title, row, rows);
+    let other = match fits(title, row, &seasons, folded, ids_agree) {
         // A name we only have from a mention says too little to refuse on:
         // reading the item brings its titles, dates and other IDs.
-        Err(_) if !row.was_read => return Ok(not_read()),
+        Err(_) if !row.was_read => {
+            return Ok(Found {
+                entries: not_read(),
+                vouched: None,
+            });
+        }
         other => other?,
-    }
+    };
+    let vouched = other.then(|| row.title.clone());
     // A show known only by name, from a credit for one, has no seasons yet.
     if !title.seasons.is_empty() && !row.has_seasons {
-        return Ok(not_read());
+        return Ok(Found {
+            entries: not_read(),
+            vouched,
+        });
     }
     if title.seasons.is_empty() {
         let item = match title.medium {
             Medium::Movie => Item::Movie(row.uuid),
             Medium::Tv => Item::Show(row.uuid),
         };
-        return Ok(vec![(Target::Item(item), None)]);
+        return Ok(Found {
+            entries: vec![(Target::Item(item), None)],
+            vouched,
+        });
     }
-    title
+    let entries = title
         .seasons
         .iter()
         .map(|number| {
@@ -260,7 +314,8 @@ fn entries(
                 .ok_or_else(|| format!("no season {number} of {:?} here", row.title))?;
             Ok((Target::Item(Item::Season(season.uuid)), title.episodes))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(Found { entries, vouched })
 }
 
 /// The IDs, season numbers and names that a franchise asks about.
@@ -317,13 +372,20 @@ pub(super) fn matched(
         .collect();
     let mut refused: Vec<Refusal> = Vec::new();
     let mut orders = Vec::new();
+    let mut vouched: Vec<(String, String)> = Vec::new();
     for (order, position) in franchise.orders.iter().zip(1..) {
         let mut list = Vec::new();
         let mut at = 0;
         for title in &order.titles {
             match entries(title, &rows, folded) {
                 Ok(found) => {
-                    for (item, episodes) in found {
+                    if let Some(ours) = found.vouched {
+                        let pair = (title.title.clone(), ours);
+                        if !vouched.contains(&pair) {
+                            vouched.push(pair);
+                        }
+                    }
+                    for (item, episodes) in found.entries {
                         at += 1;
                         list.push(Entry {
                             position: at,
@@ -359,6 +421,7 @@ pub(super) fn matched(
         source: franchise.source.clone(),
         orders,
         refused,
+        vouched,
     }
 }
 
