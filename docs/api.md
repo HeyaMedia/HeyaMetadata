@@ -329,6 +329,19 @@ The answer has an `ETag`. Send it in `If-None-Match` to get `304` while nothing 
 
 A scheduled task keeps the orders. It reads the [packs](../viewing-orders/README.md) once a day, and it asks for titles that the catalogue does not have yet.
 
+### Anime collections
+
+Sequels and prequels connect anime into one collection, from AniList relations with stored AniDB relations filling gaps. AniList wins when the two disagree, and the disagreement is logged.
+
+- **Release order** lists seasons, parts of seasons and films by date, with side stories.
+- **Story order** follows the chain. It exists only where it differs.
+- Recaps are left out. So is any entry that cannot be matched to a season, an episode range or a film.
+- A side story needs its parent in the collection, and either an AniDB side story relation or the same series.
+- A collection is held back while its first series, or a season between two listed ones, cannot be placed.
+- A franchise order from the packs or from our own files replaces the anime collection.
+
+The `anime_collections` task logs each title it leaves out and why.
+
 ## Languages
 
 The catalogue defaults to English. Choose **Language** in Details or pass `?language=ja-JP`. Each record lists `available_languages`. Changing languages reads saved text. Request provider enrichment with `ensure` when needed.

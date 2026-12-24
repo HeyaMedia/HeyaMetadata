@@ -119,6 +119,7 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
             "refresh" => "Catalogue refresh",
             "anidb_titles" => "AniDB titles",
             "viewing_orders" => "Viewing orders",
+            "anime_collections" => "Anime collections",
             _ => continue,
         };
         write!(out,r#"<article class="queue-card" data-schedule="{}"><div class="q-name"><b>{title}</b><small data-cron>{}</small></div><span class="pill" data-result>{}</span><dl class="q-counts"><div><dt>Last queued</dt><dd data-last>{}</dd></div><div><dt>Next run</dt><dd data-next>{}</dd></div></dl></article>"#,

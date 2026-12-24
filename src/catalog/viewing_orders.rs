@@ -9,4 +9,5 @@ mod source;
 mod store;
 
 pub(crate) use read::all;
-pub(crate) use store::{sync, wake};
+pub(crate) use resolve::NotRead;
+pub(crate) use store::{Written, ask, sync, wake, write};

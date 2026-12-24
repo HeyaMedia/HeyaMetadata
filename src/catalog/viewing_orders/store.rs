@@ -92,18 +92,103 @@ async fn packs(pool: &PgPool) -> Result<Option<Packs>> {
 
 type Row = (i32, i32, Option<i32>, Option<i32>);
 
-/// Write what differs for one franchise. Returns whether anything did.
-async fn store(pool: &PgPool, franchise: &Resolved) -> Result<bool> {
+/// An order as it is to be stored.
+pub(crate) struct Written<'a> {
+    pub name: &'a str,
+    /// The default is at 0.
+    pub position: i32,
+    pub description: Option<String>,
+    pub provider: &'a str,
+    /// Position, item, first and last episode.
+    pub rows: Vec<Row>,
+}
+
+/// Write what differs for one collection. A stored order that is not among
+/// `orders` goes when `replaces` its provider. Returns the collection and
+/// whether anything changed.
+pub(crate) async fn write(
+    pool: &PgPool,
+    key: &str,
+    name: &str,
+    orders: &[Written<'_>],
+    replaces: impl Fn(&str) -> bool,
+) -> Result<(i32, bool)> {
     let mut tx = pool.begin().await?;
-    let ids = [("heya", franchise.key.as_str())];
-    let collection = items::find_or_create(&mut tx, "collection", &franchise.name, &ids).await?;
+    let ids = [("heya", key)];
+    let collection = items::find_or_create(&mut tx, "collection", name, &ids).await?;
     let mut changed = sqlx::query("UPDATE items SET title=$2 WHERE id=$1 AND title<>$2")
         .bind(collection)
-        .bind(&franchise.name)
+        .bind(name)
         .execute(&mut *tx)
         .await?
         .rows_affected()
         > 0;
+    let stored: Vec<(i32, String, i32, Option<String>, String)> = sqlx::query_as(
+        "SELECT id,name,position,description,provider FROM viewing_orders
+         WHERE collection_id=$1 FOR UPDATE",
+    )
+    .bind(collection)
+    .fetch_all(&mut *tx)
+    .await?;
+    for order in orders {
+        let known = stored.iter().find(|row| row.1 == order.name);
+        let id = match known {
+            Some((id, _, at, description, provider)) => {
+                if (*at, description, provider.as_str())
+                    != (order.position, &order.description, order.provider)
+                {
+                    sqlx::query(
+                        "UPDATE viewing_orders SET position=$2,description=$3,provider=$4
+                         WHERE id=$1",
+                    )
+                    .bind(id)
+                    .bind(order.position)
+                    .bind(&order.description)
+                    .bind(order.provider)
+                    .execute(&mut *tx)
+                    .await?;
+                    changed = true;
+                }
+                *id
+            }
+            None => {
+                changed = true;
+                sqlx::query_scalar(
+                    "INSERT INTO viewing_orders(collection_id,position,name,description,provider)
+                     VALUES($1,$2,$3,$4,$5) RETURNING id",
+                )
+                .bind(collection)
+                .bind(order.position)
+                .bind(order.name)
+                .bind(&order.description)
+                .bind(order.provider)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        changed |= items_of(&mut tx, id, &order.rows).await?;
+    }
+    let gone: Vec<i32> = stored
+        .iter()
+        .filter(|row| replaces(&row.4) && orders.iter().all(|o| o.name != row.1))
+        .map(|row| row.0)
+        .collect();
+    if !gone.is_empty() {
+        sqlx::query("DELETE FROM viewing_orders WHERE id=ANY($1)")
+            .bind(&gone)
+            .execute(&mut *tx)
+            .await?;
+        changed = true;
+    }
+    if changed {
+        items::changed_many(&mut tx, &[collection]).await?;
+    }
+    tx.commit().await?;
+    Ok((collection, changed))
+}
+
+/// Write what differs for one franchise. Returns whether anything did.
+async fn store(pool: &PgPool, franchise: &Resolved) -> Result<bool> {
     let uuids: Vec<_> = franchise
         .orders
         .iter()
@@ -113,19 +198,10 @@ async fn store(pool: &PgPool, franchise: &Resolved) -> Result<bool> {
             Target::NotRead(_) => None,
         })
         .collect();
-    let numbers = items::by_uuid(&mut tx, &uuids).await?;
-
-    let stored: Vec<(i32, String, i32, Option<String>, String)> = sqlx::query_as(
-        "SELECT id,name,position,description,provider FROM viewing_orders
-         WHERE collection_id=$1 FOR UPDATE",
-    )
-    .bind(collection)
-    .fetch_all(&mut *tx)
-    .await?;
+    let numbers = items::by_uuid(&mut *pool.acquire().await?, &uuids).await?;
+    let mut orders = Vec::with_capacity(franchise.orders.len());
     for order in &franchise.orders {
-        // The first is the default, at 0.
-        let position = i32::try_from(order.position)? - 1;
-        let rows: Vec<Row> = order
+        let rows = order
             .entries
             .iter()
             .filter_map(|entry| {
@@ -145,42 +221,14 @@ async fn store(pool: &PgPool, franchise: &Resolved) -> Result<bool> {
                 ))
             })
             .collect();
-        let known = stored.iter().find(|row| row.1 == order.name);
-        let id = match known {
-            Some((id, _, at, description, provider)) => {
-                if (*at, description, provider.as_str())
-                    != (position, &order.description, order.provider)
-                {
-                    sqlx::query(
-                        "UPDATE viewing_orders SET position=$2,description=$3,provider=$4
-                         WHERE id=$1",
-                    )
-                    .bind(id)
-                    .bind(position)
-                    .bind(&order.description)
-                    .bind(order.provider)
-                    .execute(&mut *tx)
-                    .await?;
-                    changed = true;
-                }
-                *id
-            }
-            None => {
-                changed = true;
-                sqlx::query_scalar(
-                    "INSERT INTO viewing_orders(collection_id,position,name,description,provider)
-                     VALUES($1,$2,$3,$4,$5) RETURNING id",
-                )
-                .bind(collection)
-                .bind(position)
-                .bind(&order.name)
-                .bind(&order.description)
-                .bind(order.provider)
-                .fetch_one(&mut *tx)
-                .await?
-            }
-        };
-        changed |= items_of(&mut tx, id, &rows).await?;
+        orders.push(Written {
+            name: &order.name,
+            // The first is the default, at 0.
+            position: i32::try_from(order.position)? - 1,
+            description: order.description.clone(),
+            provider: order.provider,
+            rows,
+        });
     }
     // An order that its file no longer has goes. One whose file was not read
     // this time stays.
@@ -191,23 +239,10 @@ async fn store(pool: &PgPool, franchise: &Resolved) -> Result<bool> {
             "viewing-orders"
         })
     };
-    let gone: Vec<i32> = stored
-        .iter()
-        .filter(|row| read(&row.4) && franchise.orders.iter().all(|o| o.name != row.1))
-        .map(|row| row.0)
-        .collect();
-    if !gone.is_empty() {
-        sqlx::query("DELETE FROM viewing_orders WHERE id=ANY($1)")
-            .bind(&gone)
-            .execute(&mut *tx)
-            .await?;
-        changed = true;
-    }
-    if changed {
-        items::changed_many(&mut tx, &[collection]).await?;
-    }
-    tx.commit().await?;
-    Ok(changed)
+    // Anime collections are another task's.
+    let replaces = |provider: &str| provider != "anilist" && read(provider);
+    let written = write(pool, &franchise.key, &franchise.name, &orders, replaces).await?;
+    Ok(written.1)
 }
 
 /// Replace the titles of an order, unless they are as stored.
@@ -242,7 +277,7 @@ async fn items_of(tx: &mut Transaction<'_, Postgres>, order: i32, rows: &[Row]) 
 
 /// What became of asking for a title.
 #[derive(PartialEq)]
-enum Asked {
+pub(crate) enum Asked {
     /// Queued now.
     Queued,
     /// Still in the queue.
@@ -252,7 +287,7 @@ enum Asked {
 }
 
 /// Ask for a title like any other lookup, but behind everything that waits.
-async fn ask(pool: &PgPool, title: &NotRead) -> Result<Asked> {
+pub(crate) async fn ask(pool: &PgPool, title: &NotRead) -> Result<Asked> {
     let claims = title
         .ids
         .iter()

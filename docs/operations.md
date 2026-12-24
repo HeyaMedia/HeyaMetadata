@@ -89,6 +89,7 @@ Schedules use five UTC cron fields. `set` enables the schedule from its next slo
 | `refresh` | `*/15 * * * *` | Paused | Admit at most five stale observations from the worker allowlist |
 | `anidb_titles` | `10 17 * * *` | Paused | Download the AniDB title list, at most once in 24 hours |
 | `viewing_orders` | `40 * * * *` | Enabled | Bring the viewing orders up to date. The packs are downloaded at most once a day |
+| `anime_collections` | `50 * * * *` | Enabled | Read new [AniList relations](api.md#viewing-orders) and bring the anime collections up to date |
 | `musicbrainz_sync` | `25 * * * *` | Paused | Import the hourly packets that the feed has |
 | `musicbrainz_snapshot` | `40 2 * * 0` | Paused | Reconcile the loaded mirror with a full export on Sunday. Can download many GB |
 

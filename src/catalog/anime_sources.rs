@@ -212,11 +212,11 @@ pub fn parse(key: &SourceKey, body: &[u8]) -> Option<Facts> {
     Some(facts)
 }
 
-const LISTS_URL: &str =
+pub(crate) const LISTS_URL: &str =
     "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json";
 const LISTS_MAX_BYTES: usize = 12 * 1024 * 1024;
 
-async fn download(url: &str) -> Result<Vec<u8>> {
+pub(crate) async fn download(url: &str) -> Result<Vec<u8>> {
     let response = reqwest::Client::builder()
         .no_proxy()
         .user_agent("HeyaMetadata/0.1 (Anime Lists import)")
