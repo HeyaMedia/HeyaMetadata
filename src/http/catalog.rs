@@ -22,11 +22,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::{
-    AnimeTitle, CreditPage, CreditRequest, LinkPage, LinkQuery, RecordingMatch, Search, Selection,
+    AnimeTitle, CreditPage, CreditRequest, LinkPage, LinkQuery, RecordingMatch, ReleaseEditions,
+    Search, Selection,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
@@ -113,6 +115,15 @@ pub fn routes() -> ApiRouter<PgPool> {
                 auth(op).id("catalogLinks").summary("Browse related records")
                     .description("Filter by relation such as `cast`, `season`, `episode`, `cour`, `track` or `store_track`. Use a link's entity_id for a saved record. If it has no snapshot, send target.kind and the target's scheme and value in discovery ids. order, season and number match a single placement. Follow next as the offset with the same filters and language.")
                     .response::<200, Json<LinkPage>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/editions",
+            get_with(editions, |op| {
+                auth(op).id("albumEditions").summary("Compare album editions")
+                    .description("The saved editions of the album behind a release or release group ID, with the songs of each: the release, the releases of its group, and releases of the same artist with the same title. Saved data only, nothing is queued or fetched. songs is how many songs the caller has. At most 60 editions, those with the closest song count first; more says that some were left out. The ETag changes with the answer.")
+                    .response::<200, Json<ReleaseEditions>>()
+                    .response::<304, ()>()
             }),
         )
         .api_route(
@@ -559,6 +570,27 @@ async fn links(
         links,
         next,
     }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EditionQuery {
+    /// How many songs the caller's album has.
+    songs: Option<i64>,
+}
+
+async fn editions(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<Identity>,
+    Query(q): Query<EditionQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let found = catalog::editions::read(&pool, p.id, q.songs.unwrap_or_default())
+        .await
+        .map_err(ApiError::unavailable)?;
+    let body = serde_json::to_vec(&found).map_err(ApiError::unavailable)?;
+    let tag = format!("\"{}\"", hex::encode(Sha256::digest(body)));
+    shared::conditional(headers, tag, found, true)
 }
 
 async fn discography(

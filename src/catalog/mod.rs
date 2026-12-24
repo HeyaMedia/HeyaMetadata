@@ -10,6 +10,7 @@ mod coverage;
 mod crosswalk;
 pub mod discography;
 pub(crate) mod documents;
+pub(crate) mod editions;
 pub(crate) mod enrichment;
 pub mod episodic;
 pub mod extras;

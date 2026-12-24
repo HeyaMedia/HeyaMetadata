@@ -470,6 +470,10 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
 
+`GET /v1/catalog/{id}/editions?songs=12` takes a release or release group ID and answers the saved editions of that album with the songs of each (title, disc, position, length): the release itself, the releases of its group, and releases of the same artist with the same title. It reads saved data only and queues nothing. An answer holds 60 editions at most, those whose song count is closest to `songs` first, and `more` says that others were left out. Send its ETag in `If-None-Match` to get 304 while nothing changed.
+
+A media server should ask only when the songs of the record it matched do not all fit its files, or when a match is a release group and no edition is known.
+
 ## Catalogue website
 
 `serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
