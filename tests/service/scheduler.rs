@@ -28,6 +28,10 @@ async fn scheduler_roles_and_refresh() {
         scheduled,
         ["anime_collections", "cleanup", "viewing_orders"]
     );
+    // What follows is about one schedule. The other two are checked above.
+    for task in ["anime_collections", "viewing_orders"] {
+        service.cli(&["cron", "pause", task]).await;
+    }
     service
         .cli_result(&["cron", "set", "refresh", "not a schedule"], false)
         .await;
@@ -36,7 +40,7 @@ async fn scheduler_roles_and_refresh() {
     assert_eq!(
         db.sql("SELECT count(*) FROM tasks WHERE isfinite(next_run_at)")
             .await,
-        "3"
+        "1"
     );
     let once = || service.cli(&["cron", "once"]);
     tokio::join!(once(), once(), once(), once());
@@ -131,6 +135,18 @@ async fn scheduler_roles_and_refresh() {
     })
     .await;
     assert_eq!(db.sql("SELECT count(*) FROM answers").await, "1");
+    // The other sections of the film are still being asked, and refresh leaves a
+    // provider alone while it is pacing requests.
+    eventually("the provider is idle again", async || {
+        (db.sql(
+            "SELECT count(*) FROM sources WHERE state IN ('ready','missing')
+                AND (SELECT next_start_at<=now() FROM providers WHERE provider='tmdb')",
+        )
+        .await
+            == "3")
+            .then_some(())
+    })
+    .await;
     fixture.reply(77, 200, json!({"title": "New"}));
     db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
         .await;
@@ -152,7 +168,7 @@ async fn scheduler_roles_and_refresh() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        7
     );
     server.stop().await;
 }
