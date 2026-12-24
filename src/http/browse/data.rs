@@ -76,6 +76,7 @@ struct Head {
 }
 
 fn heads() -> String {
+    let answered = crate::sources::has_answer!("q");
     format!(
         "SELECT i.id,i.uuid,{API_KIND} AS kind,i.title,i.date,i.popularity::float8 AS popularity,
           d.text AS overview,m.runtime_minutes AS runtime,sh.season_count AS seasons,
@@ -88,7 +89,7 @@ fn heads() -> String {
             WHERE ig.item_id=i.id AND g.type='genre'
             GROUP BY g.name ORDER BY min(ig.position),g.name LIMIT 8) AS genres,
           (SELECT count(DISTINCT q.provider) FROM sources q
-             WHERE q.item_id=i.id AND q.state='ready')
+             WHERE q.item_id=i.id AND {answered})
             +(SELECT count(*) FROM musicbrainz_records r WHERE r.item_id=i.id) AS providers
         FROM unnest($1::int[]) WITH ORDINALITY x(id,n)
         JOIN items i ON i.id=x.id

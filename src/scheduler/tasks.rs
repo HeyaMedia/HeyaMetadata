@@ -134,7 +134,8 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
         "WITH due AS (
              SELECT d.id FROM providers p CROSS JOIN LATERAL (
                  SELECT s.id FROM sources s JOIN items i ON i.id=s.item_id
-                 WHERE s.provider=p.provider AND s.state='ready'
+                 WHERE s.provider=p.provider
+                   AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
                    AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
                    AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
                               AND e.provider=s.provider AND e.value=s.key)
@@ -146,8 +147,9 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
              WHERE p.provider=ANY($1) AND NOT p.paused
                AND p.blocked_until IS DISTINCT FROM 'infinity'
          )
-         UPDATE sources s SET state='waiting',attempts=0,error=NULL,retry_at=now()
-         FROM due WHERE s.id=due.id AND s.state='ready'",
+         UPDATE sources s SET state='waiting',attempts=0,error=NULL,retry_at=now(),
+             changed_at=coalesce(s.changed_at,s.checked_at)
+         FROM due WHERE s.id=due.id AND s.state IN ('ready','failed')",
     )
     .bind(&providers)
     .execute(pool)

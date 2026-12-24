@@ -465,11 +465,13 @@ async fn assemble(
     let saved: BTreeSet<Uuid> = if ids.is_empty() {
         BTreeSet::new()
     } else {
-        sqlx::query_scalar(
+        sqlx::query_scalar(concat!(
             "SELECT i.uuid FROM items i WHERE i.uuid=ANY($1) AND (
-               EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
-               OR EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready'))",
-        )
+                   EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+                   OR EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+            crate::sources::has_answer!("s"),
+            "))"
+        ))
         .bind(&ids)
         .fetch_all(pool)
         .await

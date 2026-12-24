@@ -124,7 +124,9 @@ macro_rules! item_columns {
             api_kind!(),
             " AS api_kind,
              (extract(epoch from i.changed_at)*1000000)::bigint AS revision,
-             EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready') AS answered,
+             EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+            crate::sources::has_answer!("s"),
+            ") AS answered,
              EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id) AS mirrored,
              ARRAY(SELECT x.provider FROM external_ids x WHERE x.item_id=i.id
                  ORDER BY x.value DESC,x.provider) AS providers,

@@ -23,9 +23,10 @@ pub(in crate::catalog) async fn place(
         &facts.links
     } else {
         // Episodes that arrive later need the mapping that is already here.
-        let source: Option<(i32, String)> = sqlx::query_as(
-            "SELECT id,key FROM sources WHERE item_id=$1 AND provider='thexem' AND state='ready'",
-        )
+        let source: Option<(i32, String)> = sqlx::query_as(concat!(
+            "SELECT id,key FROM sources WHERE item_id=$1 AND provider='thexem' AND ",
+            crate::sources::has_answer!("sources")
+        ))
         .bind(show)
         .fetch_optional(&mut **tx)
         .await?;

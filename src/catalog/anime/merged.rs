@@ -114,9 +114,10 @@ pub(super) async fn place(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
 
 /// The finished entries of a show as Kitsu lists them, by AniDB ID.
 async fn runs(tx: &mut Tx<'_>, show: i32) -> Result<HashMap<String, Run>> {
-    let listed: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT id,key FROM sources WHERE item_id=$1 AND provider='kitsu' AND state='ready'",
-    )
+    let listed: Vec<(i32, String)> = sqlx::query_as(concat!(
+        "SELECT id,key FROM sources WHERE item_id=$1 AND provider='kitsu' AND ",
+        crate::sources::has_answer!("sources")
+    ))
     .bind(show)
     .fetch_all(&mut **tx)
     .await?;

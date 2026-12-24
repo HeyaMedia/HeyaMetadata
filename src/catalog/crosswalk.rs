@@ -72,12 +72,13 @@ pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -
     let Some(id) = facts.ids.get("tvdb") else {
         return Ok(false);
     };
-    let lists: Vec<(i32, String, String)> = sqlx::query_as(
+    let lists: Vec<(i32, String, String)> = sqlx::query_as(concat!(
         "SELECT t.id,t.section,t.key FROM episodes e JOIN seasons s ON s.item_id=e.season_id
-         JOIN sources t ON t.item_id=s.show_id AND t.provider='tvdb' AND t.state='ready'
-           AND t.section IN ('tv','anime') AND t.key !~ '/'
-         WHERE e.item_id=$1",
-    )
+             JOIN sources t ON t.item_id=s.show_id AND t.provider='tvdb' AND ",
+        crate::sources::has_answer!("t"),
+        " AND t.section IN ('tv','anime') AND t.key !~ '/'
+             WHERE e.item_id=$1"
+    ))
     .bind(episode)
     .fetch_all(&mut **tx)
     .await?;

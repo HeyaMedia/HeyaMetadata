@@ -184,6 +184,20 @@ pub async fn admit(
         return Ok(Admission::NotFailed);
     }
     let joins = match &current {
+        // Nobody waits for this one: the earlier answer serves.
+        Some(s) if s.again => {
+            sources::request(
+                &mut tx,
+                None,
+                &key.provider,
+                &key.kind,
+                &key.external,
+                &key.language,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(Admission::Fresh);
+        }
         Some(s) if s.state == "ready" && s.fresh => return Ok(Admission::Fresh),
         Some(s) if s.state == "missing" && s.fresh => return Ok(Admission::Missing),
         Some(s) if s.state == "failed" && !s.stale && !retry => return Ok(Admission::Failed),

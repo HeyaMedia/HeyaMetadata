@@ -247,12 +247,14 @@ async fn saved(pool: &PgPool) -> Result<Arc<Vec<(Uuid, String)>>, ApiError> {
     SAVED
         .get(async move {
             let part = |part: i32| {
-                sqlx::query_as::<_, (Uuid, String)>(
+                sqlx::query_as::<_, (Uuid, String)>(concat!(
                     "SELECT i.uuid,i.kind::text
-                     FROM (SELECT DISTINCT item_id FROM sources
-                           WHERE state='ready' AND item_id%4=$1) s
-                     JOIN items i ON i.id=s.item_id",
-                )
+                         FROM (SELECT DISTINCT item_id FROM sources
+                               WHERE ",
+                    crate::sources::has_answer!("sources"),
+                    " AND item_id%4=$1) s
+                         JOIN items i ON i.id=s.item_id"
+                ))
                 .bind(part)
                 .fetch_all(&pool)
             };

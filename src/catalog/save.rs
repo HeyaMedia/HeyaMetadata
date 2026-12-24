@@ -1178,7 +1178,7 @@ async fn mention<'a>(
             _ => "poster",
         };
         // Only an item with a record of its own can be known as it was.
-        let filled: Vec<i32> = sqlx::query_scalar(
+        let filled: Vec<i32> = sqlx::query_scalar(concat!(
             "WITH want AS (
                SELECT DISTINCT ON (id) *
                FROM unnest($1::int[],$2::text[],$3::text[],$6::int[]) w(id,date,url,length)
@@ -1206,8 +1206,10 @@ async fn mention<'a>(
                  WHERE r.type='store_track'
              ) f
              WHERE EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=f.id)
-                OR EXISTS (SELECT FROM sources s WHERE s.item_id=f.id AND s.state='ready')",
-        )
+                OR EXISTS (SELECT FROM sources s WHERE s.item_id=f.id AND ",
+            crate::sources::has_answer!("s"),
+            ")"
+        ))
         .bind(with.iter().map(|w| w.0).collect::<Vec<_>>())
         .bind(with.iter().map(|w| w.1.as_deref()).collect::<Vec<_>>())
         .bind(with.iter().map(|w| w.2).collect::<Vec<_>>())
@@ -1900,14 +1902,14 @@ async fn named<'a>(
         return Ok(0);
     }
     let ids: Vec<i32> = mentioned.iter().map(|m| m.0).collect();
-    let changed: Vec<i32> = sqlx::query_scalar(
+    let changed: Vec<i32> = sqlx::query_scalar(concat!(
         "WITH want AS (
            SELECT DISTINCT ON (id) * FROM unnest($1::int[],$2::text[],$3::text[],$4::text[],$5::text[])
              w(id,title,date,overview,url) ORDER BY id
          ), renamed AS (
            UPDATE items i SET title=coalesce(nullif(w.title,''),i.title),date=coalesce(w.date,i.date)
            FROM want w WHERE i.id=w.id
-             AND NOT EXISTS (SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+             AND NOT EXISTS (SELECT FROM sources s WHERE s.item_id=i.id AND ", crate::sources::has_answer!("s"), ")
              AND (i.title,i.date) IS DISTINCT FROM
                (coalesce(nullif(w.title,''),i.title),coalesce(w.date,i.date))
            RETURNING i.id
@@ -1926,8 +1928,8 @@ async fn named<'a>(
            ON CONFLICT (item_id,provider,type,url) DO NOTHING RETURNING item_id
          )
          SELECT id FROM renamed UNION SELECT item_id FROM described
-         UNION SELECT item_id FROM pictured",
-    )
+         UNION SELECT item_id FROM pictured"
+    ))
     .bind(&ids)
     .bind(mentioned.iter().map(|m| m.1.title.as_str()).collect::<Vec<_>>())
     .bind(

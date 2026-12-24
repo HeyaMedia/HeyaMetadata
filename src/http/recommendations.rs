@@ -261,11 +261,13 @@ async fn rank(pool: &PgPool, input: LibrarySeeds) -> Result<Json<Recommendations
         .iter()
         .flat_map(|r| r.links.iter().filter_map(|l| l.entity_id))
         .collect();
-    let known: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT uuid,EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
-             OR EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
-         FROM items i WHERE uuid=ANY($1)",
-    )
+    let known: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
+        "SELECT uuid,EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+        crate::sources::has_answer!("s"),
+        ")
+                 OR EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+             FROM items i WHERE uuid=ANY($1)"
+    ))
     .bind(targets)
     .fetch_all(pool)
     .await

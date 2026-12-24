@@ -558,6 +558,17 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
         }
         let status = sources::status(tx, &key).await?;
         if let Some(status) = &status {
+            if status.again {
+                sources::request(
+                    tx,
+                    None,
+                    &key.provider,
+                    &key.kind,
+                    &key.external,
+                    &key.language,
+                )
+                .await?;
+            }
             let unusable = status.state == "failed"
                 && key.provider == "deezer"
                 && status.error.as_deref() == Some("invalid_response");
@@ -1217,7 +1228,8 @@ pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
         ) = sqlx::query_as(
             "SELECT s.provider,s.section,s.key,
                     coalesce((SELECT code FROM terms t WHERE t.id=s.language_id),'und'),
-                    s.state,s.error,s.item_id
+                    CASE WHEN s.state='failed' AND s.changed_at IS NOT NULL THEN 'ready'
+                        ELSE s.state END,s.error,s.item_id
                  FROM sources s WHERE s.id=$1",
         )
         .bind(source)

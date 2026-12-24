@@ -68,7 +68,34 @@ macro_rules! stale {
     };
 }
 
-/// The state of a source as a demand sees it.
+/// An answer that was read once counts until a new one takes its place: a
+/// refresh that waits, runs or fails takes nothing away. Only a provider that
+/// says the record is not there does. `changed_at` says that there was one, as
+/// it is set when an answer is read and cleared by "missing".
+macro_rules! has_answer {
+    ($source:literal) => {
+        concat!(
+            "(",
+            $source,
+            ".state<>'missing' AND (",
+            $source,
+            ".state='ready' OR ",
+            $source,
+            ".changed_at IS NOT NULL))"
+        )
+    };
+}
+pub(crate) use has_answer;
+
+// Such a source while it is asked again, or after that failed.
+macro_rules! kept {
+    () => {
+        "(s.changed_at IS NOT NULL AND s.state IN ('waiting','running','failed'))"
+    };
+}
+
+/// The state of a source as a demand sees it. One whose earlier answer still
+/// counts reads as ready and fresh.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct Status {
     pub id: i32,
@@ -77,6 +104,9 @@ pub(crate) struct Status {
     pub error: Option<String>,
     pub fresh: bool,
     pub stale: bool,
+    /// The refresh failed long enough ago: a demand queues it again and still
+    /// reads the earlier answer.
+    pub again: bool,
 }
 
 /// The stored language of a source. Untagged sources have none.
@@ -90,11 +120,19 @@ pub(crate) async fn language(conn: &mut PgConnection, code: &str) -> Result<Opti
 pub(crate) async fn status(conn: &mut PgConnection, key: &SourceKey) -> Result<Option<Status>> {
     let language = language(conn, &key.language).await?;
     Ok(sqlx::query_as(AssertSqlSafe(concat!(
-        "SELECT s.id,s.item_id,s.state,s.error,",
+        "SELECT s.id,s.item_id,CASE WHEN ",
+        kept!(),
+        " THEN 'ready' ELSE s.state END AS state,s.error,",
+        kept!(),
+        " OR ",
         fresh!(),
         " AS fresh,",
         stale!(),
-        " AS stale FROM sources s
+        " AS stale,",
+        kept!(),
+        " AND ",
+        stale!(),
+        " AS again FROM sources s
          WHERE s.provider=$1 AND s.section=$2 AND s.key=$3 AND s.language_id IS NOT DISTINCT FROM $4"
     )))
     .bind(&key.provider)
@@ -137,7 +175,10 @@ pub(crate) async fn request(
         " THEN 0 ELSE s.attempts END,
            retry_at=CASE WHEN ",
         stale!(),
-        " THEN now() ELSE s.retry_at END
+        " THEN now() ELSE s.retry_at END,
+           -- Lyrics keep no answer to mark them by.
+           changed_at=CASE WHEN s.state='ready' THEN coalesce(s.changed_at,s.checked_at)
+               ELSE s.changed_at END
          RETURNING id"
     )))
     .bind(item_id)
@@ -345,6 +386,8 @@ pub(crate) async fn finish(
            -- The provider itself pauses, so a refused source keeps its place.
            retry_at=CASE WHEN $5 THEN '-infinity' ELSE now()+make_interval(secs=>$4) END,
            checked_at=CASE WHEN $2='waiting' THEN checked_at ELSE now() END,
+           changed_at=CASE $2 WHEN 'ready' THEN coalesce(changed_at,now())
+               WHEN 'missing' THEN NULL ELSE changed_at END,
            attempts=CASE WHEN $2 IN ('ready','missing') THEN 0
                WHEN $5 THEN greatest(attempts-1,0) ELSE attempts END
          WHERE id=$1",

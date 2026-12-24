@@ -220,7 +220,7 @@ impl Catalog {
             }
             Action::AllowResubmit { source } => {
                 let changed = sqlx::query(
-                    "UPDATE sources SET state='missing',checked_at=now()-interval '1 year'
+                    "UPDATE sources SET state='missing',checked_at=now()-interval '1 year',changed_at=NULL
                      WHERE id=$1 AND state='failed' AND starts_with(section,'search_')",
                 )
                 .bind(source)

@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 /// What Anime Lists says about a show, with its TVDB ID.
 pub(super) async fn saved(conn: &mut PgConnection, show: i32) -> Result<Option<(String, Facts)>> {
-    let source: Option<(i32, String)> = sqlx::query_as(
-        "SELECT id,key FROM sources WHERE item_id=$1 AND provider='anime_lists' AND state='ready'
-         ORDER BY section='import',id LIMIT 1",
-    )
+    let source: Option<(i32, String)> = sqlx::query_as(concat!(
+        "SELECT id,key FROM sources WHERE item_id=$1 AND provider='anime_lists' AND ",
+        crate::sources::has_answer!("sources"),
+        " ORDER BY section='import',id LIMIT 1"
+    ))
     .bind(show)
     .fetch_optional(&mut *conn)
     .await?;

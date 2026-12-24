@@ -110,17 +110,19 @@ pub(super) async fn report(
         Some(Domain::Music) => ("artist", None),
         None => anyhow::bail!("choose a --domain or an --id"),
     };
-    let rows: Json<Value> = sqlx::query_scalar(
+    let rows: Json<Value> = sqlx::query_scalar(concat!(
         "SELECT coalesce(json_agg(r),'[]') FROM (
             SELECT i.uuid AS id,i.title,i.overview_id IS NULL AS no_description,
                 i.image_id IS NULL AS no_image
             FROM items i LEFT JOIN shows w ON w.item_id=i.id
             WHERE i.kind=$1::item_kind AND (i.overview_id IS NULL OR i.image_id IS NULL)
               AND ($2::boolean IS NULL OR w.anime=$2)
-              AND EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready')
+              AND EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+        crate::sources::has_answer!("s"),
+        ")
             ORDER BY i.id LIMIT $3 OFFSET $4
-         ) r",
-    )
+         ) r"
+    ))
     .bind(kind)
     .bind(anime)
     .bind(limit)

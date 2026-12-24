@@ -154,8 +154,12 @@ fn plans() -> std::sync::MutexGuard<'static, HashMap<i32, Arc<Plan>>> {
 /// is looked up when it is asked for.
 macro_rules! published {
     () => {
-        "(EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
-          OR EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND s.state='ready'))"
+        concat!(
+            "(EXISTS(SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+              OR EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+            crate::sources::has_answer!("s"),
+            "))"
+        )
     };
 }
 

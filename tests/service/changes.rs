@@ -33,6 +33,68 @@ fn address(document: &Value) -> String {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_item_keeps_its_answer_while_a_refresh_fails() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let stub = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service.settings.extend([
+        ("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone()),
+        ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb".into()),
+    ]);
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "reader"]).await;
+    let running = service.start("serve").await;
+    let worker = service.start("worker").await;
+    let api = running.api();
+    stub.reply(77, 200, json!({"title": "Kept title"}));
+    let film = api.discover(&token, "movie", "77").await;
+    eventually("every section of the film is answered", async || {
+        (db.sql("SELECT count(*) FROM sources WHERE state IN ('waiting','running')")
+            .await
+            == "0")
+            .then_some(())
+    })
+    .await;
+    // One item with one source, which is due.
+    db.sql(
+        "DELETE FROM sources WHERE id<>(SELECT s.id FROM sources s JOIN terms t ON t.id=s.language_id
+             WHERE s.provider='tmdb' AND s.section='movie' AND t.code='en-US')",
+    )
+    .await;
+    assert_eq!(db.sql("SELECT count(*) FROM sources").await, "1");
+    let old = document(&api, &token, json!({"id": film})).await;
+
+    stub.reply(77, 503, json!({}));
+    db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
+        .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    let lookup = json!({"kind": "movie", "ids": {"tmdb": "77"}, "language": "en-US"});
+    let mut seen = Vec::new();
+    eventually("the refresh to give up", async || {
+        let state = db.sql("SELECT state FROM sources").await;
+        // Before, between and after the tries: the same document, and no wait.
+        let now = document(&api, &token, json!({"id": film})).await;
+        assert_eq!(now["version"], old["version"], "{state}");
+        let found = api.post(&token, "/v1/discoveries", &lookup, 200).await;
+        assert_eq!(found["state"], "resolved", "{state}");
+        seen.push(state.clone());
+        // Do not sit out the pauses between the tries.
+        db.sql("UPDATE sources SET retry_at=now() WHERE state='waiting'")
+            .await;
+        db.sql("UPDATE providers SET next_start_at=now(),blocked_until=NULL WHERE provider='tmdb'")
+            .await;
+        (state == "failed").then_some(())
+    })
+    .await;
+    assert!(seen.iter().any(|state| state != "failed"), "{seen:?}");
+    assert_eq!(stub.calls(77, "en-US"), 4, "one answer and three tries");
+    worker.stop().await;
+    running.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn changes_documents_merges_and_retirements() {
     let pg = Postgres::start("256m").await;
     let db = pg.database("metadata").await;

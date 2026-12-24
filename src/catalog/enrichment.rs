@@ -121,11 +121,13 @@ pub(super) async fn backfill(pool: &PgPool, only: Option<Uuid>) -> Result<serde_
     let mut after = 0;
     let [mut checked, mut queued] = [0u64; 2];
     loop {
-        let ids: Vec<i32> = sqlx::query_scalar(
+        let ids: Vec<i32> = sqlx::query_scalar(concat!(
             "SELECT DISTINCT s.item_id FROM sources s JOIN items i ON i.id=s.item_id
-             WHERE s.item_id>$1 AND s.state='ready' AND ($2::uuid IS NULL OR i.uuid=$2)
-             ORDER BY s.item_id LIMIT 256",
-        )
+                 WHERE s.item_id>$1 AND ",
+            crate::sources::has_answer!("s"),
+            " AND ($2::uuid IS NULL OR i.uuid=$2)
+                 ORDER BY s.item_id LIMIT 256"
+        ))
         .bind(after)
         .bind(only)
         .fetch_all(pool)

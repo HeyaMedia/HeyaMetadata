@@ -102,7 +102,7 @@ async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
     let Some(code) = code(language) else {
         return Ok(());
     };
-    let series: Vec<(i32, bool, String)> = sqlx::query_as(
+    let series: Vec<(i32, bool, String)> = sqlx::query_as(concat!(
         "WITH wanted AS (SELECT id FROM items WHERE uuid=ANY($1) AND kind IN ('episode','season')),
          shows_of AS (
            SELECT s.show_id FROM wanted w JOIN episodes e ON e.item_id=w.id
@@ -112,8 +112,10 @@ async fn request(pool: &PgPool, ids: &[Uuid], language: &str) -> Result<()> {
          SELECT sh.item_id,sh.anime,x.value FROM shows_of o JOIN shows sh ON sh.item_id=o.show_id
            JOIN external_ids x ON x.item_id=sh.item_id AND x.kind='show' AND x.provider='tvdb'
          WHERE EXISTS (SELECT FROM sources t WHERE t.item_id=sh.item_id AND t.provider='tvdb'
-           AND t.state='ready')",
-    )
+           AND ",
+        crate::sources::has_answer!("t"),
+        ")"
+    ))
     .bind(ids)
     .fetch_all(pool)
     .await?;

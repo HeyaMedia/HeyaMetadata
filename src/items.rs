@@ -274,7 +274,7 @@ pub(crate) async fn find_or_create_many(
     }
     if !items.is_empty() {
         // An item with a record of its own shows its new ID there.
-        let known: Vec<i32> = sqlx::query_scalar(
+        let known: Vec<i32> = sqlx::query_scalar(concat!(
             "WITH added AS (
                INSERT INTO external_ids(item_id,kind,provider,value)
                SELECT w.item,$1::item_kind,w.p,w.v
@@ -283,8 +283,10 @@ pub(crate) async fn find_or_create_many(
              )
              SELECT DISTINCT a.item_id FROM added a
              WHERE EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=a.item_id)
-                OR EXISTS (SELECT FROM sources s WHERE s.item_id=a.item_id AND s.state='ready')",
-        )
+                OR EXISTS (SELECT FROM sources s WHERE s.item_id=a.item_id AND ",
+            crate::sources::has_answer!("s"),
+            ")"
+        ))
         .bind(kind)
         .bind(items)
         .bind(providers)
