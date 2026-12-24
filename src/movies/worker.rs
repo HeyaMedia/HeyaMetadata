@@ -3,8 +3,8 @@
 
 use std::hash::{Hash, Hasher};
 use std::{
-    collections::BTreeMap,
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -214,7 +214,7 @@ async fn execute(
                 break;
             };
             let continuation = next.clone();
-            throttle(pool, &key.provider, &reply).await?;
+            throttle(pool, &claim, &reply).await?;
             let wait: i32 =
                 sqlx::query_scalar("SELECT interval_ms FROM providers WHERE provider=$1")
                     .bind(&key.provider)
@@ -231,8 +231,8 @@ async fn execute(
                 )
                 .await;
         }
-        throttle(pool, &key.provider, &reply).await?;
-        settle(pool, &claim, reply).await
+        let closed = throttle(pool, &claim, &reply).await?;
+        settle(pool, &claim, reply, closed).await
     })
     .await
     .map_err(anyhow::Error::from)
@@ -244,10 +244,49 @@ async fn execute(
     }
 }
 
+/// This many different requests refused in a row mean the provider, not them.
+const REFUSALS: usize = 3;
+
+/// Count a refusal by a provider without a key, or forget them after an answer.
+/// Returns the seconds to stay away once the provider refuses everything: five
+/// minutes, then twice as long each time, up to six hours.
+fn refusals(provider: &str, source: i32, outcome: &Outcome) -> Option<u64> {
+    static SEEN: LazyLock<Mutex<HashMap<String, (HashSet<i32>, u32)>>> =
+        LazyLock::new(Mutex::default);
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    match outcome {
+        Outcome::Denied(_) => {
+            let (sources, closed) = seen.entry(provider.to_owned()).or_default();
+            sources.insert(source);
+            if sources.len() < REFUSALS {
+                return None;
+            }
+            *closed += 1;
+            Some((300 << (*closed - 1).min(7)).min(6 * 3600))
+        }
+        Outcome::Found(_)
+        | Outcome::Results(_)
+        | Outcome::Previews
+        | Outcome::Video(_)
+        | Outcome::Missing => {
+            seen.remove(provider);
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Apply what an answer says about the provider. It commits on its own, so
-/// that no other request starts inside a cooldown.
-async fn throttle(pool: &PgPool, provider: &str, reply: &Reply) -> Result<()> {
+/// that no other request starts inside a cooldown. True when the provider
+/// refuses everyone, so that the request itself is not to blame.
+async fn throttle(pool: &PgPool, claim: &Claim, reply: &Reply) -> Result<bool> {
+    let provider = claim.provider.as_str();
+    let closed = refusals(provider, claim.id, &reply.outcome);
+    if let Some(seconds) = closed {
+        tracing::warn!(provider, seconds, "provider refuses every request, waiting");
+    }
     let delay = match &reply.outcome {
+        Outcome::Denied(_) => closed,
         Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
         _ => reply.hold,
     };
@@ -265,6 +304,10 @@ async fn throttle(pool: &PgPool, provider: &str, reply: &Reply) -> Result<()> {
             .bind(provider)
             .execute(pool)
             .await?;
+        tracing::warn!(
+            provider,
+            "provider rejects our key: paused until an operator resumes it"
+        );
     } else if let Outcome::Banned(_) = reply.outcome {
         let bans: Option<i32> = sqlx::query_scalar(
             "UPDATE providers SET bans=bans+1 WHERE provider=$1
@@ -286,10 +329,10 @@ async fn throttle(pool: &PgPool, provider: &str, reply: &Reply) -> Result<()> {
             tracing::warn!(provider, bans, seconds, "provider refuses further requests");
         }
     }
-    Ok(())
+    Ok(closed.is_some())
 }
 
-async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
+async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Result<()> {
     let Reply { outcome, raw, .. } = reply;
     if let Outcome::Found(payload) = &outcome {
         crate::catalog::save::prepare(pool, &claim.provider, &payload.facts).await?;
@@ -369,6 +412,17 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
         }
         Outcome::Limited(secs) => retry("rate_limited", secs),
         Outcome::Parked(code, _) => Finish::Failed(code),
+        Outcome::Denied(_) if closed => Finish::Refused("request_refused"),
+        Outcome::Denied(status) => {
+            reason = Some(format!("HTTP {status} for this request").into());
+            // Refused each time while others are answered: a search goes on at
+            // the next store, as after an answer that cannot be used.
+            if claim.attempts < ATTEMPTS {
+                retry("request_refused", 300)
+            } else {
+                Finish::Failed("invalid_response")
+            }
+        }
         Outcome::Unauthorized => Finish::Failed("credentials_rejected"),
         Outcome::Disabled => Finish::Failed("provider_disabled"),
         Outcome::Invalid(why) => {

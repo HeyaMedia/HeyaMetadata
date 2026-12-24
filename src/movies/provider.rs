@@ -68,7 +68,29 @@ pub enum Outcome {
     /// An answer that cannot be used, and why. The reason is logged.
     Invalid(std::borrow::Cow<'static, str>),
     IdentityConflict,
+    /// A 401 or 403 from a provider that takes no key. It can be about this one
+    /// request, as when a title looks like an attack to its firewall.
+    Denied(u16),
     Unauthorized,
+}
+
+/// Providers that are asked without a key, so none can be rejected.
+fn keyless(provider: &str) -> bool {
+    matches!(
+        provider,
+        "anilist"
+            | "anime_lists"
+            | "apple"
+            | "coverart"
+            | "deezer"
+            | "kitsu"
+            | "lrclib"
+            | "musicbrainz"
+            | "openopus"
+            | "thexem"
+            | "tvmaze"
+            | "wikidata"
+    )
 }
 
 impl Outcome {
@@ -323,6 +345,11 @@ impl Provider {
             // There is no credential to reject, so do not pause the provider.
             StatusCode::FORBIDDEN if key.provider == "apple" && key.kind.starts_with("search_") => {
                 return Outcome::Limited(retry_after(after));
+            }
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                if keyless(&key.provider) =>
+            {
+                return Outcome::Denied(status.as_u16());
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 match key.provider.as_str() {
