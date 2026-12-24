@@ -668,6 +668,9 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
     };
     let section = key.kind.trim_start_matches("search_");
     let wanted = query.store.as_ref();
+    if let Some((code, wanted)) = query.query.strip_prefix("barcode:").zip(wanted) {
+        return barcoded(conn, code, wanted).await;
+    }
     let title = wanted.map_or(query.query.as_str(), |w| w.title.as_str());
     let artist = wanted
         .and_then(|w| w.artist.as_deref())
@@ -752,7 +755,11 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
                 "artist-credit": [{"name": r.credit}]})
         }).collect::<Vec<_>>()});
         let mut choices = store_search::parse_musicbrainz(key, &data).unwrap_or_default();
-        if choices.len() > 1 && code.is_none() && wanted.is_some_and(|w| w.complete()) {
+        // One code can name a recording twice. A number from the files asks
+        // nobody to choose.
+        if choices.len() > 1
+            && wanted.is_some_and(|w| w.complete() && (code.is_none() || w.clue.is_some()))
+        {
             let ids: Vec<Uuid> = choices
                 .iter()
                 .filter_map(|c| c.ids.get("musicbrainz")?.parse().ok())
@@ -794,9 +801,81 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
             artist: r.credit,
             duration_ms: r.length.map(i64::from),
             store: None,
+            barcode: None,
             bind: false,
         })
         .collect())
+}
+
+/// The MusicBrainz release with a store album's barcode. It is checked like the
+/// store's own record. Releases of two albums say nothing.
+async fn barcoded(
+    conn: &mut PgConnection,
+    code: &str,
+    wanted: &store_search::Wanted,
+) -> Result<Vec<Choice>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        uuid: Uuid,
+        album_id: Option<i32>,
+        title: String,
+        date: Option<String>,
+        credit: Option<String>,
+        lengths: Vec<i32>,
+    }
+    // One code is written with and without its leading zeros.
+    let short = code.trim_start_matches('0');
+    let mut codes = vec![code.to_owned(), short.to_owned()];
+    codes.extend([12, 13, 14].map(|width| format!("{short:0>width$}")));
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT i.uuid,r.album_id,i.title,i.date,c.credit,
+            array(SELECT coalesce(t.length_ms,s.length_ms,0) FROM tracks t
+                  LEFT JOIN songs s ON s.item_id=t.song_id WHERE t.release_id=r.item_id) AS lengths
+         FROM releases r JOIN items i ON i.id=r.item_id
+         LEFT JOIN LATERAL (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position) AS credit
+             FROM artist_credit_names n WHERE n.artist_credit_id=r.artist_credit_id) c ON true
+         WHERE r.barcode=ANY($1)
+           AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+         ORDER BY i.uuid LIMIT 100",
+    )
+    .bind(&codes)
+    .fetch_all(conn)
+    .await?;
+    let mut fitting = rows.into_iter().filter(|row| {
+        let seconds = row
+            .lengths
+            .iter()
+            .map(|&ms| (u32::try_from(ms).unwrap_or(0) + 500) / 1000)
+            .collect();
+        row.credit.as_deref().is_some_and(|artist| {
+            store_search::fits(
+                wanted,
+                &store_search::Listing {
+                    title: &row.title,
+                    artist,
+                    seconds,
+                },
+            )
+        })
+    });
+    let Some(first) = fitting.next() else {
+        return Ok(Vec::new());
+    };
+    if fitting.any(|other| other.album_id != first.album_id) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Choice {
+        kind: "release".into(),
+        ids: [("musicbrainz".to_owned(), first.uuid.to_string())].into(),
+        title: first.title,
+        date: first.date,
+        recording: None,
+        artist: first.credit,
+        duration_ms: None,
+        store: None,
+        barcode: None,
+        bind: true,
+    }])
 }
 
 /// The items for what a provider offers. Only offered records become items.

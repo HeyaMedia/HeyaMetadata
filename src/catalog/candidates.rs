@@ -25,6 +25,9 @@ pub struct Choice {
     /// Set on candidates that a store search found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreRecording>,
+    /// The barcode of an album, to find it at MusicBrainz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<String>,
     /// The only song that agrees with the request. It needs no selection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bind: bool,
@@ -83,6 +86,7 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     artist: None,
                     duration_ms: None,
                     store: None,
+                    barcode: None,
                     bind: false,
                 })
             })
@@ -118,6 +122,7 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     artist: credit(m),
                     duration_ms: m["length"].as_i64().filter(|n| *n > 0),
                     store: None,
+                    barcode: None,
                     bind: false,
                 })
             })

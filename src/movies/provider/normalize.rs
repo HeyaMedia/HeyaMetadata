@@ -104,6 +104,7 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             artist: None,
             duration_ms: None,
             store: None,
+            barcode: None,
             bind: false,
         }]);
     }

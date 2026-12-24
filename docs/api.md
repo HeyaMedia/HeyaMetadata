@@ -213,6 +213,8 @@ See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback
 
 One agreeing song resolves without selection. `POST /v1/discoveries` returns `resolved` and `POST /v1/lookups` returns `ready`. A store-only record has a `deezer` or `apple` ID in `record.ids` and no `musicbrainz` ID. Each step is a separate provider request, so repeat a discovery while it returns `pending`.
 
+`hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number and, for an album, `track_seconds` with the length of each song. MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. The answer counts only when title, artist, number of songs and song lengths agree. The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
+
 Several agreeing songs or recordings return `needs_selection` with only those. A request without a duration or artist returns every MusicBrainz result for browsing. A store candidate has a `store` object and no `musicbrainz` field:
 
 ```json

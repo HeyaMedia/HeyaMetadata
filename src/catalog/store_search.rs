@@ -9,7 +9,7 @@ use super::{
 };
 use crate::movies::SourceKey;
 use anyhow::Result;
-use heya_metadata_api::StoreRecording;
+use heya_metadata_api::{StoreClue, StoreRecording};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -50,6 +50,12 @@ pub struct Wanted {
     /// Store identity and ID to use if MusicBrainz does not know the code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<(String, String)>,
+    /// Set on the one MusicBrainz check of a store's barcode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<String>,
+    /// The Deezer number from the files. It is asked instead of a first search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clue: Option<StoreClue>,
 }
 
 impl Wanted {
@@ -115,7 +121,8 @@ fn wanted(key: &SourceKey) -> Option<(Query, Wanted)> {
 /// An album search that carries our artist, at MusicBrainz or a store.
 fn album(key: &SourceKey) -> Option<(Query, Wanted)> {
     match (key.provider.as_str(), key.kind.as_str()) {
-        ("musicbrainz", GROUP_KIND) | ("deezer" | "apple", ALBUM_KIND) => {}
+        // MusicBrainz is asked for a release only by barcode.
+        ("musicbrainz", GROUP_KIND | ALBUM_KIND) | ("deezer" | "apple", ALBUM_KIND) => {}
         _ => return None,
     }
     let mut query: Query = serde_json::from_str(&key.external).ok()?;
@@ -471,6 +478,7 @@ fn choice(entry: Entry, provider: &str, bind: bool) -> Choice {
             duration_ms: entry.duration_ms,
             isrc: entry.isrc,
         }),
+        barcode: None,
         bind,
     }
 }
@@ -569,10 +577,130 @@ fn parse_albums(key: &SourceKey, wanted: &Wanted, data: &Value) -> Option<Vec<Ch
                 artist: Some(album.artist),
                 duration_ms: None,
                 store: None,
+                barcode: None,
                 bind: bound.is_some(),
             })
             .collect(),
     )
+}
+
+/// An album's songs as an answer lists them, checked against ours.
+pub(crate) struct Listing<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    /// The length of every song, 0 where unknown.
+    pub seconds: Vec<u32>,
+}
+
+/// Whether an album that a number or a barcode led to is ours: title, artist,
+/// number of songs and song lengths, all of them. An unknown length proves
+/// nothing.
+pub(crate) fn fits(wanted: &Wanted, listing: &Listing) -> bool {
+    let Some(clue) = &wanted.clue else {
+        return false;
+    };
+    let album = Album {
+        id: String::new(),
+        title: listing.title.to_owned(),
+        artist: listing.artist.to_owned(),
+        tracks: 0,
+        date: None,
+    };
+    let named = std::iter::once(&wanted.title)
+        .chain(&wanted.readings)
+        .any(|title| same_album(wanted, title, &album));
+    let theirs = listing.seconds.len();
+    // As many songs, or more when we have several of them.
+    let counted = wanted
+        .tracks
+        .and_then(|n| usize::try_from(n).ok())
+        .is_some_and(|ours| ours == theirs || ours > 1 && theirs > ours);
+    named && counted && lengths_agree(&clue.track_seconds, &listing.seconds)
+}
+
+/// Every one of our lengths has a song of its own on the other side.
+fn lengths_agree(ours: &[u32], theirs: &[u32]) -> bool {
+    if ours.is_empty() {
+        return false;
+    }
+    let (mut ours, mut theirs) = (ours.to_vec(), theirs.to_vec());
+    ours.sort_unstable();
+    theirs.sort_unstable();
+    let slack = u32::try_from(DURATION_MS / 1000).unwrap_or(0);
+    let mut others = theirs.into_iter().filter(|&n| n > 0);
+    // Both are sorted, so the first one that is near enough is the best.
+    ours.into_iter().all(|length| {
+        others
+            .by_ref()
+            .find(|&other| other + slack >= length)
+            .is_some_and(|other| other <= length + slack)
+    })
+}
+
+/// Deezer's answer for the number that the files gave. Nothing is offered for
+/// review: it fits, or the search goes on.
+fn parse_clue(wanted: &Wanted, albums: bool, data: &Value) -> Vec<Choice> {
+    if !data["error"].is_null() {
+        return Vec::new();
+    }
+    if !albums {
+        let rows = serde_json::json!({ "data": [data] });
+        let Some(found) = entries("deezer", &rows) else {
+            return Vec::new();
+        };
+        if !wanted.complete() {
+            return Vec::new();
+        }
+        return agreeing_songs(wanted, found, true)
+            .into_iter()
+            .flatten()
+            .take(1)
+            .map(|entry| choice(entry, "deezer", true))
+            .collect();
+    }
+    let Some((id, title, artist, count)) = data["id"].as_u64().and_then(|id| {
+        Some((
+            id,
+            text(&data["title"])?,
+            text(&data["artist"]["name"])?,
+            usize::try_from(data["nb_tracks"].as_u64()?).ok()?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let seconds: Vec<u32> = data["tracks"]["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|track| {
+            track["duration"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0)
+        })
+        .collect();
+    let listing = Listing {
+        title: &title,
+        artist: &artist,
+        seconds,
+    };
+    // A list that the answer cut short cannot be checked.
+    if listing.seconds.len() != count || !fits(wanted, &listing) {
+        return Vec::new();
+    }
+    vec![Choice {
+        kind: "release".into(),
+        ids: [("deezer".to_owned(), id.to_string())].into(),
+        title,
+        date: text(&data["release_date"]),
+        recording: None,
+        artist: Some(artist),
+        duration_ms: None,
+        store: None,
+        barcode: text(&data["upc"])
+            .filter(|code| code.len() >= 8 && code.bytes().all(|b| b.is_ascii_digit())),
+        bind: true,
+    }]
 }
 
 /// The agreeing entries, with those of one song together.
@@ -595,6 +723,12 @@ fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> Vec<Vec<E
 
 /// Keep one entry of each agreeing song. Only a single song can bind.
 pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
+    if key.provider == "deezer"
+        && let Some((_, wanted)) = album(key).or_else(|| wanted(key))
+        && wanted.clue.is_some()
+    {
+        return Some(parse_clue(&wanted, key.kind == ALBUM_KIND, data));
+    }
     if let Some((_, wanted)) = album(key) {
         if !data["error"].is_null() || !data["errorMessage"].is_null() {
             return None;
@@ -637,6 +771,9 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     let complete = data["count"]
         .as_u64()
         .is_none_or(|count| count <= rows.len() as u64);
+    // A number from the files asks for no review: the store record stands
+    // where no recording fits.
+    let checked = wanted.clue.is_some();
     let agreeing = |near| -> Vec<&Value> {
         rows.iter()
             .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row), near))
@@ -653,7 +790,7 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     }
     let agreeing = agreeing_rows;
     // A store's code already names the song, so a person can still judge it.
-    if agreeing.is_empty() && wanted.isrc.is_some() {
+    if agreeing.is_empty() && wanted.isrc.is_some() && !checked {
         return super::candidates::music("recording", data);
     }
     let bind = agreeing.len() == 1 && complete && wanted.complete();
@@ -724,6 +861,16 @@ pub(crate) fn request(
 ) -> Option<reqwest::RequestBuilder> {
     let albums = key.kind == ALBUM_KIND;
     let (_, wanted) = if albums { album(key)? } else { wanted(key)? };
+    if key.provider == "deezer"
+        && let Some(clue) = &wanted.clue
+    {
+        let path = if albums { "album" } else { "track" };
+        return Some(
+            client
+                .get(format!("{origin}/{path}/{}", clue.deezer))
+                .header(reqwest::header::USER_AGENT, CLIENT),
+        );
+    }
     // The shortest reading finds the most. Results are compared with each one.
     let asked = wanted.readings.last().unwrap_or(&wanted.title);
     let title = split_featured(asked).0.replace('"', " ");
@@ -787,6 +934,17 @@ fn detail(provider: &str, kind: &str, id: &str) -> SourceKey {
     SourceKey::new(provider, kind, id, "und")
 }
 
+// A record by its number is no search, so the search switch does not count.
+async fn known<'a>(db: impl sqlx::PgExecutor<'a>, provider: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT blocked_until IS DISTINCT FROM 'infinity' FROM providers WHERE provider=$1",
+    )
+    .bind(provider)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(false))
+}
+
 // A store without a configured worker adapter cannot answer.
 async fn enabled<'a>(db: impl sqlx::PgExecutor<'a>, provider: &str) -> Result<bool> {
     if provider == "deezer" && !deezer_search() {
@@ -827,12 +985,64 @@ pub(crate) async fn follow(
                 .and_then(|only| only.ids.get("musicbrainz"))
                 .map(|id| detail("musicbrainz", kind, id)));
         }
-        "musicbrainz" if choices.is_empty() && wanted.isrc.is_some() => {
+        // A number led here: the store record, unless one MusicBrainz record fits.
+        "musicbrainz"
+            if wanted.barcode.is_some()
+                || wanted.isrc.is_some() && (wanted.clue.is_some() || choices.is_empty()) =>
+        {
             return Ok(wanted
                 .picked
                 .map(|(provider, id)| detail(&provider, kind, &id)));
         }
-        "musicbrainz" if choices.is_empty() => &STORES[..],
+        "musicbrainz" if choices.is_empty() => {
+            // The number from the files is asked before any search.
+            if wanted.clue.is_some() && known(&mut *db, "deezer").await? {
+                return Ok(Some(search_key(
+                    "deezer",
+                    search,
+                    query.query,
+                    query.year,
+                    wanted,
+                )?));
+            }
+            &STORES[..]
+        }
+        "deezer" if wanted.clue.is_some() => {
+            let found = bound.and_then(|only| Some((only, only.ids.get("deezer")?)));
+            let Some((only, id)) = found else {
+                // Gone or another record: search as if there were no number.
+                wanted.clue = None;
+                for store in STORES {
+                    if enabled(&mut *db, store).await? {
+                        return Ok(Some(search_key(
+                            store,
+                            search,
+                            query.query,
+                            query.year,
+                            wanted,
+                        )?));
+                    }
+                }
+                return Ok(None);
+            };
+            wanted.picked = Some(("deezer".into(), id.clone()));
+            let code = if let Some(barcode) = &only.barcode {
+                wanted.barcode = Some(barcode.clone());
+                format!("barcode:{barcode}")
+            } else if let Some(isrc) = only.store.as_ref().and_then(|s| s.isrc.clone()) {
+                wanted.isrc = Some(isrc.clone());
+                format!("isrc:{isrc}")
+            } else {
+                return Ok(Some(detail("deezer", kind, id)));
+            };
+            return Ok(Some(search_key(
+                "musicbrainz",
+                search,
+                code,
+                query.year,
+                wanted,
+            )?));
+        }
         provider @ ("deezer" | "apple") => {
             if key.kind == ALBUM_KIND
                 && let Some(id) = bound.and_then(|c| c.ids.get(provider))

@@ -182,14 +182,18 @@ pub(in crate::catalog) async fn plan(
             // Only a text lookup can continue at the stores.
             store: match d.kind.as_str() {
                 _ if !d.ids.is_empty() => None,
-                "recording" => Some(catalog::store_search::Wanted::new(
-                    q,
-                    artist,
-                    hints.and_then(|h| h.duration_ms),
-                )),
+                "recording" => Some(catalog::store_search::Wanted {
+                    clue: hints.and_then(|h| h.clue.clone()),
+                    ..catalog::store_search::Wanted::new(
+                        q,
+                        artist,
+                        hints.and_then(|h| h.duration_ms),
+                    )
+                }),
                 "release_group" if artist.is_some() => Some(catalog::store_search::Wanted {
                     tracks: hints.and_then(|h| h.track_count),
                     readings: catalog::store_search::untagged(q),
+                    clue: hints.and_then(|h| h.clue.clone()),
                     ..catalog::store_search::Wanted::new(q, artist, None)
                 }),
                 _ => None,

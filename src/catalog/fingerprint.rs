@@ -151,6 +151,7 @@ pub fn parse(v: &Value) -> Option<Vec<Choice>> {
                 artist: None,
                 duration_ms: None,
                 store: None,
+                barcode: None,
                 bind: false,
             })
             .collect(),
