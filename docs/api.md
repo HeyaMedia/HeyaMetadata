@@ -319,6 +319,16 @@ Previous misses and failed requests follow the refresh and retry rules.
 
 The source-specific movie routes `/v1/movies/tmdb/{id}` and `/v1/movies/tmdb/{id}/ensure` have their own revisions. Use the catalogue revision for synchronization.
 
+## Viewing orders
+
+`GET /v1/viewing-orders` returns every franchise collection that has viewing orders, such as release order and story order, in one answer. Each collection has a catalogue ID that the change feed names. The first order is the default.
+
+An order lists movies, series and seasons with their catalogue IDs. A season is titled with its series, such as `Arrow: Season 3`. `first_episode` and `last_episode` limit a season to a part of it; without `last_episode` the part runs to the end. An order leaves out titles that have not been read yet.
+
+The answer has an `ETag`. Send it in `If-None-Match` to get `304` while nothing changed. The request never enqueues lookups.
+
+A scheduled task keeps the orders. It reads the [packs](../viewing-orders/README.md) once a day, and it asks for titles that the catalogue does not have yet.
+
 ## Languages
 
 The catalogue defaults to English. Choose **Language** in Details or pass `?language=ja-JP`. Each record lists `available_languages`. Changing languages reads saved text. Request provider enrichment with `ensure` when needed.

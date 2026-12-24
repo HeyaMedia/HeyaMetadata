@@ -333,6 +333,8 @@ pub(crate) async fn changed_many(
 const PLAIN: &[(&str, &str)] = &[
     ("external_ids", "item_id"),
     ("titles", "item_id"),
+    ("viewing_orders", "collection_id"),
+    ("viewing_order_items", "item_id"),
     ("sources", "item_id"),
     ("lookups", "item_id"),
     ("lookup_candidates", "item_id"),
@@ -365,6 +367,7 @@ const PLAIN: &[(&str, &str)] = &[
 /// Rows of which only one may exist for an item: the table, the column and the
 /// other columns of the key. A row that the target already has is dropped.
 const KEYED: &[(&str, &str, &[&str])] = &[
+    ("viewing_orders", "collection_id", &["name"]),
     (
         "descriptions",
         "item_id",

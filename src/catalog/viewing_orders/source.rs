@@ -3,7 +3,7 @@
 use super::pack::{self, Franchise};
 use crate::response_body;
 use anyhow::{Context, Result, anyhow, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const REPOSITORY: &str = "tjklint/jellyfin-doomsday";
 const CLIENT: &str = "MetadataClient/1.0";
@@ -22,10 +22,27 @@ pub fn own() -> Vec<Franchise> {
         .collect()
 }
 
-/// The packs as they were at one commit.
+/// The packs as they were at one commit, which is also how they are kept.
+#[derive(Serialize, Deserialize)]
 pub struct Packs {
     pub commit: String,
-    pub franchises: Vec<Franchise>,
+    /// Each file's name and text.
+    files: Vec<(String, String)>,
+}
+
+impl Packs {
+    /// The franchises of the files. A broken one is left out.
+    pub fn franchises(&self) -> Vec<Franchise> {
+        let source = format!("packs@{}", self.commit);
+        self.files
+            .iter()
+            .filter_map(|(file, body)| {
+                pack::from_pack(body.as_bytes(), &source)
+                    .inspect_err(|error| tracing::warn!(file, "broken pack: {error:#}"))
+                    .ok()
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -77,8 +94,7 @@ pub async fn download(known: Option<&str>) -> Result<Option<Packs>> {
     let listed: Vec<Listed> = serde_json::from_slice(
         &get(&client, &format!("{api}/contents/packs?ref={commit}")).await?,
     )?;
-    let source = format!("packs@{commit}");
-    let mut franchises = Vec::new();
+    let mut files = Vec::new();
     for file in listed {
         // The names go into an address, so only plain ones are taken.
         let pack = file.name.strip_suffix(".json").is_some_and(|stem| {
@@ -95,14 +111,12 @@ pub async fn download(known: Option<&str>) -> Result<Option<Packs>> {
             file.name
         );
         // A download that fails ends the read, so that the commit is not taken
-        // as done. A file that does not parse is only left out.
-        let body = get(&client, &url).await?;
-        match pack::from_pack(&body, &source) {
-            Ok(franchise) => franchises.push(franchise),
-            Err(error) => tracing::warn!(file = file.name, "broken pack: {error:#}"),
-        }
+        // as done.
+        let body = String::from_utf8_lossy(&get(&client, &url).await?).into_owned();
+        files.push((file.name, body));
     }
-    Ok(Some(Packs { commit, franchises }))
+    ensure!(!files.is_empty(), "no packs at {commit}");
+    Ok(Some(Packs { commit, files }))
 }
 
 /// Put our files over the packs. Ours wins for the same franchise and order name.

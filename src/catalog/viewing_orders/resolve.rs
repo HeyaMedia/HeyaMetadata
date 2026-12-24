@@ -90,6 +90,9 @@ pub struct Refusal {
 }
 
 pub struct ResolvedOrder {
+    pub provider: &'static str,
+    /// The order's name in its file. The tables find an order by `name`.
+    #[allow(dead_code)]
     pub key: String,
     pub name: String,
     pub description: Option<String>,
@@ -329,18 +332,13 @@ pub(super) fn matched(
                         reason,
                     };
                     if !refused.contains(&refusal) {
-                        tracing::warn!(
-                            franchise = franchise.key,
-                            title = refusal.title,
-                            "viewing order title left out: {}",
-                            refusal.reason
-                        );
                         refused.push(refusal);
                     }
                 }
             }
         }
         orders.push(ResolvedOrder {
+            provider: order.provider,
             key: order.key.clone(),
             name: order.name.clone(),
             description: order.description.clone(),

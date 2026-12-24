@@ -4,6 +4,11 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::BTreeMap;
 
+/// The repository of packs, as the provider of an order.
+pub const PACKS: &str = "jellyfin-doomsday";
+/// Our own files, as the provider of an order.
+pub const OWN: &str = "heya";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Medium {
@@ -66,6 +71,8 @@ impl Title {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Order {
+    /// Where the order comes from: [`PACKS`] or [`OWN`].
+    pub provider: &'static str,
     pub key: String,
     pub name: String,
     pub description: Option<String>,
@@ -164,6 +171,7 @@ pub(super) fn from_pack(body: &[u8], source: &str) -> Result<Franchise> {
         pack.id,
         pack.name,
         source,
+        PACKS,
         titles,
         routes.map(|(key, route)| (key, route.name, route.description, route.keys)),
     )
@@ -185,6 +193,7 @@ pub(super) fn from_own(body: &str, source: &str) -> Result<Franchise> {
         file.key,
         file.name,
         source,
+        OWN,
         titles,
         orders.map(|order| (order.key, order.name, order.description, order.entries)),
     )
@@ -194,6 +203,7 @@ fn build(
     key: String,
     name: String,
     source: &str,
+    provider: &'static str,
     titles: BTreeMap<String, Title>,
     orders: impl Iterator<Item = (String, String, Option<String>, Vec<String>)>,
 ) -> Result<Franchise> {
@@ -203,8 +213,10 @@ fn build(
     let mut built: Vec<Order> = Vec::new();
     for (key, name, description, keys) in orders {
         ensure!(
-            built.iter().all(|order| order.key != key),
-            "two orders have the key {key}"
+            built
+                .iter()
+                .all(|order| order.key != key && order.name != name),
+            "two orders have the key {key} or the name {name}"
         );
         let titles = keys
             .iter()
@@ -217,6 +229,7 @@ fn build(
             .collect::<Result<Vec<_>>>()?;
         ensure!(!titles.is_empty(), "order {key} is empty");
         built.push(Order {
+            provider,
             key,
             name,
             description,

@@ -85,6 +85,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
                 0
             }))
         }
+        "viewing_orders" => Ok(Some(crate::catalog::viewing_orders::sync(pool).await?)),
         "refresh" => Ok(Some(refresh(pool, jobs).await?)),
         "musicbrainz_sync" | "musicbrainz_snapshot" => {
             // Reuse the standalone, logging-isolated importer. A scheduled

@@ -9,6 +9,7 @@ mod flows;
 mod health;
 mod lyrics;
 mod movies;
+mod orders;
 mod page;
 mod recommendations;
 mod seo;
@@ -86,6 +87,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(exchange::routes())
         .merge(subtitles::routes())
         .merge(lyrics::routes())
+        .merge(orders::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
                 "serverToken",
