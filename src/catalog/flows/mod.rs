@@ -646,7 +646,7 @@ fn offered(choices: Vec<Choice>) -> End {
     }
 }
 
-async fn answered_choices(
+pub(crate) async fn answered_choices(
     conn: &mut PgConnection,
     source: i32,
     key: &SourceKey,

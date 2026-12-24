@@ -22,8 +22,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::{
-    AnimeTitle, CreditPage, CreditRequest, LinkPage, LinkQuery, RecordingMatch, ReleaseEditions,
-    Search, Selection,
+    AnimeTitle, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery, RecordingMatch,
+    ReleaseEditions, Search, Selection,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
@@ -124,6 +124,14 @@ pub fn routes() -> ApiRouter<PgPool> {
                     .description("The saved editions of the album behind a release or release group ID, with the songs of each: the release, the releases of its group, and releases of the same artist with the same title. Saved data only, nothing is queued or fetched. songs is how many songs the caller has. At most 60 editions, those with the closest song count first; more says that some were left out. The ETag changes with the answer.")
                     .response::<200, Json<ReleaseEditions>>()
                     .response::<304, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/{id}/editions/search",
+            post_with(search_editions, |op| {
+                decision(op).id("searchAlbumEditions").summary("Search a store for editions")
+                    .description("Search Deezer once for the album behind a release or release group ID, with its title and first artist, and read up to three of the albums found. Uses the normal provider queue, and a saved answer is not asked again. Repeat while state is pending. What was found then appears among the editions.")
+                    .response::<200, Json<EditionsSearch>>()
             }),
         )
         .api_route(
@@ -591,6 +599,18 @@ async fn editions(
     let body = serde_json::to_vec(&found).map_err(ApiError::unavailable)?;
     let tag = format!("\"{}\"", hex::encode(Sha256::digest(body)));
     shared::conditional(headers, tag, found, true)
+}
+
+async fn search_editions(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Extension(jobs): Extension<Client>,
+    Path(p): Path<Identity>,
+) -> Result<Json<EditionsSearch>, ApiError> {
+    let state = catalog::editions::search(&pool, &jobs, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Json(EditionsSearch { state }))
 }
 
 async fn discography(

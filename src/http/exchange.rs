@@ -5,7 +5,7 @@ use super::{ApiError, Problem, catalog, flows as lookups, shared};
 use crate::catalog::{
     access::{self, Detail},
     documents::{self, Place},
-    enrichment,
+    editions, enrichment,
     flows::{self, Submission},
     lookup, translations,
 };
@@ -44,7 +44,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             shared::authenticated("Requests", op)
                 .id("exchange")
                 .summary("Ask many things at once")
-                .description("Submit lookups, recover receipts, search saved records and find the documents that hold records. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work.")
+                .description("Submit lookups, recover receipts, search saved records, find the documents that hold records and compare the editions of albums. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work.")
                 .response::<200, Json<ExchangePage>>()
                 .response::<429, Json<Problem>>()
         }),
@@ -80,13 +80,17 @@ async fn exchange(
     Extension(jobs): Extension<Client>,
     Json(input): Json<Exchange>,
 ) -> Result<Response, ApiError> {
-    let asked =
-        input.lookups.len() + input.receipts.len() + input.searches.len() + input.records.len();
+    let asked = input.lookups.len()
+        + input.receipts.len()
+        + input.searches.len()
+        + input.records.len()
+        + input.editions.len();
     if asked == 0
         || input.lookups.len() > 64
         || input.receipts.len() > 64
         || input.searches.len() > 32
         || input.records.len() > 64
+        || input.editions.len() > 50
     {
         return Err(catalog::invalid());
     }
@@ -105,7 +109,8 @@ async fn exchange(
     ];
     let conditional = input.records.iter().filter(|r| r.etag.is_some()).count();
     let saved = input.records.iter().filter(|r| r.saved).count();
-    let (lookups, receipts, searches, records) = tokio::join!(
+    let albums = input.editions.len();
+    let (lookups, receipts, searches, records, found_editions) = tokio::join!(
         stream::iter(input.lookups)
             .map(|ask| submit(&pool, &jobs, actor, ask))
             .buffered(AT_ONCE)
@@ -119,12 +124,14 @@ async fn exchange(
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         records(&pool, &jobs, actor, &input.records),
+        editions::exchange(&pool, &input.editions),
     );
     let mut page = ExchangePage {
         lookups,
         receipts,
         searches,
         records: records?,
+        editions: found_editions.map_err(ApiError::unavailable)?,
     };
     // Say at once where the records that were found can be read. A receipt
     // that is done changed its record.
@@ -169,6 +176,7 @@ async fn exchange(
         records = counts[3],
         conditional,
         saved,
+        albums,
         references = page
             .records
             .iter()

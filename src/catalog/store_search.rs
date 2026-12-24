@@ -603,9 +603,9 @@ pub(crate) struct Listing<'a> {
 /// number of songs and song lengths, all of them. An unknown length proves
 /// nothing.
 pub(crate) fn fits(wanted: &Wanted, listing: &Listing) -> bool {
-    let Some(clue) = &wanted.clue else {
+    if wanted.clue.is_none() {
         return false;
-    };
+    }
     let album = Album {
         id: String::new(),
         title: listing.title.to_owned(),
@@ -1048,6 +1048,16 @@ fn search_key(
         &serde_json::to_string(&query)?,
         "und",
     ))
+}
+
+/// The one search for further editions of an album: title and artist alone.
+pub(crate) fn edition_search(title: &str, artist: &str) -> Result<SourceKey> {
+    let wanted = Wanted::new(title, Some(artist), None);
+    search_key("deezer", ALBUM_KIND, wanted.title.clone(), None, wanted)
+}
+
+pub(crate) fn album_record(id: &str) -> SourceKey {
+    detail("deezer", "release", id)
 }
 
 fn detail(provider: &str, kind: &str, id: &str) -> SourceKey {

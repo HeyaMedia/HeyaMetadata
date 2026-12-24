@@ -1,72 +1,90 @@
-//! The saved editions of an album with their songs, for a media server that
-//! looks for the one its files are. Stored data only: nothing is queued, looked
-//! up or fetched.
+//! The editions of an album with their songs, for a media server that looks
+//! for the one its files are. Reading is of stored data only: nothing is
+//! queued, looked up or fetched. Only an asked search goes to a store.
+use super::{flows, store_search};
+use crate::{
+    movies::{self, Admission},
+    sources,
+};
 use anyhow::Result;
-use heya_metadata_api::{EDITIONS, EditionSong, ReleaseEdition, ReleaseEditions};
+use heya_metadata_api::{
+    EDITIONS, EditionSong, EditionsAnswer, EditionsAsk, EditionsSearchState, ReleaseEdition,
+    ReleaseEditions,
+};
+use riverqueue::Client;
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-/// The editions of a release or release group: the release itself, the releases
-/// of its group, and releases of the same artist with the same title. When
-/// there are too many, those with a song count closest to `songs` are kept.
-/// None for any other ID.
+/// The editions of each asked release or release group: the release itself,
+/// the releases of its group, and releases of the same artist with the same
+/// title. When there are too many, those with a song count closest to the
+/// caller's are kept. None for any other ID.
 const EDITIONS_SQL: &str = "
-WITH bound AS (
-    SELECT i.id, i.title, i.kind::text AS kind, r.album_id,
-           coalesce(r.artist_credit_id, a.artist_credit_id) AS credit
-    FROM items i
-    LEFT JOIN releases r ON r.item_id=i.id
-    LEFT JOIN albums a ON a.item_id=i.id
-    WHERE i.uuid=$1 AND i.kind IN ('release','album')
+WITH asked AS (
+    SELECT * FROM unnest($1::uuid[], $2::int8[]) WITH ORDINALITY AS a(id, wanted, ask)
 ),
-artist AS (
-    SELECT n.artist_id FROM bound b
-    JOIN artist_credit_names n ON n.artist_credit_id=b.credit AND n.position=0
+bound AS MATERIALIZED (
+    SELECT a.ask, a.wanted, i.id, i.title, i.kind::text AS kind, r.album_id, n.artist_id
+    FROM asked a
+    JOIN items i ON i.uuid=a.id
+    LEFT JOIN releases r ON r.item_id=i.id
+    LEFT JOIN albums g ON g.item_id=i.id
+    LEFT JOIN artist_credit_names n
+        ON n.artist_credit_id=coalesce(r.artist_credit_id, g.artist_credit_id) AND n.position=0
+    WHERE i.kind IN ('release','album')
 ),
 found AS (
-    SELECT b.id FROM bound b WHERE b.kind='release'
+    SELECT ask, wanted, id FROM bound WHERE kind='release'
     UNION
-    SELECT r.item_id FROM bound b
+    SELECT b.ask, b.wanted, r.item_id FROM bound b
     JOIN releases r ON r.album_id=coalesce(b.album_id, CASE b.kind WHEN 'album' THEN b.id END)
     UNION
-    SELECT r.item_id FROM artist x
-    JOIN artist_credit_names n ON n.artist_id=x.artist_id AND n.position=0
-    JOIN releases r ON r.artist_credit_id=n.artist_credit_id
-    JOIN items i ON i.id=r.item_id
-    JOIN bound b ON fold(i.title)=fold(b.title)
+    SELECT b.ask, b.wanted, i.id FROM bound b
+    JOIN items i ON i.kind='release' AND fold(i.title)=fold(b.title)
+    JOIN releases r ON r.item_id=i.id
+    JOIN artist_credit_names n ON n.artist_credit_id=r.artist_credit_id AND n.position=0
+        AND n.artist_id=b.artist_id
 ),
 counted AS (
-    SELECT f.id,
+    SELECT f.ask, f.wanted, f.id,
         greatest((SELECT count(*) FROM tracks t WHERE t.release_id=f.id),
                  (SELECT count(*) FROM relations l
                   WHERE l.item_id=f.id AND l.type='store_track')) AS songs
     FROM found f
+),
+ranked AS (
+    SELECT c.ask, c.id AS item_id, i.uuid AS id, i.title, i.date,
+        row_number() OVER (PARTITION BY c.ask
+            ORDER BY abs(c.songs-c.wanted), i.date NULLS LAST, i.uuid) AS place,
+        count(*) OVER (PARTITION BY c.ask) AS total
+    FROM counted c
+    JOIN items i ON i.id=c.id
+    WHERE c.songs>0
 )
-SELECT c.id AS item_id, i.uuid AS id, g.uuid AS \"group\", i.title, i.date,
+SELECT k.ask, k.item_id, k.id, g.uuid AS \"group\", k.title, k.date,
        status.name AS status, country.code AS country, r.barcode,
        label.catalog_number, label.title AS label,
        (SELECT t.name FROM discs d JOIN terms t ON t.id=d.format_id
-        WHERE d.release_id=c.id ORDER BY d.position LIMIT 1) AS media,
+        WHERE d.release_id=k.item_id ORDER BY d.position LIMIT 1) AS media,
        (SELECT min(x.value) FROM external_ids x
-        WHERE x.item_id=c.id AND x.provider='deezer') AS deezer,
+        WHERE x.item_id=k.item_id AND x.provider='deezer') AS deezer,
        (SELECT min(x.value) FROM external_ids x
-        WHERE x.item_id=c.id AND x.provider='apple') AS apple,
-       count(*) OVER () AS total
-FROM counted c
-JOIN items i ON i.id=c.id
-JOIN releases r ON r.item_id=c.id
+        WHERE x.item_id=k.item_id AND x.provider='apple') AS apple,
+       k.total
+FROM ranked k
+JOIN releases r ON r.item_id=k.item_id
 LEFT JOIN items g ON g.id=r.album_id
 LEFT JOIN terms status ON status.id=r.status_id
 LEFT JOIN terms country ON country.id=r.country_id
 LEFT JOIN LATERAL (
     SELECT l.catalog_number, n.title FROM release_labels l
-    JOIN items n ON n.id=l.label_id WHERE l.release_id=c.id
+    JOIN items n ON n.id=l.label_id WHERE l.release_id=k.item_id
     ORDER BY l.position LIMIT 1
 ) label ON true
-WHERE c.songs>0
-ORDER BY abs(c.songs-$2), i.date NULLS LAST, i.uuid
-LIMIT $3";
+WHERE k.place<=$3
+ORDER BY k.ask, k.place";
 
 /// The songs of releases: their tracks, and for a store release without any,
 /// the songs that the store listed.
@@ -90,6 +108,7 @@ ORDER BY 1, 3, 4";
 
 #[derive(FromRow)]
 struct Found {
+    ask: i64,
     item_id: i32,
     id: Uuid,
     group: Option<Uuid>,
@@ -107,14 +126,28 @@ struct Found {
 }
 
 pub(crate) async fn read(pool: &PgPool, id: Uuid, songs: i64) -> Result<ReleaseEditions> {
+    Ok(read_many(pool, &[(id, songs)]).await?.remove(0))
+}
+
+/// The editions of several albums with the same two queries, in the order asked.
+pub(crate) async fn read_many(
+    pool: &PgPool,
+    asked: &[(Uuid, i64)],
+) -> Result<Vec<ReleaseEditions>> {
     let found: Vec<Found> = sqlx::query_as(EDITIONS_SQL)
-        .bind(id)
-        .bind(songs.clamp(0, 10_000))
+        .bind(asked.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .bind(
+            asked
+                .iter()
+                .map(|(_, songs)| (*songs).clamp(0, 10_000))
+                .collect::<Vec<_>>(),
+        )
         .bind(EDITIONS as i64)
         .fetch_all(pool)
         .await?;
-    let more = found.first().is_some_and(|f| f.total > EDITIONS as i64);
-    let ids: Vec<i32> = found.iter().map(|f| f.item_id).collect();
+    let mut ids: Vec<i32> = found.iter().map(|f| f.item_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
     let rows: Vec<(i32, String, i32, i32, Option<i64>)> =
         sqlx::query_as(SONGS_SQL).bind(&ids).fetch_all(pool).await?;
     let mut listed: HashMap<i32, Vec<EditionSong>> = HashMap::new();
@@ -126,10 +159,20 @@ pub(crate) async fn read(pool: &PgPool, id: Uuid, songs: i64) -> Result<ReleaseE
             duration_ms: duration_ms.filter(|ms| *ms > 0),
         });
     }
-    let editions = found
-        .into_iter()
-        .map(|f| ReleaseEdition {
-            songs: listed.remove(&f.item_id).unwrap_or_default(),
+    let mut answers: Vec<ReleaseEditions> = asked
+        .iter()
+        .map(|_| ReleaseEditions {
+            editions: Vec::new(),
+            more: false,
+        })
+        .collect();
+    for f in found {
+        let Some(answer) = answers.get_mut((f.ask - 1).max(0) as usize) else {
+            continue;
+        };
+        answer.more = f.total > EDITIONS as i64;
+        answer.editions.push(ReleaseEdition {
+            songs: listed.get(&f.item_id).cloned().unwrap_or_default(),
             id: f.id,
             group: f.group,
             title: f.title,
@@ -142,7 +185,100 @@ pub(crate) async fn read(pool: &PgPool, id: Uuid, songs: i64) -> Result<ReleaseE
             media: f.media,
             deezer: f.deezer,
             apple: f.apple,
+        });
+    }
+    Ok(answers)
+}
+
+/// Songs in one answer before the rest has to be asked for again.
+const ANSWER_SONGS: usize = 20_000;
+
+/// The answers of an exchange. An album that the caller already has costs only
+/// its hash, and the first album is always answered.
+pub(crate) async fn exchange(pool: &PgPool, asked: &[EditionsAsk]) -> Result<Vec<EditionsAnswer>> {
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<(Uuid, i64)> = asked.iter().map(|a| (a.id, i64::from(a.songs))).collect();
+    let mut songs = 0;
+    read_many(pool, &ids)
+        .await?
+        .into_iter()
+        .zip(asked)
+        .map(|(found, ask)| {
+            let hash = hex::encode(Sha256::digest(serde_json::to_vec(&found)?));
+            let unchanged = ask.hash.as_deref() == Some(hash.as_str());
+            let size: usize = found.editions.iter().map(|e| e.songs.len()).sum();
+            if !unchanged && songs > 0 && songs + size > ANSWER_SONGS {
+                songs = ANSWER_SONGS;
+                return Ok(EditionsAnswer {
+                    status: 413,
+                    ..Default::default()
+                });
+            }
+            if !unchanged {
+                songs += size;
+            }
+            Ok(EditionsAnswer {
+                status: 200,
+                hash: Some(hash),
+                unchanged,
+                editions: if unchanged {
+                    Vec::new()
+                } else {
+                    found.editions
+                },
+                more: found.more,
+            })
         })
-        .collect();
-    Ok(ReleaseEditions { editions, more })
+        .collect()
+}
+
+/// Records of one search that are read.
+const SEARCH_READS: usize = 3;
+
+/// One Deezer album search with the title and first artist of the record, and
+/// a read of the albums that it names. Both go through the normal queue, and a
+/// saved answer is not asked again. Deezer's songs appear among the editions.
+pub(crate) async fn search(pool: &PgPool, jobs: &Client, id: Uuid) -> Result<EditionsSearchState> {
+    let named: Option<(String, String)> = sqlx::query_as(
+        "SELECT i.title, artist.title FROM items i
+         LEFT JOIN releases r ON r.item_id=i.id
+         LEFT JOIN albums g ON g.item_id=i.id
+         JOIN artist_credit_names n
+             ON n.artist_credit_id=coalesce(r.artist_credit_id, g.artist_credit_id) AND n.position=0
+         JOIN items artist ON artist.id=n.artist_id
+         WHERE i.uuid=$1 AND i.kind IN ('release','album')",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((title, artist)) = named else {
+        return Ok(EditionsSearchState::Done);
+    };
+    let key = store_search::edition_search(&title, &artist)?;
+    match movies::admit(pool, jobs, Uuid::nil(), &key, None, false, None).await? {
+        Admission::Pending(_) => return Ok(EditionsSearchState::Pending),
+        Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
+        Admission::Fresh => {}
+        _ => return Ok(EditionsSearchState::Done),
+    }
+    let choices = {
+        let mut conn = pool.acquire().await?;
+        match sources::status(&mut conn, &key).await? {
+            Some(source) => flows::answered_choices(&mut conn, source.id, &key).await?,
+            None => Vec::new(),
+        }
+    };
+    let mut state = EditionsSearchState::Done;
+    let found = choices.iter().filter_map(|c| c.ids.get("deezer"));
+    for id in found.take(SEARCH_READS) {
+        let record = store_search::album_record(id);
+        match movies::admit(pool, jobs, Uuid::nil(), &record, None, false, None).await? {
+            Admission::Pending(_) => state = EditionsSearchState::Pending,
+            Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
+            _ => {}
+        }
+    }
+    Ok(state)
 }

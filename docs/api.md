@@ -58,7 +58,7 @@ sequenceDiagram
 
 A media server that matches a library uses two calls. It asks in batches, and it reads complete documents.
 
-1. `POST /v1/exchange` takes up to 64 `lookups`, 64 `receipts`, 32 `searches` of saved records and 64 `records`. The answers come in the same order, each with the `status` it would have had by itself. A pending lookup gives a request ID. Watch `GET /v1/completions` for it.
+1. `POST /v1/exchange` takes up to 64 `lookups`, 64 `receipts`, 32 `searches` of saved records, 64 `records` and 50 `editions`. The answers come in the same order, each with the `status` it would have had by itself. A pending lookup gives a request ID. Watch `GET /v1/completions` for it.
 2. Every record that was found comes with a `document` address: `id`, `language` and `version`. Read it with one `GET /v1/documents/{language}/{id}/{version}`.
 
 A document holds everything below its record, with all links: an artist with all albums, editions and songs, or a series with all seasons and episodes. An album of another artist, and every album of a very large artist such as Various Artists, has its own document. So has a song that is in none of these.
@@ -471,6 +471,10 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 `GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
 
 `GET /v1/catalog/{id}/editions?songs=12` takes a release or release group ID and answers the saved editions of that album with the songs of each (title, disc, position, length): the release itself, the releases of its group, and releases of the same artist with the same title. It reads saved data only and queues nothing. An answer holds 60 editions at most, those whose song count is closest to `songs` first, and `more` says that others were left out. Send its ETag in `If-None-Match` to get 304 while nothing changed.
+
+An unattended media server asks for the editions of up to 50 albums in `editions` of `POST /v1/exchange`: each with `id`, `songs` and the `hash` it has. An answer whose hash still holds says `unchanged` and leaves the editions out. A full answer gives the rest the status 413, and they are asked again. Stored data only.
+
+`POST /v1/catalog/{id}/editions/search` searches Deezer for the album's title and first artist, reads up to three of the albums found, and says `pending`, `done` or `unavailable`. It uses the normal provider queue, and a saved answer is not asked again.
 
 A media server should ask only when the songs of the record it matched do not all fit its files, or when a match is a release group and no edition is known.
 
