@@ -87,10 +87,12 @@ impl ManagedChild {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(error)
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            // macOS answers this for a group whose processes have all exited
+            // and wait to be reaped, as after a crash during a build.
+            Some(libc::EPERM) if cfg!(target_os = "macos") => Ok(()),
+            _ => Err(error),
         }
     }
 
@@ -247,8 +249,16 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
         if let Some(child) = app
             && let Some(status) = child.try_wait()?
         {
-            println!("[dev] Server exited ({status}). Waiting for the next edit.");
             *app = None;
+            if status.success() {
+                println!("[dev] Server exited ({status}). Waiting for the next edit.");
+            } else {
+                println!(
+                    "[dev] {:.0} Server exited ({status}). Starting it again in 10 seconds.",
+                    Timestamp::now()
+                );
+                readiness = Some((Instant::now() + Duration::from_secs(10), false));
+            }
         }
         sleep(Duration::from_millis(650)).await;
     }
