@@ -294,6 +294,13 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
     if let Outcome::Found(payload) = &outcome {
         crate::catalog::save::prepare(pool, &claim.provider, &payload.facts).await?;
     }
+    if let Outcome::Results(choices) = &outcome
+        && let Some(body) = &raw
+        && let Some(key) = crate::catalog::store_search::record(&claim.address(), choices)
+    {
+        // Before the lookup goes on to ask for this record.
+        keep_record(pool, &key, body).await?;
+    }
     let mut tx = pool.begin().await?;
     // A lease that ran out means another worker owns the source now.
     let owned: Option<i16> = sqlx::query_scalar(
@@ -376,6 +383,46 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
             reason = reason.as_deref(), "source fetch failed");
     }
     sources::finish(&mut tx, claim.id, finish).await?;
+    flows::settled(&mut tx, claim.id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Save the record that an answer to another question already holds, so that
+/// the provider is not asked for it again.
+async fn keep_record(pool: &PgPool, key: &SourceKey, body: &[u8]) -> Result<()> {
+    let Outcome::Found(payload) = super::answered(body, key) else {
+        return Ok(());
+    };
+    crate::catalog::save::prepare(pool, &key.provider, &payload.facts).await?;
+    let mut tx = pool.begin().await?;
+    let source = sources::request(
+        &mut tx,
+        None,
+        &key.provider,
+        &key.kind,
+        &key.external,
+        &key.language,
+    )
+    .await?;
+    // One that is fresh, or that a worker has, needs nothing from here.
+    let claim: Option<Claim> = sqlx::query_as(
+        "UPDATE sources SET state='running',attempts=least(attempts+1,100),
+            lease_until=now()+interval '60 seconds'
+         WHERE id=$1 AND state='waiting'
+         RETURNING id,item_id,provider,section,key,$2 AS language,attempts",
+    )
+    .bind(source)
+    .bind(&key.language)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    let changed = sources::answer(&mut tx, claim.id, body).await?;
+    let item = apply(&mut tx, &claim, &payload.facts, changed).await?;
+    enrichment::plan(&mut tx, item).await?;
+    sources::finish(&mut tx, claim.id, Finish::Ready).await?;
     flows::settled(&mut tx, claim.id).await?;
     tx.commit().await?;
     Ok(())

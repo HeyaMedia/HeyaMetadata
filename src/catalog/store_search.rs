@@ -934,6 +934,25 @@ fn detail(provider: &str, kind: &str, id: &str) -> SourceKey {
     SourceKey::new(provider, kind, id, "und")
 }
 
+/// The record that a fitting clue answer is: the request for it would get the
+/// same answer.
+pub(crate) fn record(key: &SourceKey, choices: &[Choice]) -> Option<SourceKey> {
+    if key.provider != "deezer" {
+        return None;
+    }
+    let (_, wanted) = album(key).or_else(|| wanted(key))?;
+    wanted.clue?;
+    let [only] = choices else {
+        return None;
+    };
+    let kind = if key.kind == KIND {
+        "recording"
+    } else {
+        "release"
+    };
+    Some(detail("deezer", kind, only.ids.get("deezer")?))
+}
+
 // A record by its number is no search, so the search switch does not count.
 async fn known<'a>(db: impl sqlx::PgExecutor<'a>, provider: &str) -> Result<bool> {
     Ok(sqlx::query_scalar(
