@@ -56,9 +56,10 @@ async fn seeds(pool: &PgPool, lists: &Lists) -> Result<BTreeSet<i64>> {
     )
     .fetch_all(pool)
     .await?;
+    // Anime Lists has anime only, so a listed film needs no further mark.
     let films: Vec<String> = sqlx::query_scalar(
-        "SELECT x.value FROM external_ids x JOIN movies m ON m.item_id=x.item_id
-         WHERE x.kind='movie' AND x.provider='tmdb' AND x.value=ANY($1) AND m.animation",
+        "SELECT x.value FROM external_ids x
+         WHERE x.kind='movie' AND x.provider='tmdb' AND x.value=ANY($1)",
     )
     .bind(lists.films().into_iter().collect::<Vec<_>>())
     .fetch_all(pool)
