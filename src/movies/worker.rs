@@ -248,9 +248,10 @@ async fn execute(
 const REFUSALS: usize = 3;
 
 /// Count a refusal by a provider without a key, or forget them after an answer.
-/// Returns the seconds to stay away once the provider refuses everything: five
-/// minutes, then twice as long each time, up to six hours.
-fn refusals(provider: &str, source: i32, outcome: &Outcome) -> Option<u64> {
+/// Once the provider refuses everything, returns the seconds to stay away, and
+/// whether it did so before: five minutes, then twice as long each time, up to
+/// six hours.
+fn refusals(provider: &str, source: i32, outcome: &Outcome) -> Option<(u64, bool)> {
     static SEEN: LazyLock<Mutex<HashMap<String, (HashSet<i32>, u32)>>> =
         LazyLock::new(Mutex::default);
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -262,7 +263,8 @@ fn refusals(provider: &str, source: i32, outcome: &Outcome) -> Option<u64> {
                 return None;
             }
             *closed += 1;
-            Some((300 << (*closed - 1).min(7)).min(6 * 3600))
+            let seconds = (300 << (*closed - 1).min(7)).min(6 * 3600);
+            Some((seconds, *closed > 1))
         }
         Outcome::Found(_)
         | Outcome::Results(_)
@@ -282,28 +284,41 @@ fn refusals(provider: &str, source: i32, outcome: &Outcome) -> Option<u64> {
 async fn throttle(pool: &PgPool, claim: &Claim, reply: &Reply) -> Result<bool> {
     let provider = claim.provider.as_str();
     let closed = refusals(provider, claim.id, &reply.outcome);
-    if let Some(seconds) = closed {
+    if let Some((seconds, _)) = closed {
         tracing::warn!(provider, seconds, "provider refuses every request, waiting");
     }
     let delay = match &reply.outcome {
-        Outcome::Denied(_) => closed,
+        Outcome::Denied(_) => closed.map(|(seconds, _)| seconds),
         Outcome::Limited(seconds) | Outcome::Parked(_, seconds) => Some(*seconds),
         _ => reply.hold,
     };
     if let Some(seconds) = delay {
         sqlx::query(
-            "UPDATE providers SET next_start_at=greatest(next_start_at,now()+make_interval(secs=>$2))
+            "UPDATE providers SET next_start_at=greatest(next_start_at,now()+make_interval(secs=>$2)),
+               reason=$3,
+               reason_since=CASE WHEN reason=$3 AND ($4 OR next_start_at>now()+interval '5 seconds')
+                 THEN reason_since ELSE now() END
              WHERE provider=$1",
         )
         .bind(provider)
         .bind(seconds as f64)
+        .bind(match reply.outcome {
+            Outcome::Denied(_) => "requests_refused",
+            Outcome::Parked(code, _) => code,
+            _ => "rate_limited",
+        })
+        // It refused again after a rest: the same stop goes on.
+        .bind(closed.is_some_and(|(_, again)| again))
         .execute(pool)
         .await?;
     } else if matches!(reply.outcome, Outcome::Unauthorized) {
-        sqlx::query("UPDATE providers SET paused=true WHERE provider=$1")
-            .bind(provider)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE providers SET paused=true,reason='key_rejected',reason_since=now()
+             WHERE provider=$1 AND NOT paused",
+        )
+        .bind(provider)
+        .execute(pool)
+        .await?;
         tracing::warn!(
             provider,
             "provider rejects our key: paused until an operator resumes it"
@@ -319,7 +334,8 @@ async fn throttle(pool: &PgPool, claim: &Claim, reply: &Reply) -> Result<bool> {
         if let Some(bans) = bans {
             let seconds = backoff(provider, bans);
             sqlx::query(
-                "UPDATE providers SET blocked_until=now()+make_interval(secs=>$2)
+                "UPDATE providers SET blocked_until=now()+make_interval(secs=>$2),
+                   reason='banned',reason_since=now()
                  WHERE provider=$1",
             )
             .bind(provider)

@@ -36,6 +36,8 @@ mod previews;
 mod readiness;
 #[path = "service/recommendations.rs"]
 mod recommendations;
+#[path = "service/refusals.rs"]
+mod refusals;
 #[path = "service/scheduler.rs"]
 mod scheduler;
 #[path = "service/store_search.rs"]

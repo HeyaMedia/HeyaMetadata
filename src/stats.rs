@@ -56,6 +56,12 @@ pub struct Catalog {
 pub struct Provider {
     pub provider: String,
     pub paused: bool,
+    /// Why it is not asked now: `key_rejected`, `operator`, `requests_refused`,
+    /// `rate_limited`, `provider_quota`, `mapping_unavailable` or `banned`. Null
+    /// while it is asked.
+    pub reason: Option<String>,
+    /// When this stop began, in RFC 3339.
+    pub since: Option<String>,
     pub cooldown_seconds: i64,
     pub pending: i64,
     pub deferred: i64,
@@ -110,11 +116,15 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
         "SELECT p.provider,p.paused,p.interval_ms,p.slots,
            coalesce(greatest(ceil(extract(epoch FROM greatest(p.next_start_at,
              nullif(p.blocked_until,'infinity'))-now())),0),0)::bigint AS cooldown_seconds,
+           CASE WHEN stop.now THEN p.reason END AS reason,
+           CASE WHEN stop.now THEN to_char(p.reason_since AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END AS since,
            q.period AS quota_period,q.allowance AS quota_limit,q.used::bigint AS quota_used,
            q.remaining::bigint AS quota_remaining,
            ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
            s.pending,s.deferred,s.failed
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
+         CROSS JOIN LATERAL (SELECT p.paused OR p.next_start_at>now()+interval '5 seconds'
+           OR (p.blocked_until>now() AND p.blocked_until<>'infinity') AS now) stop
          CROSS JOIN LATERAL (SELECT
            (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting')
              +(SELECT count(*) FROM sources WHERE provider=p.provider AND state='running') AS pending,

@@ -99,11 +99,14 @@ async fn start() -> Result<()> {
         } => cli::movie(&pool, action, id, &language).await?,
         Command::Provider { action, source } => {
             let paused = matches!(action, cli::ProviderAction::Pause);
-            let update = sqlx::query("UPDATE providers SET paused=$1 WHERE provider=$2")
-                .bind(paused)
-                .bind(&source)
-                .execute(&pool)
-                .await?;
+            let update = sqlx::query(
+                "UPDATE providers SET paused=$1,reason=CASE WHEN $1 THEN 'operator' END,
+                   reason_since=CASE WHEN $1 THEN now() END WHERE provider=$2",
+            )
+            .bind(paused)
+            .bind(&source)
+            .execute(&pool)
+            .await?;
             anyhow::ensure!(update.rows_affected() == 1, "unknown provider");
             println!("{source} {}", if paused { "paused" } else { "resumed" });
         }
