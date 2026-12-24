@@ -223,6 +223,8 @@ For an album, send `hints.barcode` when its files name one: 8 to 14 digits. A Mu
 
 For an album, send `hints.track_seconds` with up to 200 song lengths. An album that a store search finds then binds only when every one of your songs has one there that is at most a tenth longer or shorter. Otherwise it returns `needs_selection` with that album. A song search allows the same tenth.
 
+A release group among the candidates of a lookup has `songs_min` and `songs_max`: the fewest and the most songs of its official editions, or of all its editions when none is official. An edition with a disc of unknown length does not count.
+
 Several agreeing songs or recordings return `needs_selection` with only those. A request without a duration or artist returns every MusicBrainz result for browsing. A store candidate has a `store` object and no `musicbrainz` field:
 
 ```json

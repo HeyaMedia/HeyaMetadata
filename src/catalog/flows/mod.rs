@@ -1335,6 +1335,23 @@ async fn result(conn: &mut PgConnection, row: Row) -> Result<LookupResult> {
     })
 }
 
+/// How many songs the editions of each release group among some items have:
+/// the fewest and the most of the official ones, or of all when none is
+/// official. An edition with a disc of unknown length does not count.
+const EDITION_SONGS: &str = "
+SELECT i.uuid,
+    coalesce(min(e.songs) FILTER (WHERE e.official), min(e.songs))::int4,
+    coalesce(max(e.songs) FILTER (WHERE e.official), max(e.songs))::int4
+FROM (SELECT r.album_id, coalesce(t.name='Official', false) AS official,
+          sum(d.track_count) AS songs
+      FROM releases r JOIN discs d ON d.release_id=r.item_id
+      LEFT JOIN terms t ON t.id=r.status_id
+      WHERE r.album_id=ANY($1)
+      GROUP BY r.album_id, r.item_id, t.name
+      HAVING min(d.track_count)>0) e
+JOIN items i ON i.id=e.album_id
+GROUP BY i.uuid";
+
 /// The candidates of a lookup, with what the providers' answers add to them.
 async fn candidates(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Hit>> {
     let rows: Vec<(i32, Option<f32>)> = sqlx::query_as(
@@ -1345,6 +1362,15 @@ async fn candidates(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Hit>> {
     .await?;
     let ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
     let mut hits = lookup::hits(conn, &ids).await?;
+    let songs: Vec<(Uuid, i32, i32)> = sqlx::query_as(EDITION_SONGS)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+    for (id, least, most) in songs {
+        for hit in hits.iter_mut().filter(|hit| hit.id == Some(id)) {
+            (hit.songs_min, hit.songs_max) = (Some(least), Some(most));
+        }
+    }
     if rows.first().is_none_or(|r| r.1.is_none()) {
         return Ok(hits);
     }

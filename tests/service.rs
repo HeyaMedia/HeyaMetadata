@@ -12,6 +12,8 @@ mod availability;
 mod catalog;
 #[path = "service/coverage.rs"]
 mod coverage;
+#[path = "service/edition_songs.rs"]
+mod edition_songs;
 #[path = "service/enrichment.rs"]
 mod enrichment;
 #[path = "service/exchange.rs"]
