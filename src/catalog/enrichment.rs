@@ -68,7 +68,9 @@ async fn gaps(tx: &mut Transaction<'_, Postgres>, item: &Item) -> Result<Vec<(St
     }
     let mut wanted: Vec<(String, SourceKey)> = lookup::automatic(&item.api_kind, &item.ids)
         .into_iter()
-        .filter(|(_, key)| key.provider != "musicbrainz")
+        // Last.fm has a monthly budget, far below one read for every record
+        // that someone looks at. It is asked only by name.
+        .filter(|(_, key)| !matches!(key.provider.as_str(), "musicbrainz" | "lastfm"))
         .map(|(section, key)| (section.to_owned(), key))
         .collect();
     // A worker can gain credentials after a mapping was read. Its cours are
