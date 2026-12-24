@@ -26,6 +26,8 @@ mod flows;
 mod languages;
 #[path = "service/linked.rs"]
 mod linked;
+#[path = "service/lookups.rs"]
+mod lookups;
 #[path = "service/mirror.rs"]
 mod mirror;
 #[path = "service/idle.rs"]
