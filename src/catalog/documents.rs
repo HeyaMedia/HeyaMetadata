@@ -159,16 +159,23 @@ macro_rules! published {
     };
 }
 
+// More than $2 items are not listed at all. When the albums alone are that many,
+// as those of "Various Artists" are, their editions and songs are not read.
 const ARTIST: &str = "WITH credit AS MATERIALIZED (
         SELECT DISTINCT artist_credit_id FROM artist_credit_names WHERE artist_id=$1),
      album AS MATERIALIZED (
         SELECT a.item_id FROM credit JOIN albums a USING(artist_credit_id) LIMIT $2),
      edition AS MATERIALIZED (
         SELECT r.item_id FROM album JOIN releases r ON r.album_id=album.item_id
-        UNION SELECT r.item_id FROM credit JOIN releases r USING(artist_credit_id) LIMIT $2),
+            WHERE (SELECT count(*) FROM album)<$2
+        UNION SELECT r.item_id FROM credit JOIN releases r USING(artist_credit_id)
+            WHERE (SELECT count(*) FROM album)<$2 LIMIT $2),
      song AS MATERIALIZED (
         SELECT t.song_id FROM edition JOIN tracks t ON t.release_id=edition.item_id
-        UNION SELECT s.item_id FROM credit JOIN songs s USING(artist_credit_id) LIMIT $2)
+            WHERE (SELECT greatest((SELECT count(*) FROM album),(SELECT count(*) FROM edition)))<$2
+        UNION SELECT s.item_id FROM credit JOIN songs s USING(artist_credit_id)
+            WHERE (SELECT greatest((SELECT count(*) FROM album),(SELECT count(*) FROM edition)))<$2
+        LIMIT $2)
      SELECT id FROM (SELECT $1 AS id UNION SELECT item_id FROM album
          UNION SELECT item_id FROM edition UNION SELECT song_id FROM song) x
      ORDER BY id LIMIT $2";
