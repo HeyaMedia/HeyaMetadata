@@ -69,7 +69,7 @@ pub(crate) async fn claim(
 /// proof holds. It can run again at any time: it covers a TVmaze cast that was
 /// saved before the TMDB one. One run takes as many as fit its task.
 pub(crate) async fn join(pool: &PgPool) -> Result<u64> {
-    const AT_MOST: i64 = 1000;
+    const AT_MOST: i64 = 10_000;
     const GROUP: usize = 100;
     let pairs: Vec<(i32, i32)> = sqlx::query_as(concat!(
         // Names are compared as the index folds them, which drops accents and
