@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use aide::axum::{ApiRouter, routing::post_with};
+use aide::axum::{
+    ApiRouter,
+    routing::{get_with, post_with},
+};
 use axum::{
     Json,
     extract::DefaultBodyLimit,
@@ -14,7 +17,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::subtitles::{
-    SubtitleCandidate, SubtitleIdentity, SubtitleReply as Reply, SubtitleRequest as Request,
+    SubtitleAccount, SubtitleCandidate, SubtitleIdentity, SubtitleReply as Reply,
+    SubtitleRequest as Request,
 };
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
@@ -36,6 +40,15 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                         "Check availability, search or acquire one short-lived subtitle choice",
                     )
                     .response::<200, Json<Reply>>()
+            }),
+        )
+        .api_route(
+            "/v1/subtitles/account",
+            get_with(account, |op| {
+                authenticated("Subtitles", op)
+                    .id("subtitleAccount")
+                    .summary("Check the OpenSubtitles sign-in and its remaining downloads")
+                    .response::<200, Json<SubtitleAccount>>()
             }),
         )
         .layer(DefaultBodyLimit::max(2048))
@@ -80,6 +93,10 @@ struct Provider {
     rejected: bool,
     next: Option<Instant>,
     quota: Option<Instant>,
+    /// When the download count starts again, from the last answer that said so.
+    reset: Option<Instant>,
+    /// The last account check, so that repeated checks do not reach OpenSubtitles.
+    account: Option<(Instant, SubtitleAccount)>,
     choices: VecDeque<(Uuid, u64, Instant)>,
 }
 
@@ -100,6 +117,44 @@ async fn subtitles(Actor(id): Actor, Json(request): Json<Request>) -> Response {
         _ => Reply::Disabled,
     };
     ([("cache-control", "private, no-store")], Json(result)).into_response()
+}
+
+const ACCOUNT_KEPT: Duration = Duration::from_secs(300);
+
+async fn account(Actor(id): Actor) -> Response {
+    let result = match CONFIG.as_ref() {
+        Some(config) if config.installation == id => {
+            let checked = match PROVIDER.try_lock() {
+                Ok(mut provider) => {
+                    tokio::time::timeout(Duration::from_secs(9), provider.account(config))
+                        .await
+                        .unwrap_or_else(|_| failed("unavailable"))
+                }
+                Err(_) => failed("limited"),
+            };
+            SubtitleAccount {
+                configured: true,
+                ..checked
+            }
+        }
+        _ => SubtitleAccount::default(),
+    };
+    ([("cache-control", "private, no-store")], Json(result)).into_response()
+}
+
+fn failed(code: &str) -> SubtitleAccount {
+    SubtitleAccount {
+        error: Some(code.into()),
+        ..SubtitleAccount::default()
+    }
+}
+
+fn json_post(config: &Config, url: &str, body: Value) -> RequestBuilder {
+    config
+        .http
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
 }
 
 fn delay(until: Option<Instant>) -> Option<u64> {
@@ -176,6 +231,94 @@ impl Provider {
         serde_json::from_slice(&data).map_err(|_| Reply::Unavailable)
     }
 
+    /// Signs in unless the kept sign-in still holds.
+    async fn sign_in(&mut self, config: &Config) -> Result<(), Reply> {
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|session| session.until > Instant::now())
+        {
+            return Ok(());
+        }
+        let request = json_post(
+            config,
+            "https://api.opensubtitles.com/api/v1/login",
+            json!({"username": config.username, "password": config.password}),
+        );
+        let info = self
+            .call(request.header("Api-Key", &config.key), true)
+            .await?;
+        let host = info["base_url"].as_str().ok_or(Reply::Unavailable)?;
+        if !matches!(host, "api.opensubtitles.com" | "vip-api.opensubtitles.com") {
+            return Err(Reply::Unavailable);
+        }
+        self.login = Some(Login {
+            host: host.into(),
+            token: info["token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(Reply::Unavailable)?
+                .into(),
+            until: Instant::now() + Duration::from_secs(8 * 3600),
+        });
+        Ok(())
+    }
+
+    async fn account(&mut self, config: &Config) -> SubtitleAccount {
+        let kept = self
+            .account
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < ACCOUNT_KEPT)
+            .map(|(_, answer)| answer.clone());
+        let mut answer = match kept {
+            Some(answer) => answer,
+            None => {
+                let answer = match self.downloads_left(config).await {
+                    Ok(downloads_left) => SubtitleAccount {
+                        working: true,
+                        downloads_left,
+                        ..SubtitleAccount::default()
+                    },
+                    // Our own pacing is not an answer to keep.
+                    Err(Reply::Limited { .. }) => return failed("limited"),
+                    Err(Reply::CredentialsRejected) => failed("credentials_rejected"),
+                    Err(_) => failed("unavailable"),
+                };
+                self.account = Some((Instant::now(), answer.clone()));
+                answer
+            }
+        };
+        if delay(self.quota).is_some() {
+            answer.downloads_left = Some(0);
+        }
+        answer.reset_seconds = delay(self.quota).or_else(|| delay(self.reset));
+        answer
+    }
+
+    async fn downloads_left(&mut self, config: &Config) -> Result<Option<u32>, Reply> {
+        if self.rejected {
+            return Err(Reply::CredentialsRejected);
+        }
+        if let Some(retry_seconds) = delay(self.next) {
+            return Err(Reply::Limited { retry_seconds });
+        }
+        self.sign_in(config).await?;
+        let login = self.login.as_ref().ok_or(Reply::Unavailable)?;
+        let request = config
+            .http
+            .get(format!("https://{}/api/v1/infos/user", login.host))
+            .header("Api-Key", &config.key)
+            .bearer_auth(&login.token);
+        let info = self.call(request, false).await?;
+        let data = &info["data"];
+        if data["reset_time"].is_string() {
+            self.reset = Some(Instant::now() + Duration::from_secs(reset_in(data)));
+        }
+        Ok(data["remaining_downloads"]
+            .as_u64()
+            .and_then(|v| v.try_into().ok()))
+    }
+
     async fn run(&mut self, config: &Config, input: Request) -> Result<Reply, Reply> {
         if self.rejected {
             return Err(Reply::CredentialsRejected);
@@ -190,39 +333,7 @@ impl Provider {
             return Err(Reply::Limited { retry_seconds });
         }
         self.choices.retain(|(_, _, until)| *until > Instant::now());
-        let json_post = |url: &str, body: Value| {
-            config
-                .http
-                .post(url)
-                .header("Content-Type", "application/json")
-                .body(body.to_string())
-        };
-        if self
-            .login
-            .as_ref()
-            .is_none_or(|session| session.until <= Instant::now())
-        {
-            let request = json_post(
-                "https://api.opensubtitles.com/api/v1/login",
-                json!({"username": config.username, "password": config.password}),
-            );
-            let info = self
-                .call(request.header("Api-Key", &config.key), true)
-                .await?;
-            let host = info["base_url"].as_str().ok_or(Reply::Unavailable)?;
-            if !matches!(host, "api.opensubtitles.com" | "vip-api.opensubtitles.com") {
-                return Err(Reply::Unavailable);
-            }
-            self.login = Some(Login {
-                host: host.into(),
-                token: info["token"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or(Reply::Unavailable)?
-                    .into(),
-                until: Instant::now() + Duration::from_secs(8 * 3600),
-            });
-        }
+        self.sign_in(config).await?;
         let login = self.login.as_ref().ok_or(Reply::Unavailable)?;
         let base = format!("https://{}/api/v1", login.host);
         let auth = |r: RequestBuilder| r.header("Api-Key", &config.key).bearer_auth(&login.token);
@@ -369,11 +480,17 @@ impl Provider {
                     .ok_or(Reply::Expired)?;
                 let (_, file, _) = self.choices.remove(index).ok_or(Reply::Expired)?;
                 let request = json_post(
+                    config,
                     &format!("{base}/download"),
                     json!({"file_id":file, "sub_format":"srt"}),
                 );
                 let result = self.call(auth(request), false).await?;
                 let remaining = result["remaining"].as_u64().and_then(|v| v.try_into().ok());
+                if result["reset_time"].is_string() {
+                    self.reset = Some(Instant::now() + Duration::from_secs(reset_in(&result)));
+                }
+                // The kept account check counted one download more.
+                self.account = None;
                 if remaining == Some(0) {
                     self.quota = Some(Instant::now() + Duration::from_secs(reset_in(&result)));
                 }
