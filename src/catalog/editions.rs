@@ -8,8 +8,8 @@ use crate::{
 };
 use anyhow::Result;
 use heya_metadata_api::{
-    EDITIONS, EditionSong, EditionsAnswer, EditionsAsk, EditionsSearchState, ReleaseEdition,
-    ReleaseEditions,
+    BarcodeRelease, BarcodeReleases, EDITIONS, EditionSong, EditionsAnswer, EditionsAsk,
+    EditionsSearchState, ReleaseEdition, ReleaseEditions,
 };
 use riverqueue::Client;
 use sha2::{Digest, Sha256};
@@ -281,4 +281,36 @@ pub(crate) async fn search(pool: &PgPool, jobs: &Client, id: Uuid) -> Result<Edi
         }
     }
     Ok(state)
+}
+
+/// The MusicBrainz releases with a barcode, from saved data. One code is
+/// written with and without its leading zeros.
+pub(crate) async fn barcode(pool: &PgPool, code: &str) -> Result<BarcodeReleases> {
+    let short = code.trim_start_matches('0');
+    let mut codes = vec![code.to_owned(), short.to_owned()];
+    codes.extend([12, 13, 14].map(|width| format!("{short:0>width$}")));
+    let rows: Vec<(Uuid, Option<Uuid>, String, Vec<String>)> = sqlx::query_as(
+        "SELECT i.uuid,g.uuid,i.title,
+            array(SELECT n.name FROM artist_credit_names n
+                  WHERE n.artist_credit_id=r.artist_credit_id ORDER BY n.position)
+         FROM releases r JOIN items i ON i.id=r.item_id
+         LEFT JOIN items g ON g.id=r.album_id
+         WHERE r.barcode=ANY($1)
+           AND EXISTS (SELECT 1 FROM musicbrainz_records m WHERE m.item_id=i.id)
+         ORDER BY i.uuid LIMIT 25",
+    )
+    .bind(codes)
+    .fetch_all(pool)
+    .await?;
+    Ok(BarcodeReleases {
+        releases: rows
+            .into_iter()
+            .map(|(id, group, title, artists)| BarcodeRelease {
+                id,
+                group,
+                title,
+                artists,
+            })
+            .collect(),
+    })
 }

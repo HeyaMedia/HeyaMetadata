@@ -22,8 +22,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::{
-    AnimeTitle, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery, RecordingMatch,
-    ReleaseEditions, Search, Selection,
+    AnimeTitle, BarcodeReleases, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery,
+    RecordingMatch, ReleaseEditions, Search, Selection,
 };
 use riverqueue::Client;
 use schemars::JsonSchema;
@@ -115,6 +115,14 @@ pub fn routes() -> ApiRouter<PgPool> {
                 auth(op).id("catalogLinks").summary("Browse related records")
                     .description("Filter by relation such as `cast`, `season`, `episode`, `cour`, `track` or `store_track`. Use a link's entity_id for a saved record. If it has no snapshot, send target.kind and the target's scheme and value in discovery ids. order, season and number match a single placement. Follow next as the offset with the same filters and language.")
                     .response::<200, Json<LinkPage>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/barcode/{code}",
+            get_with(barcode_releases, |op| {
+                auth(op).id("barcodeReleases").summary("Find releases by barcode")
+                    .description("The saved MusicBrainz releases with a barcode of 8 to 14 digits, written with or without leading zeros, with their release group and credited names. At most 25. Nothing is queued or fetched.")
+                    .response::<200, Json<BarcodeReleases>>()
             }),
         )
         .api_route(
@@ -599,6 +607,20 @@ async fn editions(
     let body = serde_json::to_vec(&found).map_err(ApiError::unavailable)?;
     let tag = format!("\"{}\"", hex::encode(Sha256::digest(body)));
     shared::conditional(headers, tag, found, true)
+}
+
+async fn barcode_releases(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(code): Path<String>,
+) -> Result<Json<BarcodeReleases>, ApiError> {
+    if !(8..=14).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    catalog::editions::barcode(&pool, &code)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn search_editions(

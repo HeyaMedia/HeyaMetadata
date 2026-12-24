@@ -476,6 +476,8 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 `GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
 
+`GET /v1/catalog/barcode/{code}` lists the saved MusicBrainz releases with a barcode, with their release group and credited names. Use it to check a barcode from your files against every song yourself: a code alone proves nothing.
+
 `GET /v1/catalog/{id}/editions?songs=12` takes a release or release group ID and answers the saved editions of that album with the songs of each (title, disc, position, length): the release itself, the releases of its group, and releases of the same artist with the same title. It reads saved data only and queues nothing. An answer holds 60 editions at most, those whose song count is closest to `songs` first, and `more` says that others were left out. Send its ETag in `If-None-Match` to get 304 while nothing changed.
 
 An unattended media server asks for the editions of up to 50 albums in `editions` of `POST /v1/exchange`: each with `id`, `songs` and the `hash` it has. An answer whose hash still holds says `unchanged` and leaves the editions out. A full answer gives the rest the status 413, and they are asked again. Stored data only.
