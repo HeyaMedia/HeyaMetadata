@@ -215,6 +215,8 @@ One agreeing song resolves without selection. `POST /v1/discoveries` returns `re
 
 `hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number. A clue for an album also needs `hints.track_seconds`, the length of each song. MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. The answer counts only when title, artist, number of songs and song lengths agree. The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
 
+A number also chooses between several recordings of one song that MusicBrainz cannot tell apart, such as the explicit and the clean one. The service asks Deezer for the number and keeps the one recording with its ISRC. When the ISRC fits none or several, the answer offers the same recordings as without the number.
+
 For an album, send `hints.track_seconds` with up to 200 song lengths. An album that a store search finds then binds only when every one of your songs has one there that is at most a tenth longer or shorter. Otherwise it returns `needs_selection` with that album. A song search allows the same tenth.
 
 Several agreeing songs or recordings return `needs_selection` with only those. A request without a duration or artist returns every MusicBrainz result for browsing. A store candidate has a `store` object and no `musicbrainz` field:

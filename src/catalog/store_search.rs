@@ -63,6 +63,10 @@ pub struct Wanted {
     /// A store album that a search found, now read to compare its lengths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// Set while the number's recording code chooses between several
+    /// recordings that MusicBrainz cannot tell apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choose: bool,
 }
 
 impl Wanted {
@@ -1135,6 +1139,54 @@ pub(crate) async fn follow(
             return Ok(bound
                 .and_then(|only| only.ids.get("musicbrainz"))
                 .map(|id| detail("musicbrainz", kind, id)));
+        }
+        // The recording code fits none or several: back to what was offered.
+        "musicbrainz" if wanted.choose => {
+            wanted.choose = false;
+            wanted.clue = None;
+            let title = wanted.title.clone();
+            return Ok(Some(search_key(
+                "musicbrainz",
+                KIND,
+                title,
+                query.year,
+                wanted,
+            )?));
+        }
+        // Several recordings of one song: the number's own code says which.
+        "musicbrainz"
+            if key.kind == KIND
+                && choices.len() > 1
+                && wanted.clue.is_some()
+                && wanted.isrc.is_none()
+                && known(&mut *db, "deezer").await? =>
+        {
+            wanted.choose = true;
+            return Ok(Some(search_key(
+                "deezer",
+                KIND,
+                query.query,
+                query.year,
+                wanted,
+            )?));
+        }
+        "deezer" if wanted.choose => {
+            let code = bound.and_then(|c| c.store.as_ref()?.isrc.clone());
+            wanted.clue = None;
+            let text = match code {
+                Some(code) => format!("isrc:{code}"),
+                None => {
+                    wanted.choose = false;
+                    wanted.title.clone()
+                }
+            };
+            return Ok(Some(search_key(
+                "musicbrainz",
+                KIND,
+                text,
+                query.year,
+                wanted,
+            )?));
         }
         // A number led here: the store record, unless one MusicBrainz record fits.
         "musicbrainz"
