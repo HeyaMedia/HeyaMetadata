@@ -15,7 +15,7 @@ const SECOND_ALEX: &str = "00000000-0000-4000-8000-0000000000b2";
 async fn a_lookup_finds_offers_or_misses() {
     let pg = Postgres::start("256m").await;
     let db = pg.database("metadata").await;
-    let mut service = Service::metadata(db.url());
+    let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
     let token = service.cli(&["client", "add", "lookups"]).await;
     db.sql(&format!(

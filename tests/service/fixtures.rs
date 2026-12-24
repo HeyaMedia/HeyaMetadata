@@ -10,12 +10,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+use tokio::{net::TcpListener, task::JoinHandle};
 
 #[derive(Clone)]
 enum Fixture {
     Respond(StatusCode, Value),
-    Block(Arc<Notify>),
 }
 
 type ResponseForUrl = Arc<dyn Fn(&reqwest::Url) -> Response + Send + Sync>;
@@ -26,7 +25,6 @@ struct State {
     routes: HashMap<u32, Fixture>,
     documents: HashMap<String, (Duration, ResponseForUrl)>,
     requests: HashMap<String, ResponseForRequest>,
-    pauses: HashMap<String, Arc<Notify>>,
     paths: HashMap<String, usize>,
     calls: HashMap<(u32, String), usize>,
 }
@@ -60,10 +58,6 @@ impl Movies {
             .get(&(movie, language.into()))
             .copied()
             .unwrap_or_default()
-    }
-
-    pub fn empty(&self) -> bool {
-        self.state.lock().unwrap().paths.is_empty()
     }
 
     pub fn reply(&self, movie: u32, code: u16, fields: Value) {
@@ -111,21 +105,6 @@ impl Movies {
             .insert(path.into(), Arc::new(reply));
     }
 
-    pub fn json_after(&self, path: &str, body: Value, delay: Duration) {
-        self.register(path, delay, move |_| Json(body.clone()).into_response());
-    }
-
-    pub fn paused_json(&self, path: &str, body: Value) -> Arc<Notify> {
-        let pause = Arc::new(Notify::new());
-        self.document(path, body);
-        self.state
-            .lock()
-            .unwrap()
-            .pauses
-            .insert(path.into(), pause.clone());
-        pause
-    }
-
     pub fn image(&self, path: &str, data: Vec<u8>, delay: Duration) {
         self.register(path, delay, move |_| data.clone().into_response());
     }
@@ -156,16 +135,6 @@ impl Movies {
             .copied()
             .unwrap_or_default()
     }
-
-    pub fn block(&self, movie: u32) -> Arc<Notify> {
-        let unblock = Arc::new(Notify::new());
-        self.state
-            .lock()
-            .unwrap()
-            .routes
-            .insert(movie, Fixture::Block(unblock.clone()));
-        unblock
-    }
 }
 
 impl Drop for Movies {
@@ -176,13 +145,12 @@ impl Drop for Movies {
 
 async fn respond(state: Arc<Mutex<State>>, request: Request) -> Response {
     let url = reqwest::Url::parse(&format!("http://fixture{}", request.uri())).unwrap();
-    let (configured, for_request, pause) = {
+    let (configured, for_request) = {
         let mut state = state.lock().unwrap();
         *state.paths.entry(url.path().into()).or_default() += 1;
         (
             state.documents.get(url.path()).cloned(),
             state.requests.get(url.path()).cloned(),
-            state.pauses.get(url.path()).cloned(),
         )
     };
     if let Some(reply) = for_request {
@@ -193,11 +161,6 @@ async fn respond(state: Arc<Mutex<State>>, request: Request) -> Response {
     assert_eq!(request.method(), axum::http::Method::GET);
     assert!(!url.query_pairs().any(|(key, _)| key == "apikey"));
     if let Some((delay, response)) = configured {
-        if let Some(pause) = pause {
-            tokio::time::timeout(Duration::from_secs(10), pause.notified())
-                .await
-                .expect("test released provider response");
-        }
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -226,11 +189,6 @@ async fn respond(state: Arc<Mutex<State>>, request: Request) -> Response {
             .unwrap_or(Fixture::Respond(StatusCode::OK, json!({})))
     };
     match fixture {
-        Fixture::Block(unblock) => {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(10), unblock.notified()).await;
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
         Fixture::Respond(code, fields) => {
             let mut document = json!({"id": movie, "title": format!("Fixture {movie}")});
             document

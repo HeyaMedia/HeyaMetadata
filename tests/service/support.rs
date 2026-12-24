@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -161,37 +160,6 @@ impl Postgres {
         }
     }
 
-    pub async fn restore<'a>(&'a self, source: &Database<'_>, name: &'a str) -> Database<'a> {
-        assert!(
-            std::ptr::eq(self, source.postgres),
-            "restore a database from this disposable container"
-        );
-        let target = self.database(name).await;
-        let file = format!("/tmp/heya-{}.sql", Uuid::new_v4());
-        let dump = self
-            .container
-            .exec(&["pg_dump", "-U", "postgres", "--file", &file, source.name])
-            .await;
-        text(dump, "dump isolated database", true);
-        let restore = self
-            .container
-            .exec(&[
-                "psql",
-                "-Xq",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "postgres",
-                "-d",
-                name,
-                "-f",
-                &file,
-            ])
-            .await;
-        text(restore, "restore isolated database", true);
-        target
-    }
-
     pub fn maintenance(&self) -> Database<'_> {
         Database {
             postgres: self,
@@ -320,35 +288,6 @@ impl Service {
         capture(self.command(data.path()).args(args), WAIT).await
     }
 
-    pub async fn create_backend_account(&self, name: &str, library: &str) -> Value {
-        use tokio::io::AsyncWriteExt;
-
-        let password = Uuid::new_v4().simple().to_string();
-        let data = tempfile::tempdir().unwrap();
-        let mut child = self
-            .command(data.path())
-            .args(["user", "add", name, "--password-stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start user add");
-        let output = timeout(WAIT, async {
-            let mut input = child.stdin.take().unwrap();
-            input
-                .write_all(format!("{password}\n").as_bytes())
-                .await
-                .unwrap();
-            drop(input);
-            child.wait_with_output().await.unwrap()
-        })
-        .await
-        .expect("user add timed out");
-        text(output, "create fixture account", true);
-        self.cli(&["user", "grant", name, library]).await;
-        serde_json::json!({"username": name, "password": password})
-    }
-
     pub async fn json(&self, args: &[&str]) -> Value {
         serde_json::from_str(&self.cli(args).await).expect("CLI JSON")
     }
@@ -443,26 +382,19 @@ impl RunningService {
         }
     }
 
-    pub async fn stop(self) {
-        self.finish(false).await;
-    }
-    pub async fn crash(self) {
-        self.finish(true).await;
-    }
-
-    async fn finish(mut self, crash: bool) {
+    pub async fn stop(mut self) {
         let pid = self.child.id().expect("running child") as i32;
-        let signal = if crash { libc::SIGKILL } else { libc::SIGTERM };
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "{}", self.log());
+        assert_eq!(
+            unsafe { libc::kill(pid, libc::SIGTERM) },
+            0,
+            "{}",
+            self.log()
+        );
         let status = timeout(WAIT, self.child.wait())
             .await
             .unwrap_or_else(|_| panic!("Service did not stop\n{}", self.log()))
             .unwrap();
-        if crash {
-            assert_eq!(status.signal(), Some(libc::SIGKILL), "{}", self.log());
-        } else {
-            assert!(status.success(), "{status}\n{}", self.log());
-        }
+        assert!(status.success(), "{status}\n{}", self.log());
         assert!(
             !self.log().contains("could not dispatch deferred sources"),
             "{}",

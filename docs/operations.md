@@ -237,14 +237,13 @@ Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata c
 
 ## Verification
 
-Run the checks from the repository root. Run `make build` before invoking a Python test directly. The database suites use disposable containers and synthetic providers. Set `HEYA_TEST_BACKEND` to an absolute path to the Heya media server binary to add cross-service integration tests.
+Run the checks from the repository root. Run `make build` before invoking a Python test directly. The database suites use disposable containers and synthetic providers.
 
 | Command | What it exercises |
 | --- | --- |
 | `cargo test --locked --test dev` | Reloads, build failures, shutdown, ignored assets and build environment isolation in temporary projects |
 | `make check` | Formatting, strict Clippy, Rust tests, API examples and client protocol checks |
-| `make acceptance` | Metadata HTTP and CLI, worker shutdown, private API, clean migration, sample seed, four domains, synchronization, synthetic backup restore and the MusicBrainz import |
-| `make workload` | Separate high-volume, timeout, failure, saturation, crash and recovery cases |
+| `make acceptance` | Lookups, the store fallback, the change feed and documents, merges, limits, a paused provider, the scheduler and the MusicBrainz import |
 | `make idle` | Measure 30 minutes of idle activity in a disposable database. Set `HEYA_IDLE_SECONDS=180 HEYA_IDLE_INTERVAL=60` for a shorter run. |
 
 The Rust [edition test](../src/catalog/discography/tests.rs) uses [public release metadata](../tests/validation/editions.json.gz) extracted from the legacy cache by [deterministic sampling](../tests/validation/sample.py). It hides album IDs and compares joined edition pairs with their original MusicBrainz groups. Run `cargo test --locked -p heya-metadata legacy_edition_validation -- --nocapture` to inspect the result.

@@ -35,7 +35,7 @@ INSERT INTO discs(release_id,position,track_count)
 async fn offered_release_groups_count_the_songs_of_their_editions() {
     let pg = Postgres::start("256m").await;
     let db = pg.database("metadata").await;
-    let mut service = Service::metadata(db.url());
+    let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
     let token = service.cli(&["client", "add", "editions"]).await;
     db.sql(RECORDS).await;

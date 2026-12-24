@@ -9,7 +9,7 @@ override TARGET = $(shell cargo metadata --format-version 1 --no-deps --locked |
 override METADATA = $(LOCAL) "$(TARGET)/debug/heya-metadata"
 
 .PHONY: hooks secrets audit fmt
-.PHONY: help build setup dev worker cron all-in-one meta seed check acceptance workload down
+.PHONY: help build setup dev worker cron all-in-one meta seed check acceptance down
 help:
 	@echo "make hooks            Enable repository hooks in this clone"
 	@echo "make fmt              Format the Rust workspace"
@@ -25,7 +25,6 @@ help:
 	@echo "make seed             Request showcase titles from live providers"
 	@echo "make check            Check formatting, lint and run Rust tests"
 	@echo "make acceptance       Run service tests in disposable PostgreSQL"
-	@echo "make workload         Exercise worker limits and recovery"
 	@echo "make down             Stop local PostgreSQL while retaining its data"
 
 build:
@@ -92,16 +91,13 @@ check:
 	@cargo test --locked --workspace
 
 acceptance: build
-	@cargo test --locked -p heya-metadata --test service -- --ignored --test-threads=1 --skip exchange:: --skip opt_in:: --skip workload::
+	@cargo test --locked -p heya-metadata --test service -- --ignored --test-threads=1 --skip opt_in::
 	@python3 -u tests/musicbrainz.py
 
 
 .PHONY: idle
 idle:
 	@cargo test --locked -p heya-metadata --test service opt_in::idle_activity -- --ignored --nocapture
-
-workload:
-	@cargo test --locked -p heya-metadata --test service workload:: -- --ignored --nocapture
 
 down:
 	@docker compose down

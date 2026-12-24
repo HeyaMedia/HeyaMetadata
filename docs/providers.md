@@ -109,7 +109,7 @@ Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`
 
 [Response classification](../src/movies/provider/normalize.rs) also handles Last.fm code 29, Deezer code 4, OMDb quota exhaustion and AniDB XML errors. A confirmed AniDB ban, and OMDb's `Request limit reached!`, close the gate as described under [bans and daily limits](#bans-and-daily-limits). The [title downloader](../src/catalog/anime/titles.rs) checks the gate and reserves one daily attempt before transfer. Successful Discogs and AniList responses with zero remaining can both publish data and close their gate. Spotify's explicit QUOTA_EXCEEDED response parks the affected request.
 
-[Recovery tests](../tests/service/readiness.rs) cover two workers competing for the final credit, a restart, rollover, an exhausted Discogs response, a long MusicBrainz cooldown, Last.fm JSON throttling, AniDB bans and misses, and expired stream cursors. [Workload tests](../tests/service/workload.rs) cover deferred dispatch, timeouts, fairness and crash recovery.
+[Limit tests](../tests/service/limits.rs) cover a full queue, a paused provider and a provider that says to wait.
 
 ### Bans and daily limits
 

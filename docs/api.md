@@ -1,6 +1,6 @@
 # API and catalogue
 
-[Setup](../README.md) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/flows.py)
+[Setup](../README.md) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/service/lookups.rs)
 
 [Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Catalogue website](#catalogue-website)
 
