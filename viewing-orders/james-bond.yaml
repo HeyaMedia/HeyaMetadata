@@ -1,0 +1,191 @@
+# The release order with all 26 films, Never Say Never Again among them.
+key: james-bond
+name: James Bond
+titles:
+  dr-no:
+    type: movie
+    title: "Dr. No"
+    year: 1962
+    tmdb: 646
+    imdb: tt0055928
+  from-russia-with-love:
+    type: movie
+    title: "From Russia with Love"
+    year: 1963
+    tmdb: 657
+    imdb: tt0057076
+  goldfinger:
+    type: movie
+    title: "Goldfinger"
+    year: 1964
+    tmdb: 658
+    imdb: tt0058150
+  thunderball:
+    type: movie
+    title: "Thunderball"
+    year: 1965
+    tmdb: 660
+    imdb: tt0059800
+  you-only-live-twice:
+    type: movie
+    title: "You Only Live Twice"
+    year: 1967
+    tmdb: 667
+    imdb: tt0062512
+  on-her-majesty-s-secret-service:
+    type: movie
+    title: "On Her Majesty's Secret Service"
+    year: 1969
+    tmdb: 668
+    imdb: tt0064757
+  diamonds-are-forever:
+    type: movie
+    title: "Diamonds Are Forever"
+    year: 1971
+    tmdb: 681
+    imdb: tt0066995
+  live-and-let-die:
+    type: movie
+    title: "Live and Let Die"
+    year: 1973
+    tmdb: 253
+    imdb: tt0070328
+  the-man-with-the-golden-gun:
+    type: movie
+    title: "The Man with the Golden Gun"
+    year: 1974
+    tmdb: 682
+    imdb: tt0071807
+  the-spy-who-loved-me:
+    type: movie
+    title: "The Spy Who Loved Me"
+    year: 1977
+    tmdb: 691
+    imdb: tt0076752
+  moonraker:
+    type: movie
+    title: "Moonraker"
+    year: 1979
+    tmdb: 698
+    imdb: tt0079574
+  for-your-eyes-only:
+    type: movie
+    title: "For Your Eyes Only"
+    year: 1981
+    tmdb: 699
+    imdb: tt0082398
+  octopussy:
+    type: movie
+    title: "Octopussy"
+    year: 1983
+    tmdb: 700
+    imdb: tt0086034
+  never-say-never-again:
+    type: movie
+    title: "Never Say Never Again"
+    year: 1983
+    tmdb: 36670
+    imdb: tt0086006
+  a-view-to-a-kill:
+    type: movie
+    title: "A View to a Kill"
+    year: 1985
+    tmdb: 707
+    imdb: tt0090264
+  the-living-daylights:
+    type: movie
+    title: "The Living Daylights"
+    year: 1987
+    tmdb: 708
+    imdb: tt0093428
+  licence-to-kill:
+    type: movie
+    title: "Licence to Kill"
+    year: 1989
+    tmdb: 709
+    imdb: tt0097742
+  goldeneye:
+    type: movie
+    title: "GoldenEye"
+    year: 1995
+    tmdb: 710
+    imdb: tt0113189
+  tomorrow-never-dies:
+    type: movie
+    title: "Tomorrow Never Dies"
+    year: 1997
+    tmdb: 714
+    imdb: tt0120347
+  the-world-is-not-enough:
+    type: movie
+    title: "The World Is Not Enough"
+    year: 1999
+    tmdb: 36643
+    imdb: tt0143145
+  die-another-day:
+    type: movie
+    title: "Die Another Day"
+    year: 2002
+    tmdb: 36669
+    imdb: tt0246460
+  casino-royale:
+    type: movie
+    title: "Casino Royale"
+    year: 2006
+    tmdb: 36557
+    imdb: tt0381061
+  quantum-of-solace:
+    type: movie
+    title: "Quantum of Solace"
+    year: 2008
+    tmdb: 10764
+    imdb: tt0830515
+  skyfall:
+    type: movie
+    title: "Skyfall"
+    year: 2012
+    tmdb: 37724
+    imdb: tt1074638
+  spectre:
+    type: movie
+    title: "Spectre"
+    year: 2015
+    tmdb: 206647
+    imdb: tt2379713
+  no-time-to-die:
+    type: movie
+    title: "No Time to Die"
+    year: 2021
+    tmdb: 370172
+    imdb: tt2382320
+orders:
+  - key: release
+    name: Release order
+    description: All 26 films as they came out, with Never Say Never Again beside the Eon series.
+    entries:
+      - dr-no
+      - from-russia-with-love
+      - goldfinger
+      - thunderball
+      - you-only-live-twice
+      - on-her-majesty-s-secret-service
+      - diamonds-are-forever
+      - live-and-let-die
+      - the-man-with-the-golden-gun
+      - the-spy-who-loved-me
+      - moonraker
+      - for-your-eyes-only
+      - octopussy
+      - never-say-never-again
+      - a-view-to-a-kill
+      - the-living-daylights
+      - licence-to-kill
+      - goldeneye
+      - tomorrow-never-dies
+      - the-world-is-not-enough
+      - die-another-day
+      - casino-royale
+      - quantum-of-solace
+      - skyfall
+      - spectre
+      - no-time-to-die
