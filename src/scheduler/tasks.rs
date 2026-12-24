@@ -1,10 +1,9 @@
 use super::Task;
-use crate::movies::{self, Admission, SourceKey};
+use crate::movies;
 use anyhow::{Context, Result, bail, ensure};
-use riverqueue::{Client, Job, WorkContext, WorkOutcome, Worker, WorkerTimeout};
+use riverqueue::{Job, WorkContext, WorkOutcome, Worker, WorkerTimeout};
 use sqlx::PgPool;
 use std::time::Duration;
-use uuid::Uuid;
 
 pub struct Maintenance(pub PgPool);
 
@@ -38,7 +37,7 @@ impl Worker<Task> for Maintenance {
         }
         let result = tokio::select! {
             _=ctx.cancellation_token().cancelled()=>None,
-            result=tokio::time::timeout(budget(name),execute(pool,ctx.client().context("missing client")?,name))=>Some(result),
+            result=tokio::time::timeout(budget(name),execute(pool,name))=>Some(result),
         };
         // Raw upstream errors, connection settings and secrets stay out of River and /stats.
         let (outcome, affected, delivery) = match result {
@@ -59,7 +58,7 @@ impl Worker<Task> for Maintenance {
     }
 }
 
-async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>> {
+async fn execute(pool: &PgPool, name: &str) -> Result<Option<i64>> {
     match name {
         "cleanup" => {
             movies::park_abandoned(pool).await?;
@@ -88,7 +87,7 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
         }
         "viewing_orders" => Ok(Some(crate::catalog::viewing_orders::sync(pool).await?)),
         "anime_collections" => Ok(Some(crate::catalog::anime::collections::sync(pool).await?)),
-        "refresh" => Ok(Some(refresh(pool, jobs).await?)),
+        "refresh" => Ok(Some(refresh(pool).await?)),
         "musicbrainz_sync" | "musicbrainz_snapshot" => {
             // Reuse the standalone, logging-isolated importer. A scheduled
             // reconciliation must never bootstrap a multi-GB database.
@@ -119,9 +118,10 @@ async fn execute(pool: &PgPool, jobs: &Client, name: &str) -> Result<Option<i64>
     }
 }
 
-// One bounded pass over successful, directly identified observations. Respect
-// provider cooldowns, existing admission budgets and the last good publication.
-async fn refresh(pool: &PgPool, jobs: &Client) -> Result<i64> {
+// One bounded pass over successful, directly identified observations. Each
+// provider gets up to a tenth of its pace over the 15 minutes between runs, and
+// at least one. What it queues waits in line behind every request.
+async fn refresh(pool: &PgPool) -> Result<i64> {
     let providers: Vec<String> = std::env::var("HEYA_METADATA_REFRESH_PROVIDERS")
         .context("set refresh providers")?
         .split(',')
@@ -130,31 +130,27 @@ async fn refresh(pool: &PgPool, jobs: &Client) -> Result<i64> {
         .collect();
     ensure!(!providers.is_empty(), "set refresh providers");
     // Titles that change often, and those that are new, are read again.
-    let rows: Vec<SourceKey> = sqlx::query_as(
-        "SELECT s.provider,s.section AS kind,s.key AS external,
-            coalesce((SELECT code FROM terms t WHERE t.id=s.language_id),'und') AS language
-         FROM sources s JOIN items i ON i.id=s.item_id
-         JOIN providers p ON p.provider=s.provider AND NOT p.paused AND p.next_start_at<=now()
-         WHERE s.provider=ANY($1) AND s.state='ready'
-           AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
-           AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
-                      AND e.provider=s.provider AND e.value=s.key)
-           AND (s.checked_at<now()-interval '30 days' OR s.checked_at<now()-interval '1 day'
-                AND (s.checked_at<now()-interval '7 days' AND s.section IN ('artist','tv','anime')
-                     OR i.date>=to_char(current_date-90,'YYYY-MM-DD')))
-         ORDER BY s.checked_at,s.id LIMIT 5",
+    let queued = sqlx::query(
+        "WITH due AS (
+             SELECT d.id FROM providers p CROSS JOIN LATERAL (
+                 SELECT s.id FROM sources s JOIN items i ON i.id=s.item_id
+                 WHERE s.provider=p.provider AND s.state='ready'
+                   AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
+                   AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
+                              AND e.provider=s.provider AND e.value=s.key)
+                   AND (s.checked_at<now()-interval '30 days' OR s.checked_at<now()-interval '1 day'
+                        AND (s.checked_at<now()-interval '7 days' AND s.section IN ('artist','tv','anime')
+                             OR i.date>=to_char(current_date-90,'YYYY-MM-DD')))
+                 ORDER BY s.checked_at,s.id LIMIT greatest(1,90000/p.interval_ms)
+             ) d
+             WHERE p.provider=ANY($1) AND NOT p.paused
+               AND p.blocked_until IS DISTINCT FROM 'infinity'
+         )
+         UPDATE sources s SET state='waiting',attempts=0,error=NULL,retry_at=now()
+         FROM due WHERE s.id=due.id AND s.state='ready'",
     )
     .bind(&providers)
-    .fetch_all(pool)
+    .execute(pool)
     .await?;
-    let mut admitted = 0;
-    for key in rows {
-        if matches!(
-            movies::admit(pool, jobs, Uuid::nil(), &key, None, false, None).await?,
-            Admission::Pending(_)
-        ) {
-            admitted += 1;
-        }
-    }
-    Ok(admitted)
+    Ok(i64::try_from(queued.rows_affected())?)
 }

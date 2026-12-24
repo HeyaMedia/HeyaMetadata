@@ -6,6 +6,84 @@ use super::support::{Postgres, Service, eventually};
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn refresh_takes_a_share_of_each_provider_that_is_on() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service.settings.extend([
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb,tvdb,tvmaze".into()),
+    ]);
+    service.cli(&["migrate"]).await;
+    for task in ["cleanup", "anime_collections", "viewing_orders"] {
+        service.cli(&["cron", "pause", task]).await;
+    }
+    // A worker that starts says which providers have credentials. Wait for that,
+    // so that it does not undo what follows.
+    db.sql("UPDATE providers SET blocked_until='infinity' WHERE provider='tmdb'")
+        .await;
+    let worker = service.start("worker").await;
+    eventually("the worker has read its credentials", async || {
+        (db.sql("SELECT blocked_until IS NULL FROM providers WHERE provider='tmdb'")
+            .await
+            == "t")
+            .then_some(())
+    })
+    .await;
+    // All three are pacing. tmdb starts once in 45 s, so its share of a run is
+    // two. tvdb is paused and tvmaze has no credentials: both are off.
+    db.sql(
+        "UPDATE providers SET next_start_at=now()+interval '1 hour',
+            interval_ms=CASE provider WHEN 'tmdb' THEN 45000 ELSE interval_ms END,
+            paused=(provider='tvdb'),
+            blocked_until=CASE provider WHEN 'tvmaze' THEN 'infinity'::timestamptz END
+         WHERE provider IN ('tmdb','tvdb','tvmaze')",
+    )
+    .await;
+    db.sql(
+        "WITH film AS (
+             INSERT INTO items(uuid,kind,title)
+             SELECT gen_random_uuid(),'movie','Film '||n FROM generate_series(1,3) n
+             RETURNING id
+         ), wanted AS (
+             SELECT p AS provider,id,id::text AS key FROM film,
+                 unnest(ARRAY['tmdb','tvdb','tvmaze']) p
+         ), named AS (
+             INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,'movie',provider,key FROM wanted
+         )
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+         SELECT id,provider,'movie',key,'ready',now()-interval '31 days' FROM wanted",
+    )
+    .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    eventually("refresh", async || {
+        (db.sql("SELECT outcome FROM task_runs WHERE name='refresh'")
+            .await
+            == "completed")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        db.sql(
+            "SELECT string_agg(provider||' '||state||' '||n, ', ' ORDER BY provider,state)
+             FROM (SELECT provider,state,count(*) n FROM sources GROUP BY 1,2) s",
+        )
+        .await,
+        "tmdb ready 1, tmdb waiting 2, tvdb ready 3, tvmaze ready 3"
+    );
+    // In the ordinary line: a request goes before it.
+    assert_eq!(
+        db.sql("SELECT count(*) FROM sources WHERE state='waiting' AND retry_at>'-infinity'")
+            .await,
+        "2"
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn scheduler_roles_and_refresh() {
     let pg = Postgres::start("256m").await;
     let db = pg.database("metadata").await;
@@ -135,14 +213,9 @@ async fn scheduler_roles_and_refresh() {
     })
     .await;
     assert_eq!(db.sql("SELECT count(*) FROM answers").await, "1");
-    // The other sections of the film are still being asked, and refresh leaves a
-    // provider alone while it is pacing requests.
-    eventually("the provider is idle again", async || {
-        (db.sql(
-            "SELECT count(*) FROM sources WHERE state IN ('ready','missing')
-                AND (SELECT next_start_at<=now() FROM providers WHERE provider='tmdb')",
-        )
-        .await
+    eventually("every section of the film is answered", async || {
+        (db.sql("SELECT count(*) FROM sources WHERE state IN ('ready','missing')")
+            .await
             == "3")
             .then_some(())
     })
@@ -150,7 +223,8 @@ async fn scheduler_roles_and_refresh() {
     fixture.reply(77, 200, json!({"title": "New"}));
     db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
         .await;
-    db.sql("UPDATE providers SET next_start_at=now() WHERE provider='tmdb'")
+    // A provider that is pacing requests does not keep a refresh out of the queue.
+    db.sql("UPDATE providers SET next_start_at=now()+interval '3 seconds' WHERE provider='tmdb'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
     eventually("scheduled refresh", async || {
