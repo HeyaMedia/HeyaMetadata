@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub(super) const ITEMS: &str = "
     SELECT w.kind, w.provider, w.value, i.uuid, i.title, i.date,
            EXISTS (SELECT FROM seasons s WHERE s.show_id = i.id) AS has_seasons,
+           EXISTS (SELECT FROM sources r WHERE r.item_id = i.id) AS was_read,
            ARRAY(SELECT fold(n) FROM (SELECT i.title AS n UNION ALL
                SELECT t.title FROM titles t WHERE t.item_id = i.id) names) AS names,
            coalesce((SELECT jsonb_agg(jsonb_build_object('number', s.number, 'uuid', c.uuid,
@@ -39,6 +40,7 @@ pub(super) struct Row {
     pub date: Option<String>,
     pub names: Vec<String>,
     pub has_seasons: bool,
+    pub was_read: bool,
     /// JSON, as [`Season`] reads it.
     pub seasons: String,
 }
@@ -231,7 +233,12 @@ fn entries(
     };
     let seasons: Vec<Season> =
         serde_json::from_str(&row.seasons).map_err(|error| format!("bad season list: {error}"))?;
-    fits(title, row, &seasons, folded)?;
+    match fits(title, row, &seasons, folded) {
+        // A name we only have from a mention says too little to refuse on:
+        // reading the item brings its titles, dates and other IDs.
+        Err(_) if !row.was_read => return Ok(not_read()),
+        other => other?,
+    }
     // A show known only by name, from a credit for one, has no seasons yet.
     if !title.seasons.is_empty() && !row.has_seasons {
         return Ok(not_read());
