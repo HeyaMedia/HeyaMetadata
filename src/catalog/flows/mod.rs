@@ -1484,7 +1484,12 @@ pub(crate) async fn expire(pool: &PgPool) -> Result<()> {
         tx.commit().await?;
     }
     let old: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id,client_id FROM lookups WHERE state='pending' AND created_at<now()-interval '1 hour'
+        "SELECT id,client_id FROM lookups l WHERE state='pending' AND created_at<now()-interval '1 hour'
+           -- The line of a slow store can be some hours long.
+           AND (created_at<now()-interval '12 hours' OR NOT EXISTS(
+               SELECT FROM lookup_sections w JOIN sources s ON s.id=w.source_id
+               JOIN providers p ON p.provider=s.provider
+               WHERE w.lookup_id=l.id AND s.state IN ('waiting','running') AND p.interval_ms>=2000))
          ORDER BY client_id,id LIMIT 100",
     )
     .fetch_all(pool)

@@ -17,6 +17,11 @@ use uuid::Uuid;
 /// Lookups that may wait on providers: one client's, and everything together.
 pub(crate) const CLIENT_QUEUE: i64 = 100;
 pub(crate) const ALL_QUEUE: i64 = 500;
+/// Lookups of one client, and of all, that wait for a slow store without
+/// taking one of these places. The other providers would stand still behind
+/// them. Beyond this they count like any other.
+const CLIENT_SLOW: i64 = 1_000;
+const ALL_SLOW: i64 = 5_000;
 /// Requests one client may have in progress at once. A lookup is mostly
 /// database round trips, and they slow each other down well before this.
 pub(crate) const CLIENT_REQUESTS: u32 = 24;
@@ -167,17 +172,29 @@ pub(crate) async fn gate(request: Request, next: Next) -> Response {
     response
 }
 
-/// Open lookups: all of them, and this client's.
+/// Open lookups: all of them, and this client's. Those that only wait for a
+/// provider that starts less than one request every two seconds are left out.
 pub(crate) async fn open(conn: &mut PgConnection, client: Uuid) -> sqlx::Result<(i64, i64)> {
-    // Counting stops at the limit, however long the backlog is.
+    // The pending lookups are few: these limits hold them down.
     sqlx::query_as(
-        "SELECT (SELECT count(*) FROM (SELECT FROM lookups WHERE state='pending' LIMIT $2) a),
-            (SELECT count(*) FROM (SELECT FROM lookups WHERE state='pending' AND client_id=$1
-                LIMIT $3) c)",
+        "WITH waiting AS (
+             SELECT l.client_id=$1 AS own,EXISTS(
+                 SELECT FROM lookup_sections w JOIN sources s ON s.id=w.source_id
+                 JOIN providers p ON p.provider=s.provider
+                 WHERE w.lookup_id=l.id AND s.state IN ('waiting','running')
+                   AND p.interval_ms>=2000) AS slow
+             FROM lookups l WHERE l.state='pending'),
+         counted AS (
+             SELECT count(*) FILTER (WHERE NOT slow) AS quick,
+                    count(*) FILTER (WHERE slow) AS slow,
+                    count(*) FILTER (WHERE own AND NOT slow) AS own_quick,
+                    count(*) FILTER (WHERE own AND slow) AS own_slow
+             FROM waiting)
+         SELECT quick+greatest(slow-$2,0),own_quick+greatest(own_slow-$3,0) FROM counted",
     )
     .bind(client)
-    .bind(ALL_QUEUE + 1)
-    .bind(CLIENT_QUEUE + 1)
+    .bind(ALL_SLOW)
+    .bind(CLIENT_SLOW)
     .fetch_one(conn)
     .await
 }
