@@ -766,7 +766,9 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
         // One code can name a recording twice. A number from the files asks
         // nobody to choose.
         if choices.len() > 1
-            && wanted.is_some_and(|w| w.complete() && (code.is_none() || w.clue.is_some()))
+            && wanted.is_some_and(|w| {
+                w.complete() && (code.is_none() || w.clue.is_some() || w.code.is_some())
+            })
         {
             let ids: Vec<Uuid> = choices
                 .iter()

@@ -60,11 +60,18 @@ fn an_agreeing_song_binds_and_names_its_store() {
 }
 
 #[test]
-fn a_duration_over_three_seconds_away_is_refused() {
-    assert!(one(vec![hit(1, "Terror By Night", 204)]).is_empty());
-    assert!(one(vec![hit(1, "Terror By Night", 196)]).is_empty());
+fn a_duration_over_a_tenth_away_is_refused() {
+    assert!(one(vec![hit(1, "Terror By Night", 224)]).is_empty());
+    assert!(one(vec![hit(1, "Terror By Night", 179)]).is_empty());
     assert!(one(vec![hit(1, "Terror By Night", 0)]).is_empty());
     assert_eq!(one(vec![hit(1, "Terror By Night", 203)]).len(), 1);
+    // A single one may be further off. Of several, none says which is ours.
+    assert_eq!(one(vec![hit(1, "Terror By Night", 212)]).len(), 1);
+    let two = vec![
+        hit(1, "Terror By Night", 212),
+        hit(2, "Terror By Night", 190),
+    ];
+    assert!(one(two).is_empty());
 }
 
 #[test]
@@ -280,7 +287,7 @@ fn a_complete_search_quotes_and_escapes_its_fields() {
     for (artist, duration) in [(None, Some(200_000)), (Some("A"), None)] {
         assert_eq!(
             sent(artist, duration),
-            ("why? (not): \"now\" feat. c".to_owned(), "20")
+            (r#"why\? \(not\)\: \"now\" feat. c"#.to_owned(), "20")
         );
     }
 }
@@ -305,10 +312,176 @@ fn a_search_sends_only_the_artist_and_title() {
     let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
     assert_eq!(
         url("deezer"),
-        [
-            pair("q", "artist:\"a  b \" track:\"song\""),
-            pair("limit", "25")
-        ]
+        [pair("q", "a  b  song"), pair("limit", "25")]
     );
     assert_eq!(url("apple")[0], pair("term", "a  b  song"));
+}
+
+fn numbered(artist: &str, seconds: i64, title: &str, clue: bool, code: Option<&str>) -> Wanted {
+    Wanted {
+        clue: clue.then_some(StoreClue { deezer: 5 }),
+        code: code.map(str::to_owned),
+        isrc: code.filter(|_| !clue).map(str::to_owned),
+        ..Wanted::new(title, Some(artist), Some(seconds * 1000))
+    }
+}
+
+/// What the answer to a number or a code binds.
+fn led(wanted: Wanted, answer: Value) -> bool {
+    let key = search_key("deezer", KIND, wanted.title.clone(), None, wanted).unwrap();
+    let found = parse(&key, &answer).unwrap();
+    let kept = record(&key, &found).is_some();
+    assert_eq!(kept, found.len() == 1 && found[0].bind);
+    kept
+}
+
+#[test]
+fn a_number_from_the_files_needs_title_and_length_but_no_artist() {
+    const CODE: &str = "NLABC1234567";
+    let answer = || row(5, "Red Woods", "DJ Governor", 200, CODE);
+    for artist in ["Various Artists", "Ørjan Nilsen", "DJ Governor"] {
+        assert!(led(
+            numbered(artist, 200, "Red Woods", true, None),
+            answer()
+        ));
+        assert!(led(
+            numbered(artist, 203, "Red Woods", true, Some(CODE)),
+            answer()
+        ));
+        assert!(led(
+            numbered(artist, 197, "Red Woods", false, Some(CODE)),
+            answer()
+        ));
+        for clue in [true, false] {
+            let code = Some(CODE);
+            for (title, seconds) in [
+                ("Hate You", 200),
+                ("Red Woods", 204),
+                ("Red Woods (Live)", 200),
+                ("Red Woods (Remix)", 200),
+                ("Red Woods (Sped Up)", 200),
+            ] {
+                assert!(!led(numbered(artist, seconds, title, clue, code), answer()));
+            }
+        }
+    }
+    for (ours, theirs) in [
+        ("Red Woods (Original Mix)", "Red Woods"),
+        ("Red Woods", "Red Woods - Original Mix"),
+        ("Red Woods (prod. Molella, Phil Jay)", "Red Woods"),
+        ("Red Woods (Live) [Prod. X]", "Red Woods (Live)"),
+    ] {
+        let theirs = row(5, theirs, "DJ Governor", 200, CODE);
+        assert!(
+            led(numbered("Various Artists", 200, ours, true, None), theirs),
+            "{ours}"
+        );
+    }
+    for (ours, theirs) in [
+        ("Red Woods (Original Mix)", "Red Woods (Extended Mix)"),
+        ("Red Woods (Classic Mix)", "Red Woods"),
+        ("Red Woods (Original Mix)", "Red Woods (Live)"),
+    ] {
+        let theirs = row(5, theirs, "DJ Governor", 200, CODE);
+        assert!(
+            !led(numbered("Various Artists", 200, ours, true, None), theirs),
+            "{ours}"
+        );
+    }
+    let faster = row(5, "Red Woods (sped up)", "DJ Governor", 200, CODE);
+    assert!(!led(
+        numbered("DJ Governor", 200, "Red Woods", true, None),
+        faster
+    ));
+    let unmeasured = Wanted {
+        duration_ms: None,
+        ..numbered("DJ Governor", 200, "Red Woods", true, None)
+    };
+    assert!(!led(unmeasured, answer()));
+}
+
+#[test]
+fn a_number_and_a_code_of_two_recordings_need_the_artist() {
+    let answer = || row(5, "Red Woods", "DJ Governor", 200, "NLABC1234567");
+    let other = Some("USXYZ7654321");
+    assert!(!led(
+        numbered("Various Artists", 200, "Red Woods", true, other),
+        answer()
+    ));
+    assert!(led(
+        numbered("DJ Governor", 200, "Red Woods", true, other),
+        answer()
+    ));
+}
+
+#[test]
+fn a_code_from_the_files_finds_a_recording_under_another_artist() {
+    let recording = |id: &str, artist: &str, length: i64| {
+        json!({"id": id, "title": "Red Woods", "length": length,
+            "artist-credit": [{"name": artist}]})
+    };
+    let found = |wanted: Wanted, rows: Vec<Value>| {
+        let key = search_key("musicbrainz", KIND, "isrc:X".into(), None, wanted).unwrap();
+        parse_musicbrainz(&key, &json!({"count": rows.len(), "recordings": rows})).unwrap()
+    };
+    let wanted = || {
+        numbered(
+            "Various Artists",
+            200,
+            "Red Woods",
+            false,
+            Some("NLABC1234567"),
+        )
+    };
+    let governor = || {
+        recording(
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "DJ Governor",
+            200_000,
+        )
+    };
+    let one = found(wanted(), vec![governor()]);
+    assert!(one.len() == 1 && one[0].bind);
+    let two = found(
+        wanted(),
+        vec![
+            governor(),
+            recording("aaaaaaaa-0000-4000-8000-000000000002", "Another", 200_000),
+        ],
+    );
+    assert!(two.len() == 2 && two.iter().all(|c| !c.bind));
+    // The one with our artist comes first, as without a code.
+    let named = Wanted {
+        artist: Some("another".into()),
+        ..wanted()
+    };
+    let one = found(
+        named,
+        vec![
+            governor(),
+            recording("aaaaaaaa-0000-4000-8000-000000000002", "Another", 200_000),
+        ],
+    );
+    assert!(
+        one.len() == 1
+            && one[0].bind
+            && one[0].ids["musicbrainz"] == "aaaaaaaa-0000-4000-8000-000000000002"
+    );
+    assert!(
+        found(
+            wanted(),
+            vec![recording(
+                "aaaaaaaa-0000-4000-8000-000000000001",
+                "DJ Governor",
+                215_000
+            )]
+        )
+        .is_empty()
+    );
+    // A code that a store search found still needs the artist.
+    let searched = Wanted {
+        code: None,
+        ..wanted()
+    };
+    assert!(found(searched, vec![governor()]).iter().all(|c| !c.bind));
 }

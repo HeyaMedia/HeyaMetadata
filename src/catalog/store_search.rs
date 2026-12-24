@@ -57,6 +57,10 @@ pub struct Wanted {
     /// The Deezer number from the files. It is asked instead of a first search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clue: Option<StoreClue>,
+    /// The recording code from a song's files. It is looked up when no clue is
+    /// given, and compared with the clue's record otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// The lengths of an album's songs, where we have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seconds: Vec<u32>,
@@ -82,6 +86,25 @@ impl Wanted {
     // Without both, a title can name many songs. Never bind one automatically.
     pub(crate) fn complete(&self) -> bool {
         self.artist.is_some() && self.duration_ms.is_some()
+    }
+
+    /// Set while the store is asked for the code from the files.
+    fn by_code(&self) -> bool {
+        self.clue.is_none() && self.code.is_some() && self.isrc.is_some()
+    }
+
+    /// Whether a number or a code from the files leads this request. Then the
+    /// title and the length say if the record is ours, whoever is credited.
+    fn numbered(&self) -> bool {
+        self.duration_ms.is_some()
+            && (self.clue.is_some() || self.by_code() || self.isrc.is_some() && self.choose)
+    }
+
+    /// Search on as if the files held no number.
+    fn forget(&mut self) {
+        self.clue = None;
+        self.code = None;
+        self.isrc = None;
     }
 }
 
@@ -351,6 +374,7 @@ fn versions(title: &str) -> BTreeSet<&'static str> {
     found
 }
 
+#[derive(Clone)]
 struct Entry {
     id: String,
     title: String,
@@ -401,6 +425,45 @@ fn agrees(wanted: &Wanted, entry: &Entry, near: bool) -> bool {
         })
 }
 
+/// Whether the record behind a number or a code from the files is our song.
+/// The credit is not compared, and notes that make no version do not count.
+fn leads_to(wanted: &Wanted, entry: &Entry) -> bool {
+    let wanted = Wanted {
+        title: without_notes(&wanted.title),
+        artist: None,
+        ..wanted.clone()
+    };
+    let entry = Entry {
+        title: without_notes(&entry.title),
+        ..entry.clone()
+    };
+    wanted.duration_ms.is_some() && agrees(&wanted, &entry, true)
+}
+
+/// A title without "(Original Mix)" and "(prod. X)".
+fn without_notes(title: &str) -> String {
+    let mut text = title.to_lowercase();
+    let mut from = 0;
+    while let Some(open) = text[from..].find(['(', '[']).map(|at| at + from) {
+        let Some(close) = text[open..].find([')', ']']).map(|at| at + open) else {
+            break;
+        };
+        let note = text[open + 1..close].trim();
+        let producer = ["prod.", "prod ", "produced by "]
+            .iter()
+            .any(|word| note.starts_with(word));
+        if producer || note == "original mix" {
+            text.replace_range(open..=close, " ");
+        }
+        from = open + 1;
+    }
+    let text = text.trim();
+    text.strip_suffix(" - original mix")
+        .unwrap_or(text)
+        .trim()
+        .to_owned()
+}
+
 fn same_song(a: &Entry, b: &Entry) -> bool {
     if let (Some(a), Some(b)) = (&a.isrc, &b.isrc)
         && a.eq_ignore_ascii_case(b)
@@ -419,7 +482,7 @@ fn same_song(a: &Entry, b: &Entry) -> bool {
             .is_some_and(|(a, b)| a.abs_diff(b) <= SAME_MS)
 }
 
-fn isrc_code(value: &str) -> Option<String> {
+pub(crate) fn isrc_code(value: &str) -> Option<String> {
     let code = value.replace(['-', ' '], "").to_ascii_uppercase();
     (code.len() == 12 && code.bytes().all(|c| c.is_ascii_alphanumeric())).then_some(code)
 }
@@ -770,13 +833,28 @@ fn parse_clue(wanted: &Wanted, albums: bool, data: &Value) -> Vec<Choice> {
         let Some(found) = entries("deezer", &rows) else {
             return Vec::new();
         };
-        if !wanted.complete() {
+        if !wanted.numbered() {
             return Vec::new();
         }
-        return agreeing_songs(wanted, found, true)
+        // The number and the code in the files name two recordings. Then the
+        // record counts only like one that a search found.
+        let contested = wanted.clue.is_some()
+            && found.iter().any(|entry| {
+                wanted.code.is_some() && entry.isrc.is_some() && wanted.code != entry.isrc
+            });
+        if contested && !wanted.complete() {
+            return Vec::new();
+        }
+        return found
             .into_iter()
-            .flatten()
-            .take(1)
+            .find(|entry| {
+                if contested {
+                    agrees(wanted, entry, true)
+                } else {
+                    leads_to(wanted, entry)
+                }
+            })
+            .into_iter()
             .map(|entry| choice(entry, "deezer", true))
             .collect();
     }
@@ -847,7 +925,7 @@ fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> Vec<Vec<E
 pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     if key.provider == "deezer"
         && let Some((_, wanted)) = album(key).or_else(|| wanted(key))
-        && wanted.clue.is_some()
+        && (wanted.clue.is_some() || wanted.by_code())
     {
         return Some(parse_clue(&wanted, key.kind == ALBUM_KIND, data));
     }
@@ -898,13 +976,20 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
         .is_none_or(|count| count <= rows.len() as u64);
     // A number from the files asks for no review: the store record stands
     // where no recording fits.
-    let checked = wanted.clue.is_some();
+    let checked = wanted.clue.is_some() || wanted.by_code() || wanted.choose;
     let agreeing = |near| -> Vec<&Value> {
         rows.iter()
             .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row), near))
             .collect()
     };
+    let numbered = wanted.isrc.is_some() && wanted.numbered();
     let mut agreeing_rows = agreeing(true);
+    if agreeing_rows.is_empty() && numbered {
+        agreeing_rows = rows
+            .iter()
+            .filter(|row| row["video"] != true && leads_to(&wanted, &musicbrainz_entry(row)))
+            .collect();
+    }
     // One recording with another length is still our song. Of several, a store
     // may know the right one, so those do not end the search.
     if agreeing_rows.is_empty() && wanted.complete() {
@@ -918,7 +1003,7 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     if agreeing.is_empty() && wanted.isrc.is_some() && !checked {
         return super::candidates::music("recording", data);
     }
-    let bind = agreeing.len() == 1 && complete && wanted.complete();
+    let bind = agreeing.len() == 1 && complete && (wanted.complete() || numbered);
     let mut choices =
         super::candidates::music("recording", &serde_json::json!({"recordings": agreeing}))?;
     if let [only] = choices.as_mut_slice() {
@@ -993,6 +1078,16 @@ pub(crate) fn request(
         return Some(
             client
                 .get(format!("{origin}/{path}/{}", clue.deezer))
+                .header(reqwest::header::USER_AGENT, CLIENT),
+        );
+    }
+    if key.provider == "deezer"
+        && wanted.by_code()
+        && let Some(code) = &wanted.code
+    {
+        return Some(
+            client
+                .get(format!("{origin}/track/isrc:{code}"))
                 .header(reqwest::header::USER_AGENT, CLIENT),
         );
     }
@@ -1089,7 +1184,7 @@ pub(crate) fn record(key: &SourceKey, choices: &[Choice]) -> Option<SourceKey> {
         return None;
     }
     let (_, wanted) = album(key).or_else(|| wanted(key))?;
-    if wanted.clue.is_none() && wanted.check.is_none() {
+    if wanted.clue.is_none() && wanted.check.is_none() && !wanted.by_code() {
         return None;
     }
     let [only] = choices else {
@@ -1154,10 +1249,60 @@ pub(crate) async fn follow(
                 .and_then(|only| only.ids.get("musicbrainz"))
                 .map(|id| detail("musicbrainz", kind, id)));
         }
+        // No record fits, or several: the code from the files is asked.
+        "musicbrainz"
+            if key.kind == KIND
+                && wanted.clue.is_none()
+                && wanted.isrc.is_none()
+                && wanted.duration_ms.is_some()
+                && wanted.code.is_some() =>
+        {
+            wanted.isrc.clone_from(&wanted.code);
+            wanted.choose = !choices.is_empty();
+            let text = format!("isrc:{}", wanted.isrc.as_deref().unwrap_or_default());
+            return Ok(Some(search_key(
+                "musicbrainz",
+                KIND,
+                text,
+                query.year,
+                wanted,
+            )?));
+        }
+        // The code names several recordings that fit. A person decides.
+        "musicbrainz" if wanted.by_code() && !choices.is_empty() => return Ok(None),
+        "musicbrainz" if wanted.by_code() && known(&mut *db, "deezer").await? => {
+            let title = wanted.title.clone();
+            return Ok(Some(search_key("deezer", KIND, title, query.year, wanted)?));
+        }
+        provider @ ("musicbrainz" | "deezer") if wanted.by_code() => {
+            if provider == "deezer"
+                && let Some(id) = bound.and_then(|only| only.ids.get("deezer"))
+            {
+                return Ok(Some(detail("deezer", kind, id)));
+            }
+            wanted.forget();
+            let title = wanted.title.clone();
+            // Back to what was offered.
+            if std::mem::take(&mut wanted.choose) {
+                return Ok(Some(search_key(
+                    "musicbrainz",
+                    KIND,
+                    title,
+                    query.year,
+                    wanted,
+                )?));
+            }
+            for store in STORES {
+                if enabled(&mut *db, store).await? {
+                    return Ok(Some(search_key(store, KIND, title, query.year, wanted)?));
+                }
+            }
+            return Ok(None);
+        }
         // The recording code fits none or several: back to what was offered.
         "musicbrainz" if wanted.choose => {
             wanted.choose = false;
-            wanted.clue = None;
+            wanted.forget();
             let title = wanted.title.clone();
             return Ok(Some(search_key(
                 "musicbrainz",
@@ -1186,9 +1331,12 @@ pub(crate) async fn follow(
         }
         "deezer" if wanted.choose => {
             let code = bound.and_then(|c| c.store.as_ref()?.isrc.clone());
-            wanted.clue = None;
+            wanted.forget();
             let text = match code {
-                Some(code) => format!("isrc:{code}"),
+                Some(code) => {
+                    wanted.isrc = Some(code.clone());
+                    format!("isrc:{code}")
+                }
                 None => {
                     wanted.choose = false;
                     wanted.title.clone()
@@ -1228,7 +1376,7 @@ pub(crate) async fn follow(
             let found = bound.and_then(|only| Some((only, only.ids.get("deezer")?)));
             let Some((only, id)) = found else {
                 // Gone or another record: search as if there were no number.
-                wanted.clue = None;
+                wanted.forget();
                 for store in STORES {
                     if enabled(&mut *db, store).await? {
                         return Ok(Some(search_key(

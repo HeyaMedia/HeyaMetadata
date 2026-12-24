@@ -211,9 +211,13 @@ Send `query`, `hints.artist` and `hints.duration_ms`, without `ids`. MusicBrainz
 
 See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
 
+A hint that the service does not know is ignored, so a newer server can ask an older service. Other parts of a request refuse unknown fields.
+
 One agreeing song resolves without selection. `POST /v1/discoveries` returns `resolved` and `POST /v1/lookups` returns `ready`. A store-only record has a `deezer` or `apple` ID in `record.ids` and no `musicbrainz` ID. Each step is a separate provider request, so repeat a discovery while it returns `pending`.
 
-`hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number. A clue for an album also needs `hints.track_seconds`, the length of each song. MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. The answer counts only when title, artist, number of songs and song lengths agree. The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
+`hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number. A clue for an album also needs `hints.track_seconds`, the length of each song. MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. An album counts only when title, artist, number of songs and song lengths agree. A song needs its title and a length within 3 seconds, but not the artist. The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
+
+For a song, `hints.isrc` carries the ISRC that its files name: 12 letters and digits. It is checked like a number and asked only without a clue. With a clue it is compared with the ISRC of that record. See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
 
 A number also chooses between several recordings of one song that MusicBrainz cannot tell apart, such as the explicit and the clean one. The service asks Deezer for the number and keeps the one recording with its ISRC. When the ISRC fits none or several, the answer offers the same recordings as without the number.
 

@@ -184,6 +184,9 @@ pub(in crate::catalog) async fn plan(
                 _ if !d.ids.is_empty() => None,
                 "recording" => Some(catalog::store_search::Wanted {
                     clue: hints.and_then(|h| h.clue.clone()),
+                    code: hints
+                        .and_then(|h| h.isrc.as_deref())
+                        .and_then(catalog::store_search::isrc_code),
                     ..catalog::store_search::Wanted::new(
                         q,
                         artist,

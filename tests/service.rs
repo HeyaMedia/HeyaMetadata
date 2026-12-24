@@ -34,6 +34,8 @@ mod linked;
 mod lookups;
 #[path = "service/mirror.rs"]
 mod mirror;
+#[path = "service/numbers.rs"]
+mod numbers;
 #[path = "service/idle.rs"]
 mod opt_in;
 #[path = "service/optional.rs"]

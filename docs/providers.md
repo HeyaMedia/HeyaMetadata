@@ -79,6 +79,8 @@ Store entries with the same ISRC are one song. Entries with the same artist, tit
 
 A MusicBrainz recording found by ISRC must meet the same rules. Several agreeing recordings become candidates. If MusicBrainz returns recordings and none agree, a person must choose among them. An unknown ISRC leaves the Deezer song.
 
+A Deezer number (`hints.clue`) or an ISRC (`hints.isrc`) from the files is stronger than a name. The record it leads to is the answer when title and version agree and the length is within 3 seconds, whoever is credited. `(Original Mix)` and `(prod. …)` do not count as part of the title here. MusicBrainz is still searched by name first. An ISRC is looked up in MusicBrainz, then at Deezer. If several recordings with that ISRC fit, a person chooses. If the files hold both and the Deezer record has another ISRC, the artist must agree too. A number that does not fit changes nothing.
+
 Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Apple searches use the US store.
 
 [Deezer](https://developers.deezer.com/api/search) documents its search only for signed-in developers. Heya uses `/search/track` with `artist:""` and `track:""`. Deezer search lists only the main artist, so joint credits do not agree there.
