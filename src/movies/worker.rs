@@ -353,6 +353,13 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
         Outcome::Banned(code) => Finish::Retry(code, 6 * 3600),
         Outcome::Continue(_) => Finish::Failed("budget_exhausted"),
         Outcome::Transient => retry("upstream_unavailable", wait),
+        // Several requests can be under way when the quota is used up.
+        Outcome::Limited(_)
+            if claim.provider == "deezer"
+                && !matches!(claim.section.as_str(), "album_preview" | "track_video") =>
+        {
+            Finish::Refused("rate_limited")
+        }
         Outcome::Limited(secs) => retry("rate_limited", secs),
         Outcome::Parked(code, _) => Finish::Failed(code),
         Outcome::Unauthorized => Finish::Failed("credentials_rejected"),
@@ -363,7 +370,7 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply) -> Result<()> {
         }
         Outcome::IdentityConflict => Finish::Failed("identity_conflict"),
     };
-    if let Finish::Failed(code) | Finish::Retry(code, _) = finish {
+    if let Finish::Failed(code) | Finish::Retry(code, _) | Finish::Refused(code) = finish {
         tracing::warn!(provider = %claim.provider, section = %claim.section,
             source = claim.id, attempt = claim.attempts, code,
             reason = reason.as_deref(), "source fetch failed");

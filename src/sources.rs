@@ -322,6 +322,8 @@ pub(crate) enum Finish<'a> {
     Failed(&'a str),
     /// Ask again after this many seconds.
     Retry(&'a str, u64),
+    /// The provider pauses for everyone. That is no attempt.
+    Refused(&'a str),
 }
 
 /// Record how a request for a source ended.
@@ -330,23 +332,28 @@ pub(crate) async fn finish(
     source_id: i32,
     outcome: Finish<'_>,
 ) -> Result<()> {
+    let refused = matches!(outcome, Finish::Refused(..));
     let (state, error, delay) = match outcome {
         Finish::Ready => ("ready", None, None),
         Finish::Missing => ("missing", Some("not_found"), None),
         Finish::Failed(code) => ("failed", Some(code), None),
         Finish::Retry(code, secs) => ("waiting", Some(code), Some(secs as f64)),
+        Finish::Refused(code) => ("waiting", Some(code), None),
     };
     sqlx::query(
         "UPDATE sources SET state=$2,error=$3,lease_until=NULL,
-           retry_at=now()+make_interval(secs=>$4),
+           -- The provider itself pauses, so a refused source keeps its place.
+           retry_at=CASE WHEN $5 THEN '-infinity' ELSE now()+make_interval(secs=>$4) END,
            checked_at=CASE WHEN $2='waiting' THEN checked_at ELSE now() END,
-           attempts=CASE WHEN $2 IN ('ready','missing') THEN 0 ELSE attempts END
+           attempts=CASE WHEN $2 IN ('ready','missing') THEN 0
+               WHEN $5 THEN greatest(attempts-1,0) ELSE attempts END
          WHERE id=$1",
     )
     .bind(source_id)
     .bind(state)
     .bind(error)
     .bind(delay)
+    .bind(refused)
     .execute(&mut **tx)
     .await?;
     Ok(())
