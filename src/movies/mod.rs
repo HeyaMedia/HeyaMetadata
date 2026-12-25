@@ -9,7 +9,7 @@ mod worker;
 use anyhow::{Context, Result};
 use riverqueue::{Client, InsertOpts, JobArgs};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 pub use crate::sources::SourceKey;
@@ -86,6 +86,61 @@ pub struct FingerprintJob {
     pub(crate) source_id: i32,
     pub(crate) duration: i32,
     pub(crate) fingerprint: String,
+}
+
+/// A job of the queue that still holds the fingerprint of the source `s`. One
+/// that has run for long lost its worker.
+const LIVE_JOB: &str = "EXISTS(SELECT FROM river_job j
+    WHERE j.kind='fingerprint' AND (j.args->>'source_id')::int=s.id
+      AND (j.state IN ('available','pending','scheduled','retryable')
+           OR j.state='running' AND j.attempted_at>now()-interval '5 minutes'))";
+
+/// Give a waiting source that no job holds the fingerprint of one. The update
+/// of the source locks it, so that two who ask at once queue one job.
+pub(crate) async fn queue_fingerprint(
+    tx: &mut Transaction<'_, Postgres>,
+    jobs: &Client,
+    source: i32,
+    input: &crate::catalog::fingerprint::Input,
+) -> Result<()> {
+    // Only the job has the fingerprint, so the queue must not take this.
+    let waiting = sqlx::query("UPDATE sources SET retry_at=NULL WHERE id=$1 AND state='waiting'")
+        .bind(source)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    if waiting == 0 {
+        return Ok(());
+    }
+    let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT {LIVE_JOB} FROM sources s WHERE s.id=$1"
+    )))
+    .bind(source)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !held {
+        jobs.insert(FingerprintJob {
+            source_id: source,
+            duration: input.duration,
+            fingerprint: input.fingerprint.clone(),
+        })
+        .opts(InsertOpts::default().with_max_attempts(1))
+        .tx(tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Give up on the fingerprint lookups whose job is gone. Whoever waits hears
+/// that it expired, and may ask again later.
+pub(crate) async fn expire_fingerprints(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE sources s SET state='failed',error='expired',checked_at=now()
+         WHERE s.provider='acoustid' AND s.state='waiting' AND NOT {LIVE_JOB}"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
@@ -238,21 +293,7 @@ pub async fn admit(
         .await?;
     }
     if let Some(input) = input {
-        // Only the job has the fingerprint, so the queue must not take this.
-        sqlx::query("UPDATE sources SET retry_at=NULL WHERE id=$1 AND state='waiting'")
-            .bind(source)
-            .execute(&mut *tx)
-            .await?;
-        if !joins {
-            jobs.insert(FingerprintJob {
-                source_id: source,
-                duration: input.duration,
-                fingerprint: input.fingerprint.clone(),
-            })
-            .opts(InsertOpts::default().with_max_attempts(1))
-            .tx(&mut tx)
-            .await?;
-        }
+        queue_fingerprint(&mut tx, jobs, source, input).await?;
     } else {
         sources::urgent(&mut tx, source).await?;
     }

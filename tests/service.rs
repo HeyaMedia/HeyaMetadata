@@ -12,6 +12,8 @@ mod changes;
 mod document_fields;
 #[path = "service/edition_songs.rs"]
 mod edition_songs;
+#[path = "service/fingerprints.rs"]
+mod fingerprints;
 #[path = "service/fixtures.rs"]
 mod fixtures;
 #[path = "service/gates.rs"]

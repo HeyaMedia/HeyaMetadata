@@ -8,7 +8,7 @@ use heya_metadata_api::{
     Completion, CompletionPage, Cursor, FingerprintLookup, Hit, LookupState as State,
 };
 pub use heya_metadata_api::{Lookup, LookupResult};
-use riverqueue::{Client, InsertOpts};
+use riverqueue::Client;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     items,
-    movies::{self, FingerprintJob, Outcome, SourceKey},
+    movies::{self, Outcome, SourceKey},
     sources,
 };
 
@@ -579,6 +579,12 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
             };
             if matches!(status.state.as_str(), "waiting" | "running") {
                 sources::urgent(tx, status.id).await?;
+                // The job that held the fingerprint can be gone.
+                if key.provider == "acoustid"
+                    && let (Some(input), Some(jobs)) = (asking.input, asking.jobs)
+                {
+                    movies::queue_fingerprint(tx, jobs, status.id, input).await?;
+                }
                 return Ok(Step::Wait(status.id));
             }
             if settled {
@@ -637,18 +643,7 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
             let (Some(input), Some(jobs)) = (asking.input, asking.jobs) else {
                 return Ok(Step::End(End::Failed("expired".into()), None));
             };
-            sqlx::query("UPDATE sources SET retry_at=NULL WHERE id=$1 AND state='waiting'")
-                .bind(source)
-                .execute(&mut **tx)
-                .await?;
-            jobs.insert(FingerprintJob {
-                source_id: source,
-                duration: input.duration,
-                fingerprint: input.fingerprint.clone(),
-            })
-            .opts(InsertOpts::default().with_max_attempts(1))
-            .tx(tx)
-            .await?;
+            movies::queue_fingerprint(tx, jobs, source, input).await?;
         } else {
             sources::urgent(tx, source).await?;
         }

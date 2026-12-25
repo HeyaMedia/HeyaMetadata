@@ -717,6 +717,7 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
     .bind(ATTEMPTS)
     .execute(pool)
     .await?;
+    super::expire_fingerprints(pool).await?;
     flows::expire(pool).await?;
     flows::cleanup(pool).await?;
     Ok(())
