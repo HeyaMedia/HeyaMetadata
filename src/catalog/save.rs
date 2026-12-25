@@ -203,6 +203,12 @@ pub(crate) async fn save(
         ids.remove("tvdb");
         external_ids(tx, &item, &ids).await?
     } else {
+        if provider == "tmdb"
+            && item.kind == "episode"
+            && let Some(id) = facts.ids.get("tvdb")
+        {
+            super::agreed::give_way(tx, item_id, id).await?;
+        }
         external_ids(tx, &item, &facts.ids).await?
     };
     // A show can hold several entries, each with an answer of its own.

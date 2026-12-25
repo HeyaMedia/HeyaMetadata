@@ -1,5 +1,6 @@
 //! Shared identities, typed source observations and locally rebuilt answers.
 pub mod access;
+mod agreed;
 mod aired;
 pub mod anime;
 pub mod anime_sources;

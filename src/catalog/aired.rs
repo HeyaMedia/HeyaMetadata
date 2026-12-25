@@ -93,9 +93,10 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         .flat_map(|(_, facts)| &facts.links)
         .filter_map(|link| Some((link.target.as_ref()?.value.as_str(), &link.title)))
         .collect();
+    let agreed = super::agreed::identify(tx, show, &listed, &english).await?;
     let (free, ask) = free(tx, show, &listed, &english).await?;
     enrichment::episodes(tx, &ask).await?;
-    let mut filled = 0;
+    let mut filled = agreed;
     let mut seasons: Vec<i32> = free.iter().map(|f| f.season).collect();
     seasons.dedup();
     for special in free.iter().filter_map(|f| f.special) {
