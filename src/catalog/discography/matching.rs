@@ -77,7 +77,15 @@ impl Candidate {
         let l = &row.link;
         let (base, special) = title(&l.title);
         let name = base.to_owned();
-        let category = category(l);
+        let mut category = category(l);
+        // A store release without a type says by its songs what it is.
+        if l.relation == "store_release" && l.release_type.is_none() && category == "albums" {
+            category = match row.sequence.as_ref().map_or(0, |songs| songs.len()) {
+                1..=3 => "singles",
+                4..=6 => "eps",
+                _ => category,
+            };
+        }
         let mut comparison = base;
         let mut split = None;
         if matches!(category, "singles" | "eps") {
@@ -494,6 +502,7 @@ pub(super) fn group(rows: Vec<Row>) -> Vec<DiscographyItem> {
     let pairs = translations(&groups);
     pair_unique(&mut groups, pairs, Basis::LocalizedAlias);
     cross_script(&mut groups);
+    adopt(&mut groups);
 
     let mut result: Vec<_> = groups
         .into_iter()
@@ -504,6 +513,88 @@ pub(super) fn group(rows: Vec<Row>) -> Vec<DiscographyItem> {
     // ISO dates retain provider precision (year, month or day).
     result.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.title.cmp(&b.title)));
     result
+}
+
+impl Candidate {
+    /// Album, single or EP, where the record, the name or the songs tell it.
+    fn kind(&self) -> Option<&'static str> {
+        match self.row.link.release_type.as_deref() {
+            Some(kind) if kind.eq_ignore_ascii_case("single") => return Some("single"),
+            Some(kind) if kind.eq_ignore_ascii_case("ep") => return Some("ep"),
+            Some(kind) if kind.eq_ignore_ascii_case("album") => return Some("album"),
+            _ => {}
+        }
+        match self.category {
+            "singles" => Some("single"),
+            "eps" => Some("ep"),
+            _ if self.row.sequence.as_ref().is_some_and(|s| s.len() > 6) => Some("album"),
+            _ => None,
+        }
+    }
+}
+
+// A store's release that belongs to no release group goes under the artist's
+// group of its name, when the years are at most one apart. Of an album and a
+// single of one name it takes the one of its own kind. When that does not leave
+// exactly one, it stays by itself. This groups what is shown; no release is
+// changed.
+fn adopt(groups: &mut [Group]) {
+    let of_group = |c: &Candidate| c.row.link.relation == "release_group" || c.row.parent.is_some();
+    let year = |c: &Candidate| c.year().and_then(|year| year.parse::<i32>().ok());
+    let mut named = BTreeMap::<String, BTreeSet<usize>>::new();
+    for (i, group) in groups.iter().enumerate() {
+        if group.iter().any(of_group) {
+            for c in group.iter().filter(|c| !c.key.is_empty()) {
+                named.entry(c.key.clone()).or_default().insert(i);
+            }
+        }
+    }
+    for i in 0..groups.len() {
+        let alone = &groups[i];
+        if alone.is_empty()
+            || alone
+                .iter()
+                .any(|c| of_group(c) || c.row.link.relation != "store_release")
+        {
+            continue;
+        }
+        let years: Vec<i32> = alone.iter().filter_map(year).collect();
+        let near: Vec<usize> = alone
+            .iter()
+            .filter_map(|c| named.get(&c.key))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|&j| {
+                groups[j]
+                    .iter()
+                    .filter_map(year)
+                    .any(|other| years.iter().any(|mine| mine.abs_diff(other) <= 1))
+                    && compatible(groups[j].iter().chain(&groups[i]))
+            })
+            .collect();
+        let chosen = match near.as_slice() {
+            [one] => Some(*one),
+            _ => {
+                let mine = groups[i].iter().find_map(Candidate::kind);
+                let mut same = near.iter().copied().filter(|&j| {
+                    mine.is_some()
+                        && groups[j]
+                            .iter()
+                            .filter(|c| of_group(c))
+                            .find_map(Candidate::kind)
+                            == mine
+                });
+                same.next().filter(|_| same.next().is_none())
+            }
+        };
+        if let Some(j) = chosen {
+            let releases = std::mem::take(&mut groups[i]);
+            groups[j][0].evidence.push(Basis::TitleAndYear);
+            groups[j].extend(releases);
+        }
+    }
 }
 
 // A native title that spells out its translation is title evidence, so one

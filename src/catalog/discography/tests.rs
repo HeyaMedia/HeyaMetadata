@@ -421,7 +421,7 @@ fn collaborations_regional_editions_and_collections() {
     let groups = group(vec![
         a,
         b,
-        row(3, "musicbrainz", "Songs", "2024", "Compilation"),
+        row(3, "musicbrainz", "Songs", "2019", "Compilation"),
     ]);
     assert_eq!(groups.len(), 2);
     assert!(
@@ -618,4 +618,48 @@ fn cross_script_dates_need_independent_sources_and_the_same_version() {
         ),
         1
     );
+}
+
+#[test]
+fn a_store_release_goes_under_the_one_group_of_its_name() {
+    let mut single = row(1, "musicbrainz", "Closer", "2020-03-01", "Single");
+    single.link.release_type = Some("Single".into());
+    let mut album = row(2, "musicbrainz", "Closer", "2020-09-01", "Album");
+    album.link.release_type = Some("Album".into());
+    let mut lone = row(3, "musicbrainz", "Harbor", "2019-05-01", "Single");
+    lone.link.release_type = Some("Single".into());
+    let groups = group(vec![
+        single,
+        album,
+        lone,
+        // Its kind picks the single of the two.
+        row(4, "deezer", "Closer - Single", "2020-03-01", ""),
+        // No kind, and two groups fit: it stays by itself.
+        row(5, "apple", "Closer", "2021-01-01", ""),
+        // One group of the name, a year later.
+        row(6, "deezer", "Harbor", "2020-01-10", ""),
+        // A remix keeps its own title, and two years are too far.
+        row(7, "deezer", "Closer (Remixes)", "2020-03-01", ""),
+        row(8, "deezer", "Harbor", "2022-01-01", ""),
+    ]);
+    let holds = |id: u128| {
+        let id = Uuid::from_u128(id);
+        let group = groups
+            .iter()
+            .find(|g| g.versions.iter().any(|v| v.entity_id == Some(id)))
+            .unwrap();
+        let mut ids: Vec<u128> = group
+            .versions
+            .iter()
+            .map(|v| v.entity_id.unwrap().as_u128())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(holds(1), [1, 4]);
+    assert_eq!(holds(2), [2]);
+    assert_eq!(holds(5), [5]);
+    assert_eq!(holds(3), [3, 6]);
+    assert_eq!(holds(7), [7]);
+    assert_eq!(holds(8), [8]);
 }
