@@ -238,3 +238,115 @@ async fn every_season_that_a_series_names_is_queued() {
         );
     }
 }
+
+/// TVDB has episodes that TMDB lacks. They fill a place that nobody else names,
+/// once TMDB has said all it knows.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_episode_that_only_tvdb_has_fills_its_place() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // Season 2 is one that TVDB splits: its first episode is 1/3 at TMDB.
+    db.sql(
+        "ALTER TABLE items ALTER COLUMN id RESTART WITH 100;
+         INSERT INTO items(id,kind,title,date) OVERRIDING SYSTEM VALUE VALUES
+           (1,'show','A Show',NULL),(2,'season','Specials',NULL),(3,'season','Season 1',NULL),
+           (4,'season','Season 2',NULL),(10,'episode','One','2020-01-01'),
+           (11,'episode','Two','2020-01-08'),(12,'episode','Three','2021-01-01'),
+           (13,'episode','Episode 4',NULL),(14,'episode','Short 1','2020-03-01'),
+           (15,'episode','TMDB Special','2020-04-01');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,0),(3,1,1),(4,1,2);
+         INSERT INTO episodes(item_id,season_id,number)
+             VALUES(10,3,1),(11,3,2),(12,3,3),(13,3,4),(14,2,1),(15,2,2);
+         INSERT INTO titles(item_id,is_primary,provider,type,title)
+             VALUES(14,true,'anidb','main','Short 1');
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+           (1,'show','tvdb','7'),(2,'season','tmdb_order','9/0'),(3,'season','tmdb_order','9/1'),
+           (4,'season','anidb','20'),(10,'episode','tmdb','500'),(10,'episode','tvdb','71'),
+           (11,'episode','tmdb','501'),(12,'episode','tmdb','502'),(12,'episode','tvdb','75'),
+           (14,'episode','anidb','900'),(15,'episode','tmdb','503')",
+    )
+    .await;
+    let list = [
+        (71, 1, 1, "2020-01-01", "Eins"),
+        // The ID is not known yet, but the day is that of 1/2 at TMDB.
+        (72, 0, 3, "2020-01-09", "Zwei"),
+        (73, 1, 4, "2020-01-15", "Vier"),
+        (74, 1, 5, "2020-01-22", "Fuenf"),
+        (75, 2, 1, "2021-01-01", "Drei"),
+        (76, 2, 2, "2021-01-08", "Split"),
+        (77, 0, 1, "2020-12-01", "Der Film"),
+        (78, 0, 2, "2020-12-24", "Other Special"),
+        // The second part of one evening.
+        (81, 1, 6, "2020-01-01", "Eins (2)"),
+        // TMDB has it as a special of another date; the English name tells.
+        (83, 1, 7, "2020-02-20", "Das Extra"),
+        (79, 1, 8, "2999-01-01", "TBA"),
+        (80, 1, 9, "", "No Date"),
+    ];
+    let page = |english: bool| {
+        let episodes: Vec<_> = list
+            .iter()
+            .map(|(id, season, number, date, name)| {
+                let name = match (english, *id) {
+                    (true, 83) => "The TMDB Special".to_owned(),
+                    (true, _) => format!("{name} (en)"),
+                    (false, _) => (*name).to_owned(),
+                };
+                json!({"id": id, "seriesId": 7, "seasonNumber": season, "number": number,
+                    "aired": date, "name": name})
+            })
+            .collect();
+        json!({"data": {"id": 7, "name": "A Show", "episodes": episodes}}).to_string()
+    };
+    answer(&db, "tvdb", "7/episodes/eng/0", &page(true)).await;
+    answer(&db, "tvdb", "7", &page(false)).await;
+    db.sql(
+        "INSERT INTO terms(family,code,name) VALUES('language','en-US','English')
+             ON CONFLICT DO NOTHING;
+         UPDATE sources SET language_id=(SELECT id FROM terms WHERE family='language'
+             AND code='en-US') WHERE key LIKE '%eng%';
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+             VALUES(2,'tmdb','anime_season','9/0','ready',now()),
+                   (3,'tmdb','anime_season','9/1','waiting',NULL)",
+    )
+    .await;
+    let read = async || {
+        service.cli(&["reparse", "--provider", "tvdb"]).await;
+        db.sql(
+            "SELECT string_agg(coalesce(s.number||'/'||e.number,'-')||' '||i.title||' '||
+                   coalesce((SELECT string_agg(x.provider||x.value,'+' ORDER BY x.provider)
+                    FROM external_ids x WHERE x.item_id=i.id),'none'),', '
+                   ORDER BY s.number,e.number,i.title)
+             FROM items i LEFT JOIN episodes e ON e.item_id=i.id
+             LEFT JOIN seasons s ON s.item_id=e.season_id WHERE i.kind='episode'",
+        )
+        .await
+    };
+    let before = "0/1 Short 1 anidb900, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
+                  1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Episode 4 none";
+    assert_eq!(read().await, before, "a page of TMDB is still to come");
+    db.sql("UPDATE sources SET state='missing',checked_at=now() WHERE key='9/1'")
+        .await;
+    let all = "0/1 Der Film tvdb77, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
+               1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Vier tvdb73, 1/5 Fuenf tvdb74, \
+               1/6 Eins (2) tvdb81, - Short 1 anidb900";
+    assert_eq!(read().await, all);
+    // The place is the same item, so what stands on it stays.
+    let place = "SELECT i.id||' '||i.date FROM episodes e JOIN items i ON i.id=e.item_id
+         WHERE e.season_id=2 AND e.number=1";
+    assert_eq!(db.sql(place).await, "14 2020-12-01");
+    let english = "SELECT string_agg(t.title,', ' ORDER BY t.title) FROM titles t
+         JOIN episodes e ON e.item_id=t.item_id WHERE t.provider='tvdb' AND t.type='translation'";
+    let names = db.sql(english).await;
+    for name in ["Der Film (en)", "Fuenf (en)", "Vier (en)"] {
+        assert!(names.contains(name), "{names}");
+    }
+    db.sql("UPDATE items SET changed_at='2020-01-01'").await;
+    assert_eq!(read().await, all);
+    let told = "SELECT count(*) FROM items WHERE changed_at>'2020-01-01'";
+    assert_eq!(db.sql(told).await, "0", "the same answers again");
+}

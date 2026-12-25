@@ -4,7 +4,7 @@ use super::{Tx, model::*};
 use crate::{sources, sources::SourceKey};
 use anyhow::Result;
 
-fn words(title: &str) -> String {
+pub(super) fn words(title: &str) -> String {
     let title = title.to_lowercase().replace('&', " and ");
     let title = title.replace(['\'', '’'], "");
     title
@@ -14,13 +14,13 @@ fn words(title: &str) -> String {
         .join(" ")
 }
 
-fn generic(words: &str) -> bool {
+pub(super) fn generic(words: &str) -> bool {
     words
         .split(' ')
         .all(|w| matches!(w, "" | "episode" | "tba" | "tbd") || w.chars().all(|c| c.is_numeric()))
 }
 
-fn day(date: &str) -> Option<i64> {
+pub(super) fn day(date: &str) -> Option<i64> {
     let mut parts = date.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
     // Days since a fixed origin, to compare dates across a month or year.

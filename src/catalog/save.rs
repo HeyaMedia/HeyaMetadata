@@ -220,7 +220,7 @@ pub(crate) async fn save(
     written += lyrics(tx, &item, facts.lyrics.as_ref()).await?;
     written += details(tx, &item, facts).await?;
     written += links(tx, &item, facts, &siblings.unwrap_or_default()).await?;
-    written += translated(tx, &item, &facts.links).await?;
+    written += translated(tx, language, &facts.links).await?;
     if provider == "tvdb" && item.kind == "show" {
         written += aired_seasons(tx, &item, &facts.links).await?;
     }
@@ -242,6 +242,11 @@ pub(crate) async fn save(
                 || facts.links.iter().any(|l| l.relation == "episode"))
         {
             written += super::anime::seasons::place(tx, show, facts, provider).await?;
+        }
+        if let Some(show) = show
+            && matches!(provider, "tmdb" | "tvdb")
+        {
+            written += super::aired::fill(tx, show, source_id).await?;
         }
     }
     if let Some(watch) = &facts.watch {
@@ -1856,7 +1861,12 @@ async fn seasons(
 
 /// The episodes of a season by number. An episode of another provider is taken
 /// to be the same when their dates do not disagree.
-async fn episodes(tx: &mut Tx<'_>, provider: &str, season: i32, wanted: &[&Link]) -> Result<u64> {
+pub(super) async fn episodes(
+    tx: &mut Tx<'_>,
+    provider: &str,
+    season: i32,
+    wanted: &[&Link],
+) -> Result<u64> {
     let mut by_number = BTreeMap::<i32, &Link>::new();
     for link in wanted {
         if let Some(number) = link.position {
@@ -2320,7 +2330,7 @@ async fn entry_names<'a>(
 }
 
 /// Names of episodes in another language, from TVDB's translation pages.
-async fn translated(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u64> {
+pub(super) async fn translated(tx: &mut Tx<'_>, language: &str, links: &[Link]) -> Result<u64> {
     let (mut values, mut titles, mut overviews) = (Vec::new(), Vec::new(), Vec::new());
     for link in links.iter().filter(|l| l.relation == "translation") {
         if let Some(target) = &link.target {
@@ -2329,10 +2339,10 @@ async fn translated(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resu
             overviews.push(link.overview.as_deref());
         }
     }
-    if values.is_empty() || item.language == "und" {
+    if values.is_empty() || language == "und" {
         return Ok(0);
     }
-    let language = term(tx, "language", item.language).await?;
+    let language = term(tx, "language", language).await?;
     let changed: Vec<i32> = sqlx::query_scalar(
         "WITH want AS (
            SELECT x.item_id,w.title,w.overview
