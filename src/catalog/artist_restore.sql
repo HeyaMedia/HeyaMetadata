@@ -52,6 +52,8 @@ BEGIN
     END LOOP;
     UPDATE items SET overview_id=(p->'from'->>'overview_id')::bigint,
         image_id=(p->'from'->>'image_id')::bigint WHERE id=f;
+    -- It may have taken the other's picture.
+    UPDATE items SET image_id=(p->'into'->>'image_id')::bigint WHERE id=i;
     DELETE FROM item_merges WHERE old_uuid=(p->'from'->>'uuid')::uuid;
 END
 $restore$;

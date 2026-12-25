@@ -65,3 +65,90 @@ async fn a_joined_store_artist_can_be_put_back() {
     .await;
     assert_eq!(db.sql(EVERYTHING).await, before);
 }
+
+/// A shop artist is joined when an album of its page is a release of exactly one
+/// MusicBrainz artist of its name, and left when it is one of two.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_shop_artist_that_its_albums_prove_is_joined() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let id = |n: u32| format!("00000000-0000-7000-8000-{n:012}");
+    let item = |n: u32, kind: &str, title: &str| format!("({n},'{}','{kind}','{title}')", id(n));
+    let items = [
+        item(1, "artist", "Echo"),
+        item(2, "artist", "Echo"),
+        item(3, "artist", "Echo"),
+        item(4, "artist", "Reed"),
+        item(5, "artist", "Reed"),
+        item(11, "release", "Harbour"),
+        item(12, "release", "Lanterns"),
+        item(21, "release", "Harbour"),
+        item(22, "release", "Lanterns"),
+        item(6, "artist", "Mira"),
+        item(7, "artist", "Mira"),
+        item(8, "artist", "Mira"),
+        item(13, "release", "Tides"),
+        item(14, "release", "Dunes"),
+        item(23, "release", "Tides"),
+        item(24, "release", "Dunes"),
+    ]
+    .join(",");
+    // 3 is the shop's Echo and holds what only 2 released; the shop's Reed, 5,
+    // shares only a title with one of 4's. The page of the shop's Mira, 8, holds
+    // a release of each of the two others.
+    db.sql(&format!(
+        "INSERT INTO heya.items(id,uuid,kind,title) OVERRIDING SYSTEM VALUE VALUES {items};
+         INSERT INTO heya.artists(item_id) SELECT id FROM heya.items WHERE kind='artist';
+         INSERT INTO heya.musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM heya.items WHERE id IN (1,2,4,6,7,11,12,13,14);
+         INSERT INTO heya.artist_credits(id) OVERRIDING SYSTEM VALUE VALUES (2),(3),(4),(5),(6),(7),(8);
+         INSERT INTO heya.artist_credit_names(artist_credit_id,artist_id,position,name)
+             SELECT c,c,0,'-' FROM unnest(ARRAY[2,3,4,5,6,7,8]) c;
+         INSERT INTO heya.releases(item_id,artist_credit_id,barcode) VALUES
+             (11,2,'886443017559'),(12,4,NULL),(21,3,'0886443017559'),(22,5,NULL),
+             (13,6,'886443000013'),(14,7,'886443000014'),(23,8,'886443000013'),(24,8,'886443000014');
+         INSERT INTO heya.external_ids(item_id,kind,provider,value) VALUES
+             (3,'artist','deezer','7'),(5,'artist','deezer','9'),(8,'artist','deezer','11');
+         INSERT INTO heya.artwork(item_id,provider,type,url)
+             VALUES(3,'deezer','poster','https://example.test/echo');
+         UPDATE heya.items SET image_id=(SELECT id FROM heya.artwork WHERE item_id=3) WHERE id=3;
+         INSERT INTO heya.shop_albums(provider,album,page,release_id,tracks) VALUES
+             ('deezer','1','7',21,9),('deezer','2','9',22,1),
+             ('deezer','3','11',23,8),('deezer','4','11',24,7)"
+    ))
+    .await;
+    let said = service.cli(&["join-shop-artists"]).await;
+    assert!(said.contains("Echo\tdeezer\t7\t1"), "{said}");
+    assert!(!said.contains("Reed"), "{said}");
+    assert!(!said.contains("Mira"), "{said}");
+    assert_eq!(db.sql("SELECT count(*) FROM heya.item_merges").await, "0");
+
+    let rows = tempfile::tempdir().unwrap();
+    let into = rows.path().join("run");
+    service
+        .cli(&["join-shop-artists", "--apply", into.to_str().unwrap()])
+        .await;
+    assert_eq!(
+        db.sql("SELECT string_agg(old_uuid||' '||new_uuid,',') FROM heya.item_merges")
+            .await,
+        format!("{} {}", id(3), id(2))
+    );
+    // The artist had no picture and takes the shop's, until the pair is put back.
+    let picture = "SELECT coalesce((SELECT a.url FROM heya.items i JOIN heya.artwork a
+         ON a.id=i.image_id AND a.item_id=i.id WHERE i.id=2),'none')";
+    assert_eq!(db.sql(picture).await, "https://example.test/echo");
+    let saved = std::fs::read_to_string(into.join(format!("{}.json", id(3)))).unwrap();
+    let restore = std::fs::read_to_string(into.join("restore.sql")).unwrap();
+    db.sql(&format!(
+        "SELECT set_config('heya.pair',$pair${saved}$pair$,false);\n{restore}"
+    ))
+    .await;
+    assert_eq!(db.sql(picture).await, "none");
+    assert_eq!(
+        db.sql("SELECT count(*) FROM heya.items WHERE id=3").await,
+        "1"
+    );
+}

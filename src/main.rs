@@ -105,6 +105,9 @@ async fn start() -> Result<()> {
             per_minute,
         } => movies::queue_artist_lists(&pool, &list, &section, per_minute).await?,
         Command::ShopPages { limit } => catalog::pages::fill(&pool, limit).await?,
+        Command::JoinShopArtists { apply, limit } => {
+            catalog::artist_join::join_shop_artists(&pool, apply.as_deref(), limit).await?
+        }
         Command::MoveAlbums { list, apply, back } => match (list, back) {
             (Some(list), _) => {
                 catalog::move_albums::move_albums(&pool, &list, apply.as_deref()).await?

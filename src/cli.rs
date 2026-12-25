@@ -132,6 +132,18 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "apply"])]
         back: Option<std::path::PathBuf>,
     },
+    /// Join a shop's own artist to the MusicBrainz artist of its name that the
+    /// albums of its page prove. No shop is asked. Without --apply it only
+    /// says which.
+    JoinShopArtists {
+        /// Join them, saving what stood before in this new directory, with
+        /// restore.sql to put a pair back.
+        #[arg(long)]
+        apply: Option<std::path::PathBuf>,
+        /// At most this many.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Note the shop's date of each MusicBrainz release without one, from the
     /// kept answers. No provider is asked.
     ShopDates {
