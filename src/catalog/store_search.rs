@@ -110,7 +110,8 @@ impl Wanted {
 
 /// The text before the source tag that ends a rip's title: "X WEB", "X [CDM]"
 /// or "X-Promo CDS". Brackets mark a tag in any spelling. Without them only
-/// capitals do.
+/// capitals do. Release groups name their files so, wherever they are kept.
+/// The songs still have to prove the shorter title.
 fn cut_tag(title: &str) -> Option<&str> {
     let title = title.trim();
     if let Some(inner) = title.strip_suffix([')', ']'])
