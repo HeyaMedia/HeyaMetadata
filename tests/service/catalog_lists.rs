@@ -203,3 +203,37 @@ async fn a_chart_is_asked_for_by_the_shop_id_of_a_web_address() {
         .await;
     assert_eq!(asked.trim(), "1:11/top 2:22/top");
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_entry_that_stands_for_no_one_lists_no_releases() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "nobody"]).await;
+    let nobody = "125ec42a-7229-4250-afc5-e057484327fe";
+    let someone = "00000000-0000-4000-8000-000000000001";
+    db.sql(&format!(
+        "INSERT INTO items(id,uuid,kind,title) OVERRIDING SYSTEM VALUE VALUES
+             (1,'{someone}','artist','Someone'),(2,'{nobody}','artist','[unknown]'),
+             (3,'00000000-0000-4000-8000-000000000003','album','Together');
+         INSERT INTO artists(item_id) VALUES(1),(2);
+         INSERT INTO artist_credits(id) OVERRIDING SYSTEM VALUE VALUES(1);
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             VALUES(1,1,1,'Someone'),(1,2,2,'[unknown]');
+         INSERT INTO albums(item_id,artist_credit_id) VALUES(3,1);
+         INSERT INTO musicbrainz_records(item_id,sequence) VALUES(1,0),(2,0),(3,0);"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    for (artist, expected) in [(someone, 1), (nobody, 0)] {
+        let path = format!("/v1/catalog/{artist}/links?relation=release_group");
+        let page = running.api().authenticated(&token, &path, 200).await;
+        assert_eq!(
+            page["links"].as_array().unwrap().len(),
+            expected,
+            "{artist}"
+        );
+    }
+}

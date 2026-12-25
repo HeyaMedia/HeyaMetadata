@@ -362,8 +362,12 @@ struct Edge {
 /// Every list that points from an item to another one, in one statement.
 const EDGES: &str = "
 WITH wanted AS (SELECT unnest($1::int[]) AS id),
+-- The entries whose releases make a discography.
+shelved AS (
+  SELECT id FROM wanted w WHERE NOT EXISTS (SELECT FROM items i
+    WHERE i.id=w.id AND i.uuid=ANY($3))),
 crowded AS MATERIALIZED (
-  SELECT id FROM wanted w WHERE (SELECT count(*) FROM (
+  SELECT id FROM shelved w WHERE (SELECT count(*) FROM (
     SELECT FROM artist_credit_names n JOIN albums a USING(artist_credit_id)
     WHERE n.artist_id=w.id LIMIT 20000) x)=20000),
 edges AS (
@@ -458,7 +462,7 @@ edges AS (
   JOIN artist_credit_names n ON n.artist_credit_id=own.artist_credit_id
   UNION ALL
   SELECT k.id,found.item_id,'release_group',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-  FROM wanted k JOIN LATERAL (
+  FROM shelved k JOIN LATERAL (
     SELECT a.item_id FROM artist_credit_names n JOIN albums a USING(artist_credit_id)
       JOIN items i ON i.id=a.item_id
     WHERE n.artist_id=k.id ORDER BY i.date DESC NULLS LAST,i.uuid LIMIT $2
@@ -475,7 +479,7 @@ edges AS (
   UNION ALL
   -- A release that only a store knows belongs to no release group.
   SELECT k.id,found.item_id,'release',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-  FROM wanted k JOIN artists ar ON ar.item_id=k.id JOIN LATERAL (
+  FROM shelved k JOIN artists ar ON ar.item_id=k.id JOIN LATERAL (
     SELECT r.item_id FROM artist_credit_names n JOIN releases r USING(artist_credit_id)
     WHERE n.artist_id=k.id AND r.album_id IS NULL ORDER BY r.item_id LIMIT $2
   ) found ON true
@@ -869,6 +873,7 @@ async fn read(
     let edges = sqlx::query_as::<_, Edge>(EDGES)
         .bind(items)
         .bind(LISTED)
+        .bind(&super::music::SPECIAL_PURPOSE[..])
         .fetch_all(pool);
     let (Json(facts), edges) = tokio::try_join!(facts, edges)?;
     let Facts {

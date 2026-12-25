@@ -28,6 +28,17 @@ pub(crate) const MAX_GROUPS: u64 = 2000;
 // This MusicBrainz credit collects compilations. Treating it as a performer
 // would copy hundreds of thousands of unrelated groups into one profile.
 pub(crate) const VARIOUS_ARTISTS: Uuid = uuid::uuid!("89ad4ac3-39f7-470e-963a-56509c546377");
+/// MusicBrainz's special purpose artists: entries that stand for no one. Their
+/// releases are nobody's discography, so their links list none.
+pub(crate) const SPECIAL_PURPOSE: [Uuid; 7] = [
+    VARIOUS_ARTISTS,
+    uuid::uuid!("125ec42a-7229-4250-afc5-e057484327fe"), // [unknown]
+    uuid::uuid!("f731ccc4-e22a-43af-a747-64213329e088"), // [anonymous]
+    uuid::uuid!("eec63d3c-3b81-4ad4-b1e4-7c147d4d2b61"), // [no artist]
+    uuid::uuid!("9be7f096-97ec-4615-8957-8d40b5dcbc41"), // [traditional]
+    uuid::uuid!("314e1c25-dde7-4e4d-b2f4-0a7b9f7c56dc"), // [dialogue]
+    uuid::uuid!("33cf029c-63b0-41a0-9855-be2a3665fb3b"), // [data]
+];
 pub(super) fn group_key(ids: &Claims, section: &str) -> Option<SourceKey> {
     let artist = mbid(ids.get("musicbrainz")?)?;
     let offset = if section == "release_groups" {
