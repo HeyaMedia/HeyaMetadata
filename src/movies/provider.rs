@@ -579,8 +579,9 @@ mod tests {
             let mut data = serde_json::json!({"Response":"True","Type":expected,"imdbID":"tt1234567","Ratings":[{"Source":"Internet Movie Database","Value":"8/10"}]});
             let result = |v: &serde_json::Value| parse(&serde_json::to_vec(v).unwrap(), &key);
             assert!(matches!(result(&data), Outcome::Found(_)));
+            // OMDb has the ID as another kind, so nothing for this one.
             data["Type"] = "game".into();
-            assert!(matches!(result(&data), Outcome::Invalid(_)));
+            assert!(matches!(result(&data), Outcome::Missing));
             data["Type"] = expected.into();
             data["imdbID"] = "tt1111111".into();
             assert!(matches!(result(&data), Outcome::Invalid(_)));
