@@ -476,6 +476,10 @@ It does not store the text. It remembers a song without a record for one day, un
 
 An artist profile can include only the first 25 groups. Use `section=release_groups` to request the first 100. Compare `record.metrics["musicbrainz.release_groups.through"]` with `record.metrics["musicbrainz.release_groups.total"]`. While behind, request the next offset, such as `release_groups:100`, up to 1,900. Each page has its own budget. A changed total can reset the contiguous range.
 
+### Artist names
+
+An artist record has `aliases` and `names`. `aliases` holds every other name and spelling, for search. This includes MusicBrainz search hints, which are misspellings and other things that people type. `names` leaves search hints out, except one that a credit or a legal name also gives. Use `names` to decide whether two names mean one artist. A record without `names` says nothing about that. Saved records get the list at their next refresh.
+
 ### Discographies and tracks
 
 `GET /v1/catalog/{artist_id}/discography` lists groups newest first, with undated releases last. Each includes aliases, category, version links and the IDs of editions with saved track lists. Original records remain accessible through `/links`.

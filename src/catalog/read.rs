@@ -549,7 +549,10 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
         ),
         part(
             "titles",
-            "SELECT t.item_id,l.code AS language,t.type,t.title,t.provider FROM titles t
+            "SELECT t.item_id,l.code AS language,
+               CASE WHEN t.type='search hint' AND EXISTS (SELECT FROM artist_credit_names n
+                 WHERE n.artist_id=t.item_id AND n.name=t.title) THEN 'credited'
+                 ELSE t.type END AS type,t.title,t.provider FROM titles t
              LEFT JOIN terms l ON l.id=t.language_id WHERE t.item_id=ANY($1)
              ORDER BY t.item_id,t.position,t.id",
         ),
@@ -877,6 +880,16 @@ async fn read(
         let mut aliases: BTreeSet<String> = names.iter().map(|t| t.title.clone()).collect();
         aliases.insert(head.title.clone());
         aliases.remove(&title);
+        let known = (head.kind == "artist").then(|| {
+            names
+                .iter()
+                .filter(|t| t.r#type != "search hint")
+                .map(|t| t.title.clone())
+                .chain([head.title.clone(), title.clone()])
+                .collect::<BTreeSet<String>>()
+                .into_iter()
+                .collect()
+        });
         let languages: BTreeSet<String> = names
             .iter()
             .filter_map(|t| t.language.clone())
@@ -1449,6 +1462,7 @@ async fn read(
             original_title,
             overview,
             aliases: aliases.into_iter().collect(),
+            names: known,
             date: head.date,
             genres: genre_names,
             lyrics: lyrics.remove(&id).and_then(|mut l| l.pop()).map(

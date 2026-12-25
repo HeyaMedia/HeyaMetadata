@@ -49,7 +49,7 @@ const CHECK_EVERY: usize = 200;
 const FORMAT: &str = "1";
 /// Beside each document: what links show of its items. Change the number with
 /// what that covers.
-const FACES: &str = ".faces3";
+const FACES: &str = ".faces4";
 
 /// What one document holds, without its records.
 #[derive(Clone)]
@@ -297,6 +297,10 @@ async fn plan(pool: &PgPool, root: i32, uuid: Uuid, kind: &str, newer: bool) -> 
     };
     let mut hash = Sha256::new();
     hash.update(FORMAT);
+    // An artist record lists its names since this mark. Only artists are read again.
+    if kind == "artist" {
+        hash.update(b"names 2");
+    }
     for (_, id, revision) in &items {
         hash.update(id.as_bytes());
         hash.update(revision.to_be_bytes());
