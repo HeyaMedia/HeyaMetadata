@@ -460,6 +460,11 @@ edges AS (
   FROM tracks t JOIN discs d ON d.id=t.disc_id JOIN songs s ON s.item_id=t.song_id
   WHERE t.release_id=ANY($1)
   UNION ALL
+  SELECT k.id,found.release_id,'release',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+  FROM wanted k JOIN LATERAL (
+    SELECT DISTINCT release_id FROM tracks WHERE song_id=k.id ORDER BY release_id LIMIT $2
+  ) found ON true
+  UNION ALL
   SELECT release_id,label_id,'label',NULL,position::int,NULL,NULL,NULL,NULL,catalog_number,NULL,NULL
   FROM release_labels WHERE release_id=ANY($1) AND label_id IS NOT NULL
 )
@@ -1040,6 +1045,27 @@ async fn read(
             }
         }
         let sites = websites.remove(&id).unwrap_or_default();
+        // MusicBrainz names a shop's artist or album by its address alone.
+        if head.musicbrainz {
+            let kind = match head.kind.as_str() {
+                "album" => "release_group",
+                "song" => "recording",
+                kind => kind,
+            };
+            let addresses: Vec<Link> = sites
+                .iter()
+                .filter(|s| s.3 == "musicbrainz")
+                .map(|s| Link {
+                    relation: "url".into(),
+                    title: s.2.clone(),
+                    role: Some(s.1.clone()),
+                    ..Default::default()
+                })
+                .collect();
+            for (scheme, value) in super::music::crosswalks(kind, &addresses) {
+                ids.entry(scheme).or_insert(value);
+            }
+        }
         let homepage = sites
             .iter()
             .filter(|s| s.1 == "home page")

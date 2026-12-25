@@ -53,6 +53,21 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
              WHERE a.title='Someone' AND b.title='Another';
          INSERT INTO external_ids(item_id,kind,provider,value)
              SELECT id,'artist','deezer','900' FROM items WHERE title='Someone';
+         INSERT INTO websites(item_id,provider,type,url)
+             SELECT id,'musicbrainz','streaming','https://music.apple.com/us/artist/555'
+             FROM items WHERE title='Someone';
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('00000000-0000-4000-8000-000000000004','release','Tide'),
+             ('00000000-0000-4000-8000-000000000005','song','Anchor Stone');
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE kind IN ('release','song');
+         INSERT INTO releases(item_id) SELECT id FROM items WHERE kind='release';
+         INSERT INTO songs(item_id) SELECT id FROM items WHERE kind='song';
+         INSERT INTO discs(id,release_id,position,track_count)
+             SELECT 1000000,id,1,1 FROM items WHERE kind='release';
+         INSERT INTO tracks(release_id,disc_id,song_id,position)
+             SELECT r.id,1000000,s.id,1 FROM items r, items s
+             WHERE r.kind='release' AND s.kind='song' AND s.title='Anchor Stone';
          INSERT INTO sources(item_id,provider,section,key,state)
              SELECT id,'deezer','top_tracks','900/top','ready' FROM items WHERE title='Someone';
          INSERT INTO answers(source_id,checksum,body)
@@ -66,6 +81,13 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
         let page = running.api().authenticated(&token, &path, 200).await;
         page["links"].as_array().unwrap().clone()
     };
+    let path = format!("/v1/catalog/{artist}");
+    let page = running.api().authenticated(&token, &path, 200).await;
+    assert_eq!(page["record"]["ids"]["apple"], "555", "{page}");
+    assert_eq!(page["record"]["ids"]["deezer"], "900", "{page}");
+    let path = "/v1/catalog/00000000-0000-4000-8000-000000000005/links?relation=release";
+    let page = running.api().authenticated(&token, path, 200).await;
+    assert_eq!(page["links"][0]["title"], "Tide", "{page}");
     let albums = list("release_group").await;
     assert_eq!(albums[0]["release_type"], "Album", "{albums:?}");
     let related = list("artist").await;
