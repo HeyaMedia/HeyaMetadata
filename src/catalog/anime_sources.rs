@@ -213,6 +213,55 @@ pub fn parse(key: &SourceKey, body: &[u8]) -> Option<Facts> {
     Some(facts)
 }
 
+/// What the kept answers for the other entries of the show relate it to. A
+/// save replaces the relations of its provider, and an answer for one entry
+/// says nothing against those of another. None for any other answer.
+pub(super) async fn siblings(
+    conn: &mut PgConnection,
+    source: i32,
+    show: i32,
+) -> Result<Option<Vec<Link>>> {
+    let own: Option<(String, String)> = sqlx::query_as(
+        "SELECT provider,key FROM sources
+         WHERE id=$1 AND section='anime' AND provider IN ('anidb','anilist','kitsu','mal')",
+    )
+    .bind(source)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((provider, key)) = own else {
+        return Ok(None);
+    };
+    if address(&SourceKey::new(&provider, "anime", &key, "und")).is_none() {
+        return Ok(None);
+    }
+    // One entry of a show at a time, so that each reads what the other kept.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('anime entries '||$1,0))")
+        .bind(show.to_string())
+        .execute(&mut *conn)
+        .await?;
+    let kept: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT s.key,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+         WHERE s.item_id=$1 AND s.provider=$2 AND s.section='anime' AND s.id<>$3 ORDER BY s.id",
+    )
+    .bind(show)
+    .bind(&provider)
+    .bind(source)
+    .fetch_all(conn)
+    .await?;
+    let mut links = Vec::new();
+    for (key, body) in kept {
+        let key = SourceKey::new(&provider, "anime", &key, "und");
+        let facts = parse(&key, &sources::unpack(&body)?);
+        links.extend(facts.into_iter().flat_map(|f| f.links).filter(|l| {
+            matches!(
+                l.relation.as_str(),
+                "recommendation" | "related_anime" | "franchise"
+            )
+        }));
+    }
+    Ok(Some(links))
+}
+
 pub(crate) const LISTS_URL: &str =
     "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json";
 const LISTS_MAX_BYTES: usize = 12 * 1024 * 1024;

@@ -81,8 +81,12 @@ async fn start() -> Result<()> {
         Command::Cron {
             action: Some(action),
         } => scheduler::command(&pool, action).await?,
-        Command::Reparse { provider, limit } => {
-            movies::reparse(&pool, provider.as_deref(), limit).await?;
+        Command::Reparse {
+            provider,
+            limit,
+            item,
+        } => {
+            movies::reparse(&pool, provider.as_deref(), limit, &item).await?;
         }
         Command::ReleaseTypes => movies::release_types(&pool).await?,
         Command::AnnounceReleaseTypes {

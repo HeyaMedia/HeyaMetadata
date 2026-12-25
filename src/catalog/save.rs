@@ -205,7 +205,9 @@ pub(crate) async fn save(
     } else {
         external_ids(tx, &item, &facts.ids).await?
     };
-    written += titles(tx, &item, facts).await?;
+    // A show can hold several entries, each with an answer of its own.
+    let siblings = super::anime_sources::siblings(tx, source_id, item_id).await?;
+    written += titles(tx, &item, facts, siblings.is_some()).await?;
     written += descriptions(tx, &item, facts).await?;
     written += ratings(tx, &item, &facts.ratings).await?;
     written += artwork(tx, &item, &facts.artwork).await?;
@@ -214,7 +216,7 @@ pub(crate) async fn save(
     written += videos(tx, &item, &facts.links).await?;
     written += lyrics(tx, &item, facts.lyrics.as_ref()).await?;
     written += details(tx, &item, facts).await?;
-    written += links(tx, &item, facts).await?;
+    written += links(tx, &item, facts, &siblings.unwrap_or_default()).await?;
     written += translated(tx, &item, &facts.links).await?;
     if provider == "tvdb" && item.kind == "show" {
         written += aired_seasons(tx, &item, &facts.links).await?;
@@ -279,7 +281,7 @@ fn original_language(detail: Option<&Detail>) -> Option<&str> {
     }
 }
 
-async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {
+async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts, entry: bool) -> Result<u64> {
     let original = original_language(facts.detail.as_ref()).unwrap_or_default();
     // (language, type, title)
     let mut wanted = Vec::<(&str, &str, &str)>::new();
@@ -357,7 +359,7 @@ async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u6
     )
     .bind(wanted.iter().map(|w| w.1).collect::<Vec<_>>())
     .bind(wanted.iter().map(|w| w.2).collect::<Vec<_>>())
-    .bind(item.full)
+    .bind(item.full && !entry)
     .bind(known.get(item.language).copied())
     .fetch_one(&mut **tx)
     .await?;
@@ -1486,7 +1488,7 @@ async fn relate(
         "WITH want AS (
            SELECT DISTINCT ON (item_id,other_id) * FROM unnest($3::int[],$4::int[],$5::int[],$6::real[])
              w(item_id,other_id,position,score)
-           WHERE item_id<>other_id ORDER BY item_id,other_id,position
+           WHERE item_id<>other_id ORDER BY item_id,other_id,position,score DESC NULLS LAST
          ), del AS (
            DELETE FROM relations r WHERE $7 AND r.item_id=$8 AND r.type=$2 AND r.provider=$1
              AND r.other_id NOT IN (SELECT other_id FROM want) RETURNING 1
@@ -2253,7 +2255,12 @@ async fn aired_seasons(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> R
 }
 
 /// Where each link goes.
-async fn links(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {
+async fn links(
+    tx: &mut Tx<'_>,
+    item: &Subject<'_>,
+    facts: &Facts,
+    siblings: &[Link],
+) -> Result<u64> {
     let mut people = Vec::new();
     let mut credited = Vec::new();
     let mut firms = Vec::new();
@@ -2263,7 +2270,7 @@ async fn links(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64
     let mut members = Vec::new();
     // Relations by type and the kind of their target.
     let mut related = BTreeMap::<(String, &str), Vec<&Link>>::new();
-    for link in &facts.links {
+    for link in facts.links.iter().chain(siblings) {
         match link.relation.as_str() {
             "cast" | "crew" | "guest_stars" | "creator" => people.push(link),
             "filmography" => credited.push(link),

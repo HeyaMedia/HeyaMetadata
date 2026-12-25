@@ -852,7 +852,12 @@ pub async fn release_types(pool: &PgPool) -> Result<()> {
 }
 
 /// Parse the kept answers again and save them. No provider is asked.
-pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) -> Result<()> {
+pub async fn reparse(
+    pool: &PgPool,
+    provider: Option<&str>,
+    limit: Option<i64>,
+    items: &[i32],
+) -> Result<()> {
     const BATCH: i64 = 1000;
     const AT_ONCE: usize = 16;
     let started = Instant::now();
@@ -866,12 +871,14 @@ pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) 
                     coalesce(t.code,'und') AS language,s.attempts,a.body
                  FROM sources s JOIN answers a ON a.source_id=s.id
                  LEFT JOIN terms t ON t.id=s.language_id
-                 WHERE s.id>$1 AND ($2::text IS NULL OR s.provider=$2) AND {pass}
+                 WHERE s.id>$1 AND ($2::text IS NULL OR s.provider=$2)
+                   AND ($4::int[]='{{}}' OR s.item_id=ANY($4)) AND {pass}
                  ORDER BY s.id LIMIT $3"
             )))
             .bind(after)
             .bind(provider)
             .bind(BATCH.min(left))
+            .bind(items)
             .fetch_all(pool)
             .await?;
             let Some(last) = rows.last() else { break };

@@ -65,6 +65,9 @@ pub enum Command {
         /// Stop after this many answers.
         #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
         limit: Option<i64>,
+        /// Only the answers for these items, by their number.
+        #[arg(long)]
+        item: Vec<i32>,
     },
     /// Fill the type of store releases from the kept answers of Deezer and
     /// Apple. Nothing else is changed and no provider is asked.
