@@ -256,6 +256,41 @@ async fn prefixed_redirects_and_invalid_responses() {
 }
 
 #[tokio::test]
+async fn a_batch_read_tells_a_preview_from_a_record() {
+    let record = Uuid::from_u128(331);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "test-token",
+    )
+    .unwrap()
+    .background();
+    let preview = json!({"status":200,"reference":{"etag":"\"1\"","links":[],"edition":{
+        "revision":1,"available_languages":[],"record":{
+            "id":record,"title":"Only listed","language":"und","ids":{},"aliases":[],
+            "genres":[],"ratings":[],"artwork":[],"detail":{"kind":"movie","data":{}},
+            "counts":{},"evidence":{},"policy":1}}}});
+    let app = Router::new().route(
+        "/v1/exchange",
+        post(move || async move { Json(json!({"records":[preview]})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(!client.previewed(record, None));
+    let page = client
+        .bulk(&heya_metadata_client::api::CatalogBulk {
+            ids: vec![record],
+            language: None,
+            depth: 0,
+            queue_missing: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(client.previewed(record, None));
+    server.abort();
+}
+
+#[tokio::test]
 async fn linked_record_returns_a_provider_receipt_before_it_has_an_etag() {
     let record = Uuid::from_u128(221);
     let id = Uuid::from_u128(222);
