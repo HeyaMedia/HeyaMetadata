@@ -134,18 +134,20 @@ async fn the_specials_of_two_entries_stay_apart() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    // TMDB lists season 1 and the first special.
+    // TMDB lists season 1 and the first special. It counts season 3 on in season 1.
     db.sql(
         "ALTER TABLE items ALTER COLUMN id RESTART WITH 100;
          INSERT INTO items(id,kind,title,date) OVERRIDING SYSTEM VALUE VALUES
            (1,'show','A Show',NULL),(2,'season','Season 1',NULL),(3,'season','Specials',NULL),
            (4,'season','Season 2',NULL),(5,'episode','One','2020-01-01'),
-           (6,'episode','The Special','2020-05-01');
+           (6,'episode','The Special','2020-05-01'),(7,'season','Season 3',NULL),
+           (8,'episode','Two','2022-01-01'),(9,'episode','Three','2022-01-08');
          INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
-         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1),(3,1,0),(4,1,2);
-         INSERT INTO episodes(item_id,season_id,number) VALUES(5,2,1),(6,3,1);
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1),(3,1,0),(4,1,2),(7,1,3);
+         INSERT INTO episodes(item_id,season_id,number) VALUES(5,2,1),(6,3,1),(8,2,2),(9,2,3);
          INSERT INTO external_ids(item_id,kind,provider,value) VALUES
-           (1,'show','tvdb','7'),(2,'season','anidb','10'),(4,'season','anidb','20'),
+           (1,'show','tvdb','7'),(2,'season','anidb','10'),(4,'season','anidb','20'),(7,'season','anidb','30'),
+           (8,'episode','tmdb','501'),(9,'episode','tmdb','502'),
            (5,'episode','tmdb','500'),(6,'episode','tmdb','600')",
     )
     .await;
@@ -180,6 +182,10 @@ async fn the_specials_of_two_entries_stay_apart() {
         (203, 2, "S1", "2021-05-01", "Later Special"),
         (204, 3, "C2", "2021-01-01", "Ending"),
     ];
+    let counted = [
+        (301, 1, "1", "2022-01-01", "Three One"),
+        (302, 1, "2", "2022-01-08", "Three Two"),
+    ];
     let read = async || {
         service.cli(&["reparse", "--provider", "anidb"]).await;
         db.sql(
@@ -194,7 +200,9 @@ async fn the_specials_of_two_entries_stay_apart() {
     };
     entry(10, &first).await;
     entry(20, &later).await;
+    entry(30, &counted).await;
     let all = "0/1 The Special anidb102+tmdb600, 0/2 Second Special anidb103, 1/1 One anidb101+tmdb500, \
+               1/2 Two tmdb501, 1/3 Three tmdb502, \
                2/1 Two One anidb201, 2/2 Two Two anidb202, \
                - Later Special anidb203";
     assert_eq!(read().await, all);

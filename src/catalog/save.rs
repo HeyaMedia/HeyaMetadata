@@ -2176,7 +2176,8 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
 /// entry counts from one, so a number that two of them use needs the date of the
 /// episode that stands there. The regular episodes belong to the season that
 /// holds the entry, whose number comes back too. Beside those that another
-/// provider lists, or without such a season, none is added.
+/// provider lists, there or on the same days in another season, or without such
+/// a season, none is added.
 async fn placeable<'a>(
     tx: &mut Tx<'_>,
     show: &Subject<'_>,
@@ -2203,6 +2204,11 @@ async fn placeable<'a>(
         let date = day(link.date.as_deref());
         date.is_some() && dated.iter().any(|d| Some(d.0) == number && d.1 == date)
     };
+    let days: Vec<&str> = episodes
+        .iter()
+        .filter(|l| l.role.as_deref() == Some("regular"))
+        .filter_map(|l| l.date.as_deref())
+        .collect();
     // The season, the numbers in it that are known, and whether new ones may
     // come. In a season of two entries a number says nothing.
     let (home, held, adds): (i32, Vec<i32>, bool) = sqlx::query_as(
@@ -2219,11 +2225,19 @@ async fn placeable<'a>(
                 WHERE x.provider='anidb')<2
            AND NOT EXISTS (SELECT FROM episodes e JOIN external_ids x ON x.item_id=e.item_id
              WHERE e.season_id IN (SELECT item_id FROM home)
-               AND x.provider NOT IN ('anidb','season'))",
+               AND x.provider NOT IN ('anidb','season'))
+           AND 2*(SELECT count(DISTINCT i.date) FROM seasons s
+             JOIN episodes e ON e.season_id=s.item_id JOIN items i ON i.id=e.item_id
+             WHERE s.show_id=$1 AND s.number>0 AND i.date=ANY($4)
+               AND s.item_id NOT IN (SELECT item_id FROM home)
+               AND EXISTS (SELECT FROM external_ids x WHERE x.item_id=e.item_id
+                 AND x.provider NOT IN ('anidb','season')))
+             <=(SELECT count(DISTINCT d) FROM unnest($4) d)",
     )
     .bind(show.id)
     .bind(entry)
     .bind(!siblings.iter().any(|l| l.relation == "episode"))
+    .bind(days)
     .fetch_one(&mut **tx)
     .await?;
     let fits = |link: &Link| match link.role.as_deref() {
