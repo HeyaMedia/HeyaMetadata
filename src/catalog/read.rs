@@ -648,6 +648,34 @@ fn part(name: &str, sql: &str) -> String {
     format!("'{name}',(SELECT coalesce(json_agg(x),'[]') FROM ({sql}) x)")
 }
 
+/// For the artists asked about that have something from Last.fm: whether others
+/// bear the name, and whether this one is by far the best known of them. Ten
+/// times the listeners of the next and at least a thousand; where ListenBrainz
+/// counts nobody of the name, ten times the release groups of the next.
+const LASTFM: &str = "
+SELECT json_build_array(i.id, o.others > 0,
+    CASE WHEN o.listeners IS NULL AND l.listeners IS NULL THEN
+        (SELECT count(*) FROM artist_credit_names c JOIN albums g
+           ON g.artist_credit_id=c.artist_credit_id WHERE c.artist_id=i.id)
+        >= 10 * greatest(1, (SELECT max(n) FROM (
+             SELECT count(*) AS n FROM items j JOIN musicbrainz_records m ON m.item_id=j.id
+             JOIN artist_credit_names c ON c.artist_id=j.id
+             JOIN albums g ON g.artist_credit_id=c.artist_credit_id
+             WHERE j.kind='artist' AND fold(j.title)=fold(i.title) AND j.id<>i.id
+             GROUP BY j.id) namesakes))
+    ELSE coalesce(l.listeners, 0) >= greatest(1000, 10 * coalesce(o.listeners, 0)) END) AS row
+FROM items i
+LEFT JOIN artist_listeners l ON l.artist_id=i.id
+CROSS JOIN LATERAL (
+    SELECT count(*) AS others, max(x.listeners) AS listeners
+    FROM items j JOIN musicbrainz_records m ON m.item_id=j.id
+    LEFT JOIN artist_listeners x ON x.artist_id=j.id
+    WHERE j.kind='artist' AND fold(j.title)=fold(i.title) AND j.id<>i.id) o
+WHERE i.id=ANY($1) AND i.kind='artist' AND (
+    EXISTS (SELECT FROM descriptions d WHERE d.item_id=i.id AND d.provider='lastfm')
+    OR EXISTS (SELECT FROM ratings r WHERE r.item_id=i.id AND r.provider='lastfm')
+    OR EXISTS (SELECT FROM item_genres g WHERE g.item_id=i.id AND g.provider='lastfm'))";
+
 /// Everything of an item but its links. One statement and so one trip: the
 /// database can be far away, and a trip takes longer than any of these parts.
 static FACTS: LazyLock<String> = LazyLock::new(|| {
@@ -673,6 +701,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
              LEFT JOIN terms l ON l.id=d.language_id WHERE d.item_id=ANY($1)
              ORDER BY d.item_id,d.id",
         ),
+        part("lastfm", LASTFM),
         part(
             "scores",
             "SELECT item_id,provider,site,value,scale,votes FROM ratings WHERE item_id=ANY($1)
@@ -686,7 +715,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
         ),
         part(
             "genres",
-            "SELECT json_build_array(i.item_id,g.type,g.name) AS row
+            "SELECT json_build_array(i.item_id,g.type,g.name,i.provider) AS row
              FROM item_genres i JOIN genres g ON g.id=i.genre_id
              WHERE i.item_id=ANY($1) ORDER BY i.item_id,i.votes DESC NULLS LAST,i.position,g.name",
         ),
@@ -755,13 +784,14 @@ struct Facts {
     texts: Vec<Text>,
     scores: Vec<Score>,
     pictures: Vec<Picture>,
-    genres: Vec<Row<(i32, String, String)>>,
+    genres: Vec<Row<(i32, String, String, String)>>,
     websites: Vec<Row<(i32, String, String, String)>>,
     videos: Vec<Row<(i32, String, String, String, Option<String>, String)>>,
     lyrics: Vec<Row<(i32, String, bool, Option<String>, Option<String>)>>,
     releases: Vec<Row<(i32, String, Option<String>, Option<String>, Option<String>)>>,
     offers: Vec<Offer>,
     numbers: Vec<Row<(i32, String, i32, String, String)>>,
+    lastfm: Vec<Row<(i32, bool, bool)>>,
 }
 
 fn rows<T>(part: Vec<Row<T>>) -> Vec<T> {
@@ -922,6 +952,11 @@ async fn read(
     let mut releases = group(releases, |r| r.0);
     let mut offers = group(offers, |r| r.item_id);
     let numbers = group(numbers, |r| r.0);
+    // Artists whose name others bear: whether Last.fm's page of it is theirs.
+    let namesakes: HashMap<i32, (bool, bool)> = rows(facts.lastfm)
+        .into_iter()
+        .map(|(id, shared, owns)| (id, (shared, shared && !owns)))
+        .collect();
     let mut edges = group(edges, |e| e.item_id);
     let placements = |episode: i32| -> Vec<Placement> {
         let mut found = BTreeMap::<&str, Placement>::new();
@@ -959,6 +994,7 @@ async fn read(
         let id = head.id;
         let names = titles.remove(&id).unwrap_or_default();
         let described = texts.remove(&id).unwrap_or_default();
+        let (shared, passed_over) = namesakes.get(&id).copied().unwrap_or_default();
 
         let original = names.iter().find(|t| t.r#type == "original");
         let best = names
@@ -994,9 +1030,19 @@ async fn read(
             described
                 .iter()
                 .filter(|d| types.contains(&d.r#type.as_str()))
+                // Last.fm's page of a name can be of another, or of several.
+                .filter(|d| {
+                    d.provider != "lastfm"
+                        || !passed_over && !super::biography::names_several(&d.text)
+                })
                 .min_by_key(|d| {
+                    let rank = locale(d.language.as_deref(), language, false);
+                    // For a shared name a text found by ID goes before
+                    // Last.fm's, found by name.
                     (
-                        locale(d.language.as_deref(), language, false),
+                        rank == 5,
+                        shared && d.provider == "lastfm",
+                        rank,
                         trust(&d.provider),
                     )
                 })
@@ -1075,7 +1121,10 @@ async fn read(
 
         let mut genre_names = Vec::new();
         let mut keywords = Vec::new();
-        for (_, genre_type, name) in genres.remove(&id).unwrap_or_default() {
+        for (_, genre_type, name, provider) in genres.remove(&id).unwrap_or_default() {
+            if provider == "lastfm" && passed_over {
+                continue;
+            }
             let list = if genre_type == "keyword" {
                 &mut keywords
             } else {
@@ -1644,6 +1693,7 @@ async fn read(
                 .remove(&id)
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|score| !(passed_over && score.provider == "lastfm"))
                 .map(|s| Rating {
                     source: s.provider,
                     system: s.site,

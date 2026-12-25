@@ -5,6 +5,7 @@ mod aired;
 pub mod anime;
 pub mod anime_sources;
 pub(crate) mod artist_join;
+mod biography;
 mod books;
 pub(crate) mod bulk;
 pub mod candidates;
