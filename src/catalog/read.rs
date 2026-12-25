@@ -15,7 +15,7 @@ use sqlx::{AssertSqlSafe, FromRow, PgPool, types::Json};
 use uuid::Uuid;
 
 use super::anime::{absolute, order, seasons};
-use super::{model::*, save::TRUST};
+use super::{kind::derived_kind, model::*, save::TRUST};
 
 /// Release groups of one artist in a record. A page of links shows fewer.
 const LISTED: i64 = 10_000;
@@ -208,7 +208,12 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
   coalesce(se.show_id,es.show_id) AS show_id,e.production_code,etype.name AS episode_type,
   gender.name AS gender,department.name AS department,p.died,p.birth_place,
   atype.name AS artist_type,area.title AS area,country.code AS country,a.ended,a.end_date,
-  ptype.name AS album_type,coalesce(rtype.name,gtype.name) AS release_kind,
+  coalesce(ptype.name,CASE WHEN i.kind::text='album' THEN ",
+    derived_kind!(),
+    " END) AS album_type,
+  coalesce(rtype.name,gtype.name,CASE WHEN i.kind::text='release' THEN ",
+    derived_kind!(),
+    " END) AS release_kind,
   ARRAY(SELECT t.name FROM unnest(al.other_type_ids) WITH ORDINALITY o(id,n)
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS other_types,
   rstatus.name AS release_status,script.name AS script,r.barcode,
@@ -553,7 +558,8 @@ impl Target {
     }
 }
 
-const TARGETS: &str = "
+const TARGETS: &str = concat!(
+    "
 SELECT i.id,i.uuid,i.kind::text AS kind,
   coalesce(sh.anime,psh.anime,esh.anime,false) AS anime,
   coalesce((SELECT t.title FROM titles t JOIN terms l ON l.id=t.language_id
@@ -566,9 +572,12 @@ SELECT i.id,i.uuid,i.kind::text AS kind,
   ARRAY(SELECT x.value FROM external_ids x WHERE x.item_id=i.id
     ORDER BY x.provider,x.value) AS values,
   i.disambiguation,
-  (SELECT t.name FROM terms t WHERE t.id=coalesce(
+  coalesce((SELECT t.name FROM terms t WHERE t.id=coalesce(
     (SELECT type_id FROM albums WHERE item_id=i.id),
-    (SELECT type_id FROM releases WHERE item_id=i.id))) AS release_type,
+    (SELECT type_id FROM releases WHERE item_id=i.id))),
+    CASE WHEN i.kind::text IN ('album','release') THEN ",
+    derived_kind!(),
+    " END) AS release_type,
   ARRAY(SELECT t.title FROM titles t WHERE i.kind='release' AND t.item_id=i.id
     AND t.type='main' AND t.provider<>'musicbrainz'
     AND EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
@@ -580,7 +589,8 @@ LEFT JOIN shows sh ON sh.item_id=i.id
 LEFT JOIN seasons se ON se.item_id=i.id LEFT JOIN shows psh ON psh.item_id=se.show_id
 LEFT JOIN episodes e ON e.item_id=i.id LEFT JOIN seasons es ON es.item_id=e.season_id
 LEFT JOIN shows esh ON esh.item_id=es.show_id
-WHERE i.id=ANY($1)";
+WHERE i.id=ANY($1)"
+);
 
 /// The scheme and value that name a target, preferring the provider of the link.
 fn reference(target: &Target, kind: &str, provider: Option<&str>) -> Option<Reference> {

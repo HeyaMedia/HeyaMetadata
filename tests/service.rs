@@ -34,6 +34,8 @@ mod portraits;
 mod previews;
 #[path = "service/refusals.rs"]
 mod refusals;
+#[path = "service/release_kinds.rs"]
+mod release_kinds;
 #[path = "service/scheduler.rs"]
 mod scheduler;
 #[path = "service/shop_pages.rs"]

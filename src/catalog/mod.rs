@@ -21,6 +21,7 @@ pub(crate) mod find;
 pub mod fingerprint;
 pub mod flows;
 pub mod found;
+mod kind;
 pub mod lookup;
 pub mod model;
 pub(crate) mod move_albums;
