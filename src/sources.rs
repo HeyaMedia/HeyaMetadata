@@ -345,6 +345,7 @@ pub(crate) async fn answer(
     .bind(pack(body)?)
     .execute(&mut **tx)
     .await?;
+    crate::catalog::pages::note(tx, source_id, body).await?;
     Ok(true)
 }
 

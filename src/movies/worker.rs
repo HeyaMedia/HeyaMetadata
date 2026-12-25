@@ -569,6 +569,12 @@ async fn apply(
         .execute(&mut **tx)
         .await?;
     crate::catalog::save::save(tx, claim.id, item, &claim.provider, &claim.language, facts).await?;
+    // The answer was kept before there was an item to note its page for.
+    if claim.item_id.is_none()
+        && let Some(body) = sources::body(tx, claim.id).await?
+    {
+        crate::catalog::pages::note(tx, claim.id, &body).await?;
+    }
     // A store's record can turn out to be a MusicBrainz one and move into it.
     Ok(
         sqlx::query_scalar("SELECT item_id FROM sources WHERE id=$1")
