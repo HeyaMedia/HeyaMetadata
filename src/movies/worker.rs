@@ -689,6 +689,57 @@ const PASSES: [&str; 4] = [
         'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
+/// Queue a shop's list of each artist in a file, one record ID a line, in the
+/// order of the file. A list that has a fresh answer stays. Discographies are
+/// only for artists that MusicBrainz does not know: it lists the rest.
+pub async fn queue_artist_lists(
+    pool: &PgPool,
+    list: &std::path::Path,
+    section: &str,
+    per_minute: u32,
+) -> Result<()> {
+    let path = match section {
+        "top_tracks" => "top",
+        "discography" => "albums",
+        _ => anyhow::bail!("top_tracks or discography"),
+    };
+    let text = tokio::fs::read_to_string(list).await?;
+    let (mut read, mut queued) = (0u64, 0u64);
+    for line in text.split_whitespace() {
+        let uuid: uuid::Uuid = line.parse()?;
+        read += 1;
+        let found: Option<(i32, String)> = sqlx::query_as(
+            "SELECT i.id,e.value FROM items i
+             JOIN external_ids e ON e.item_id=i.id AND e.kind='artist' AND e.provider='deezer'
+             WHERE i.uuid=$1 AND ($2<>'discography'
+                 OR NOT EXISTS(SELECT FROM musicbrainz_records m WHERE m.item_id=i.id))
+             ORDER BY e.value LIMIT 1",
+        )
+        .bind(uuid)
+        .bind(section)
+        .fetch_optional(pool)
+        .await?;
+        let Some((item, id)) = found else { continue };
+        let mut tx = pool.begin().await?;
+        let key = format!("{id}/{path}");
+        let source = sources::request(&mut tx, Some(item), "deezer", section, &key, "und").await?;
+        let waiting: bool = sqlx::query_scalar("SELECT state='waiting' FROM sources WHERE id=$1")
+            .bind(source)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if waiting {
+            queued += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(60) / per_minute).await;
+            if queued % 500 == 0 {
+                println!("{read} artists read · {queued} lists queued");
+            }
+        }
+    }
+    println!("done: {read} artists read · {queued} lists queued");
+    Ok(())
+}
+
 /// Write a change row for each typed store release, or for every record of a
 /// list, a tenth of a minute's share at a time. A told record is newer than
 /// `before`, so a run that stopped goes on where it was.

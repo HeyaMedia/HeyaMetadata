@@ -912,6 +912,12 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
             let format = optional(tx, "format", series.format.as_deref()).await?;
             let language = optional(tx, "language", series.original_language.as_deref()).await?;
             let broadcast = series.broadcast.as_ref();
+            // Reads compute with the time zone, so only one the database knows.
+            let timezone: Option<String> =
+                sqlx::query_scalar("SELECT name FROM pg_timezone_names WHERE name=$1")
+                    .bind(broadcast.and_then(|b| b.timezone.as_ref()))
+                    .fetch_optional(&mut **tx)
+                    .await?;
             let sql = format!(
                 "UPDATE shows {}",
                 set(&[
@@ -927,6 +933,8 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
                     "timezone",
                     "country_ids",
                     "language_ids",
+                    "web_channel",
+                    "channel_country",
                 ])
             );
             let mut changed = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -940,9 +948,11 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
                 .bind(&series.last_air_date)
                 .bind(broadcast.map(|b| &b.days).filter(|d| !d.is_empty()))
                 .bind(broadcast.and_then(|b| b.time.as_ref()))
-                .bind(broadcast.and_then(|b| b.timezone.as_ref()))
+                .bind(timezone)
                 .bind(codes(tx, "country", &series.countries).await?)
                 .bind(codes(tx, "language", &series.languages).await?)
+                .bind(broadcast.and_then(|b| b.web_channel.as_ref()))
+                .bind(broadcast.and_then(|b| b.country.as_ref()))
                 .execute(&mut **tx)
                 .await?
                 .rows_affected();

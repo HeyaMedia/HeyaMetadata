@@ -372,3 +372,50 @@ async fn a_running_season_is_read_again() {
     worker.stop().await;
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_chart_of_an_artist_is_read_again_after_a_month() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service.settings.extend([
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_REFRESH_PROVIDERS", "deezer".into()),
+    ]);
+    service.cli(&["migrate"]).await;
+    for task in ["cleanup", "anime_collections", "viewing_orders"] {
+        service.cli(&["cron", "pause", task]).await;
+    }
+    // The provider's next start is an hour away, so nothing queued is fetched.
+    let _worker = service.start("worker").await;
+    db.sql(
+        "UPDATE providers SET next_start_at=now()+interval '1 hour' WHERE provider='deezer';
+         INSERT INTO items(uuid,kind,title)
+             SELECT gen_random_uuid(),'artist',n FROM unnest(ARRAY['old','new','unasked']) n;
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,'artist','deezer',id::text FROM items;
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+             SELECT id,'deezer','top_tracks',id::text||'/top','ready',
+                 now()-CASE title WHEN 'old' THEN interval '41 days' ELSE interval '5 days' END
+             FROM items WHERE title<>'unasked';",
+    )
+    .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    eventually("refresh", async || {
+        (db.sql("SELECT outcome FROM task_runs WHERE name='refresh'")
+            .await
+            == "completed")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        db.sql(
+            "SELECT string_agg(i.title||' '||s.state, ', ' ORDER BY i.title)
+             FROM sources s JOIN items i ON i.id=s.item_id",
+        )
+        .await,
+        "new ready, old waiting"
+    );
+}

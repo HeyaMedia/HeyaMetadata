@@ -98,6 +98,11 @@ async fn start() -> Result<()> {
             movies::announce_release_types(&pool, &before, list.as_deref(), limit, per_minute)
                 .await?;
         }
+        Command::QueueArtistLists {
+            list,
+            section,
+            per_minute,
+        } => movies::queue_artist_lists(&pool, &list, &section, per_minute).await?,
         Command::ShopPages { limit } => catalog::pages::fill(&pool, limit).await?,
         Command::MoveAlbums { list, apply, back } => match (list, back) {
             (Some(list), _) => {

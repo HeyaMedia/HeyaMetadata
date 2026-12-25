@@ -154,6 +154,10 @@ struct Head {
     air_days: Option<Vec<String>>,
     air_time: Option<String>,
     timezone: Option<String>,
+    web_channel: Option<String>,
+    channel_country: Option<String>,
+    previous_episode: Option<ScheduledEpisode>,
+    next_episode: Option<ScheduledEpisode>,
     number: Option<i32>,
     season_number: Option<i32>,
     show_id: Option<i32>,
@@ -198,6 +202,8 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
   status.name AS status,language.code AS original_language,m.adult,m.animation,
   format.name AS format,sh.in_production,sh.last_date,sh.season_count,
   coalesce(sh.episode_count,se.episode_count) AS episode_count,sh.air_days,sh.air_time,sh.timezone,
+  sh.web_channel,sh.channel_country,
+  aired.previous_episode,aired.next_episode,
   coalesce(se.number,e.number) AS number,es.number AS season_number,
   coalesce(se.show_id,es.show_id) AS show_id,e.production_code,etype.name AS episode_type,
   gender.name AS gender,department.name AS department,p.died,p.birth_place,
@@ -236,6 +242,26 @@ LEFT JOIN releases r ON r.item_id=i.id
 LEFT JOIN songs so ON so.item_id=i.id
 LEFT JOIN works w ON w.item_id=i.id
 LEFT JOIN books b ON b.item_id=i.id
+-- Worked out on every read: a stored copy is out of date the day after.
+LEFT JOIN LATERAL (
+  SELECT (array_agg(one ORDER BY day DESC,season DESC,number DESC)
+            FILTER (WHERE day<=current_date))[1] AS previous_episode,
+         (array_agg(one ORDER BY day,season,number)
+            FILTER (WHERE day>current_date))[1] AS next_episode
+  FROM (
+    SELECT known.day,s.number AS season,e.number,json_build_object(
+      'season',s.number,'number',e.number,'title',x.title,'date',x.date,
+      -- The show's hour in its own time zone, on the day of the episode.
+      'airstamp',coalesce(e.airs_at,
+        CASE WHEN sh.air_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          THEN (known.day+sh.air_time::time) AT TIME ZONE sh.timezone END)) AS one
+    FROM seasons s JOIN episodes e ON e.season_id=s.item_id JOIN items x ON x.id=e.item_id
+    -- A date may name no day, such as one with a month of zero.
+    CROSS JOIN LATERAL (SELECT CASE WHEN length(x.date)=10
+      AND pg_input_is_valid(x.date,'date') THEN x.date::date END AS day) known
+    WHERE s.show_id=sh.item_id AND s.number>0 AND known.day IS NOT NULL
+  ) listed
+) aired ON true
 LEFT JOIN terms status ON status.id=coalesce(m.status_id,sh.status_id)
 LEFT JOIN terms language
   ON language.id=coalesce(m.language_id,sh.language_id,r.language_id,b.language_id)
@@ -1252,15 +1278,30 @@ async fn read(
                     .iter()
                     .find(|e| e.relation == "network")
                     .and_then(|e| named(e.other_id));
-                let broadcast =
-                    (head.air_days.is_some() || head.air_time.is_some() || head.timezone.is_some())
-                        .then(|| Broadcast {
-                            network,
-                            days: head.air_days.unwrap_or_default(),
-                            time: head.air_time,
-                            timezone: head.timezone,
-                            ..Default::default()
-                        });
+                let previous = head.previous_episode;
+                let next = head.next_episode;
+                let next_air_date = next.as_ref().and_then(|e| e.date.clone());
+                let broadcast = (head.air_days.is_some()
+                    || head.air_time.is_some()
+                    || head.timezone.is_some()
+                    || head.web_channel.is_some()
+                    || previous.is_some()
+                    || next.is_some())
+                .then(|| Broadcast {
+                    network,
+                    web_channel: head.web_channel,
+                    country: head.channel_country,
+                    days: head.air_days.unwrap_or_default(),
+                    time: head.air_time,
+                    timezone: head.timezone,
+                    previous,
+                    next,
+                    official_site: homepage.clone(),
+                    source_url: ids
+                        .get("tvmaze")
+                        .map(|id| format!("https://www.tvmaze.com/shows/{id}"))
+                        .unwrap_or_default(),
+                });
                 let series = Series {
                     original_language: head.original_language,
                     status: head.status,
@@ -1282,7 +1323,7 @@ async fn read(
                         .filter_map(|e| Some((e.region, e.certification?)))
                         .collect(),
                     homepage,
-                    next_air_date: None,
+                    next_air_date,
                     broadcast,
                 };
                 if head.anime {

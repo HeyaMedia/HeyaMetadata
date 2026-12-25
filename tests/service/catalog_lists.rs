@@ -7,6 +7,17 @@ use serde_json::{Value, json};
 
 use super::support::{Postgres, Service};
 
+/// A provider's answer as it is kept: compressed, in hex.
+fn kept(answer: &Value) -> String {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(answer.to_string().as_bytes()).unwrap();
+    gzip.finish()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_artist_lists_types_relationships_and_its_chart() {
@@ -16,22 +27,10 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
     service.cli(&["migrate"]).await;
     let token = service.cli(&["client", "add", "lists"]).await;
     // A shop's chart of two songs, the second of them first.
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(
-        json!({"data":[
-            {"id":902,"title":"Zephyr","duration":157,"artist":{"id":900,"name":"Someone"}},
-            {"id":901,"title":"Anchor","duration":181,"artist":{"id":900,"name":"Someone"}}
-        ]})
-        .to_string()
-        .as_bytes(),
-    )
-    .unwrap();
-    let chart: String = gzip
-        .finish()
-        .unwrap()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let chart = kept(&json!({"data":[
+        {"id":902,"title":"Zephyr","duration":157,"artist":{"id":900,"name":"Someone"}},
+        {"id":901,"title":"Anchor","duration":181,"artist":{"id":900,"name":"Someone"}}
+    ]}));
     let artist = "00000000-0000-4000-8000-000000000001";
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title) VALUES
@@ -96,4 +95,64 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
     let chart = list("top_track").await;
     let titles: Vec<&str> = chart.iter().filter_map(|l| l["title"].as_str()).collect();
     assert_eq!(titles, ["Zephyr", "Anchor"], "{chart:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_show_says_where_and_when_it_is_broadcast() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "schedule"]).await;
+    let show = "00000000-0000-4000-8000-000000000010";
+    // A time zone that no one knows.
+    let answer = kept(&json!({"id":7,"name":"Elsewhere",
+        "network":{"name":"Relay","country":{"code":"JP","timezone":"Mars/Base"}},
+        "schedule":{"time":"19:00","days":["Sunday"]}}));
+    db.sql(&format!(
+        "INSERT INTO items(uuid,kind,title) VALUES('{show}','show','Harbour');
+         INSERT INTO shows(item_id,anime,web_channel,channel_country,air_time,timezone)
+             SELECT id,false,'Netflix','JP','19:00','Asia/Tokyo' FROM items;
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('00000000-0000-4000-8000-000000000011','season','Season 1');
+         INSERT INTO seasons(item_id,show_id,number)
+             SELECT s.id,h.id,1 FROM items s, items h WHERE s.kind='season' AND h.kind='show';
+         INSERT INTO items(uuid,kind,title,date) VALUES
+             ('00000000-0000-4000-8000-000000000012','episode','Ebb','2001-12-23'),
+             ('00000000-0000-4000-8000-000000000013','episode','Flood','2999-01-06'),
+             ('00000000-0000-4000-8000-000000000014','episode','Silt','2024-00-00');
+         INSERT INTO episodes(item_id,season_id,number)
+             SELECT e.id,s.id,row_number() OVER (ORDER BY e.id) FROM items e, items s
+             WHERE e.kind='episode' AND s.kind='season';
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('00000000-0000-4000-8000-000000000015','show','Elsewhere');
+         INSERT INTO shows(item_id,anime) SELECT id,false FROM items WHERE title='Elsewhere';
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,'show','tvmaze','7' FROM items WHERE title='Elsewhere';
+         INSERT INTO sources(item_id,provider,section,key,state)
+             SELECT id,'tvmaze','tv','7','ready' FROM items WHERE title='Elsewhere';
+         INSERT INTO answers(source_id,checksum,body)
+             SELECT id,decode(repeat('00',32),'hex'),'\\x{answer}'::bytea FROM sources;"
+    ))
+    .await;
+    service.cli(&["reparse", "--provider", "tvmaze"]).await;
+    let running = service.start("serve").await;
+    let elsewhere = "/v1/catalog/00000000-0000-4000-8000-000000000015";
+    let page = running.api().authenticated(&token, elsewhere, 200).await;
+    let broadcast = &page["record"]["detail"]["data"]["broadcast"];
+    assert_eq!(broadcast["time"], "19:00", "{page}");
+    assert_eq!(broadcast["timezone"], Value::Null, "{page}");
+    let path = format!("/v1/catalog/{show}");
+    let page = running.api().authenticated(&token, &path, 200).await;
+    let series = &page["record"]["detail"]["data"];
+    let broadcast = &series["broadcast"];
+    assert_eq!(broadcast["web_channel"], "Netflix", "{page}");
+    assert_eq!(broadcast["country"], "JP", "{page}");
+    assert_eq!(broadcast["previous"]["title"], "Ebb", "{page}");
+    assert_eq!(broadcast["previous"]["season"], 1, "{page}");
+    let stamp = broadcast["previous"]["airstamp"].as_str().unwrap();
+    assert!(stamp.starts_with("2001-12-23T10:00:00"), "{page}");
+    assert_eq!(broadcast["next"]["title"], "Flood", "{page}");
+    assert_eq!(series["next_air_date"], "2999-01-06", "{page}");
 }

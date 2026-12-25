@@ -88,6 +88,17 @@ pub enum Command {
         #[arg(long, default_value_t = 500, value_parser=clap::value_parser!(i64).range(10..=5000))]
         per_minute: i64,
     },
+    /// Queue the chart or the album list of artists for a shop, in the ordinary
+    /// line, from a file of record IDs.
+    QueueArtistLists {
+        #[arg(long)]
+        list: std::path::PathBuf,
+        /// top_tracks, or discography for artists only a shop knows.
+        #[arg(long)]
+        section: String,
+        #[arg(long, default_value_t = 60, value_parser=clap::value_parser!(u32).range(1..=600))]
+        per_minute: u32,
+    },
     /// Note which shop page lists each album, from the kept answers of Deezer
     /// and Apple. It goes on where it stopped and no shop is asked.
     ShopPages {
