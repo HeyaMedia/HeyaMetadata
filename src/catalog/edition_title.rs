@@ -28,51 +28,81 @@ fn plain(title: &str) -> String {
         .collect()
 }
 
-/// The last edition note of a shop's title, if the rest of it is `title`.
-fn note_on<'a>(shop: &'a str, title: &str) -> Option<&'a str> {
+/// A shop's title without its notes in brackets, and the notes, last first.
+fn notes(shop: &str) -> (&str, Vec<&str>) {
     let mut rest = shop.trim();
     for kind in [" - Single", " - EP"] {
         rest = rest.strip_suffix(kind).unwrap_or(rest);
     }
-    let mut note = None;
+    let mut found = Vec::new();
     while let Some(open) = match rest.chars().last() {
         Some(')') => rest.rfind('('),
         Some(']') => rest.rfind('['),
         _ => None,
     } {
-        let inside = &rest[open + 1..rest.len() - 1];
-        if note.is_none() && names_edition(inside) {
-            note = Some(inside);
-        }
+        found.push(&rest[open + 1..rest.len() - 1]);
         rest = rest[..open].trim_end();
     }
-    note.filter(|_| !plain(title).is_empty() && plain(rest) == plain(title))
+    (rest, found)
 }
 
-/// `title` with the edition that a shop's title of the same release names.
-/// The words are those of `disambiguation` where it names an edition too.
+/// Whether two titles are one without their notes.
+fn same_base(shop: &str, title: &str) -> bool {
+    let base = plain(notes(title).0);
+    !base.is_empty() && plain(shop) == base
+}
+
+/// The guests that a note names.
+fn guests(note: &str) -> Option<&str> {
+    ["featuring ", "feat.", "feat ", "ft. ", "with "]
+        .iter()
+        .find_map(|lead| {
+            let head = note.get(..lead.len())?;
+            head.eq_ignore_ascii_case(lead)
+                .then(|| note[lead.len()..].trim())
+        })
+        .filter(|names| !names.is_empty())
+}
+
+/// `title` with what a shop's title of the same release says beyond it: the
+/// edition, in the words of `disambiguation` where that names one too, and the
+/// guests, whom the album's artist line does not show.
 pub(super) fn with_edition<'a>(
     title: String,
     disambiguation: Option<&str>,
-    mut shops: impl Iterator<Item = &'a str>,
+    shops: impl Iterator<Item = &'a str> + Clone,
 ) -> String {
-    if title.contains(['(', '[']) {
-        return title;
-    }
-    let Some(shop) = shops.find_map(|shop| note_on(shop, &title)) else {
-        return title;
-    };
-    let said = disambiguation.and_then(|text| {
-        text.split([',', ';'])
-            .flat_map(|part| part.split(" - "))
-            .map(str::trim)
-            .find(|part| names_edition(part))
+    let mut shown = title.clone();
+    let edition = shops.clone().find_map(|shop| {
+        let (base, found) = notes(shop);
+        let note = found.into_iter().find(|note| names_edition(note))?;
+        (!title.contains(['(', '[']) && same_base(base, &title)).then_some(note)
     });
-    let note = match said {
-        Some(said) if !said.eq_ignore_ascii_case(shop) => said,
-        _ => shop,
-    };
-    format!("{title} ({note})")
+    if let Some(shop) = edition {
+        let said = disambiguation.and_then(|text| {
+            text.split([',', ';'])
+                .flat_map(|part| part.split(" - "))
+                .map(str::trim)
+                .find(|part| names_edition(part))
+        });
+        let note = match said {
+            Some(said) if !said.eq_ignore_ascii_case(shop) => said,
+            _ => shop,
+        };
+        shown = format!("{title} ({note})");
+    }
+    let guest = shops.clone().find_map(|shop| {
+        let (base, found) = notes(shop);
+        let note = found.into_iter().find(|note| guests(note).is_some())?;
+        same_base(base, &title).then_some(note)
+    });
+    if let Some(note) = guest
+        && let Some(names) = guests(note)
+        && !plain(&shown).contains(&plain(names))
+    {
+        shown = format!("{shown} ({note})");
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -95,12 +125,27 @@ mod tests {
         );
         assert_eq!(shown("Tide", None, "Tide (Remixes) - EP"), "Tide (Remixes)");
         for (title, shop) in [
-            ("Tide", "Tide (feat. Somebody)"),
             ("Tide", "Tide - Single"),
             ("Tide", "Tides (Deluxe)"),
             ("Tide (live)", "Tide (Deluxe)"),
         ] {
             assert_eq!(shown(title, None, shop), title);
         }
+        assert_eq!(
+            shown(
+                "Tide (Someone remix)",
+                None,
+                "Tide (feat. Somebody) [Someone Remix]"
+            ),
+            "Tide (Someone remix) (feat. Somebody)"
+        );
+        assert_eq!(
+            shown("Tide", None, "Tide (with Somebody) - Single"),
+            "Tide (with Somebody)"
+        );
+        assert_eq!(
+            shown("Tide (feat. Somebody)", None, "Tide (feat. Somebody)"),
+            "Tide (feat. Somebody)"
+        );
     }
 }
