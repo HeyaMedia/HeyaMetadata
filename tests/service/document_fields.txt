@@ -1,0 +1,1281 @@
+# The names a full record of each kind has. Take one off by hand, to the
+# list at the end with a word why.
+album links[artist_credit].date
+album links[artist_credit].entity_id
+album links[artist_credit].external_ids.imdb
+album links[artist_credit].external_ids.musicbrainz
+album links[artist_credit].external_ids.tmdb
+album links[artist_credit].external_ids.tvmaze
+album links[artist_credit].external_ids.wikidata
+album links[artist_credit].image
+album links[artist_credit].image_likes
+album links[artist_credit].image_source
+album links[artist_credit].image_thumbnail
+album links[artist_credit].position
+album links[artist_credit].relation
+album links[artist_credit].target.kind
+album links[artist_credit].target.scheme
+album links[artist_credit].target.value
+album links[artist_credit].title
+album links[release].date
+album links[release].entity_id
+album links[release].external_ids.imdb
+album links[release].external_ids.musicbrainz
+album links[release].external_ids.tmdb
+album links[release].external_ids.tvmaze
+album links[release].external_ids.wikidata
+album links[release].image
+album links[release].image_likes
+album links[release].image_source
+album links[release].image_thumbnail
+album links[release].relation
+album links[release].release_type
+album links[release].target.kind
+album links[release].target.scheme
+album links[release].target.value
+album links[release].title
+album links[url].relation
+album links[url].role
+album links[url].source
+album links[url].title
+album links[video].relation
+album links[video].role
+album links[video].source
+album links[video].target.kind
+album links[video].target.scheme
+album links[video].target.value
+album links[video].title
+album.aliases[]
+album.artwork[].category
+album.artwork[].height
+album.artwork[].id
+album.artwork[].language
+album.artwork[].likes
+album.artwork[].path
+album.artwork[].source
+album.artwork[].thumbnail
+album.artwork[].width
+album.counts.artist_credit
+album.counts.release
+album.counts.url
+album.counts.video
+album.date
+album.detail.data.disambiguation
+album.detail.data.primary_type
+album.detail.kind
+album.genres[]
+album.id
+album.ids.imdb
+album.ids.musicbrainz
+album.ids.tmdb
+album.ids.tvmaze
+album.ids.wikidata
+album.language
+album.overview
+album.policy
+album.ratings[].scale
+album.ratings[].source
+album.ratings[].system
+album.ratings[].value
+album.ratings[].votes
+album.title
+anime links[cast].character
+anime links[cast].date
+anime links[cast].entity_id
+anime links[cast].external_ids.imdb
+anime links[cast].external_ids.tmdb
+anime links[cast].external_ids.tvmaze
+anime links[cast].external_ids.wikidata
+anime links[cast].image
+anime links[cast].image_likes
+anime links[cast].image_thumbnail
+anime links[cast].position
+anime links[cast].relation
+anime links[cast].source
+anime links[cast].target.kind
+anime links[cast].target.scheme
+anime links[cast].target.value
+anime links[cast].title
+anime links[crew].date
+anime links[crew].entity_id
+anime links[crew].external_ids.imdb
+anime links[crew].external_ids.tmdb
+anime links[crew].external_ids.tvmaze
+anime links[crew].external_ids.wikidata
+anime links[crew].image
+anime links[crew].image_likes
+anime links[crew].image_thumbnail
+anime links[crew].position
+anime links[crew].relation
+anime links[crew].role
+anime links[crew].source
+anime links[crew].target.kind
+anime links[crew].target.scheme
+anime links[crew].target.value
+anime links[crew].title
+anime links[network].entity_id
+anime links[network].external_ids.imdb
+anime links[network].external_ids.tmdb
+anime links[network].external_ids.tvmaze
+anime links[network].external_ids.wikidata
+anime links[network].image
+anime links[network].image_likes
+anime links[network].image_thumbnail
+anime links[network].position
+anime links[network].relation
+anime links[network].source
+anime links[network].target.kind
+anime links[network].target.scheme
+anime links[network].target.value
+anime links[network].title
+anime links[placement].date
+anime links[placement].entity_id
+anime links[placement].external_ids.imdb
+anime links[placement].external_ids.tmdb
+anime links[placement].external_ids.tvmaze
+anime links[placement].external_ids.wikidata
+anime links[placement].image
+anime links[placement].image_likes
+anime links[placement].image_source
+anime links[placement].image_thumbnail
+anime links[placement].medium
+anime links[placement].placements[].episode
+anime links[placement].placements[].scheme
+anime links[placement].placements[].season
+anime links[placement].position
+anime links[placement].relation
+anime links[placement].target.kind
+anime links[placement].target.scheme
+anime links[placement].target.value
+anime links[placement].title
+anime links[season].date
+anime links[season].entity_id
+anime links[season].external_ids.imdb
+anime links[season].external_ids.tmdb
+anime links[season].external_ids.tvmaze
+anime links[season].external_ids.wikidata
+anime links[season].image
+anime links[season].image_likes
+anime links[season].image_source
+anime links[season].image_thumbnail
+anime links[season].position
+anime links[season].relation
+anime links[season].target.kind
+anime links[season].target.scheme
+anime links[season].target.value
+anime links[season].title
+anime links[studio].entity_id
+anime links[studio].external_ids.imdb
+anime links[studio].external_ids.tmdb
+anime links[studio].external_ids.tvmaze
+anime links[studio].external_ids.wikidata
+anime links[studio].image
+anime links[studio].image_likes
+anime links[studio].image_thumbnail
+anime links[studio].position
+anime links[studio].relation
+anime links[studio].source
+anime links[studio].target.kind
+anime links[studio].target.scheme
+anime links[studio].target.value
+anime links[studio].title
+anime links[url].relation
+anime links[url].role
+anime links[url].source
+anime links[url].title
+anime links[video].relation
+anime links[video].role
+anime links[video].source
+anime links[video].target.kind
+anime links[video].target.scheme
+anime links[video].target.value
+anime links[video].title
+anime.aliases[]
+anime.artwork[].category
+anime.artwork[].height
+anime.artwork[].id
+anime.artwork[].language
+anime.artwork[].likes
+anime.artwork[].path
+anime.artwork[].source
+anime.artwork[].thumbnail
+anime.artwork[].width
+anime.counts.cast
+anime.counts.crew
+anime.counts.network
+anime.counts.placement
+anime.counts.season
+anime.counts.studio
+anime.counts.url
+anime.counts.video
+anime.date
+anime.detail.data.broadcast.country
+anime.detail.data.broadcast.days[]
+anime.detail.data.broadcast.network
+anime.detail.data.broadcast.official_site
+anime.detail.data.broadcast.previous.airstamp
+anime.detail.data.broadcast.previous.date
+anime.detail.data.broadcast.previous.number
+anime.detail.data.broadcast.previous.season
+anime.detail.data.broadcast.previous.title
+anime.detail.data.broadcast.source_url
+anime.detail.data.broadcast.time
+anime.detail.data.broadcast.timezone
+anime.detail.data.broadcast.web_channel
+anime.detail.data.certifications.QQ
+anime.detail.data.countries[]
+anime.detail.data.episodes
+anime.detail.data.format
+anime.detail.data.homepage
+anime.detail.data.in_production
+anime.detail.data.keywords[]
+anime.detail.data.languages[]
+anime.detail.data.last_air_date
+anime.detail.data.original_language
+anime.detail.data.runtimes[]
+anime.detail.data.seasons
+anime.detail.data.status
+anime.detail.kind
+anime.genres[]
+anime.id
+anime.ids.imdb
+anime.ids.tmdb
+anime.ids.tvmaze
+anime.ids.wikidata
+anime.language
+anime.overview
+anime.policy
+anime.ratings[].scale
+anime.ratings[].source
+anime.ratings[].system
+anime.ratings[].value
+anime.ratings[].votes
+anime.title
+anime.watch.attribution
+anime.watch.providers.8.logo_path
+anime.watch.providers.8.name
+anime.watch.regions.QQ.offers.stream[]
+anime.watch.regions.QQ.url
+anime_episode links[cast].character
+anime_episode links[cast].date
+anime_episode links[cast].entity_id
+anime_episode links[cast].external_ids.imdb
+anime_episode links[cast].external_ids.tmdb
+anime_episode links[cast].external_ids.tvmaze
+anime_episode links[cast].external_ids.wikidata
+anime_episode links[cast].image
+anime_episode links[cast].image_likes
+anime_episode links[cast].image_thumbnail
+anime_episode links[cast].position
+anime_episode links[cast].relation
+anime_episode links[cast].source
+anime_episode links[cast].target.kind
+anime_episode links[cast].target.scheme
+anime_episode links[cast].target.value
+anime_episode links[cast].title
+anime_episode links[crew].date
+anime_episode links[crew].entity_id
+anime_episode links[crew].external_ids.imdb
+anime_episode links[crew].external_ids.tmdb
+anime_episode links[crew].external_ids.tvmaze
+anime_episode links[crew].external_ids.wikidata
+anime_episode links[crew].image
+anime_episode links[crew].image_likes
+anime_episode links[crew].image_thumbnail
+anime_episode links[crew].position
+anime_episode links[crew].relation
+anime_episode links[crew].role
+anime_episode links[crew].source
+anime_episode links[crew].target.kind
+anime_episode links[crew].target.scheme
+anime_episode links[crew].target.value
+anime_episode links[crew].title
+anime_episode links[url].relation
+anime_episode links[url].role
+anime_episode links[url].source
+anime_episode links[url].title
+anime_episode links[video].relation
+anime_episode links[video].role
+anime_episode links[video].source
+anime_episode links[video].target.kind
+anime_episode links[video].target.scheme
+anime_episode links[video].target.value
+anime_episode links[video].title
+anime_episode.aliases[]
+anime_episode.artwork[].category
+anime_episode.artwork[].height
+anime_episode.artwork[].id
+anime_episode.artwork[].language
+anime_episode.artwork[].likes
+anime_episode.artwork[].path
+anime_episode.artwork[].source
+anime_episode.artwork[].thumbnail
+anime_episode.artwork[].width
+anime_episode.counts.cast
+anime_episode.counts.crew
+anime_episode.counts.url
+anime_episode.counts.video
+anime_episode.date
+anime_episode.detail.data.category
+anime_episode.detail.data.episode
+anime_episode.detail.data.production_code
+anime_episode.detail.data.runtime
+anime_episode.detail.data.season
+anime_episode.detail.data.series_id
+anime_episode.detail.kind
+anime_episode.genres[]
+anime_episode.id
+anime_episode.ids.imdb
+anime_episode.ids.tmdb
+anime_episode.ids.tvmaze
+anime_episode.ids.wikidata
+anime_episode.language
+anime_episode.overview
+anime_episode.policy
+anime_episode.ratings[].scale
+anime_episode.ratings[].source
+anime_episode.ratings[].system
+anime_episode.ratings[].value
+anime_episode.ratings[].votes
+anime_episode.title
+artist links[artist].date
+artist links[artist].entity_id
+artist links[artist].external_ids.imdb
+artist links[artist].external_ids.musicbrainz
+artist links[artist].external_ids.tmdb
+artist links[artist].external_ids.tvmaze
+artist links[artist].external_ids.wikidata
+artist links[artist].image
+artist links[artist].image_likes
+artist links[artist].image_source
+artist links[artist].image_thumbnail
+artist links[artist].position
+artist links[artist].relation
+artist links[artist].role
+artist links[artist].source
+artist links[artist].target.kind
+artist links[artist].target.scheme
+artist links[artist].target.value
+artist links[artist].title
+artist links[release_group].date
+artist links[release_group].entity_id
+artist links[release_group].external_ids.imdb
+artist links[release_group].external_ids.musicbrainz
+artist links[release_group].external_ids.tmdb
+artist links[release_group].external_ids.tvmaze
+artist links[release_group].external_ids.wikidata
+artist links[release_group].image
+artist links[release_group].image_likes
+artist links[release_group].image_source
+artist links[release_group].image_thumbnail
+artist links[release_group].relation
+artist links[release_group].release_type
+artist links[release_group].target.kind
+artist links[release_group].target.scheme
+artist links[release_group].target.value
+artist links[release_group].title
+artist links[similar].date
+artist links[similar].entity_id
+artist links[similar].external_ids.imdb
+artist links[similar].external_ids.musicbrainz
+artist links[similar].external_ids.tmdb
+artist links[similar].external_ids.tvmaze
+artist links[similar].external_ids.wikidata
+artist links[similar].image
+artist links[similar].image_likes
+artist links[similar].image_source
+artist links[similar].image_thumbnail
+artist links[similar].position
+artist links[similar].relation
+artist links[similar].score
+artist links[similar].source
+artist links[similar].target.kind
+artist links[similar].target.scheme
+artist links[similar].target.value
+artist links[similar].title
+artist links[top_track].date
+artist links[top_track].entity_id
+artist links[top_track].external_ids.imdb
+artist links[top_track].external_ids.musicbrainz
+artist links[top_track].external_ids.tmdb
+artist links[top_track].external_ids.tvmaze
+artist links[top_track].external_ids.wikidata
+artist links[top_track].image
+artist links[top_track].image_likes
+artist links[top_track].image_source
+artist links[top_track].image_thumbnail
+artist links[top_track].position
+artist links[top_track].relation
+artist links[top_track].source
+artist links[top_track].target.kind
+artist links[top_track].target.scheme
+artist links[top_track].target.value
+artist links[top_track].title
+artist links[url].relation
+artist links[url].role
+artist links[url].source
+artist links[url].title
+artist links[video].relation
+artist links[video].role
+artist links[video].source
+artist links[video].target.kind
+artist links[video].target.scheme
+artist links[video].target.value
+artist links[video].title
+artist.aliases[]
+artist.artwork[].category
+artist.artwork[].height
+artist.artwork[].id
+artist.artwork[].language
+artist.artwork[].likes
+artist.artwork[].path
+artist.artwork[].source
+artist.artwork[].thumbnail
+artist.artwork[].width
+artist.counts.artist
+artist.counts.release_group
+artist.counts.similar
+artist.counts.top_track
+artist.counts.url
+artist.counts.video
+artist.date
+artist.detail.data.area
+artist.detail.data.category
+artist.detail.data.country
+artist.detail.data.disambiguation
+artist.detail.data.end_date
+artist.detail.data.ended
+artist.detail.kind
+artist.genres[]
+artist.id
+artist.ids.apple
+artist.ids.deezer
+artist.ids.imdb
+artist.ids.musicbrainz
+artist.ids.tmdb
+artist.ids.tvmaze
+artist.ids.wikidata
+artist.language
+artist.names[]
+artist.overview
+artist.policy
+artist.ratings[].scale
+artist.ratings[].source
+artist.ratings[].system
+artist.ratings[].value
+artist.ratings[].votes
+artist.title
+episode links[cast].character
+episode links[cast].date
+episode links[cast].entity_id
+episode links[cast].external_ids.imdb
+episode links[cast].external_ids.tmdb
+episode links[cast].external_ids.tvmaze
+episode links[cast].external_ids.wikidata
+episode links[cast].image
+episode links[cast].image_likes
+episode links[cast].image_thumbnail
+episode links[cast].position
+episode links[cast].relation
+episode links[cast].source
+episode links[cast].target.kind
+episode links[cast].target.scheme
+episode links[cast].target.value
+episode links[cast].title
+episode links[crew].date
+episode links[crew].entity_id
+episode links[crew].external_ids.imdb
+episode links[crew].external_ids.tmdb
+episode links[crew].external_ids.tvmaze
+episode links[crew].external_ids.wikidata
+episode links[crew].image
+episode links[crew].image_likes
+episode links[crew].image_thumbnail
+episode links[crew].position
+episode links[crew].relation
+episode links[crew].role
+episode links[crew].source
+episode links[crew].target.kind
+episode links[crew].target.scheme
+episode links[crew].target.value
+episode links[crew].title
+episode links[url].relation
+episode links[url].role
+episode links[url].source
+episode links[url].title
+episode links[video].relation
+episode links[video].role
+episode links[video].source
+episode links[video].target.kind
+episode links[video].target.scheme
+episode links[video].target.value
+episode links[video].title
+episode.aliases[]
+episode.artwork[].category
+episode.artwork[].height
+episode.artwork[].id
+episode.artwork[].language
+episode.artwork[].likes
+episode.artwork[].path
+episode.artwork[].source
+episode.artwork[].thumbnail
+episode.artwork[].width
+episode.counts.cast
+episode.counts.crew
+episode.counts.url
+episode.counts.video
+episode.date
+episode.detail.data.category
+episode.detail.data.episode
+episode.detail.data.production_code
+episode.detail.data.runtime
+episode.detail.data.season
+episode.detail.data.series_id
+episode.detail.kind
+episode.genres[]
+episode.id
+episode.ids.imdb
+episode.ids.tmdb
+episode.ids.tvmaze
+episode.ids.wikidata
+episode.language
+episode.overview
+episode.policy
+episode.ratings[].scale
+episode.ratings[].source
+episode.ratings[].system
+episode.ratings[].value
+episode.ratings[].votes
+episode.title
+film links[cast].character
+film links[cast].date
+film links[cast].entity_id
+film links[cast].external_ids.imdb
+film links[cast].external_ids.tmdb
+film links[cast].external_ids.tvmaze
+film links[cast].external_ids.wikidata
+film links[cast].image
+film links[cast].image_likes
+film links[cast].image_thumbnail
+film links[cast].position
+film links[cast].relation
+film links[cast].source
+film links[cast].target.kind
+film links[cast].target.scheme
+film links[cast].target.value
+film links[cast].title
+film links[collection].entity_id
+film links[collection].external_ids.imdb
+film links[collection].external_ids.tmdb
+film links[collection].external_ids.tvmaze
+film links[collection].external_ids.wikidata
+film links[collection].image
+film links[collection].image_likes
+film links[collection].image_thumbnail
+film links[collection].relation
+film links[collection].source
+film links[collection].target.kind
+film links[collection].target.scheme
+film links[collection].target.value
+film links[collection].title
+film links[crew].date
+film links[crew].entity_id
+film links[crew].external_ids.imdb
+film links[crew].external_ids.tmdb
+film links[crew].external_ids.tvmaze
+film links[crew].external_ids.wikidata
+film links[crew].image
+film links[crew].image_likes
+film links[crew].image_thumbnail
+film links[crew].position
+film links[crew].relation
+film links[crew].role
+film links[crew].source
+film links[crew].target.kind
+film links[crew].target.scheme
+film links[crew].target.value
+film links[crew].title
+film links[network].entity_id
+film links[network].external_ids.imdb
+film links[network].external_ids.tmdb
+film links[network].external_ids.tvmaze
+film links[network].external_ids.wikidata
+film links[network].image
+film links[network].image_likes
+film links[network].image_thumbnail
+film links[network].position
+film links[network].relation
+film links[network].source
+film links[network].target.kind
+film links[network].target.scheme
+film links[network].target.value
+film links[network].title
+film links[recommendation].date
+film links[recommendation].entity_id
+film links[recommendation].external_ids.imdb
+film links[recommendation].external_ids.tmdb
+film links[recommendation].external_ids.tvmaze
+film links[recommendation].external_ids.wikidata
+film links[recommendation].image
+film links[recommendation].image_likes
+film links[recommendation].image_thumbnail
+film links[recommendation].position
+film links[recommendation].recommendation_sources[].provider
+film links[recommendation].recommendation_sources[].rank
+film links[recommendation].recommendation_sources[].score
+film links[recommendation].recommendation_sources[].target.kind
+film links[recommendation].recommendation_sources[].target.scheme
+film links[recommendation].recommendation_sources[].target.value
+film links[recommendation].relation
+film links[recommendation].score
+film links[recommendation].source
+film links[recommendation].target.kind
+film links[recommendation].target.scheme
+film links[recommendation].target.value
+film links[recommendation].title
+film links[similar].date
+film links[similar].entity_id
+film links[similar].external_ids.imdb
+film links[similar].external_ids.tmdb
+film links[similar].external_ids.tvmaze
+film links[similar].external_ids.wikidata
+film links[similar].image
+film links[similar].image_likes
+film links[similar].image_thumbnail
+film links[similar].position
+film links[similar].relation
+film links[similar].score
+film links[similar].source
+film links[similar].target.kind
+film links[similar].target.scheme
+film links[similar].target.value
+film links[similar].title
+film links[studio].entity_id
+film links[studio].external_ids.imdb
+film links[studio].external_ids.tmdb
+film links[studio].external_ids.tvmaze
+film links[studio].external_ids.wikidata
+film links[studio].image
+film links[studio].image_likes
+film links[studio].image_thumbnail
+film links[studio].position
+film links[studio].relation
+film links[studio].source
+film links[studio].target.kind
+film links[studio].target.scheme
+film links[studio].target.value
+film links[studio].title
+film links[url].relation
+film links[url].role
+film links[url].source
+film links[url].title
+film links[video].relation
+film links[video].role
+film links[video].source
+film links[video].target.kind
+film links[video].target.scheme
+film links[video].target.value
+film links[video].title
+film.aliases[]
+film.artwork[].category
+film.artwork[].height
+film.artwork[].id
+film.artwork[].language
+film.artwork[].likes
+film.artwork[].path
+film.artwork[].source
+film.artwork[].thumbnail
+film.artwork[].width
+film.counts.cast
+film.counts.collection
+film.counts.crew
+film.counts.network
+film.counts.recommendation
+film.counts.similar
+film.counts.studio
+film.counts.url
+film.counts.video
+film.date
+film.detail.data.adult
+film.detail.data.animation
+film.detail.data.budget
+film.detail.data.countries[]
+film.detail.data.homepage
+film.detail.data.keywords[]
+film.detail.data.languages[]
+film.detail.data.original_language
+film.detail.data.popularity
+film.detail.data.releases[].certification
+film.detail.data.releases[].date
+film.detail.data.releases[].region
+film.detail.data.revenue
+film.detail.data.runtime
+film.detail.data.status
+film.detail.data.tagline
+film.detail.kind
+film.genres[]
+film.id
+film.ids.imdb
+film.ids.tmdb
+film.ids.tvmaze
+film.ids.wikidata
+film.language
+film.overview
+film.policy
+film.ratings[].scale
+film.ratings[].source
+film.ratings[].system
+film.ratings[].value
+film.ratings[].votes
+film.title
+film.watch.attribution
+film.watch.providers.8.logo_path
+film.watch.providers.8.name
+film.watch.regions.QQ.offers.stream[]
+film.watch.regions.QQ.url
+person links[filmography].character
+person links[filmography].date
+person links[filmography].entity_id
+person links[filmography].external_ids.imdb
+person links[filmography].external_ids.tmdb
+person links[filmography].external_ids.tvmaze
+person links[filmography].external_ids.wikidata
+person links[filmography].image
+person links[filmography].image_likes
+person links[filmography].image_thumbnail
+person links[filmography].position
+person links[filmography].relation
+person links[filmography].role
+person links[filmography].source
+person links[filmography].target.kind
+person links[filmography].target.scheme
+person links[filmography].target.value
+person links[filmography].title
+person links[url].relation
+person links[url].role
+person links[url].source
+person links[url].title
+person links[video].relation
+person links[video].role
+person links[video].source
+person links[video].target.kind
+person links[video].target.scheme
+person links[video].target.value
+person links[video].title
+person.aliases[]
+person.artwork[].category
+person.artwork[].height
+person.artwork[].id
+person.artwork[].language
+person.artwork[].likes
+person.artwork[].path
+person.artwork[].source
+person.artwork[].thumbnail
+person.artwork[].width
+person.counts.filmography
+person.counts.url
+person.counts.video
+person.date
+person.detail.data.birth_place
+person.detail.data.department
+person.detail.data.died
+person.detail.data.gender
+person.detail.data.homepage
+person.detail.data.popularity
+person.detail.kind
+person.genres[]
+person.id
+person.ids.imdb
+person.ids.tmdb
+person.ids.tvmaze
+person.ids.wikidata
+person.language
+person.overview
+person.policy
+person.ratings[].scale
+person.ratings[].source
+person.ratings[].system
+person.ratings[].value
+person.ratings[].votes
+person.title
+release links[artist_credit].date
+release links[artist_credit].entity_id
+release links[artist_credit].external_ids.imdb
+release links[artist_credit].external_ids.musicbrainz
+release links[artist_credit].external_ids.tmdb
+release links[artist_credit].external_ids.tvmaze
+release links[artist_credit].external_ids.wikidata
+release links[artist_credit].image
+release links[artist_credit].image_likes
+release links[artist_credit].image_source
+release links[artist_credit].image_thumbnail
+release links[artist_credit].position
+release links[artist_credit].relation
+release links[artist_credit].target.kind
+release links[artist_credit].target.scheme
+release links[artist_credit].target.value
+release links[artist_credit].title
+release links[label].entity_id
+release links[label].external_ids.catalog_number
+release links[label].external_ids.imdb
+release links[label].external_ids.tmdb
+release links[label].external_ids.tvmaze
+release links[label].external_ids.wikidata
+release links[label].image
+release links[label].image_likes
+release links[label].image_source
+release links[label].image_thumbnail
+release links[label].position
+release links[label].relation
+release links[label].target.kind
+release links[label].target.scheme
+release links[label].target.value
+release links[label].title
+release links[release_group].date
+release links[release_group].entity_id
+release links[release_group].external_ids.imdb
+release links[release_group].external_ids.musicbrainz
+release links[release_group].external_ids.tmdb
+release links[release_group].external_ids.tvmaze
+release links[release_group].external_ids.wikidata
+release links[release_group].image
+release links[release_group].image_likes
+release links[release_group].image_source
+release links[release_group].image_thumbnail
+release links[release_group].relation
+release links[release_group].release_type
+release links[release_group].target.kind
+release links[release_group].target.scheme
+release links[release_group].target.value
+release links[release_group].title
+release links[track].date
+release links[track].duration_ms
+release links[track].entity_id
+release links[track].external_ids.imdb
+release links[track].external_ids.musicbrainz
+release links[track].external_ids.tmdb
+release links[track].external_ids.tvmaze
+release links[track].external_ids.wikidata
+release links[track].image
+release links[track].image_likes
+release links[track].image_source
+release links[track].image_thumbnail
+release links[track].medium
+release links[track].position
+release links[track].relation
+release links[track].target.kind
+release links[track].target.scheme
+release links[track].target.value
+release links[track].title
+release links[track].track_number
+release links[url].relation
+release links[url].role
+release links[url].source
+release links[url].title
+release links[video].relation
+release links[video].role
+release links[video].source
+release links[video].target.kind
+release links[video].target.scheme
+release links[video].target.value
+release links[video].title
+release.aliases[]
+release.artwork[].category
+release.artwork[].height
+release.artwork[].id
+release.artwork[].language
+release.artwork[].likes
+release.artwork[].path
+release.artwork[].source
+release.artwork[].thumbnail
+release.artwork[].width
+release.counts.artist_credit
+release.counts.label
+release.counts.release_group
+release.counts.track
+release.counts.url
+release.counts.video
+release.date
+release.detail.data.barcode
+release.detail.data.country
+release.detail.data.language
+release.detail.data.media[].position
+release.detail.data.media[].track_count
+release.detail.data.primary_type
+release.detail.data.status
+release.detail.kind
+release.genres[]
+release.id
+release.ids.imdb
+release.ids.musicbrainz
+release.ids.tmdb
+release.ids.tvmaze
+release.ids.wikidata
+release.language
+release.overview
+release.policy
+release.ratings[].scale
+release.ratings[].source
+release.ratings[].system
+release.ratings[].value
+release.ratings[].votes
+release.title
+season links[episode].date
+season links[episode].duration_ms
+season links[episode].entity_id
+season links[episode].external_ids.imdb
+season links[episode].external_ids.tmdb
+season links[episode].external_ids.tvmaze
+season links[episode].external_ids.wikidata
+season links[episode].image
+season links[episode].image_likes
+season links[episode].image_source
+season links[episode].image_thumbnail
+season links[episode].position
+season links[episode].relation
+season links[episode].target.kind
+season links[episode].target.scheme
+season links[episode].target.value
+season links[episode].title
+season links[url].relation
+season links[url].role
+season links[url].source
+season links[url].title
+season links[video].relation
+season links[video].role
+season links[video].source
+season links[video].target.kind
+season links[video].target.scheme
+season links[video].target.value
+season links[video].title
+season.aliases[]
+season.artwork[].category
+season.artwork[].height
+season.artwork[].id
+season.artwork[].language
+season.artwork[].likes
+season.artwork[].path
+season.artwork[].source
+season.artwork[].thumbnail
+season.artwork[].width
+season.counts.episode
+season.counts.url
+season.counts.video
+season.date
+season.detail.data.episode_count
+season.detail.data.number
+season.detail.data.series_id
+season.detail.kind
+season.genres[]
+season.id
+season.ids.imdb
+season.ids.tmdb
+season.ids.tvmaze
+season.ids.wikidata
+season.language
+season.overview
+season.policy
+season.ratings[].scale
+season.ratings[].source
+season.ratings[].system
+season.ratings[].value
+season.ratings[].votes
+season.title
+show links[cast].character
+show links[cast].date
+show links[cast].entity_id
+show links[cast].external_ids.imdb
+show links[cast].external_ids.tmdb
+show links[cast].external_ids.tvmaze
+show links[cast].external_ids.wikidata
+show links[cast].image
+show links[cast].image_likes
+show links[cast].image_thumbnail
+show links[cast].position
+show links[cast].relation
+show links[cast].source
+show links[cast].target.kind
+show links[cast].target.scheme
+show links[cast].target.value
+show links[cast].title
+show links[crew].date
+show links[crew].entity_id
+show links[crew].external_ids.imdb
+show links[crew].external_ids.tmdb
+show links[crew].external_ids.tvmaze
+show links[crew].external_ids.wikidata
+show links[crew].image
+show links[crew].image_likes
+show links[crew].image_thumbnail
+show links[crew].position
+show links[crew].relation
+show links[crew].role
+show links[crew].source
+show links[crew].target.kind
+show links[crew].target.scheme
+show links[crew].target.value
+show links[crew].title
+show links[network].entity_id
+show links[network].external_ids.imdb
+show links[network].external_ids.tmdb
+show links[network].external_ids.tvmaze
+show links[network].external_ids.wikidata
+show links[network].image
+show links[network].image_likes
+show links[network].image_thumbnail
+show links[network].position
+show links[network].relation
+show links[network].source
+show links[network].target.kind
+show links[network].target.scheme
+show links[network].target.value
+show links[network].title
+show links[placement].date
+show links[placement].entity_id
+show links[placement].external_ids.imdb
+show links[placement].external_ids.tmdb
+show links[placement].external_ids.tvmaze
+show links[placement].external_ids.wikidata
+show links[placement].image
+show links[placement].image_likes
+show links[placement].image_source
+show links[placement].image_thumbnail
+show links[placement].medium
+show links[placement].placements[].episode
+show links[placement].placements[].scheme
+show links[placement].placements[].season
+show links[placement].position
+show links[placement].relation
+show links[placement].target.kind
+show links[placement].target.scheme
+show links[placement].target.value
+show links[placement].title
+show links[recommendation].date
+show links[recommendation].entity_id
+show links[recommendation].external_ids.imdb
+show links[recommendation].external_ids.tmdb
+show links[recommendation].external_ids.tvmaze
+show links[recommendation].external_ids.wikidata
+show links[recommendation].image
+show links[recommendation].image_likes
+show links[recommendation].image_thumbnail
+show links[recommendation].position
+show links[recommendation].recommendation_sources[].provider
+show links[recommendation].recommendation_sources[].rank
+show links[recommendation].recommendation_sources[].score
+show links[recommendation].recommendation_sources[].target.kind
+show links[recommendation].recommendation_sources[].target.scheme
+show links[recommendation].recommendation_sources[].target.value
+show links[recommendation].relation
+show links[recommendation].score
+show links[recommendation].source
+show links[recommendation].target.kind
+show links[recommendation].target.scheme
+show links[recommendation].target.value
+show links[recommendation].title
+show links[season].date
+show links[season].entity_id
+show links[season].external_ids.imdb
+show links[season].external_ids.tmdb
+show links[season].external_ids.tvmaze
+show links[season].external_ids.wikidata
+show links[season].image
+show links[season].image_likes
+show links[season].image_source
+show links[season].image_thumbnail
+show links[season].position
+show links[season].relation
+show links[season].target.kind
+show links[season].target.scheme
+show links[season].target.value
+show links[season].title
+show links[studio].entity_id
+show links[studio].external_ids.imdb
+show links[studio].external_ids.tmdb
+show links[studio].external_ids.tvmaze
+show links[studio].external_ids.wikidata
+show links[studio].image
+show links[studio].image_likes
+show links[studio].image_thumbnail
+show links[studio].position
+show links[studio].relation
+show links[studio].source
+show links[studio].target.kind
+show links[studio].target.scheme
+show links[studio].target.value
+show links[studio].title
+show links[url].relation
+show links[url].role
+show links[url].source
+show links[url].title
+show links[video].relation
+show links[video].role
+show links[video].source
+show links[video].target.kind
+show links[video].target.scheme
+show links[video].target.value
+show links[video].title
+show.aliases[]
+show.artwork[].category
+show.artwork[].height
+show.artwork[].id
+show.artwork[].language
+show.artwork[].likes
+show.artwork[].path
+show.artwork[].source
+show.artwork[].thumbnail
+show.artwork[].width
+show.counts.cast
+show.counts.crew
+show.counts.network
+show.counts.placement
+show.counts.recommendation
+show.counts.season
+show.counts.studio
+show.counts.url
+show.counts.video
+show.date
+show.detail.data.broadcast.country
+show.detail.data.broadcast.days[]
+show.detail.data.broadcast.network
+show.detail.data.broadcast.next.airstamp
+show.detail.data.broadcast.next.date
+show.detail.data.broadcast.next.number
+show.detail.data.broadcast.next.season
+show.detail.data.broadcast.next.title
+show.detail.data.broadcast.official_site
+show.detail.data.broadcast.previous.airstamp
+show.detail.data.broadcast.previous.date
+show.detail.data.broadcast.previous.number
+show.detail.data.broadcast.previous.season
+show.detail.data.broadcast.previous.title
+show.detail.data.broadcast.source_url
+show.detail.data.broadcast.time
+show.detail.data.broadcast.timezone
+show.detail.data.broadcast.web_channel
+show.detail.data.certifications.QQ
+show.detail.data.countries[]
+show.detail.data.episodes
+show.detail.data.format
+show.detail.data.homepage
+show.detail.data.in_production
+show.detail.data.keywords[]
+show.detail.data.languages[]
+show.detail.data.last_air_date
+show.detail.data.next_air_date
+show.detail.data.original_language
+show.detail.data.runtimes[]
+show.detail.data.seasons
+show.detail.data.status
+show.detail.kind
+show.genres[]
+show.id
+show.ids.imdb
+show.ids.tmdb
+show.ids.tvmaze
+show.ids.wikidata
+show.language
+show.overview
+show.policy
+show.ratings[].scale
+show.ratings[].source
+show.ratings[].system
+show.ratings[].value
+show.ratings[].votes
+show.title
+show.watch.attribution
+show.watch.providers.8.logo_path
+show.watch.providers.8.name
+show.watch.regions.QQ.offers.stream[]
+show.watch.regions.QQ.url
+song links[artist_credit].date
+song links[artist_credit].entity_id
+song links[artist_credit].external_ids.imdb
+song links[artist_credit].external_ids.musicbrainz
+song links[artist_credit].external_ids.tmdb
+song links[artist_credit].external_ids.tvmaze
+song links[artist_credit].external_ids.wikidata
+song links[artist_credit].image
+song links[artist_credit].image_likes
+song links[artist_credit].image_source
+song links[artist_credit].image_thumbnail
+song links[artist_credit].position
+song links[artist_credit].relation
+song links[artist_credit].target.kind
+song links[artist_credit].target.scheme
+song links[artist_credit].target.value
+song links[artist_credit].title
+song links[release].date
+song links[release].entity_id
+song links[release].external_ids.imdb
+song links[release].external_ids.musicbrainz
+song links[release].external_ids.tmdb
+song links[release].external_ids.tvmaze
+song links[release].external_ids.wikidata
+song links[release].image
+song links[release].image_likes
+song links[release].image_source
+song links[release].image_thumbnail
+song links[release].relation
+song links[release].release_type
+song links[release].target.kind
+song links[release].target.scheme
+song links[release].target.value
+song links[release].title
+song links[url].relation
+song links[url].role
+song links[url].source
+song links[url].title
+song links[video].relation
+song links[video].role
+song links[video].source
+song links[video].target.kind
+song links[video].target.scheme
+song links[video].target.value
+song links[video].title
+song.aliases[]
+song.artwork[].category
+song.artwork[].height
+song.artwork[].id
+song.artwork[].language
+song.artwork[].likes
+song.artwork[].path
+song.artwork[].source
+song.artwork[].thumbnail
+song.artwork[].width
+song.counts.artist_credit
+song.counts.release
+song.counts.url
+song.counts.video
+song.date
+song.detail.data.disambiguation
+song.detail.data.duration_ms
+song.detail.data.isrcs[]
+song.detail.data.video
+song.detail.kind
+song.genres[]
+song.id
+song.ids.imdb
+song.ids.musicbrainz
+song.ids.tmdb
+song.ids.tvmaze
+song.ids.wikidata
+song.language
+song.lyrics.id
+song.lyrics.instrumental
+song.lyrics.plain_sha256
+song.lyrics.synced_sha256
+song.overview
+song.policy
+song.ratings[].scale
+song.ratings[].source
+song.ratings[].system
+song.ratings[].value
+song.ratings[].votes
+song.title
+
+# Left out on purpose:
+-episode.detail.data.category unread
+-episode.detail.data.production_code unread
+-record.metrics unread
+-record.evidence gone

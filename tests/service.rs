@@ -8,6 +8,8 @@ mod artist_join;
 mod catalog_lists;
 #[path = "service/changes.rs"]
 mod changes;
+#[path = "service/document_fields.rs"]
+mod document_fields;
 #[path = "service/edition_songs.rs"]
 mod edition_songs;
 #[path = "service/fixtures.rs"]
