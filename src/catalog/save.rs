@@ -2292,7 +2292,7 @@ async fn loose_specials(tx: &mut Tx<'_>, provider: &str, episodes: &[&Link]) -> 
 /// The names that a provider gives the entries of a show. They belong to the
 /// season or the title of its own that holds the entry, so that a show is not
 /// called by its third season. The first season, or the only entry, names the
-/// show too.
+/// show too. A season that TheXEM shows has its number below zero.
 async fn entry_names<'a>(
     tx: &mut Tx<'_>,
     show: &Subject<'_>,
@@ -2332,7 +2332,7 @@ async fn entry_names<'a>(
            UNION SELECT $1,s.language_id,s.type,s.title FROM said s
            WHERE (SELECT count(DISTINCT entry) FROM said)=1
               OR s.entry IN (SELECT h.entry FROM held h JOIN seasons n ON n.item_id=h.item_id
-                             WHERE n.show_id=$1 AND n.number=1)
+                             WHERE n.show_id=$1 AND n.number IN (1,-1))
          ), del AS (
            DELETE FROM titles t WHERE t.provider=$2
              AND t.item_id IN (SELECT item_id FROM held UNION SELECT $1)

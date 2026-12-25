@@ -116,6 +116,16 @@ async fn an_entry_keeps_the_relations_of_the_others() {
          FROM titles t JOIN items i ON i.id=t.item_id
          WHERE i.id IN (1,2,3) AND t.provider='anilist'";
     assert_eq!(db.sql(names).await, "1 Entry 10, 2 Entry 10, 3 Entry 20");
+    // So it is where TheXEM splits the show. Those seasons count below zero.
+    db.sql(
+        "UPDATE seasons SET number=-number WHERE show_id=1;
+         DELETE FROM titles WHERE provider='anilist';
+         INSERT INTO titles(item_id,is_primary,provider,type,title)
+             VALUES(1,true,'anilist','translation','Entry 20')",
+    )
+    .await;
+    assert_eq!(read("anilist").await, liked);
+    assert_eq!(db.sql(names).await, "1 Entry 10, 2 Entry 10, 3 Entry 20");
     // Without news nothing is written, whichever entry is read last.
     db.sql("UPDATE items SET changed_at='2020-01-01' WHERE id=1")
         .await;
