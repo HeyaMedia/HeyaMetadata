@@ -185,9 +185,11 @@ struct Head {
     countries: Vec<String>,
     languages: Vec<String>,
     show_episodes: Option<i32>,
+    listed: bool,
 }
 
-const HEADS: &str = "
+const HEADS: &str = concat!(
+    "
 SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.date,i.popularity,
   (extract(epoch from i.changed_at)*1000000)::bigint AS revision,
   mr.item_id IS NOT NULL AS musicbrainz,
@@ -212,7 +214,11 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS countries,
   ARRAY(SELECT t.code FROM unnest(coalesce(m.language_ids,sh.language_ids)) WITH ORDINALITY o(id,n)
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS languages,
-  coalesce(sh.episode_count,psh.episode_count) AS show_episodes
+  coalesce(sh.episode_count,psh.episode_count) AS show_episodes,
+  (i.kind::text NOT IN ('season','episode','collection') AND mr.item_id IS NULL
+    AND NOT EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
+    crate::sources::has_answer!("s"),
+    ")) AS listed
 FROM items i
 LEFT JOIN musicbrainz_records mr ON mr.item_id=i.id
 LEFT JOIN movies m ON m.item_id=i.id
@@ -246,7 +252,8 @@ LEFT JOIN terms gtype ON gtype.id=ga.type_id
 LEFT JOIN terms rstatus ON rstatus.id=r.status_id
 LEFT JOIN terms script ON script.id=r.script_id
 LEFT JOIN terms wtype ON wtype.id=w.type_id
-WHERE i.id=ANY($1)";
+WHERE i.id=ANY($1)"
+);
 
 #[derive(Deserialize)]
 struct Title {
@@ -1497,6 +1504,7 @@ async fn read(
             counts,
             evidence,
             policy: 1,
+            listed: head.listed,
             ids,
         };
         built.insert(
