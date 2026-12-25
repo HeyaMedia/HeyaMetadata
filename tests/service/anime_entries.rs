@@ -256,18 +256,23 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
            (4,'season','Season 2',NULL),(10,'episode','One','2020-01-01'),
            (11,'episode','Two','2020-01-08'),(12,'episode','Three','2021-01-01'),
            (13,'episode','Episode 4',NULL),(14,'episode','Short 1','2020-03-01'),
-           (15,'episode','TMDB Special','2020-04-01');
+           (15,'episode','TMDB Special','2020-04-01'),(5,'season','Season 3',NULL),
+           (16,'episode','Five','2022-02-01'),(17,'episode','Six','2022-02-08');
          INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
-         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,0),(3,1,1),(4,1,2);
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,0),(3,1,1),(4,1,2),(5,1,3);
          INSERT INTO episodes(item_id,season_id,number)
-             VALUES(10,3,1),(11,3,2),(12,3,3),(13,3,4),(14,2,1),(15,2,2);
+             VALUES(10,3,1),(11,3,2),(12,3,3),(13,3,4),(14,2,1),(15,2,2),
+                   (16,5,1),(17,5,2);
          INSERT INTO titles(item_id,is_primary,provider,type,title)
              VALUES(14,true,'anidb','main','Short 1');
          INSERT INTO external_ids(item_id,kind,provider,value) VALUES
            (1,'show','tvdb','7'),(2,'season','tmdb_order','9/0'),(3,'season','tmdb_order','9/1'),
+           (5,'season','tmdb_order','9/3'),
            (4,'season','anidb','20'),(10,'episode','tmdb','500'),(10,'episode','tvdb','71'),
            (11,'episode','tmdb','501'),(12,'episode','tmdb','502'),(12,'episode','tvdb','75'),
-           (14,'episode','anidb','900'),(15,'episode','tmdb','503')",
+           (14,'episode','anidb','900'),(15,'episode','tmdb','503'),
+           (15,'episode','tmdb_order','9/0/2'),(11,'episode','tmdb_order','9/1/2'),
+           (16,'episode','tmdb','504'),(17,'episode','tmdb','505')",
     )
     .await;
     let list = [
@@ -286,6 +291,11 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
         (83, 1, 7, "2020-02-20", "Das Extra"),
         (79, 1, 8, "2999-01-01", "TBA"),
         (80, 1, 9, "", "No Date"),
+        (84, 0, 4, "2020-03-20", ""),
+        // Aired on other days than at TMDB, so counted by another broadcast.
+        (85, 3, 1, "2021-12-01", "Cinq"),
+        (86, 3, 2, "2021-12-08", "Six Six"),
+        (87, 3, 3, "2021-12-15", "Sept"),
     ];
     let page = |english: bool| {
         let episodes: Vec<_> = list
@@ -293,8 +303,8 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
             .map(|(id, season, number, date, name)| {
                 let name = match (english, *id) {
                     (true, 83) => "The TMDB Special".to_owned(),
-                    (true, _) => format!("{name} (en)"),
-                    (false, _) => (*name).to_owned(),
+                    (true, _) if !name.is_empty() => format!("{name} (en)"),
+                    _ => (*name).to_owned(),
                 };
                 json!({"id": id, "seriesId": 7, "seasonNumber": season, "number": number,
                     "aired": date, "name": name})
@@ -311,6 +321,7 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
              AND code='en-US') WHERE key LIKE '%eng%';
          INSERT INTO sources(item_id,provider,section,key,state,checked_at)
              VALUES(2,'tmdb','anime_season','9/0','ready',now()),
+                   (5,'tmdb','anime_season','9/3','ready',now()),
                    (3,'tmdb','anime_season','9/1','waiting',NULL)",
     )
     .await;
@@ -319,7 +330,8 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
         db.sql(
             "SELECT string_agg(coalesce(s.number||'/'||e.number,'-')||' '||i.title||' '||
                    coalesce((SELECT string_agg(x.provider||x.value,'+' ORDER BY x.provider)
-                    FROM external_ids x WHERE x.item_id=i.id),'none'),', '
+                    FROM external_ids x WHERE x.item_id=i.id
+                      AND x.provider<>'tmdb_order'),'none'),', '
                    ORDER BY s.number,e.number,i.title)
              FROM items i LEFT JOIN episodes e ON e.item_id=i.id
              LEFT JOIN seasons s ON s.item_id=e.season_id WHERE i.kind='episode'",
@@ -327,13 +339,14 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
         .await
     };
     let before = "0/1 Short 1 anidb900, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
-                  1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Episode 4 none";
+                  1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Episode 4 none, \
+                  3/1 Five tmdb504, 3/2 Six tmdb505";
     assert_eq!(read().await, before, "a page of TMDB is still to come");
     db.sql("UPDATE sources SET state='missing',checked_at=now() WHERE key='9/1'")
         .await;
     let all = "0/1 Der Film tvdb77, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
                1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Vier tvdb73, 1/5 Fuenf tvdb74, \
-               1/6 Eins (2) tvdb81, - Short 1 anidb900";
+               1/6 Eins (2) tvdb81, 3/1 Five tmdb504, 3/2 Six tmdb505, - Short 1 anidb900";
     assert_eq!(read().await, all);
     // The place is the same item, so what stands on it stays.
     let place = "SELECT i.id||' '||i.date FROM episodes e JOIN items i ON i.id=e.item_id
@@ -349,4 +362,26 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
     assert_eq!(read().await, all);
     let told = "SELECT count(*) FROM items WHERE changed_at>'2020-01-01'";
     assert_eq!(db.sql(told).await, "0", "the same answers again");
+
+    // TMDB's own pages of 0/2 and 1/2 are asked which episodes they are.
+    let asked = "SELECT string_agg(key,', ' ORDER BY key) FROM sources
+         WHERE provider='tmdb' AND section='anime_episode' AND state='waiting'";
+    assert_eq!(db.sql(asked).await, "9/0/2, 9/1/2");
+    for (key, item, tvdb, name, date) in [
+        ("9/0/2", 15, 83, "TMDB Special", "2020-02-20"),
+        // Somebody entered the ID of another episode by hand.
+        ("9/1/2", 11, 71, "Two", "2020-01-08"),
+    ] {
+        let body = json!({"id": 488 + item, "name": name, "air_date": date, "episode_number": 2,
+            "season_number": i32::from(item == 11), "external_ids": {"tvdb_id": tvdb}});
+        answer(&db, "tmdb", key, &body.to_string()).await;
+        db.sql(&format!(
+            "UPDATE sources SET item_id={item},section='anime_episode' WHERE key='{key}'"
+        ))
+        .await;
+    }
+    service.cli(&["reparse", "--provider", "tmdb"]).await;
+    let numbers = "SELECT string_agg(episode_id||' '||season||'/'||number,', ' ORDER BY episode_id)
+         FROM episode_numbers WHERE provider='tvdb' AND episode_id IN (11,15)";
+    assert_eq!(db.sql(numbers).await, "15 1/7");
 }

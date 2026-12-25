@@ -115,6 +115,38 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
     Ok(keys.len() as u64 + seasons(tx, &item).await?)
 }
 
+/// The page of a season or an episode by its place at TMDB.
+fn page(kind: &str, order: String) -> Option<SourceKey> {
+    let ids = [("tmdb_order".to_owned(), order)].into_iter().collect();
+    let mut sections = lookup::automatic(kind, &ids).into_iter();
+    Some(sections.find(|(section, _)| *section == "detail")?.1)
+}
+
+/// Queue TMDB's own pages of these episodes. Only they name IDs of others.
+pub(super) async fn episodes(tx: &mut Transaction<'_, Postgres>, wanted: &[i32]) -> Result<()> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let open: Vec<(i32, bool, String)> = sqlx::query_as(
+        "SELECT e.item_id,w.anime,x.value FROM episodes e
+         JOIN seasons s ON s.item_id=e.season_id JOIN shows w ON w.item_id=s.show_id
+         JOIN external_ids x ON x.item_id=e.item_id AND x.provider='tmdb_order'
+         WHERE e.item_id=ANY($1) AND NOT EXISTS (SELECT FROM sources q
+           WHERE q.provider='tmdb' AND q.section IN ('episode','anime_episode') AND q.key=x.value)
+         ORDER BY x.value",
+    )
+    .bind(wanted)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (episode, anime, order) in open {
+        let kind = if anime { "anime_episode" } else { "episode" };
+        if let Some(key) = page(kind, order) {
+            sources::queue(tx, episode, &[&key]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Queue the page of every season that the record of a series names. Only that
 /// page lists the episodes, so a season does not wait until somebody opens it.
 async fn seasons(tx: &mut Transaction<'_, Postgres>, series: &Item) -> Result<u64> {
@@ -140,14 +172,7 @@ async fn seasons(tx: &mut Transaction<'_, Postgres>, series: &Item) -> Result<u6
     .await?;
     let pages: Vec<(i32, SourceKey)> = named
         .into_iter()
-        .filter_map(|(season, order)| {
-            let ids = [("tmdb_order".to_owned(), order)].into_iter().collect();
-            let mut sections = lookup::automatic(kind, &ids).into_iter();
-            Some((
-                season,
-                sections.find(|(section, _)| *section == "detail")?.1,
-            ))
-        })
+        .filter_map(|(season, order)| Some((season, page(kind, order)?)))
         .collect();
     let keys: Vec<&SourceKey> = pages.iter().map(|p| &p.1).collect();
     let open = sources::unasked(tx, &keys).await?;

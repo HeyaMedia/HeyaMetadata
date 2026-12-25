@@ -2,6 +2,10 @@
 //!
 //! TVDB and TMDB can count differently, so a TVDB episode takes a place only
 //! when nothing speaks against it. Whatever another provider names stays.
+//!
+//! TMDB often has such an episode at another place, mostly as a special. Its own
+//! page there names the TVDB ID, and TVDB's number is then a second one of the
+//! same episode. A name or a day only tells which page to ask.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +17,7 @@ use anyhow::Result;
 use super::{
     Tx,
     crosswalk::{day, generic, words},
+    enrichment,
     model::*,
     save,
 };
@@ -28,6 +33,8 @@ struct Held {
     title: String,
     /// Whether another provider than AniDB names it.
     named: bool,
+    /// Whether its TVDB ID is known.
+    known: bool,
 }
 
 /// A place that a TVDB episode may take.
@@ -86,7 +93,8 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         .flat_map(|(_, facts)| &facts.links)
         .filter_map(|link| Some((link.target.as_ref()?.value.as_str(), &link.title)))
         .collect();
-    let free = free(tx, show, &listed, &english).await?;
+    let (free, ask) = free(tx, show, &listed, &english).await?;
+    enrichment::episodes(tx, &ask).await?;
     let mut filled = 0;
     let mut seasons: Vec<i32> = free.iter().map(|f| f.season).collect();
     seasons.dedup();
@@ -108,19 +116,49 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
     Ok(filled)
 }
 
+/// TMDB just said which TVDB episode this one is. Give it the number that TVDB
+/// has for it.
+pub(super) async fn number(tx: &mut Tx<'_>, episode: i32) -> Result<u64> {
+    let kept: Option<(String, String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT q.section,q.key,a.body,x.value FROM episodes e
+         JOIN seasons s ON s.item_id=e.season_id
+         JOIN external_ids x ON x.item_id=e.item_id AND x.provider='tvdb'
+         JOIN sources q ON q.item_id=s.show_id AND q.provider='tvdb'
+           AND q.section IN ('tv','anime') AND q.key !~ '/'
+         JOIN answers a ON a.source_id=q.id
+         WHERE e.item_id=$1 AND NOT EXISTS (SELECT FROM episode_numbers n
+           WHERE n.episode_id=e.item_id AND n.provider='tvdb')
+         ORDER BY q.checked_at DESC NULLS LAST LIMIT 1",
+    )
+    .bind(episode)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((section, series, body, id)) = kept else {
+        return Ok(0);
+    };
+    let Some(mut facts) = read(&section, &series, &body)? else {
+        return Ok(0);
+    };
+    facts
+        .links
+        .retain(|link| link.target.as_ref().is_some_and(|t| t.value == id));
+    save::numbered(tx, "tvdb", &facts.links).await
+}
+
 fn read(section: &str, key: &str, body: &[u8]) -> Result<Option<Facts>> {
     let key = SourceKey::new("tvdb", section, key, "und");
     let body = serde_json::from_slice(&sources::unpack(body)?)?;
     Ok(super::episodic::tvdb(&key, &body))
 }
 
-/// Which of these episodes have a place that is theirs to take, by season.
+/// Which of these episodes have a place that is theirs to take, by season, and
+/// which episodes at other places may be one of them.
 async fn free<'a>(
     tx: &mut Tx<'_>,
     show: i32,
     listed: &'a [Link],
     english: &HashMap<&str, &String>,
-) -> Result<Vec<Free<'a>>> {
+) -> Result<(Vec<Free<'a>>, Vec<i32>)> {
     let seasons: HashMap<i32, i32> =
         sqlx::query_as::<_, (i32, i32)>("SELECT number,item_id FROM seasons WHERE show_id=$1")
             .bind(show)
@@ -131,7 +169,9 @@ async fn free<'a>(
     let held: Vec<Held> = sqlx::query_as(
         "SELECT s.number AS season,e.number,i.id,i.date,i.title,
            EXISTS (SELECT FROM external_ids x WHERE x.item_id=i.id
-             AND x.provider NOT IN ('anidb','season')) AS named
+             AND x.provider NOT IN ('anidb','season')) AS named,
+           EXISTS (SELECT FROM external_ids x WHERE x.item_id=i.id
+             AND x.provider='tvdb') AS known
          FROM seasons s JOIN episodes e ON e.season_id=s.item_id JOIN items i ON i.id=e.item_id
          WHERE s.show_id=$1",
     )
@@ -200,6 +240,15 @@ async fn free<'a>(
             })
             .map(|(other, _)| *other)
     };
+    // How many places of a season have the same day in both, less those that differ.
+    let mut alike = HashMap::<i32, i32>::new();
+    for held in held.iter().filter(|h| h.named) {
+        let there = own.get(&(held.season, held.number));
+        if let (Some(own), Some(day)) = (there, held.date.as_deref().and_then(day)) {
+            let same = own.0.abs_diff(day) <= 1;
+            *alike.entry(held.season).or_default() += if same { 1 } else { -1 };
+        }
+    }
     // Both must count a season alike. Specials are numbered one by one.
     let apart: HashSet<i32> = asked
         .clone()
@@ -208,29 +257,49 @@ async fn free<'a>(
             let other = |at: &(i32, i32)| *at != *place;
             place.0 > 0
                 && match there {
+                    _ if alike.get(&place.0).is_some_and(|sum| *sum < 0) => true,
                     Some(there) => other(there),
                     None => !known.contains_key(*id) && namesakes(*place).any(|at| at.0 > 0),
                 }
         })
         .map(|(_, place, _, _)| place.0)
         .collect();
-    let mut free = Vec::new();
+    let (mut free, mut ask) = (Vec::new(), Vec::new());
     for (link, place, id, date) in asked {
         let (Some(&season), Some(aired)) = (seasons.get(&place.0), day(date)) else {
             continue;
         };
+        if known.contains_key(id) {
+            continue;
+        }
         // The same episode under another number, unless TVDB has one of its own
         // there: the two parts of one evening.
-        let elsewhere = (aired - 1..=aired + 1).any(|day| {
-            days.get(&day).into_iter().flatten().any(|other| {
-                *other != place && own.get(other).is_none_or(|own| own.0.abs_diff(day) > 1)
+        let same_day: Vec<(i32, i32)> = (aired - 1..=aired + 1)
+            .flat_map(|day| {
+                days.get(&day)
+                    .into_iter()
+                    .flatten()
+                    .map(move |at| (day, *at))
             })
-        });
-        if known.contains_key(id)
-            || apart.contains(&place.0)
-            || elsewhere
-            || namesakes(place).next().is_some()
-        {
+            .filter(|(day, at)| {
+                *at != place && own.get(at).is_none_or(|own| own.0.abs_diff(*day) > 1)
+            })
+            .map(|(_, at)| at)
+            .collect();
+        let same_name: Vec<(i32, i32)> = namesakes(place).collect();
+        if places.get(&place).is_none_or(|held| !held.named) {
+            // A special often comes on the day of a regular episode.
+            let by_day = same_name.is_empty() && (place.0 > 0 || same_day.len() == 1);
+            let there = if by_day { &same_day } else { &same_name };
+            let there = there.iter().filter_map(|at| places.get(at));
+            ask.extend(there.filter(|held| !held.known).map(|held| held.id));
+        }
+        // A special without a name says nothing.
+        let unnamed = place.0 == 0
+            && own
+                .get(&place)
+                .is_none_or(|own| own.1.iter().all(|name| generic(name)));
+        if unnamed || apart.contains(&place.0) || !same_day.is_empty() || !same_name.is_empty() {
             continue;
         }
         let special = match places.get(&place) {
@@ -249,7 +318,9 @@ async fn free<'a>(
         });
     }
     free.sort_by_key(|f| f.season);
-    Ok(free)
+    ask.sort_unstable();
+    ask.dedup();
+    Ok((free, ask))
 }
 
 /// The place keeps its item, which files may stand on. What AniDB said of its

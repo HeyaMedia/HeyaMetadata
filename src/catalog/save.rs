@@ -221,6 +221,9 @@ pub(crate) async fn save(
     written += details(tx, &item, facts).await?;
     written += links(tx, &item, facts, &siblings.unwrap_or_default()).await?;
     written += translated(tx, language, &facts.links).await?;
+    if provider == "tmdb" && item.kind == "episode" && facts.ids.contains_key("tvdb") {
+        written += super::aired::number(tx, item_id).await?;
+    }
     if provider == "tvdb" && item.kind == "show" {
         written += aired_seasons(tx, &item, &facts.links).await?;
     }
@@ -2077,10 +2080,9 @@ async fn named<'a>(
     Ok(changed.len() as u64)
 }
 
-/// Where episodes stand in other numberings, and the AniDB, AniList and MAL
-/// entries of the parts of an anime.
-async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u64> {
-    let mut changed = 0;
+/// Store the numbers that a provider's own order gives to episodes, whatever
+/// place they have here.
+pub(super) async fn numbered(tx: &mut Tx<'_>, provider: &str, links: &[Link]) -> Result<u64> {
     let (mut schemes, mut values, mut orders, mut season, mut number) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for link in links.iter().filter(|l| l.relation == "placement") {
@@ -2101,28 +2103,35 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
             }
         }
     }
-    if !values.is_empty() {
-        let numbered: Vec<i32> = sqlx::query_scalar(
-            "INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
-             SELECT e.item_id,$1,w.o,w.s,w.n
-             FROM unnest($2::text[],$3::text[],$4::text[],$5::int[],$6::text[]) w(p,v,o,s,n)
-             JOIN external_ids x ON x.kind='episode' AND x.provider=w.p AND x.value=w.v
-             JOIN episodes e ON e.item_id=x.item_id
-             ON CONFLICT DO NOTHING RETURNING episode_id",
-        )
-        .bind(item.provider)
-        .bind(schemes)
-        .bind(values)
-        .bind(orders)
-        .bind(season)
-        .bind(number)
-        .fetch_all(&mut **tx)
-        .await?;
-        if !numbered.is_empty() {
-            items::changed_many(tx, &numbered).await?;
-        }
-        changed += numbered.len() as u64;
+    if values.is_empty() {
+        return Ok(0);
     }
+    let numbered: Vec<i32> = sqlx::query_scalar(
+        "INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
+         SELECT e.item_id,$1,w.o,w.s,w.n
+         FROM unnest($2::text[],$3::text[],$4::text[],$5::int[],$6::text[]) w(p,v,o,s,n)
+         JOIN external_ids x ON x.kind='episode' AND x.provider=w.p AND x.value=w.v
+         JOIN episodes e ON e.item_id=x.item_id
+         ON CONFLICT DO NOTHING RETURNING episode_id",
+    )
+    .bind(provider)
+    .bind(schemes)
+    .bind(values)
+    .bind(orders)
+    .bind(season)
+    .bind(number)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !numbered.is_empty() {
+        items::changed_many(tx, &numbered).await?;
+    }
+    Ok(numbered.len() as u64)
+}
+
+/// Where episodes stand in other numberings, and the AniDB, AniList and MAL
+/// entries of the parts of an anime.
+async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u64> {
+    let mut changed = numbered(tx, item.provider, links).await?;
     // An entry that is one whole season gives its IDs to that season.
     let mut parts = BTreeMap::<i32, Vec<&Link>>::new();
     for link in links.iter().filter(|l| l.relation == "cour") {
