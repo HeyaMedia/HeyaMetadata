@@ -107,7 +107,11 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
             .filter(|f| f.season == season)
             .map(|f| f.link)
             .collect();
-        filled += save::episodes(tx, "tvdb", season, &links).await?;
+        let added = save::episodes(tx, "tvdb", season, &links).await?;
+        if added > 0 {
+            items::changed(tx, season).await?;
+        }
+        filled += added;
     }
     if filled > 0 {
         items::changed(tx, show).await?;
@@ -142,7 +146,18 @@ pub(super) async fn number(tx: &mut Tx<'_>, episode: i32) -> Result<u64> {
     facts
         .links
         .retain(|link| link.target.as_ref().is_some_and(|t| t.value == id));
-    save::numbered(tx, "tvdb", &facts.links).await
+    let numbered = save::numbered(tx, "tvdb", &facts.links).await?;
+    if numbered > 0 {
+        // The numbers of its episodes are read with the show.
+        let show = "SELECT s.show_id FROM episodes e JOIN seasons s ON s.item_id=e.season_id
+             WHERE e.item_id=$1";
+        let show: i32 = sqlx::query_scalar(show)
+            .bind(episode)
+            .fetch_one(&mut **tx)
+            .await?;
+        items::changed(tx, show).await?;
+    }
+    Ok(numbered)
 }
 
 fn read(section: &str, key: &str, body: &[u8]) -> Result<Option<Facts>> {

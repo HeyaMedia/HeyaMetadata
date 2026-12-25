@@ -350,12 +350,18 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
                   1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Episode 4 none, \
                   3/1 Five tmdb504, 3/2 Six tmdb505";
     assert_eq!(read().await, before, "a page of TMDB is still to come");
-    db.sql("UPDATE sources SET state='missing',checked_at=now() WHERE key='9/1'")
-        .await;
+    db.sql(
+        "UPDATE sources SET state='missing',checked_at=now() WHERE key='9/1';
+         UPDATE items SET changed_at='2020-01-01'",
+    )
+    .await;
     let all = "0/1 Der Film tvdb77, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
                1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Vier tvdb73, 1/5 Fuenf tvdb74, \
                1/6 Eins (2) tvdb81, 3/1 Five tmdb504, 3/2 Six tmdb505, - Short 1 anidb900";
     assert_eq!(read().await, all);
+    let heard = "SELECT string_agg(i.title,', ' ORDER BY i.id) FROM items i
+         WHERE i.id<6 AND i.changed_at>'2020-01-01'";
+    assert_eq!(db.sql(heard).await, "A Show, Specials, Season 1");
     // The place is the same item, so what stands on it stays.
     let place = "SELECT i.id||' '||i.date FROM episodes e JOIN items i ON i.id=e.item_id
          WHERE e.season_id=2 AND e.number=1";
@@ -392,4 +398,5 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
     let numbers = "SELECT string_agg(episode_id||' '||season||'/'||number,', ' ORDER BY episode_id)
          FROM episode_numbers WHERE provider='tvdb' AND episode_id IN (11,15)";
     assert_eq!(db.sql(numbers).await, "15 1/7");
+    assert_eq!(db.sql(heard).await, "A Show");
 }
