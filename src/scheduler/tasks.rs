@@ -147,10 +147,49 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
              ) d
              WHERE p.provider=ANY($1) AND NOT p.paused
                AND p.blocked_until IS DISTINCT FROM 'infinity'
+         ), running AS (
+             -- Shows in production gain episodes and dates move. They have a
+             -- share of their own, so that old answers do not push them back.
+             SELECT d.id FROM providers p CROSS JOIN LATERAL (
+                 SELECT s.id FROM sources s
+                 WHERE s.provider=p.provider
+                   AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
+                   AND (
+                       -- The season that runs now and those announced after
+                       -- it, more often around an air date.
+                       s.section IN ('season','anime_season') AND s.provider='tmdb'
+                       AND EXISTS(SELECT FROM seasons n JOIN shows w ON w.item_id=n.show_id
+                           WHERE n.item_id=s.item_id AND w.in_production AND n.number>0
+                             AND n.number>=coalesce(
+                                 (SELECT max(c.number) FROM seasons c JOIN items ci ON ci.id=c.item_id
+                                  WHERE c.show_id=n.show_id AND c.number>0
+                                    AND ci.date<=to_char(current_date,'YYYY-MM-DD')),
+                                 (SELECT max(c.number) FROM seasons c WHERE c.show_id=n.show_id))
+                             AND s.checked_at<now()-CASE WHEN EXISTS(
+                                 SELECT FROM episodes e JOIN items ei ON ei.id=e.item_id
+                                 WHERE e.season_id=n.item_id
+                                   AND ei.date BETWEEN to_char(current_date-2,'YYYY-MM-DD')
+                                                   AND to_char(current_date+1,'YYYY-MM-DD'))
+                               THEN interval '6 hours' ELSE interval '24 hours' END)
+                       -- These list the episodes in the record of the show.
+                       -- AniDB allows few requests a day.
+                       OR (s.section IN ('tv','anime') AND s.provider IN ('tvdb','anilist')
+                           AND s.checked_at<now()-interval '24 hours'
+                           OR s.section='anime' AND s.provider='anidb'
+                           AND s.checked_at<now()-interval '3 days')
+                       AND EXISTS(SELECT FROM shows w WHERE w.item_id=s.item_id AND w.in_production)
+                       AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=s.item_id
+                                  AND e.provider=s.provider AND e.value=s.key)
+                   )
+                 ORDER BY s.checked_at,s.id LIMIT greatest(1,90000/p.interval_ms)
+             ) d
+             WHERE p.provider=ANY($1) AND NOT p.paused
+               AND p.blocked_until IS DISTINCT FROM 'infinity'
          )
          UPDATE sources s SET state='waiting',attempts=0,error=NULL,retry_at=now(),
              changed_at=coalesce(s.changed_at,s.checked_at)
-         FROM due WHERE s.id=due.id AND s.state IN ('ready','failed')",
+         FROM (SELECT id FROM due UNION SELECT id FROM running) w
+         WHERE s.id=w.id AND s.state IN ('ready','failed')",
     )
     .bind(&providers)
     .execute(pool)

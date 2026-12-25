@@ -2340,7 +2340,19 @@ async fn links(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64
     }
     if !episodes_of.is_empty() {
         if item.kind == "season" {
-            changed += episodes(tx, item.provider, item.id, &episodes_of).await?;
+            let moved = episodes(tx, item.provider, item.id, &episodes_of).await?;
+            // Whoever follows the show learns of a new episode or a new date.
+            if moved > 0 {
+                let show: Option<i32> =
+                    sqlx::query_scalar("SELECT show_id FROM seasons WHERE item_id=$1")
+                        .bind(item.id)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                if let Some(show) = show {
+                    items::changed(tx, show).await?;
+                }
+            }
+            changed += moved;
         } else if item.kind == "show" {
             // AniDB lists the episodes of an entry without seasons: the regular
             // ones are season 1, the others season 0.

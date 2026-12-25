@@ -104,10 +104,15 @@ async fn scheduler_roles_and_refresh() {
         .collect::<Vec<_>>();
     assert_eq!(
         scheduled,
-        ["anime_collections", "cleanup", "viewing_orders"]
+        [
+            "anime_collections",
+            "artist_join",
+            "cleanup",
+            "viewing_orders"
+        ]
     );
     // What follows is about one schedule. The other two are checked above.
-    for task in ["anime_collections", "viewing_orders"] {
+    for task in ["anime_collections", "artist_join", "viewing_orders"] {
         service.cli(&["cron", "pause", task]).await;
     }
     service
@@ -242,7 +247,117 @@ async fn scheduler_roles_and_refresh() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
+    server.stop().await;
+}
+
+/// The season of a show in production is asked for again, the one of an ended
+/// show is not. Its new episodes and moved dates arrive, and the change feed
+/// names the show.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_running_season_is_read_again() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service.settings.extend([
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb".into()),
+    ]);
+    service.cli(&["migrate"]).await;
+    for task in [
+        "cleanup",
+        "anime_collections",
+        "artist_join",
+        "viewing_orders",
+    ] {
+        service.cli(&["cron", "pause", task]).await;
+    }
+    let token = service.cli(&["client", "add", "viewer"]).await;
+    let server = service.start("serve").await;
+    let worker = service.start("worker").await;
+    let show = |id: u32, running: bool| {
+        json!({"id": id, "name": format!("Show {id}"), "first_air_date": "2020-01-01",
+            "in_production": running,
+            "status": if running { "Returning Series" } else { "Ended" },
+            "seasons": [{"season_number": 1, "name": "Season 1", "air_date": "2020-01-01"}]})
+    };
+    let season = |id: u32, episodes: &[(u32, &str)]| {
+        let episodes: Vec<_> = episodes
+            .iter()
+            .map(|(number, date)| {
+                json!({"season_number": 1, "episode_number": number, "air_date": date,
+                    "name": format!("Part {number}")})
+            })
+            .collect();
+        json!({"id": id * 10 + 1, "season_number": 1, "name": "Season 1", "air_date": "2020-01-01",
+            "episodes": episodes})
+    };
+    for (id, running) in [(5, true), (6, false)] {
+        fixture.document(&format!("/3/tv/{id}"), show(id, running));
+        fixture.document(
+            &format!("/3/tv/{id}/season/1"),
+            season(id, &[(1, "2031-01-01")]),
+        );
+        server.api().discover(&token, "tv", &id.to_string()).await;
+    }
+    // A server asked for the seasons once.
+    db.sql(
+        "INSERT INTO sources(item_id,language_id,provider,section,key,state,retry_at)
+         SELECT n.item_id,s.language_id,'tmdb','season',s.key||'/1','waiting',now()
+         FROM seasons n JOIN sources s ON s.item_id=n.show_id
+           AND s.provider='tmdb' AND s.section='tv'",
+    )
+    .await;
+    let ready = "SELECT count(*) FROM sources WHERE section='season' AND state='ready'";
+    eventually("both seasons", async || {
+        (db.sql(ready).await == "2").then_some(())
+    })
+    .await;
+    let position = db.sql("SELECT last_change FROM service").await;
+    let episodes = "SELECT coalesce(string_agg(e.number||' '||i.date, ', ' ORDER BY e.number),'')
+         FROM episodes e JOIN items i ON i.id=e.item_id
+         JOIN seasons n ON n.item_id=e.season_id
+         JOIN items w ON w.id=n.show_id WHERE w.title='Show 5'";
+    assert_eq!(db.sql(episodes).await, "1 2031-01-01");
+    let today = db.sql("SELECT current_date::text").await;
+    fixture.document(
+        "/3/tv/5/season/1",
+        season(5, &[(1, "2031-02-01"), (2, today.as_str())]),
+    );
+    db.sql("UPDATE sources SET checked_at=now()-interval '25 hours'")
+        .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    let arrived = format!("1 2031-02-01, 2 {today}");
+    eventually("the new episode and the moved date", async || {
+        (db.sql(episodes).await == arrived).then_some(())
+    })
+    .await;
+    assert_eq!(
+        db.sql(&format!(
+            "SELECT count(*) FROM changes c JOIN items i ON i.uuid=c.item_uuid
+             WHERE i.title='Show 5' AND c.id>{position}"
+        ))
+        .await,
+        "1"
+    );
+    assert_eq!(fixture.count("/3/tv/5/season/1"), 2);
+    assert_eq!(fixture.count("/3/tv/6/season/1"), 1);
+    // An episode airs today, so the season is due again after six hours.
+    eventually("both seasons at rest", async || {
+        (db.sql(ready).await == "2").then_some(())
+    })
+    .await;
+    db.sql("UPDATE sources SET checked_at=now()-interval '7 hours'")
+        .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    eventually("the season around its air date", async || {
+        (fixture.count("/3/tv/5/season/1") == 3).then_some(())
+    })
+    .await;
+    assert_eq!(fixture.count("/3/tv/6/season/1"), 1);
+    worker.stop().await;
     server.stop().await;
 }
