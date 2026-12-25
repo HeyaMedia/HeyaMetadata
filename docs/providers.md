@@ -17,7 +17,6 @@ Supply secrets to workers through the deployment secret manager. Never place tok
 | [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and `HEYA_METADATA_ACOUSTID_USER_KEY`. See [AcoustID keys](#acoustid-keys). |
 | Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalogue ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
 | Playback | `HEYA_METADATA_YOUTUBE_API_KEY` enables video search. Include `deezer` in `HEYA_METADATA_ENABLED` for short previews. |
-| Subtitles | Set `HEYA_OPENSUBTITLES_INSTALLATION`, `HEYA_OPENSUBTITLES_API_KEY`, `HEYA_OPENSUBTITLES_USERNAME` and `HEYA_OPENSUBTITLES_PASSWORD` on the API. The first names the only installation that can use them. |
 
 TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the kept TVDB series answer for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
 

@@ -301,16 +301,6 @@ Credits can appear before a full profile is available.
 Repeated credits use one entry per identifier. Opening an entry can load its details.
 Use the MusicBrainz directory or the API's `kind` filter for albums, recordings and works.
 
-## Subtitles
-
-The subtitle routes serve only the installation in `HEYA_OPENSUBTITLES_INSTALLATION`.
-`POST /v1/subtitles` checks availability, searches and acquires one choice.
-`GET /v1/subtitles/account` signs in to OpenSubtitles and answers `configured`,
-`working`, `downloads_left`, `reset_seconds` and `error`. The error is
-`credentials_rejected`, `limited` or `unavailable`. The answer has no user name,
-account ID or token. The service keeps it for five minutes, and drops it after a
-download.
-
 ## Read a record
 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.

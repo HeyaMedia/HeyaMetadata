@@ -171,7 +171,6 @@ fn document(op: &mut Operation) {
             }
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
             "requestStatusBatch" => Some(json!([RECEIPT])),
-            "subtitles" => Some(json!({"action":"status"})),
             "lookupFingerprint" => Some(json!({
                 "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
             })),
@@ -940,8 +939,6 @@ fn example(id: &str, status: u16) -> Option<Value> {
         "exchange" => wire::<heya_metadata_api::ExchangePage>(json!({})),
         "stoppedProviders" => json!([]),
         "viewingOrders" => json!({"collections":[]}),
-        "subtitleAccount" => json!({"configured":true,"working":true,"downloads_left":5,
-            "reset_seconds":3600,"error":null}),
         "document" => json!({"id":ID,"language":"en-US","version":"1","items":[]}),
         "catalogBulk" => json!({
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
@@ -950,7 +947,6 @@ fn example(id: &str, status: u16) -> Option<Value> {
         "requestStatusBatch" => {
             json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
         }
-        "subtitles" => json!({"state":"disabled"}),
         "catalogBatch" => wire::<Vec<BatchStatus>>(
             json!([{"id":ID,"language":"en-US","revision":1,"state":"unchanged"}]),
         ),
@@ -1106,8 +1102,6 @@ mod tests {
                         "CatalogBulk" => validate!(CatalogBulk),
                         "CatalogBulkPage" => validate!(CatalogBulkPage),
                         "FingerprintLookup" => validate!(FingerprintLookup),
-                        "SubtitleRequest" => validate!(subtitles::SubtitleRequest),
-                        "SubtitleReply" => validate!(subtitles::SubtitleReply),
                         "array" if id == "requestStatusBatch" && schema["type"] == "object" => {
                             validate!(std::collections::BTreeMap<uuid::Uuid, Progress>)
                         }
@@ -1125,7 +1119,6 @@ mod tests {
                         "ClientLimits" => validate!(ClientLimits),
                         "Document" => validate!(Document),
                         "ViewingOrders" => validate!(ViewingOrders),
-                        "SubtitleAccount" => validate!(subtitles::SubtitleAccount),
                         "array" if id == "stoppedProviders" => validate!(Vec<StoppedProvider>),
                         "Exchange" => validate!(Exchange),
                         "ExchangePage" => validate!(ExchangePage),

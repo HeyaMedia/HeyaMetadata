@@ -13,7 +13,6 @@ mod page;
 mod recommendations;
 mod seo;
 mod shared;
-mod subtitles;
 mod ui;
 
 use std::time::Instant;
@@ -84,7 +83,6 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(recommendations::routes())
         .merge(flows::routes())
         .merge(exchange::routes())
-        .merge(subtitles::routes())
         .merge(orders::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
