@@ -466,6 +466,7 @@ struct Target {
     disambiguation: Option<String>,
     /// The titles that shops give a release that MusicBrainz names.
     shop_titles: Vec<String>,
+    musicbrainz: bool,
 }
 
 impl Target {
@@ -486,12 +487,18 @@ impl Target {
     }
 
     fn ids(&self) -> Claims {
-        claims(
+        let mut ids = claims(
             self.providers
                 .iter()
                 .map(String::as_str)
                 .zip(self.values.iter().map(String::as_str)),
-        )
+        );
+        // A MusicBrainz record has its MBID, with or without a row for it.
+        if self.musicbrainz {
+            ids.entry("musicbrainz".into())
+                .or_insert_with(|| self.uuid.to_string());
+        }
+        ids
     }
 }
 
@@ -511,7 +518,8 @@ SELECT i.id,i.uuid,i.kind::text AS kind,
   ARRAY(SELECT t.title FROM titles t WHERE i.kind='release' AND t.item_id=i.id
     AND t.type='main' AND t.provider<>'musicbrainz'
     AND EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
-    ORDER BY array_position($4,t.provider),t.position) AS shop_titles
+    ORDER BY array_position($4,t.provider),t.position) AS shop_titles,
+  EXISTS(SELECT FROM musicbrainz_records m WHERE m.item_id=i.id) AS musicbrainz
 FROM items i
 LEFT JOIN artwork a ON a.id=i.image_id
 LEFT JOIN shows sh ON sh.item_id=i.id
@@ -523,8 +531,12 @@ WHERE i.id=ANY($1)";
 /// The scheme and value that name a target, preferring the provider of the link.
 fn reference(target: &Target, kind: &str, provider: Option<&str>) -> Option<Reference> {
     let known = target.ids();
-    let scheme = provider
+    // A MusicBrainz record is named by its MBID, whoever the link came from.
+    let scheme = target
+        .musicbrainz
+        .then_some("musicbrainz")
         .into_iter()
+        .chain(provider)
         .chain(["musicbrainz", "tmdb", "tvdb", "anidb"])
         .find(|p| known.contains_key(*p))
         .or_else(|| known.keys().next().map(String::as_str));

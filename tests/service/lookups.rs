@@ -74,3 +74,62 @@ async fn a_lookup_finds_offers_or_misses() {
     assert_eq!(chosen["entity_id"], candidates[1]["id"]);
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "links"]).await;
+    let release = "00000000-0000-4000-8000-0000000000c1";
+    db.sql(&format!(
+        "INSERT INTO artist_credits(id) VALUES (1000000);
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('{release}','release','Album'),
+             ('{ADA}','artist','Ada'),
+             ('00000000-0000-7000-8000-0000000000d1','artist','Shop Only');
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE title<>'Shop Only';
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         -- As most MusicBrainz artists, with shop IDs and no row for its own.
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,kind,p.name,p.value FROM items,
+                 (VALUES ('apple','1'),('deezer','2')) p(name,value) WHERE title='Ada';
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,kind,'deezer','3' FROM items WHERE title='Shop Only';
+         INSERT INTO releases(item_id,artist_credit_id)
+             SELECT id,1000000 FROM items WHERE title='Album';
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             SELECT 1000000,id,CASE title WHEN 'Ada' THEN 0 ELSE 1 END,title
+             FROM items WHERE kind='artist';"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    let page = running
+        .api()
+        .authenticated(
+            &token,
+            &format!("/v1/catalog/{release}/links?relation=artist_credit"),
+            200,
+        )
+        .await;
+    let named: Vec<(&str, &str)> = page["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            (
+                link["target"]["scheme"].as_str().unwrap(),
+                link["target"]["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(named, [("musicbrainz", ADA), ("deezer", "3")], "{page}");
+    assert_eq!(page["links"][0]["external_ids"]["apple"], "1", "{page}");
+    assert_eq!(
+        page["links"][0]["external_ids"]["musicbrainz"], ADA,
+        "{page}"
+    );
+}
