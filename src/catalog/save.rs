@@ -465,6 +465,9 @@ async fn ratings(tx: &mut Tx<'_>, item: &Subject<'_>, ratings: &[Rating]) -> Res
     Ok(changed as u64)
 }
 
+/// Every anime entry of a series gives its poster to the one item, so no entry's
+/// answer may delete the others'. A poster that an entry replaced stays too:
+/// the links that would say so are saved after the pictures.
 async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Result<u64> {
     let mut seen = BTreeSet::new();
     let wanted: Vec<&Image> = images
@@ -483,7 +486,7 @@ async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Resul
              WITH ORDINALITY w(type,url,thumbnail,language_id,width,height,likes,votes,score,n)
          ), del AS (
            DELETE FROM artwork a WHERE $10 AND a.item_id=$1 AND a.provider=$2
-             AND a.type IN (SELECT type FROM want)
+             AND a.type IN (SELECT type FROM want) AND a.type<>'entry_poster'
              AND NOT EXISTS (SELECT FROM want w WHERE w.type=a.type AND w.url=a.url) RETURNING 1
          ), up AS (
            INSERT INTO artwork(item_id,provider,type,url,thumbnail_url,language_id,width,height,likes,votes,score,position)

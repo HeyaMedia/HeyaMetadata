@@ -355,3 +355,49 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
     assert_eq!(before["version"], after["version"]);
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn each_anime_entry_keeps_its_poster() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let stub = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "viewer"]).await;
+    let running = service.start("serve").await;
+    let worker = service.start("worker").await;
+    stub.reply(77, 200, json!({"title":"Two entries"}));
+    running.api().discover(&token, "movie", "77").await;
+    worker.stop().await;
+    db.sql("INSERT INTO terms(family,code,name) VALUES ('language','en-US','English') ON CONFLICT DO NOTHING")
+        .await;
+    for (aid, anilist) in [(10, 100), (20, 200)] {
+        let body = json!({"data":{"Media":{"id":anilist,"type":"ANIME","format":"TV",
+            "title":{"english":format!("Entry {aid}")},
+            "coverImage":{"extraLarge":format!("https://img.example/{anilist}.jpg")}}}});
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut gzip, body.to_string().as_bytes()).unwrap();
+        let body = hex::encode(gzip.finish().unwrap());
+        db.sql(&format!(
+            "WITH source AS (
+               INSERT INTO sources(item_id,language_id,provider,section,key,state)
+               SELECT i.id,t.id,'anilist','anime','1/{aid}/{anilist}','ready'
+               FROM items i JOIN terms t ON t.code='en-US' WHERE i.title='Two entries'
+               RETURNING id)
+             INSERT INTO answers(source_id,received_at,checksum,body)
+             SELECT id,now(),sha256(''::bytea),'\\x{body}'::bytea FROM source RETURNING source_id"
+        ))
+        .await;
+    }
+    service.cli(&["reparse", "--provider", "anilist"]).await;
+    assert_eq!(
+        db.sql("SELECT string_agg(url,' ' ORDER BY url) FROM artwork WHERE type='entry_poster'")
+            .await,
+        "https://img.example/100.jpg https://img.example/200.jpg"
+    );
+    running.stop().await;
+}
