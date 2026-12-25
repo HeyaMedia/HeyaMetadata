@@ -1,5 +1,4 @@
 use super::{Outcome, Prepared, Provider, SourceKey, login};
-use crate::catalog::extras;
 use reqwest::header::HeaderValue;
 
 // AcoustID permits application-only lookup until 2027-01-01 UTC. Check
@@ -59,7 +58,6 @@ impl Provider {
         input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Result<Prepared<'_>, Outcome> {
         let mut login_step = None;
-        let mut song = None;
         let fixture_login = self.fixture_login();
         let request = match key.provider.as_str() {
             "acoustid" => {
@@ -328,20 +326,6 @@ impl Provider {
                 }
                 req
             }
-            "lrclib" => {
-                song = match extras::song(pool, key).await {
-                    Ok(Some(s)) => Some(s),
-                    // No usable album, artist or length yet. No HTTP response
-                    // was received. Let a later enrichment retry after the TTL.
-                    Ok(None) => return Err(Outcome::Missing),
-                    Err(_) => return Err(Outcome::Transient),
-                };
-                self.client
-                    .get(format!("{}/api/get", self.base("lrclib.net")))
-                    // LRCLIB learns nothing about this installation.
-                    .header(reqwest::header::USER_AGENT, "MetadataClient/1.0")
-                    .query(&song)
-            }
             "musicbrainz" if key.kind == "artist_url" => self
                 .client
                 .get(format!("{}/ws/2/url", self.base("musicbrainz.org")))
@@ -433,7 +417,6 @@ impl Provider {
         Ok(Prepared {
             request,
             login_step,
-            song,
         })
     }
 }

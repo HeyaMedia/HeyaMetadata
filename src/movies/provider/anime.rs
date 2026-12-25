@@ -66,7 +66,6 @@ impl Provider {
         Ok(Prepared {
             request,
             login_step: None,
-            song: None,
         })
     }
 }

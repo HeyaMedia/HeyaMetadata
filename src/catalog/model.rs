@@ -17,8 +17,6 @@ pub struct Facts {
     pub date: Option<String>,
     pub genres: Vec<String>,
     #[serde(default)]
-    pub lyrics: Option<Lyrics>,
-    #[serde(default)]
     pub metrics: BTreeMap<String, u64>,
     pub ratings: Vec<Rating>,
     pub artwork: Vec<Image>,

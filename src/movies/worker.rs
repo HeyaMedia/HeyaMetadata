@@ -442,12 +442,9 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
     let mut reason = None;
     let finish = match outcome {
         Outcome::Found(payload) => {
-            // The text of lyrics is not stored, so neither is that answer.
             let changed = match &raw {
-                Some(body) if claim.provider != "lrclib" => {
-                    sources::answer(&mut tx, claim.id, body).await?
-                }
-                _ => true,
+                Some(body) => sources::answer(&mut tx, claim.id, body).await?,
+                None => true,
             };
             let item = apply(&mut tx, claim, &payload.facts, changed).await?;
             enrichment::plan(&mut tx, item).await?;

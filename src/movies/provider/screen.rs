@@ -182,7 +182,6 @@ impl Provider {
         Ok(Prepared {
             request,
             login_step,
-            song: None,
         })
     }
 }

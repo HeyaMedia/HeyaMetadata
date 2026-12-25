@@ -86,7 +86,6 @@ fn keyless(provider: &str) -> bool {
             | "deezer"
             | "kitsu"
             | "listenbrainz"
-            | "lrclib"
             | "musicbrainz"
             | "openopus"
             | "thexem"
@@ -199,7 +198,6 @@ impl Provider {
         let Prepared {
             request: req,
             login_step,
-            song,
         } = if key.provider == "youtube" {
             let Ok(Some(target)) = super::video::lookup(pool, key).await else {
                 return Outcome::Missing;
@@ -241,7 +239,6 @@ impl Provider {
             Prepared {
                 request,
                 login_step: None,
-                song: None,
             }
         } else {
             match self.prepare(pool, key, continuation, input).await {
@@ -382,7 +379,7 @@ impl Provider {
             }
             StatusCode::SERVICE_UNAVAILABLE
                 if after.is_some()
-                    || matches!(key.provider.as_str(), "musicbrainz" | "coverart" | "lrclib") =>
+                    || matches!(key.provider.as_str(), "musicbrainz" | "coverart") =>
             {
                 return Outcome::Limited(overload_delay(after, attempt));
             }
@@ -414,10 +411,7 @@ impl Provider {
         if let Some(session) = login_step {
             return session.save(&key.provider, &body);
         }
-        // Lyrics text is not stored, so neither is that answer.
-        if key.provider != "lrclib" {
-            *raw = Some(body.clone());
-        }
+        *raw = Some(body.clone());
         if key.provider == "musicbrainz" && crate::catalog::music::mergeable(&key.kind) {
             // MusicBrainz can also answer a merged ID with the current record.
             let target = continuation.map(str::to_owned).or_else(|| {
@@ -462,18 +456,6 @@ impl Provider {
                     .insert("musicbrainz".into(), key.external.clone());
             }
             return outcome;
-        }
-        if let Some(song) = song {
-            if serde_json::from_slice(&body).is_ok_and(|v| song.empty(&v)) {
-                return Outcome::Missing;
-            }
-            return serde_json::from_slice(&body)
-                .ok()
-                .and_then(|v| song.parse(key, &v))
-                .map_or(
-                    Outcome::invalid("lyrics answer did not match the song"),
-                    |facts| Outcome::Found(Box::new(Payload { movie: None, facts })),
-                );
         }
         parse(&body, key)
     }

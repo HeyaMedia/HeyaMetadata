@@ -223,7 +223,6 @@ pub(crate) async fn save(
     written += genres(tx, &item, facts).await?;
     written += websites(tx, &item, facts).await?;
     written += videos(tx, &item, &facts.links).await?;
-    written += lyrics(tx, &item, facts.lyrics.as_ref()).await?;
     written += details(tx, &item, facts).await?;
     written += links(tx, &item, facts, &siblings.unwrap_or_default()).await?;
     written += translated(tx, language, &facts.links).await?;
@@ -824,33 +823,6 @@ async fn videos(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u
     .fetch_one(&mut **tx)
     .await?;
     Ok(changed as u64)
-}
-
-async fn lyrics(tx: &mut Tx<'_>, item: &Subject<'_>, lyrics: Option<&Lyrics>) -> Result<u64> {
-    let Some(lyrics) = lyrics else {
-        return Ok(0);
-    };
-    let checksum = |v: &Option<String>| v.as_deref().and_then(|v| hex::decode(v).ok());
-    Ok(sqlx::query(
-        "INSERT INTO lyrics(item_id,provider,key,instrumental,plain_checksum,synced_checksum)
-         SELECT $1,$2,$3,$4,$5,$6
-         WHERE NOT EXISTS (SELECT FROM lyrics WHERE item_id=$1 AND provider=$2 AND key=$3
-           AND (instrumental,plain_checksum,synced_checksum)
-             IS NOT DISTINCT FROM ($4,$5::bytea,$6::bytea))
-         ON CONFLICT (item_id,provider,key) DO UPDATE SET instrumental=excluded.instrumental,
-           plain_checksum=excluded.plain_checksum,synced_checksum=excluded.synced_checksum
-         WHERE (lyrics.instrumental,lyrics.plain_checksum,lyrics.synced_checksum) IS DISTINCT FROM
-           (excluded.instrumental,excluded.plain_checksum,excluded.synced_checksum)",
-    )
-    .bind(item.id)
-    .bind(item.provider)
-    .bind(&lyrics.id)
-    .bind(lyrics.instrumental)
-    .bind(checksum(&lyrics.plain_sha256))
-    .bind(checksum(&lyrics.synced_sha256))
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
 }
 
 fn minutes(value: Option<i32>) -> Option<i32> {

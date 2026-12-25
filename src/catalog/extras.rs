@@ -1,5 +1,5 @@
 //! Optional, explicit enrichments. Storefront releases remain separate editions
-//! until a reviewed crosswalk connects them. No preview audio or lyrics are stored.
+//! until a reviewed crosswalk connects them. No preview audio is stored.
 use super::{
     lookup::positive,
     model::*,
@@ -7,8 +7,6 @@ use super::{
 };
 use crate::movies::SourceKey;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 
 pub fn key(section: &str, kind: &str, ids: &Claims) -> Option<SourceKey> {
     if kind == "release_group" && !ids.contains_key("musicbrainz") {
@@ -43,14 +41,6 @@ pub fn key(section: &str, kind: &str, ids: &Claims) -> Option<SourceKey> {
         ("lastfm", "artist") => {
             return Some(SourceKey::new(
                 "lastfm",
-                kind,
-                ids.get("musicbrainz")?,
-                "und",
-            ));
-        }
-        ("lyrics", "recording") => {
-            return Some(SourceKey::new(
-                "lrclib",
                 kind,
                 ids.get("musicbrainz")?,
                 "und",
@@ -449,94 +439,6 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
         f.links.retain(|l| l.relation != "store_track");
     }
     Some(f)
-}
-
-#[derive(serde::Serialize)]
-pub struct Song {
-    track_name: String,
-    artist_name: String,
-    album_name: String,
-    duration: i64,
-}
-
-/// What LRCLIB matches a MusicBrainz recording by. None when a part is missing.
-pub async fn song(pool: &PgPool, key: &SourceKey) -> anyhow::Result<Option<Song>> {
-    let Ok(mbid) = key.external.parse::<uuid::Uuid>() else {
-        return Ok(None);
-    };
-    let row: Option<(String, Option<String>, Option<String>, Option<i32>)> = sqlx::query_as(
-        "SELECT i.title,
-           (SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)
-              FROM artist_credit_names n WHERE n.artist_credit_id=s.artist_credit_id),
-           (SELECT r.title FROM tracks t JOIN items r ON r.id=t.release_id
-              WHERE t.song_id=i.id ORDER BY r.date NULLS LAST,r.id LIMIT 1),
-           s.length_ms
-         FROM items i JOIN songs s ON s.item_id=i.id WHERE i.uuid=$1",
-    )
-    .bind(mbid)
-    .fetch_optional(pool)
-    .await?;
-    let Some((track_name, Some(artist_name), Some(album_name), Some(duration))) = row else {
-        return Ok(None);
-    };
-    Ok((duration >= 1000).then(|| Song {
-        track_name,
-        artist_name,
-        album_name,
-        duration: i64::from(duration) / 1000,
-    }))
-}
-
-impl Song {
-    /// The entry of this song holds no lyrics.
-    pub fn empty(&self, v: &Value) -> bool {
-        self.names(v)
-            && v["instrumental"] == false
-            && text(&v["plainLyrics"]).is_none()
-            && text(&v["syncedLyrics"]).is_none()
-    }
-
-    /// LRCLIB spells names in its own case and punctuation, for example
-    /// `A; B` for `A & B`.
-    fn names(&self, v: &Value) -> bool {
-        let fold = |s: &str| -> String {
-            s.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect()
-        };
-        [
-            ("trackName", &self.track_name),
-            ("artistName", &self.artist_name),
-            ("albumName", &self.album_name),
-        ]
-        .into_iter()
-        .all(|(field, wanted)| {
-            v[field].as_str().is_some_and(|got| {
-                got == wanted.as_str() || !fold(wanted).is_empty() && fold(got) == fold(wanted)
-            })
-        })
-    }
-
-    pub fn parse(&self, key: &SourceKey, v: &Value) -> Option<Facts> {
-        if !self.names(v) || (v["duration"].as_f64()? - self.duration as f64).abs() > 2.0 {
-            return None;
-        }
-        let mut f = Facts::default();
-        f.ids.insert("musicbrainz".into(), key.external.clone());
-        let hash = |name: &str| text(&v[name]).map(|s| hex::encode(Sha256::digest(s.as_bytes())));
-        let lyrics = Lyrics {
-            id: number_id(&v["id"])?,
-            plain_sha256: hash("plainLyrics"),
-            synced_sha256: hash("syncedLyrics"),
-            instrumental: v["instrumental"].as_bool()?,
-        };
-        if !lyrics.instrumental && lyrics.plain_sha256.is_none() && lyrics.synced_sha256.is_none() {
-            return None;
-        }
-        f.lyrics = Some(lyrics);
-        Some(f)
-    }
 }
 
 /// A Discogs text without its markup. A link by number takes its name from the

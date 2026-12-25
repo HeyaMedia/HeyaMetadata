@@ -159,7 +159,6 @@ impl Provider {
             ),
             ("apple", enabled("apple")),
             ("deezer", enabled("deezer")),
-            ("lrclib", enabled("lrclib")),
             ("wikidata", enabled("wikidata")),
             ("openopus", enabled("openopus")),
             ("kitsu", enabled("kitsu")),

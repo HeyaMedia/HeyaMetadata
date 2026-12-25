@@ -47,7 +47,6 @@ fn sections(kind: &str) -> impl Iterator<Item = &'static str> {
             "spotify",
             "listenbrainz",
             "lastfm_similar",
-            "lyrics",
         ],
         "work" => &["openopus"],
         _ => &[],

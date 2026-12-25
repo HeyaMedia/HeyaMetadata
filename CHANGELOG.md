@@ -8,7 +8,7 @@ A release moves them under its version.
 ### Added
 
 - MusicBrainz as searchable fields in our own copy, with hourly updates.
-- Lyrics from LRCLIB, official music videos, band members and the credits of recordings and releases.
+- Official music videos, band members and the credits of recordings and releases.
 - Songs and albums from Deezer and Apple that MusicBrainz does not have.
 - Absolute episode numbers and every TVDB season of an anime.
 - Titles that a person is known for.
@@ -28,7 +28,6 @@ A release moves them under its version.
 ### Fixed
 
 - Wrong TVDB episode IDs from TMDB are dropped.
-- Lyrics that belong to another song are refused.
 
 ## 0.1.15 - 2026-12-22
 

@@ -197,7 +197,7 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 | `episode`, `anime_episode` | `{"tmdb_order":"1396/1/1"}` | `ratings` with a verified episode IMDb ID |
 | `artist` | `{"musicbrainz":"b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"}` | `artwork`, `lastfm`, `apple`, `deezer`, `discogs`, `discography`, `release_groups`, `similar`, `top_tracks`, `tidal`, `spotify` |
 | `release_group`, `release` | MusicBrainz group or edition UUID | `artwork`, `apple`, `deezer`, `discogs`, `tidal`, `spotify` with appropriate linked IDs |
-| `recording`, `work` | MusicBrainz recording or composition UUID, or `{"openopus":"16406"}` for a work | `lyrics`, `spotify` and `deezer` for recordings |
+| `recording`, `work` | MusicBrainz recording or composition UUID, or `{"openopus":"16406"}` for a work | `spotify` and `deezer` for recordings |
 
 The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
 
