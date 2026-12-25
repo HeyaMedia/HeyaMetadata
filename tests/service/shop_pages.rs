@@ -212,3 +212,80 @@ async fn a_listed_store_album_moves_and_comes_back() {
     assert_eq!(db.sql(owner).await.trim(), "2 Same Name (printed)");
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn musicbrainz_releases_say_whether_an_album_can_move() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "proof"]).await;
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    // Three names, each of two artists. The first of a name holds the shop page.
+    let item = |n: u32, kind: &str, title: &str| format!("({n},'{}','{kind}','{title}')", id(n));
+    let items = [
+        item(1, "artist", "Disputed"),
+        item(2, "artist", "Disputed"),
+        item(3, "artist", "Unknown"),
+        item(4, "artist", "Unknown"),
+        item(5, "artist", "Coded"),
+        item(6, "artist", "Coded"),
+        // MusicBrainz releases.
+        item(11, "release", "Of The Other"),
+        item(12, "release", "Coded Songs"),
+        item(13, "release", "Second Of The Name"),
+        // Releases that the service made from the shop.
+        item(21, "release", "From The Shop"),
+        item(22, "release", "Only In The Shop"),
+        item(23, "release", "Coded Songs Again"),
+        item(25, "release", "From The Other Page"),
+    ]
+    .join(",");
+    db.sql(&format!(
+        "INSERT INTO items(id,uuid,kind,title) OVERRIDING SYSTEM VALUE VALUES {items};
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE kind='artist' OR id IN (11,12,13);
+         INSERT INTO artist_credits(id) OVERRIDING SYSTEM VALUE VALUES (1),(2),(3),(5),(6);
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name,join_phrase)
+             SELECT c,c,0,'-','' FROM unnest(ARRAY[1,2,3,5,6]) c;
+         INSERT INTO releases(item_id,artist_credit_id,barcode) VALUES
+             (11,2,NULL),(12,5,'0886443017559'),(13,6,NULL),(25,5,NULL),
+             (21,1,NULL),(22,3,NULL),(23,5,'886443017559');
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+             (1,'artist','deezer','1');
+         INSERT INTO shop_albums(provider,album,page,release_id,tracks) VALUES
+             ('deezer','11','1',11,8),('deezer','21','1',21,3),('deezer','22','3',22,4),
+             ('deezer','23','5',23,8),('apple','13','7',13,9),('apple','25','7',25,6);"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let proof = async |artist: u32, record: u32| {
+        let path = format!(
+            "/v1/artists/{}/move-proof?record={}",
+            id(artist),
+            id(record)
+        );
+        let found = api.authenticated(&token, &path, 200).await;
+        (
+            found["credited"].as_bool().unwrap(),
+            found["page_proven"].as_bool().unwrap(),
+            found["page_disputed"].as_bool().unwrap(),
+        )
+    };
+    // The page lists a release that MusicBrainz credits to the other artist.
+    assert_eq!(proof(1, 21).await, (false, false, true));
+    // Only the shop made this one, so it says nothing of the page.
+    assert_eq!(proof(3, 22).await, (false, false, false));
+    // Its barcode is that of a release that MusicBrainz credits to the artist.
+    assert_eq!(proof(5, 23).await, (false, true, false));
+    // Another page of that artist lists a release of the other: its own albums
+    // cannot move, and it does not spoil the right page.
+    assert_eq!(proof(5, 25).await, (false, false, true));
+    // MusicBrainz's own record needs no page, and is not the other artist's.
+    assert_eq!(proof(5, 12).await, (true, false, false));
+    assert_eq!(proof(6, 12).await, (false, false, false));
+    running.stop().await;
+}

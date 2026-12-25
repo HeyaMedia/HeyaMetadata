@@ -41,6 +41,7 @@ pub mod recordings;
 pub(crate) mod save;
 pub mod screen;
 mod seed;
+pub mod shop_proof;
 pub(crate) mod store_search;
 pub mod suggestions;
 pub mod sync;

@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use heya_metadata_api::{ArtistMemberships, ArtistVideos};
+use heya_metadata_api::{ArtistMemberships, ArtistVideos, MoveProof};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -35,6 +35,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("artistMemberships").summary("Read band members and groups")
             .description("MusicBrainz memberships with instruments and periods. Discogs members fill in for a group that MusicBrainz lists none for. Reads saved data and the local mirror only.")
             .response::<200,Json<ArtistMemberships>>()))
+        .api_route("/v1/artists/{id}/move-proof",get_with(move_proof,|op|shared::authenticated("Music",op)
+            .id("artistMoveProof").summary("Judge whether an album record is this artist's")
+            .description("For a media server that would move an album between artists of one name. Says whether MusicBrainz credits the record to the artist, and whether releases that MusicBrainz credits prove or dispute the artist's shop pages. Releases made from a shop do not count. Reads saved data only.")
+            .response::<200,Json<MoveProof>>()))
         .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::authenticated("Music",op)
             .id("artistVideos").summary("Read an artist's official videos")
             .description("MusicBrainz video recordings with a YouTube link. Reads saved data and the local mirror only.")
@@ -114,6 +118,31 @@ async fn memberships(
         .map_err(ApiError::unavailable)?;
     graph::members::read(&pool, id)
         .await?
+        .map(Json)
+        .ok_or_else(missing)
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MoveQuery {
+    /// The album or release record that would move.
+    record: Uuid,
+}
+
+async fn move_proof(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<RecommendationIdentity>,
+    Query(query): Query<MoveQuery>,
+) -> Result<Json<MoveProof>, ApiError> {
+    let artist = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let record = crate::catalog::access::open_id(&pool, query.record)
+        .await
+        .map_err(ApiError::unavailable)?;
+    crate::catalog::shop_proof::read(&pool, artist, record)
+        .await
+        .map_err(ApiError::unavailable)?
         .map(Json)
         .ok_or_else(missing)
 }
