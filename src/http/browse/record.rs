@@ -671,19 +671,6 @@ fn metadata(
             if !t.isrcs.is_empty() {
                 rows.push(("ISRC", t.isrcs.join(", ")))
             }
-            if let Some(l) = &r.lyrics {
-                rows.push((
-                    "LRCLIB",
-                    if l.instrumental {
-                        "Instrumental"
-                    } else if l.synced_sha256.is_some() {
-                        "Synced lyrics"
-                    } else {
-                        "Plain lyrics"
-                    }
-                    .into(),
-                ))
-            }
         }
         Detail::Work(w) => {
             add(&mut rows, "Type", &w.category);

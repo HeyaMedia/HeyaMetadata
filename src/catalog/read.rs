@@ -731,12 +731,6 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
              WHERE item_id=ANY($1) ORDER BY item_id,position,key",
         ),
         part(
-            "lyrics",
-            "SELECT DISTINCT ON (item_id) item_id,json_build_array(item_id,key,instrumental,
-               encode(plain_checksum,'hex'),encode(synced_checksum,'hex')) AS row
-             FROM lyrics WHERE item_id=ANY($1) ORDER BY item_id,provider,key",
-        ),
-        part(
             "releases",
             "SELECT json_build_array(c.item_id,t.code,c.date,c.certification,f.code) AS row
              FROM country_releases c
@@ -788,7 +782,6 @@ struct Facts {
     genres: Vec<Row<(i32, String, String, String)>>,
     websites: Vec<Row<(i32, String, String, String)>>,
     videos: Vec<Row<(i32, String, String, String, Option<String>, String)>>,
-    lyrics: Vec<Row<(i32, String, bool, Option<String>, Option<String>)>>,
     releases: Vec<Row<(i32, String, Option<String>, Option<String>, Option<String>)>>,
     offers: Vec<Offer>,
     numbers: Vec<Row<(i32, String, i32, String, String)>>,
@@ -922,11 +915,7 @@ async fn read(
         rows(facts.websites),
         rows(facts.videos),
     );
-    let (lyrics, releases, numbers) = (
-        rows(facts.lyrics),
-        rows(facts.releases),
-        rows(facts.numbers),
-    );
+    let (releases, numbers) = (rows(facts.releases), rows(facts.numbers));
 
     // Targets of links, and the shows that seasons and episodes belong to.
     let pointed: Vec<i32> = edges
@@ -972,7 +961,6 @@ async fn read(
     let mut genres = group(genres, |r| r.0);
     let mut websites = group(websites, |r| r.0);
     let mut videos = group(videos, |r| r.0);
-    let mut lyrics = group(lyrics, |r| r.0);
     let mut releases = group(releases, |r| r.0);
     let mut offers = group(offers, |r| r.item_id);
     let numbers = group(numbers, |r| r.0);
@@ -1715,14 +1703,8 @@ async fn read(
             names: known,
             date: head.date.or(shop_date),
             genres: genre_names,
-            lyrics: lyrics.remove(&id).and_then(|mut l| l.pop()).map(
-                |(_, key, instrumental, plain, synced)| Lyrics {
-                    id: key,
-                    instrumental,
-                    plain_sha256: plain,
-                    synced_sha256: synced,
-                },
-            ),
+            // The media server has the lyrics itself.
+            lyrics: None,
             metrics: BTreeMap::new(),
             ratings: scores
                 .remove(&id)

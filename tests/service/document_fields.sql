@@ -95,8 +95,6 @@ INSERT INTO tracks(release_id,disc_id,song_id,artist_credit_id,length_ms,positio
 VALUES(1004,30001,1005,30001,180000,1,'1','Anchor');
 INSERT INTO labels(item_id) VALUES(1042);
 INSERT INTO release_labels(release_id,label_id,position,catalog_number) VALUES(1004,1042,1,'CAT-1');
-INSERT INTO lyrics(item_id,instrumental,provider,key,plain_checksum,synced_checksum)
-VALUES(1005,false,'lrclib','1',decode(repeat('ab',32),'hex'),decode(repeat('cd',32),'hex'));
 INSERT INTO link_types(id,from_kind,to_kind,musicbrainz_id,name)
 VALUES(30001,'artist','artist',gen_random_uuid(),'collaboration');
 INSERT INTO links(id,from_id,to_id,from_position,to_position,type_id) VALUES(30001,1001,1002,1,1,30001);

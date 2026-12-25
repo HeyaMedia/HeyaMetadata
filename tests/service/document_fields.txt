@@ -1261,10 +1261,6 @@ song.ids.tmdb
 song.ids.tvmaze
 song.ids.wikidata
 song.language
-song.lyrics.id
-song.lyrics.instrumental
-song.lyrics.plain_sha256
-song.lyrics.synced_sha256
 song.overview
 song.policy
 song.ratings[].scale
