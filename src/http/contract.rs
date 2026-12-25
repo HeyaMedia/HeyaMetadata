@@ -100,6 +100,8 @@ fn document(op: &mut Operation) {
         .and_then(|b| b.content.get_mut("application/json"))
     {
         media.example = match id {
+            "exchange" => Some(json!({"receipts":[RECEIPT]})),
+            "musicCredits" => Some(json!({"recordings":[ID],"releases":[]})),
             "discover" => {
                 for item in kind_examples() {
                     named(media, item.kind, item.title, item.discovery());
@@ -917,6 +919,30 @@ fn example(id: &str, status: u16) -> Option<Value> {
             json!({"artist_id":ID,"videos":[{"youtube":"abcdefghijk","title":"Harbor","recording":ID,
             "featured":false}]}),
         ),
+        "barcodeReleases" => wire::<heya_metadata_api::BarcodeReleases>(
+            json!({"releases":[{"id":RELEASE,"group":null,"title":"Harbor","artists":["Nobody Special"]}]}),
+        ),
+        "recordingVersions" => wire::<heya_metadata_api::RecordingVersions>(
+            json!({"recordings":[{"id":ID,"title":"Harbor","disambiguation":"live","length_ms":201000,
+            "albums":["Harbor Nights"]}]}),
+        ),
+        "albumEditions" => wire::<heya_metadata_api::ReleaseEditions>(
+            json!({"editions":[{"id":RELEASE,"title":"Harbor","songs":[{"title":"Harbor","disc":1,
+            "position":1,"duration_ms":201000}]}],"more":false}),
+        ),
+        "searchAlbumEditions" => {
+            wire::<heya_metadata_api::EditionsSearch>(json!({"state":"pending"}))
+        }
+        "musicCredits" => wire::<heya_metadata_api::CreditPage>(
+            json!({"recordings":{(ID):{"credits":[{"role":"producer","attributes":[],"name":"Nobody Special",
+            "artist":RELEASE}],"works":[]}},"releases":{}}),
+        ),
+        "exchange" => wire::<heya_metadata_api::ExchangePage>(json!({})),
+        "stoppedProviders" => json!([]),
+        "viewingOrders" => json!({"collections":[]}),
+        "subtitleAccount" => json!({"configured":true,"working":true,"downloads_left":5,
+            "reset_seconds":3600,"error":null}),
+        "document" => json!({"id":ID,"language":"en-US","version":"1","items":[]}),
         "catalogBulk" => json!({
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
@@ -1044,8 +1070,15 @@ mod tests {
             for op in methods.as_object().unwrap().values() {
                 let id = op["operationId"].as_str().unwrap();
                 assert!(operation_ids.insert(id), "{id}");
-                if path.starts_with("/v1/") {
-                    assert_eq!(op["security"], serde_json::json!([{"serverToken":[]}]));
+                // A document's address is public, so that it can be cached anywhere.
+                if path.starts_with("/v1/documents/") {
+                    assert!(op["security"].is_null(), "{id}");
+                } else if path.starts_with("/v1/") {
+                    assert_eq!(
+                        op["security"],
+                        serde_json::json!([{"serverToken":[]}]),
+                        "{id}"
+                    );
                 }
                 let params = op["parameters"].as_array();
                 assert_eq!(
@@ -1089,6 +1122,19 @@ mod tests {
                         "LinkPage" => validate!(LinkPage),
                         "ChangePage" => validate!(ChangePage),
                         "Discography" => validate!(Discography),
+                        "ClientLimits" => validate!(ClientLimits),
+                        "Document" => validate!(Document),
+                        "ViewingOrders" => validate!(ViewingOrders),
+                        "SubtitleAccount" => validate!(subtitles::SubtitleAccount),
+                        "array" if id == "stoppedProviders" => validate!(Vec<StoppedProvider>),
+                        "Exchange" => validate!(Exchange),
+                        "ExchangePage" => validate!(ExchangePage),
+                        "CreditRequest" => validate!(CreditRequest),
+                        "CreditPage" => validate!(CreditPage),
+                        "BarcodeReleases" => validate!(BarcodeReleases),
+                        "RecordingVersions" => validate!(RecordingVersions),
+                        "ReleaseEditions" => validate!(ReleaseEditions),
+                        "EditionsSearch" => validate!(EditionsSearch),
                         "ArtistMemberships" => validate!(ArtistMemberships),
                         "ArtistVideos" => validate!(ArtistVideos),
                         "Snapshot" => validate!(Snapshot),
@@ -1129,7 +1175,8 @@ mod tests {
                         "{id} {status}"
                     );
                     let media = &res["content"]["application/json"];
-                    if path.starts_with("/v1/") {
+                    // The public documents set their own caching, undeclared here.
+                    if path.starts_with("/v1/") && !path.starts_with("/v1/documents/") {
                         assert_eq!(res["headers"]["Cache-Control"]["required"], true, "{id}");
                         if !media.is_null() {
                             for body in examples(media) {
