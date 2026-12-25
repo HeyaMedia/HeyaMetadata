@@ -145,8 +145,15 @@ async fn a_listed_store_album_moves_and_comes_back() {
              ('00000000-0000-4000-8000-000000000002','artist','Same Name'),
              ('00000000-0000-4000-8000-000000000003','artist','Same Name');
          INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
-         INSERT INTO external_ids(item_id,kind,provider,value)
-             SELECT id,'artist','musicbrainz',uuid::text FROM items WHERE kind='artist';
+         -- As most MusicBrainz records, with no row in external_ids.
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE kind='artist';
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('00000000-0000-3000-8000-000000000004','release','Old Record');
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE title='Old Record';
+         INSERT INTO releases(item_id,artist_credit_id)
+             SELECT id,1000000 FROM items WHERE title='Old Record';
          INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
              SELECT 1000000,id,0,'Same Name (printed)' FROM items
              WHERE uuid='00000000-0000-4000-8000-000000000002';
@@ -155,6 +162,7 @@ async fn a_listed_store_album_moves_and_comes_back() {
     )
     .await;
     let owner = "SELECT right(a.uuid::text,1)||' '||n.name FROM releases r
+         JOIN items i ON i.id=r.item_id AND i.title='Shop Album'
          JOIN artist_credit_names n USING(artist_credit_id) JOIN items a ON a.id=n.artist_id";
     let folder = std::env::temp_dir().join(format!("heya-move-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&folder).unwrap();
@@ -177,6 +185,28 @@ async fn a_listed_store_album_moves_and_comes_back() {
             .trim(),
         "3"
     );
+
+    // A MusicBrainz release on a list is refused, and every bad line is named.
+    let bad = folder.join("bad");
+    std::fs::write(
+        &bad,
+        "00000000-0000-3000-8000-000000000004 00000000-0000-4000-8000-000000000003
+         00000000-0000-7000-8000-000000000001 00000000-0000-7000-8000-000000000001\n",
+    )
+    .unwrap();
+    let refused = service
+        .cli_output(&["move-albums", bad.to_str().unwrap()])
+        .await;
+    assert!(!refused.status.success());
+    let said = [refused.stdout, refused.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    for line in [
+        "000000000004 is not a store",
+        "is not a MusicBrainz artist",
+        "2 lines fail",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
 
     service.cli(&["move-albums", "--back", saved]).await;
     assert_eq!(db.sql(owner).await.trim(), "2 Same Name (printed)");

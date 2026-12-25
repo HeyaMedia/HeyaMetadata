@@ -35,24 +35,38 @@ struct Album {
     artist_uuid: Uuid,
 }
 
+/// Whether MusicBrainz holds the item. Its own ID in `external_ids` does not
+/// say so: most of its records have no such row.
+macro_rules! musicbrainz {
+    ($item:literal) => {
+        concat!(
+            "EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=",
+            $item,
+            ")"
+        )
+    };
+}
+
 /// The release, when a store made it, with its first credited artist.
-async fn album(tx: &mut Transaction<'_, Postgres>, release: Uuid) -> Result<Album> {
-    sqlx::query_as(
+async fn album(tx: &mut Transaction<'_, Postgres>, release: Uuid) -> Result<Option<Album>> {
+    Ok(sqlx::query_as(concat!(
         "SELECT i.id,i.title,r.artist_credit_id AS credit,a.id AS artist_id,
              a.title AS artist,a.uuid AS artist_uuid
          FROM items i
          JOIN releases r ON r.item_id=i.id
          JOIN artist_credit_names n ON n.artist_credit_id=r.artist_credit_id AND n.position=0
          JOIN items a ON a.id=n.artist_id
-         WHERE i.uuid=$1 AND i.kind='release'
-           AND NOT EXISTS (SELECT FROM external_ids x
-               WHERE x.item_id=i.id AND x.provider='musicbrainz')
-         FOR UPDATE OF r",
-    )
+         WHERE i.uuid=$1 AND i.kind='release' AND NOT ",
+        musicbrainz!("i.id"),
+        " FOR UPDATE OF r",
+    ))
     .bind(release)
     .fetch_optional(&mut **tx)
-    .await?
-    .with_context(|| format!("{release} is not a store release with an artist"))
+    .await?)
+}
+
+fn not_a_store_album(release: Uuid) -> String {
+    format!("{release} is not a store release with an artist")
 }
 
 /// Tell servers about the albums and the artists whose lists changed.
@@ -67,24 +81,31 @@ async fn tell(tx: &mut Transaction<'_, Postgres>, mut items: Vec<i32>) -> Result
 /// first, in the form that [`put_back`] reads.
 pub(crate) async fn move_albums(pool: &PgPool, list: &Path, before: Option<&Path>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let mut file = before
-        .map(|path| {
-            std::fs::File::create_new(path).with_context(|| format!("create {}", path.display()))
-        })
-        .transpose()?;
-    let (mut touched, mut moved) = (Vec::new(), 0u64);
+    // Every line is checked before anything is written, and each that fails
+    // is named.
+    let (mut moves, mut failed) = (Vec::new(), Vec::new());
     for (release, target) in pairs(list)? {
-        let album = album(&mut tx, release).await?;
-        let target: Uuid = target.parse()?;
-        let (artist_id, artist): (i32, String) = sqlx::query_as(
-            "SELECT i.id,i.title FROM items i JOIN artists t ON t.item_id=i.id
-             WHERE i.uuid=$1 AND EXISTS (SELECT FROM external_ids x
-                   WHERE x.item_id=i.id AND x.provider='musicbrainz')",
-        )
-        .bind(target)
-        .fetch_optional(&mut *tx)
-        .await?
-        .with_context(|| format!("{target} is not a MusicBrainz artist"))?;
+        let Some(album) = album(&mut tx, release).await? else {
+            failed.push(not_a_store_album(release));
+            continue;
+        };
+        let artist: Option<(i32, String)> = match target.parse::<Uuid>() {
+            Ok(target) => {
+                sqlx::query_as(concat!(
+                    "SELECT i.id,i.title FROM items i JOIN artists t ON t.item_id=i.id
+                     WHERE i.uuid=$1 AND ",
+                    musicbrainz!("i.id")
+                ))
+                .bind(target)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Err(_) => None,
+        };
+        let Some((artist_id, artist)) = artist else {
+            failed.push(format!("{release}: {target} is not a MusicBrainz artist"));
+            continue;
+        };
         if artist_id == album.artist_id {
             println!("{release} {}: already with {artist}", album.title);
             continue;
@@ -93,7 +114,23 @@ pub(crate) async fn move_albums(pool: &PgPool, list: &Path, before: Option<&Path
             "{release} {}: {} {} -> {artist} {target}",
             album.title, album.artist, album.artist_uuid
         );
-        moved += 1;
+        moves.push((release, album, artist_id));
+    }
+    for line in &failed {
+        println!("{line}");
+    }
+    ensure!(
+        failed.is_empty(),
+        "{} lines fail; nothing was written",
+        failed.len()
+    );
+    let mut file = before
+        .map(|path| {
+            std::fs::File::create_new(path).with_context(|| format!("create {}", path.display()))
+        })
+        .transpose()?;
+    let (mut touched, moved) = (Vec::new(), moves.len());
+    for (release, album, artist_id) in moves {
         let Some(file) = &mut file else {
             continue;
         };
@@ -140,7 +177,9 @@ pub(crate) async fn put_back(pool: &PgPool, before: &Path) -> Result<()> {
     let mut tx = pool.begin().await?;
     let (mut touched, mut restored) = (Vec::new(), 0u64);
     for (release, credit) in pairs(before)? {
-        let album = album(&mut tx, release).await?;
+        let album = album(&mut tx, release)
+            .await?
+            .with_context(|| not_a_store_album(release))?;
         let credit: i32 = credit.parse()?;
         let former: Option<i32> = sqlx::query_scalar(
             "SELECT artist_id FROM artist_credit_names WHERE artist_credit_id=$1 AND position=0",
