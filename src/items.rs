@@ -524,6 +524,18 @@ pub(crate) async fn merge(tx: &mut Transaction<'_, Postgres>, from: i32, into: i
     let (old, new) = (of(from)?, of(into)?);
     ensure!(old.2 == new.2, "items of different kinds are not one thing");
 
+    // Only one episode can hold a place. So `from` lets go of it, by a number
+    // that no season has, before `into` takes it if it has none of its own.
+    for sql in [
+        "UPDATE episodes SET number=-1-number
+         WHERE item_id=$1 AND NOT EXISTS (SELECT FROM episodes WHERE item_id=$2)",
+        "INSERT INTO episodes SELECT r.* FROM episodes o,
+             jsonb_populate_record(NULL::episodes, to_jsonb(o)
+                 ||jsonb_build_object('item_id',$2::int,'number',-1-o.number)) r
+         WHERE o.item_id=$1 AND o.number<0 ON CONFLICT DO NOTHING",
+    ] {
+        update(tx, sql.to_owned(), from, into).await?;
+    }
     for name in KINDS {
         update(
             tx,

@@ -479,3 +479,51 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
     assert_eq!(db.sql(numbers).await, "15 1/7");
     assert_eq!(db.sql(heard).await, "A Show");
 }
+
+/// AniDB's episode holds the place, and TMDB's stands beside the season. As one
+/// they keep the place, its numbers and the UUID that the files are on.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_episode_without_a_place_takes_that_of_its_twin() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE VALUES(1,'show','A Show'),
+           (3,'season','Season 1'),(10,'episode','Eins'),(11,'episode','Zwei'),(20,'episode','One');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(3,1,1);
+         INSERT INTO episodes(item_id,season_id,number) VALUES(10,3,1),(11,3,2);
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+           (10,'episode','anidb','900'),(20,'episode','tmdb','500'),
+           (20,'episode','tmdb_order','9/1/1');
+         INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
+           VALUES(10,'thexem','tvdb',1,'1')",
+    )
+    .await;
+    let uuid = async |id: u32| {
+        let uuid = db
+            .sql(&format!("SELECT uuid FROM items WHERE id={id}"))
+            .await;
+        uuid.trim().to_owned()
+    };
+    let (placed, loose) = (uuid(10).await, uuid(20).await);
+    service
+        .cli(&["catalog", "correct", "merge", &placed, "--target", &loose])
+        .await;
+    let left = db
+        .sql(
+            "SELECT string_agg(e.item_id||':'||e.number||':'||coalesce(n.number,'-'),' '
+                 ORDER BY e.number)
+             FROM episodes e LEFT JOIN episode_numbers n ON n.episode_id=e.item_id",
+        )
+        .await;
+    assert_eq!(left.trim(), "20:1:1 11:2:-");
+    let ids =
+        "SELECT string_agg(provider,' ' ORDER BY provider) FROM external_ids WHERE item_id=20";
+    assert_eq!(db.sql(ids).await.trim(), "anidb tmdb tmdb_order");
+    let merged =
+        "SELECT count(*) FROM item_merges m JOIN items i ON i.uuid=m.new_uuid WHERE i.id=20";
+    assert_eq!(db.sql(merged).await.trim(), "1");
+}
