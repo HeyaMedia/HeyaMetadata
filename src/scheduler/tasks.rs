@@ -43,8 +43,18 @@ impl Worker<Task> for Maintenance {
         let (outcome, affected, delivery) = match result {
             Some(Ok(Ok(n))) => ("completed", n, WorkOutcome::Complete),
             None => ("cancelled", None, WorkOutcome::Cancel),
-            _ => {
-                tracing::warn!(task = name, job_id = job.id(), "scheduled task failed");
+            Some(Ok(Err(error))) => {
+                tracing::warn!(task = name, job_id = job.id(), error = %crate::redact::error(&error),
+                    "scheduled task failed");
+                ("failed", None, WorkOutcome::Discard)
+            }
+            Some(Err(_)) => {
+                tracing::warn!(
+                    task = name,
+                    job_id = job.id(),
+                    error = "over its time limit",
+                    "scheduled task failed"
+                );
                 ("failed", None, WorkOutcome::Discard)
             }
         };

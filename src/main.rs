@@ -10,6 +10,7 @@ mod lead;
 mod limits;
 mod movies;
 mod musicbrainz;
+mod redact;
 mod response_body;
 mod scheduler;
 mod sources;

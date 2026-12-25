@@ -106,6 +106,70 @@ async fn admit(pool: &PgPool, provider: &str, only: Option<i32>) -> sqlx::Result
     }
 }
 
+/// The longest that a claim waits to send its next request.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Wait for the provider's next start and take it, for a request that no claim
+/// covers. False when it is paused, off, or resting for longer than `patience`.
+pub(super) async fn turn(pool: &PgPool, provider: &str, patience: Duration) -> sqlx::Result<bool> {
+    let started = Instant::now();
+    loop {
+        let taken = sqlx::query(
+            "UPDATE providers SET next_start_at=clock_timestamp()+interval_ms*interval '1 millisecond'
+             WHERE provider=$1 AND NOT paused AND next_start_at<=clock_timestamp()
+               AND coalesce(blocked_until<=clock_timestamp(),true)",
+        )
+        .bind(provider)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if taken > 0 {
+            return Ok(true);
+        }
+        let wait: Option<f64> = sqlx::query_scalar(
+            "SELECT CASE WHEN paused OR blocked_until='infinity' THEN NULL
+               ELSE extract(epoch FROM greatest(next_start_at,coalesce(blocked_until,next_start_at))
+                 -clock_timestamp())::float8 END
+             FROM providers WHERE provider=$1",
+        )
+        .bind(provider)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        match wait {
+            Some(wait) if started.elapsed().as_secs_f64() + wait <= patience.as_secs_f64() => {
+                tokio::time::sleep(Duration::from_secs_f64(wait.max(0.05))).await;
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// Keep a provider closed for the time that it asks for.
+pub(super) async fn rest(
+    pool: &PgPool,
+    provider: &str,
+    seconds: u64,
+    reason: &str,
+    // It refused again after a rest: the same stop goes on.
+    again: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE providers SET next_start_at=greatest(next_start_at,now()+make_interval(secs=>$2)),
+           reason=$3,
+           reason_since=CASE WHEN reason=$3 AND ($4 OR next_start_at>now()+interval '5 seconds')
+             THEN reason_since ELSE now() END
+         WHERE provider=$1",
+    )
+    .bind(provider)
+    .bind(seconds as f64)
+    .bind(reason)
+    .bind(again)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Providers with work that could start now.
 async fn due(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
@@ -218,12 +282,11 @@ async fn execute(
             };
             let continuation = next.clone();
             throttle(pool, &claim, &reply).await?;
-            let wait: i32 =
-                sqlx::query_scalar("SELECT interval_ms FROM providers WHERE provider=$1")
-                    .bind(&key.provider)
-                    .fetch_one(pool)
-                    .await?;
-            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+            if !turn(pool, &key.provider, PATIENCE).await? {
+                // It is closed now. The claim asks again from the start.
+                reply.outcome = Outcome::Limited(PATIENCE.as_secs());
+                return settle(pool, &claim, reply, false).await;
+            }
             reply = provider
                 .load(
                     pool,
@@ -296,24 +359,13 @@ async fn throttle(pool: &PgPool, claim: &Claim, reply: &Reply) -> Result<bool> {
         _ => reply.hold,
     };
     if let Some(seconds) = delay {
-        sqlx::query(
-            "UPDATE providers SET next_start_at=greatest(next_start_at,now()+make_interval(secs=>$2)),
-               reason=$3,
-               reason_since=CASE WHEN reason=$3 AND ($4 OR next_start_at>now()+interval '5 seconds')
-                 THEN reason_since ELSE now() END
-             WHERE provider=$1",
-        )
-        .bind(provider)
-        .bind(seconds as f64)
-        .bind(match reply.outcome {
+        let reason = match reply.outcome {
             Outcome::Denied(_) => "requests_refused",
             Outcome::Parked(code, _) => code,
             _ => "rate_limited",
-        })
-        // It refused again after a rest: the same stop goes on.
-        .bind(closed.is_some_and(|(_, again)| again))
-        .execute(pool)
-        .await?;
+        };
+        let again = closed.is_some_and(|(_, again)| again);
+        rest(pool, provider, seconds, reason, again).await?;
     } else if matches!(reply.outcome, Outcome::Unauthorized) {
         sqlx::query(
             "UPDATE providers SET paused=true,reason='key_rejected',reason_since=now()

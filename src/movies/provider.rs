@@ -85,6 +85,7 @@ fn keyless(provider: &str) -> bool {
             | "coverart"
             | "deezer"
             | "kitsu"
+            | "listenbrainz"
             | "lrclib"
             | "musicbrainz"
             | "openopus"
@@ -187,7 +188,11 @@ impl Provider {
                     Outcome::Found(Box::new(Payload { movie: None, facts }))
                 }
                 Ok(None) => Outcome::Missing,
-                Err(_) => Outcome::Parked("mapping_unavailable", 300),
+                Err(error) => {
+                    tracing::warn!(key = %key.external, error = %crate::redact::error(&error),
+                        "could not read the anime lists");
+                    Outcome::Parked("mapping_unavailable", 300)
+                }
             };
         }
         let mut youtube_song = None;
@@ -348,7 +353,9 @@ impl Provider {
                 return Outcome::Limited(retry_after(after));
             }
             status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                if keyless(&key.provider) =>
+                if keyless(&key.provider)
+                    // Public previews are all that is asked without a client.
+                    || key.provider == "spotify" && self.spotify_id.is_none() && !self.fixture =>
             {
                 return Outcome::Denied(status.as_u16());
             }

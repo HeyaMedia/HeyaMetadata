@@ -3,6 +3,7 @@
 //! the best known of them; these numbers are there to tell which one that is.
 
 use super::Provider;
+use crate::movies::worker::{rest, turn};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -15,6 +16,8 @@ const PAGE: i64 = 500;
 /// The most that ListenBrainz answers in one request.
 const ASKED: usize = 1000;
 const STEP: Duration = Duration::from_secs(30);
+/// ListenBrainz's row in `providers`, which holds its gap, pause and rest.
+const GATE: &str = "listenbrainz";
 /// Steps to wait after the last page, before the first is looked at again.
 const REST: u32 = 120;
 
@@ -80,6 +83,10 @@ impl Provider {
         .fetch_one(pool)
         .await?;
         for asked in due.chunks(ASKED) {
+            // Closed: this page is looked at again in a later step.
+            if !turn(pool, GATE, STEP).await? {
+                return Ok(Some(after.to_owned()));
+            }
             let response = self
                 .client
                 .post(format!(
@@ -94,6 +101,16 @@ impl Provider {
                 .send()
                 .await?;
             let status = response.status();
+            if matches!(status.as_u16(), 401 | 403 | 429 | 503) {
+                let after_header = response.headers().get(reqwest::header::RETRY_AFTER);
+                let (seconds, reason) = match status.as_u16() {
+                    401 | 403 => (300, "requests_refused"),
+                    _ => (super::retry_after(after_header), "rate_limited"),
+                };
+                rest(pool, GATE, seconds, reason, false).await?;
+                tracing::warn!(%status, seconds, "ListenBrainz wants no requests now");
+                return Ok(Some(after.to_owned()));
+            }
             ensure!(status.is_success(), "ListenBrainz answered {status}");
             let counted: Vec<Counted> = serde_json::from_slice(&response.bytes().await?)
                 .context("ListenBrainz sent another form of answer")?;
