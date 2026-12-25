@@ -689,9 +689,9 @@ const PASSES: [&str; 4] = [
         'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
-/// Write a change row for each typed store release, a tenth of a minute's
-/// share at a time. A told release is newer than `before`, so a run that
-/// stopped goes on where it was.
+/// Write a change row for each typed store release, or for every record of a
+/// list, a tenth of a minute's share at a time. A told record is newer than
+/// `before`, so a run that stopped goes on where it was.
 pub async fn announce_release_types(
     pool: &PgPool,
     before: &str,
@@ -716,12 +716,16 @@ pub async fn announce_release_types(
         if share == 0 {
             break;
         }
-        let ids: Vec<i32> = sqlx::query_scalar(
+        let ids: Vec<i32> = sqlx::query_scalar(if listed.is_some() {
+            "SELECT i.id FROM items i
+                 WHERE i.id>$1 AND i.changed_at<$2::timestamptz AND i.uuid=ANY($3)
+                 ORDER BY i.id LIMIT $4"
+        } else {
             "SELECT r.item_id FROM releases r JOIN items i ON i.id=r.item_id
-             WHERE r.item_id>$1 AND r.type_id IS NOT NULL AND r.album_id IS NULL
-               AND i.changed_at<$2::timestamptz AND ($3::uuid[] IS NULL OR i.uuid=ANY($3))
-             ORDER BY r.item_id LIMIT $4",
-        )
+                 WHERE r.item_id>$1 AND r.type_id IS NOT NULL AND r.album_id IS NULL
+                   AND i.changed_at<$2::timestamptz AND $3::uuid[] IS NULL
+                 ORDER BY r.item_id LIMIT $4"
+        })
         .bind(after)
         .bind(before)
         .bind(&listed)

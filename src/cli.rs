@@ -76,7 +76,7 @@ pub enum Command {
         /// 2026-12-25T03:30:00Z. A second run passes over those already told.
         #[arg(long)]
         before: String,
-        /// Only the records listed in this file, one ID a line.
+        /// Instead tell of the records in this file, one ID a line, of any kind.
         #[arg(long)]
         list: Option<std::path::PathBuf>,
         /// Stop after this many releases.
