@@ -137,7 +137,15 @@ fn add_catalog_item(
         duration_ms: row["trackTimeMillis"]
             .as_i64()
             .or_else(|| row["duration"].as_i64().and_then(|n| n.checked_mul(1000))),
-        role: text(&row["record_type"]).or_else(|| text(&row["collectionType"])),
+        role: text(&row["record_type"]).or_else(|| {
+            let said = text(&row["collectionType"])?;
+            // Apple calls every collection an album, also one of one track.
+            Some(match (said.as_str(), row["trackCount"].as_i64()) {
+                ("Album", Some(1..=3)) => "Single".into(),
+                ("Album", Some(4..=6)) => "EP".into(),
+                _ => said,
+            })
+        }),
         position: super::screen::number(&row["trackNumber"])
             .or_else(|| super::screen::number(&row["track_position"])),
         medium: super::screen::number(&row["discNumber"])

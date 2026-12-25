@@ -683,6 +683,85 @@ const PASSES: [&str; 4] = [
         'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
+/// Fill the type of store releases from the kept answers of the stores. Nothing
+/// else is changed, no provider is asked, and what is known is kept.
+pub async fn release_types(pool: &PgPool) -> Result<()> {
+    // Answers are large; a batch of releases stays far under 2,000.
+    const ANSWERS: i64 = 100;
+    const RELEASES: usize = 2000;
+    for provider in ["deezer", "apple"] {
+        let (mut after, mut filled) = (0i32, 0u64);
+        loop {
+            let rows: Vec<(i32, String, Vec<u8>)> = sqlx::query_as(
+                "SELECT s.id,s.key,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+                 WHERE s.id>$1 AND s.provider=$2 ORDER BY s.id LIMIT $3",
+            )
+            .bind(after)
+            .bind(provider)
+            .bind(ANSWERS)
+            .fetch_all(pool)
+            .await?;
+            let Some(last) = rows.last() else { break };
+            after = last.0;
+            let mut said = Vec::new();
+            let claims: Vec<Kept> = sqlx::query_as(
+                "SELECT s.id,s.item_id,s.provider,s.section,s.key,
+                    coalesce(t.code,'und') AS language,s.attempts,a.body
+                 FROM sources s JOIN answers a ON a.source_id=s.id
+                 LEFT JOIN terms t ON t.id=s.language_id WHERE s.id=ANY($1)",
+            )
+            .bind(rows.iter().map(|row| row.0).collect::<Vec<_>>())
+            .fetch_all(pool)
+            .await?;
+            for row in &claims {
+                let body = sources::unpack(&row.body)?;
+                let Outcome::Found(payload) = super::answered(&body, &row.claim.address()) else {
+                    continue;
+                };
+                for link in payload
+                    .facts
+                    .links
+                    .iter()
+                    .filter(|l| l.relation == "release")
+                {
+                    let Some(target) = &link.target else { continue };
+                    if let Some(name) = crate::catalog::save::store_type(link) {
+                        said.push((target.value.clone(), name));
+                    }
+                }
+            }
+            for batch in said.chunks(RELEASES) {
+                let (values, names): (Vec<&str>, Vec<&str>) =
+                    batch.iter().map(|(v, n)| (v.as_str(), *n)).unzip();
+                filled += sqlx::query(
+                    "UPDATE releases r SET type_id=t.id
+                     FROM unnest($1::text[],$2::text[]) u(value,name), external_ids x, terms t
+                     WHERE x.provider=$3 AND x.value=u.value AND x.kind='release'
+                       AND r.item_id=x.item_id AND r.album_id IS NULL AND r.type_id IS NULL
+                       AND t.family='album type' AND t.name=u.name",
+                )
+                .bind(values)
+                .bind(names)
+                .bind(provider)
+                .execute(pool)
+                .await?
+                .rows_affected();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            println!("{provider} · through source {after} · {filled} filled");
+        }
+        let empty: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM external_ids x JOIN releases r ON r.item_id=x.item_id
+             WHERE x.provider=$1 AND x.kind='release' AND r.album_id IS NULL AND r.type_id IS NULL",
+        )
+        .bind(provider)
+        .fetch_one(pool)
+        .await?;
+        println!("{provider}: {filled} filled, {empty} store releases without a type");
+    }
+    Ok(())
+}
+
 /// Parse the kept answers again and save them. No provider is asked.
 pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) -> Result<()> {
     const BATCH: i64 = 1000;

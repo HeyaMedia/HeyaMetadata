@@ -1602,6 +1602,9 @@ async fn discography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Res
                 .map(|f| (f.1, vec![(item.id, name.clone())]))
                 .collect();
             credit_lines(tx, table, &made).await?;
+            if relation == "release" {
+                changed += release_types(tx, &found).await?;
+            }
             let latest = of.iter().filter_map(|l| day(l.date.as_deref())).max();
             changed += sqlx::query(
                 "UPDATE artists SET latest_release=$2 WHERE item_id=$1
@@ -1621,6 +1624,45 @@ async fn discography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Res
         changed += track_list(tx, item, &tracks).await?;
     }
     Ok(changed)
+}
+
+/// Album, single or EP, as a store says it of a release it lists. The names are
+/// those of the album types; stores have no name for a compilation.
+pub(crate) fn store_type(link: &Link) -> Option<&'static str> {
+    let title = link.title.to_lowercase();
+    if title.ends_with(" - single") {
+        return Some("Single");
+    }
+    if title.ends_with(" - ep") {
+        return Some("EP");
+    }
+    match link.role.as_deref()?.to_lowercase().as_str() {
+        "single" => Some("Single"),
+        "ep" => Some("EP"),
+        "album" | "compile" | "compilation" => Some("Album"),
+        _ => None,
+    }
+}
+
+/// Keep the types on the releases that have no release group to say it.
+async fn release_types(tx: &mut Tx<'_>, found: &[(&Link, i32)]) -> Result<u64> {
+    let (ids, names): (Vec<i32>, Vec<&str>) = found
+        .iter()
+        .filter_map(|f| Some((f.1, store_type(f.0)?)))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "UPDATE releases r SET type_id=t.id FROM unnest($1::int[],$2::text[]) u(id,name), terms t
+         WHERE r.item_id=u.id AND r.album_id IS NULL AND t.family='album type' AND t.name=u.name
+           AND r.type_id IS DISTINCT FROM t.id",
+    )
+    .bind(ids)
+    .bind(names)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
 }
 
 /// The tracks of a release that MusicBrainz does not have.

@@ -58,7 +58,7 @@ LEFT JOIN items p ON p.id=e.album_id
 LEFT JOIN musicbrainz_records mr ON mr.item_id=i.id
 LEFT JOIN releases r ON r.item_id=i.id
 LEFT JOIN albums al ON al.item_id=coalesce(e.album_id,i.id)
-LEFT JOIN terms primary_type ON primary_type.id=al.type_id
+LEFT JOIN terms primary_type ON primary_type.id=coalesce(al.type_id,r.type_id)
 LEFT JOIN terms secondary ON secondary.id=al.other_type_ids[1]
 LEFT JOIN artwork picture ON picture.id=i.image_id
 LEFT JOIN LATERAL (

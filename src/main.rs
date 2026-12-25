@@ -84,6 +84,7 @@ async fn start() -> Result<()> {
         Command::Reparse { provider, limit } => {
             movies::reparse(&pool, provider.as_deref(), limit).await?;
         }
+        Command::ReleaseTypes => movies::release_types(&pool).await?,
         Command::PictureVotes { limit, per_minute } => {
             movies::picture_votes(&pool, limit, per_minute).await?;
         }
