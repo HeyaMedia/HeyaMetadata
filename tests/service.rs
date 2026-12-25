@@ -18,6 +18,8 @@ mod mirror;
 mod numbers;
 #[path = "service/idle.rs"]
 mod opt_in;
+#[path = "service/part_releases.rs"]
+mod part_releases;
 #[path = "service/people_join.rs"]
 mod people_join;
 #[path = "service/previews.rs"]

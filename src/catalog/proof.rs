@@ -212,7 +212,7 @@ async fn other_programme(tx: &mut Tx<'_>, facts: &Facts, record: i32) -> Result<
     let shop: Vec<Option<i64>> = facts
         .links
         .iter()
-        .filter(|l| l.relation == "track")
+        .filter(|l| l.relation == "store_track")
         .map(|l| l.duration_ms)
         .collect();
     if shop.is_empty() {
@@ -235,8 +235,9 @@ async fn other_programme(tx: &mut Tx<'_>, facts: &Facts, record: i32) -> Result<
 /// single, its one length. An unknown length speaks neither way, and nor does
 /// an empty list.
 fn differ(left: &[Option<i64>], right: &[Option<i64>]) -> bool {
-    // As far as two lengths of one cut are apart.
-    const SAME_CUT_MS: i64 = 3000;
+    // Masters and fades of one song differ by up to a tenth of its length, and
+    // short ones by some seconds.
+    let leeway = |a: i64, b: i64| (a.max(b) / 10).max(3000).unsigned_abs();
     if left.is_empty() || right.is_empty() {
         return false;
     }
@@ -251,7 +252,7 @@ fn differ(left: &[Option<i64>], right: &[Option<i64>]) -> bool {
     let (ours, theirs) = (sorted(left), sorted(right));
     let (mut a, mut b, mut paired) = (0, 0, 0);
     while a < ours.len() && b < theirs.len() {
-        if ours[a].abs_diff(theirs[b]) <= SAME_CUT_MS.unsigned_abs() {
+        if ours[a].abs_diff(theirs[b]) <= leeway(ours[a], theirs[b]) {
             (a, b, paired) = (a + 1, b + 1, paired + 1);
         } else if ours[a] < theirs[b] {
             a += 1;
@@ -285,6 +286,8 @@ mod tests {
             "half"
         );
         assert!(differs(&[157], &[214]), "a single");
+        assert!(!differs(&[213], &[228]), "a tenth");
+        assert!(!differs(&[20], &[23]) && differs(&[20], &[24]), "seconds");
         assert!(differs(&[157], &[157, 214]), "the number");
         assert!(!differs(&[157], &[0]), "unknown");
         assert!(!differs(&[0, 180], &[200, 180]), "unknown");

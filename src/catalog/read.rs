@@ -463,9 +463,22 @@ struct Target {
     likes: Option<i32>,
     providers: Vec<String>,
     values: Vec<String>,
+    disambiguation: Option<String>,
+    /// The titles that shops give a release that MusicBrainz names.
+    shop_titles: Vec<String>,
 }
 
 impl Target {
+    /// Its title as its own record says it.
+    fn named(mut self) -> Self {
+        self.title = super::edition_title::with_edition(
+            std::mem::take(&mut self.title),
+            self.disambiguation.as_deref(),
+            self.shop_titles.iter().map(String::as_str),
+        );
+        self
+    }
+
     fn face(&self) -> u64 {
         let mut hash = std::hash::DefaultHasher::new();
         self.hash(&mut hash);
@@ -493,7 +506,12 @@ SELECT i.id,i.uuid,i.kind::text AS kind,
   ARRAY(SELECT x.provider FROM external_ids x WHERE x.item_id=i.id
     ORDER BY x.provider,x.value) AS providers,
   ARRAY(SELECT x.value FROM external_ids x WHERE x.item_id=i.id
-    ORDER BY x.provider,x.value) AS values
+    ORDER BY x.provider,x.value) AS values,
+  i.disambiguation,
+  ARRAY(SELECT t.title FROM titles t WHERE i.kind='release' AND t.item_id=i.id
+    AND t.type='main' AND t.provider<>'musicbrainz'
+    AND EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
+    ORDER BY array_position($4,t.provider),t.position) AS shop_titles
 FROM items i
 LEFT JOIN artwork a ON a.id=i.image_id
 LEFT JOIN shows sh ON sh.item_id=i.id
@@ -878,7 +896,7 @@ async fn read(
         // Where MusicBrainz names a release, what its shops say of the edition
         // and, without a date of its own, of the date still holds.
         let mut shop_date = None;
-        if head.kind == "release" && names.iter().any(|t| t.provider == "musicbrainz") {
+        if head.kind == "release" && head.musicbrainz {
             let mut shops: Vec<&Title> = names
                 .iter()
                 .filter(|t| t.r#type == "main" && t.provider != "musicbrainz")

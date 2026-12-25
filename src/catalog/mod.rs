@@ -29,6 +29,7 @@ pub mod music;
 pub mod optional;
 mod orders;
 pub(crate) mod pages;
+pub(crate) mod part;
 pub(crate) mod people;
 mod proof;
 pub(crate) mod read;

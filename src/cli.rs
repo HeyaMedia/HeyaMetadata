@@ -105,6 +105,26 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "apply"])]
         back: Option<std::path::PathBuf>,
     },
+    /// Part store releases from the MusicBrainz releases that they were joined
+    /// with, from lines `former-id release-id shop`. No shop is asked. Without
+    /// --apply it only says what would change.
+    PartReleases {
+        #[arg(required_unless_present = "back")]
+        list: Option<std::path::PathBuf>,
+        /// Write the change, saving what stood before to this new file.
+        #[arg(long)]
+        apply: Option<std::path::PathBuf>,
+        /// Put back what such a file holds.
+        #[arg(long, conflicts_with_all = ["list", "apply"])]
+        back: Option<std::path::PathBuf>,
+    },
+    /// Note the shop's date of each MusicBrainz release without one, from the
+    /// kept answers. No provider is asked.
+    ShopDates {
+        /// A new file for what stood before.
+        #[arg(long)]
+        before: std::path::PathBuf,
+    },
     /// Read the votes for pictures from the kept TMDB answers of films, series,
     /// anime and seasons. Nothing else is changed and no provider is asked.
     PictureVotes {

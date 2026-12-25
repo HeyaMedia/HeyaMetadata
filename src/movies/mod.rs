@@ -16,7 +16,8 @@ pub use crate::sources::SourceKey;
 pub use provider::Provider;
 pub(crate) use provider::{Outcome, answered};
 pub use worker::{
-    announce_release_types, fingerprint, park_abandoned, picture_votes, release_types, reparse, run,
+    announce_release_types, fingerprint, park_abandoned, picture_votes, reapply, release_types,
+    reparse, run, shop_dates,
 };
 
 use crate::sources;

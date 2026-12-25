@@ -921,6 +921,53 @@ pub async fn reparse(pool: &PgPool, provider: Option<&str>, limit: Option<i64>) 
     Ok(())
 }
 
+/// Parse the kept answer of one source again and save it.
+pub async fn reapply(pool: &PgPool, source: i32) -> Result<bool> {
+    let row: Kept = sqlx::query_as(
+        "SELECT s.id,s.item_id,s.provider,s.section,s.key,
+            coalesce(t.code,'und') AS language,s.attempts,a.body
+         FROM sources s JOIN answers a ON a.source_id=s.id
+         LEFT JOIN terms t ON t.id=s.language_id WHERE s.id=$1",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await?;
+    again(pool, &row).await
+}
+
+/// Read the kept shop answers of releases that have no date again, so that the
+/// date of the shop is noted. What stood is written to `before`.
+pub async fn shop_dates(pool: &PgPool, before: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+    let found: Vec<(i32, uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT s.id,i.uuid,i.title,
+            (SELECT coalesce(json_agg(t),'[]')::jsonb FROM titles t
+              WHERE t.item_id=i.id AND t.provider=s.provider AND t.type='main')
+         FROM items i JOIN releases r ON r.item_id=i.id
+         JOIN musicbrainz_records m ON m.item_id=i.id
+         JOIN sources s ON s.item_id=i.id AND s.section='release'
+         JOIN answers a ON a.source_id=s.id
+         WHERE i.date IS NULL AND s.provider<>'musicbrainz' ORDER BY s.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut file = std::fs::File::create_new(before)?;
+    for (_, release, title, titles) in &found {
+        writeln!(file, "{release}\t{title}\t{titles}")?;
+    }
+    file.sync_all()?;
+    let mut read = 0;
+    for (source, release, ..) in &found {
+        if reapply(pool, *source).await? {
+            read += 1;
+        } else {
+            println!("{release}: the kept answer cannot be read");
+        }
+    }
+    println!("{read} of {} kept answers read again", found.len());
+    Ok(())
+}
+
 /// Give the saved pictures the votes that their kept TMDB answers hold. An
 /// item whose pictures gained any is named in the change list once per answer.
 pub async fn picture_votes(pool: &PgPool, limit: Option<i64>, per_minute: u32) -> Result<()> {

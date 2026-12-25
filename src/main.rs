@@ -102,6 +102,12 @@ async fn start() -> Result<()> {
             (None, Some(back)) => catalog::move_albums::put_back(&pool, &back).await?,
             (None, None) => unreachable!("the command line asks for one of them"),
         },
+        Command::PartReleases { list, apply, back } => match (list, back) {
+            (Some(list), _) => catalog::part::part(&pool, &list, apply.as_deref()).await?,
+            (None, Some(back)) => catalog::part::put_back(&pool, &back).await?,
+            (None, None) => unreachable!("the command line asks for one of them"),
+        },
+        Command::ShopDates { before } => movies::shop_dates(&pool, &before).await?,
         Command::PictureVotes { limit, per_minute } => {
             movies::picture_votes(&pool, limit, per_minute).await?;
         }
