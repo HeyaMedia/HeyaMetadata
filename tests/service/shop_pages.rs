@@ -130,3 +130,55 @@ async fn a_fetched_album_notes_its_page() {
     worker.stop().await;
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_listed_store_album_moves_and_comes_back() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO artist_credits(id) VALUES (1000000);
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('00000000-0000-7000-8000-000000000001','release','Shop Album'),
+             ('00000000-0000-4000-8000-000000000002','artist','Same Name'),
+             ('00000000-0000-4000-8000-000000000003','artist','Same Name');
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,'artist','musicbrainz',uuid::text FROM items WHERE kind='artist';
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             SELECT 1000000,id,0,'Same Name (printed)' FROM items
+             WHERE uuid='00000000-0000-4000-8000-000000000002';
+         INSERT INTO releases(item_id,artist_credit_id)
+             SELECT id,1000000 FROM items WHERE title='Shop Album';",
+    )
+    .await;
+    let owner = "SELECT right(a.uuid::text,1)||' '||n.name FROM releases r
+         JOIN artist_credit_names n USING(artist_credit_id) JOIN items a ON a.id=n.artist_id";
+    let folder = std::env::temp_dir().join(format!("heya-move-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let (list, before) = (folder.join("list"), folder.join("before"));
+    std::fs::write(
+        &list,
+        "# read by hand\n00000000-0000-7000-8000-000000000001 00000000-0000-4000-8000-000000000003\n",
+    )
+    .unwrap();
+    let list = list.to_str().unwrap();
+    service.cli(&["move-albums", list]).await;
+    assert_eq!(db.sql(owner).await.trim(), "2 Same Name (printed)");
+
+    let saved = before.to_str().unwrap();
+    service.cli(&["move-albums", list, "--apply", saved]).await;
+    assert_eq!(db.sql(owner).await.trim(), "3 Same Name (printed)");
+    assert_eq!(
+        db.sql("SELECT count(*) FROM changes WHERE action='changed'")
+            .await
+            .trim(),
+        "3"
+    );
+
+    service.cli(&["move-albums", "--back", saved]).await;
+    assert_eq!(db.sql(owner).await.trim(), "2 Same Name (printed)");
+    std::fs::remove_dir_all(folder).unwrap();
+}

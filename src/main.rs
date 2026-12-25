@@ -95,6 +95,13 @@ async fn start() -> Result<()> {
                 .await?;
         }
         Command::ShopPages { limit } => catalog::pages::fill(&pool, limit).await?,
+        Command::MoveAlbums { list, apply, back } => match (list, back) {
+            (Some(list), _) => {
+                catalog::move_albums::move_albums(&pool, &list, apply.as_deref()).await?
+            }
+            (None, Some(back)) => catalog::move_albums::put_back(&pool, &back).await?,
+            (None, None) => unreachable!("the command line asks for one of them"),
+        },
         Command::PictureVotes { limit, per_minute } => {
             movies::picture_votes(&pool, limit, per_minute).await?;
         }

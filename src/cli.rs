@@ -92,6 +92,19 @@ pub enum Command {
         #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
         limit: Option<i64>,
     },
+    /// Give store albums to another artist of the same name, from a list of
+    /// lines `release-id artist-id`. Without --apply it only says what would
+    /// change.
+    MoveAlbums {
+        #[arg(required_unless_present = "back")]
+        list: Option<std::path::PathBuf>,
+        /// Write the change, saving what stood before to this new file.
+        #[arg(long)]
+        apply: Option<std::path::PathBuf>,
+        /// Put back what such a file holds.
+        #[arg(long, conflicts_with_all = ["list", "apply"])]
+        back: Option<std::path::PathBuf>,
+    },
     /// Read the votes for pictures from the kept TMDB answers of films, series,
     /// anime and seasons. Nothing else is changed and no provider is asked.
     PictureVotes {

@@ -21,11 +21,12 @@ pub mod flows;
 pub mod found;
 pub mod lookup;
 pub mod model;
+pub(crate) mod move_albums;
+/// The proof is not yet read by the matching: the lookup comes next.
+#[allow(dead_code)]
 pub mod music;
 pub mod optional;
 mod orders;
-/// The proof is not yet read by the matching: the lookup comes next.
-#[allow(dead_code)]
 pub(crate) mod pages;
 pub(crate) mod people;
 mod proof;
