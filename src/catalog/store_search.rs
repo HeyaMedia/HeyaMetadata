@@ -9,7 +9,12 @@ use super::{
 };
 use crate::movies::SourceKey;
 use anyhow::Result;
-use heya_metadata_api::{StoreClue, StoreRecording};
+use heya_metadata_api::{
+    StoreClue, StoreRecording,
+    versions::{
+        Agreement, SAME_CUT_MS, STORE_CLOCK_MS, Word, agreement, same_names, spelled, words,
+    },
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -20,12 +25,9 @@ const KIND: &str = "search_recording";
 const GROUP_KIND: &str = "search_release_group";
 const ALBUM_KIND: &str = "search_release";
 const STORES: [&str; 2] = ["deezer", "apple"];
-const DURATION_MS: u64 = 3000;
 /// The part of a song's length by which the only agreeing entry may differ,
 /// when none is closer. Rips add silence, and sources measure differently.
 const LEEWAY: u64 = 10;
-// Store clocks round to seconds. Entries this close have the same length.
-const SAME_MS: u64 = 1000;
 const LIMIT: &str = "25";
 // Many recordings share a popular title and artist. Read them all to judge.
 const MUSICBRAINZ_LIMIT: &str = "100";
@@ -345,33 +347,10 @@ impl Credits {
 }
 
 // Words that make a different recording of a song.
-fn versions(title: &str) -> BTreeSet<&'static str> {
-    let lower = title.to_lowercase();
-    let mut found: BTreeSet<_> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter_map(|word| match word {
-            "mix" | "remix" | "remixed" | "rmx" => Some("mix"),
-            "live" => Some("live"),
-            "instrumental" | "inst" => Some("instrumental"),
-            "acoustic" => Some("acoustic"),
-            "edit" | "edited" => Some("edit"),
-            "extended" => Some("extended"),
-            "slowed" => Some("slowed"),
-            "nightcore" => Some("nightcore"),
-            "karaoke" => Some("karaoke"),
-            "cover" => Some("cover"),
-            "spedup" => Some("sped up"),
-            _ => None,
-        })
-        .collect();
-    if ["sped up", "sped-up", "speed up"]
-        .iter()
-        .any(|phrase| lower.contains(phrase))
-    {
-        found.insert("sped up");
-    }
-    // The discography helper also reads markers in other scripts.
-    found.extend(variant(title));
+fn versions(title: &str) -> BTreeSet<Word> {
+    let mut found = words(title);
+    // The discography helper reads markers in more scripts.
+    found.extend(variant(title).into_iter().flat_map(words));
     found
 }
 
@@ -390,40 +369,90 @@ struct Entry {
 
 struct Reading {
     title: String,
-    versions: BTreeSet<&'static str>,
+    versions: BTreeSet<Word>,
+    /// The title with its note.
+    noted: String,
     credits: Credits,
 }
 
 fn reading(title: &str, note: &str, artist: &str) -> Reading {
     let (clean, featured) = split_featured(title);
+    let noted = format!("{clean} ({note})");
     Reading {
         title: title_key(&clean),
-        versions: versions(&format!("{clean} {note}")),
+        versions: versions(&noted),
+        noted,
         credits: Credits::new(artist, &featured),
     }
 }
 
 fn agrees(wanted: &Wanted, entry: &Entry, near: bool) -> bool {
+    version_of(wanted, entry, near) == Some(Agreement::Same)
+}
+
+/// What the version words say of an entry that has our title, credit and
+/// length. None for any other entry.
+fn version_of(wanted: &Wanted, entry: &Entry, near: bool) -> Option<Agreement> {
     let artist = wanted.artist.as_deref();
     let ours = reading(&wanted.title, "", artist.unwrap_or_default());
     let theirs = reading(&entry.title, &entry.disambiguation, &entry.artist);
-    !ours.title.is_empty()
+    let said = spelled(&ours.noted) == spelled(&theirs.noted);
+    let fits = !ours.title.is_empty()
         && ours.title == theirs.title
-        && ours.versions == theirs.versions
         && variant(&entry.album).is_none_or(|album| {
-            !matches!(album, "live" | "instrumental" | "acoustic") || ours.versions.contains(album)
+            !matches!(album, "live" | "instrumental" | "acoustic")
+                || words(album).is_subset(&ours.versions)
         })
         && (artist.is_none() || ours.credits.agrees(&theirs.credits))
         && wanted.duration_ms.is_none_or(|ours| {
             entry.duration_ms.is_some_and(|theirs| {
                 let slack = if near {
-                    DURATION_MS
+                    SAME_CUT_MS
                 } else {
-                    ours.unsigned_abs() / LEEWAY
+                    // Far off, both have to say the same about the version.
+                    if said {
+                        (ours.unsigned_abs() / LEEWAY).max(SAME_CUT_MS)
+                    } else {
+                        SAME_CUT_MS
+                    }
                 };
                 theirs > 0 && ours.abs_diff(theirs) <= slack
             })
-        })
+        });
+    fits.then(|| {
+        if same_names(&ours.noted, &theirs.noted, "") {
+            agreement(&ours.versions, &theirs.versions)
+        } else {
+            Agreement::Other
+        }
+    })
+}
+
+/// The entries that are our song, and whether only a person can tell. Without
+/// one that agrees, a single entry at our length may leave out "radio" or
+/// "edit", and one with a word that was not measured goes to review.
+fn ours<T>(
+    wanted: &Wanted,
+    rows: Vec<T>,
+    near: bool,
+    entry: impl Fn(&T) -> Entry,
+) -> (Vec<T>, bool) {
+    let mut found: Vec<(Agreement, T)> = rows
+        .into_iter()
+        .filter_map(|row| Some((version_of(wanted, &entry(&row), near)?, row)))
+        .collect();
+    let has = |found: &[(Agreement, T)], wanted| found.iter().any(|(said, _)| *said == wanted);
+    let (kept, review) = if has(&found, Agreement::Same) {
+        (Agreement::Same, false)
+    } else if near && found.len() == 1 && has(&found, Agreement::IfAlone) {
+        (Agreement::IfAlone, false)
+    } else {
+        (Agreement::Unsure, true)
+    };
+    found.retain(|(said, _)| *said == kept);
+    // Nothing to look at is no question for a person.
+    let review = review && !found.is_empty();
+    (found.into_iter().map(|(_, row)| row).collect(), review)
 }
 
 /// Whether the record behind a number or a code from the files is our song.
@@ -476,11 +505,12 @@ fn same_song(a: &Entry, b: &Entry) -> bool {
         reading(&b.title, &b.disambiguation, &b.artist),
     );
     x.title == y.title
-        && x.versions == y.versions
+        && agreement(&x.versions, &y.versions) == Agreement::Same
+        && same_names(&x.noted, &y.noted, "")
         && x.credits.all() == y.credits.all()
         && a.duration_ms
             .zip(b.duration_ms)
-            .is_some_and(|(a, b)| a.abs_diff(b) <= SAME_MS)
+            .is_some_and(|(a, b)| a.abs_diff(b) <= STORE_CLOCK_MS)
 }
 
 pub(crate) fn isrc_code(value: &str) -> Option<String> {
@@ -621,7 +651,7 @@ fn same_album(wanted: &Wanted, title: &str, album: &Album) -> bool {
         || theirs.credits.joint.contains(&ours.credits.head);
     !ours.title.is_empty()
         && ours.title == theirs.title
-        && ours.versions == theirs.versions
+        && agreement(&ours.versions, &theirs.versions) == Agreement::Same
         && credited
 }
 
@@ -706,7 +736,7 @@ pub(crate) fn fits(wanted: &Wanted, listing: &Listing) -> bool {
         .tracks
         .and_then(|n| usize::try_from(n).ok())
         .is_some_and(|ours| ours == theirs || ours > 1 && theirs > ours);
-    let slack = u32::try_from(DURATION_MS / 1000).unwrap_or(0);
+    let slack = u32::try_from(SAME_CUT_MS / 1000).unwrap_or(0);
     if !counted || !lengths_agree(&wanted.seconds, &listing.seconds, |_| slack) {
         return false;
     }
@@ -905,12 +935,10 @@ fn parse_clue(wanted: &Wanted, albums: bool, data: &Value) -> Vec<Choice> {
 }
 
 /// The agreeing entries, with those of one song together.
-fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> Vec<Vec<Entry>> {
+fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> (Vec<Vec<Entry>>, bool) {
     let mut songs: Vec<Vec<Entry>> = Vec::new();
+    let (entries, review) = ours(wanted, entries, near, Entry::clone);
     for entry in entries {
-        if !agrees(wanted, &entry, near) {
-            continue;
-        }
         let (matching, mut others): (Vec<_>, Vec<_>) = songs
             .into_iter()
             .partition(|song| song.iter().any(|other| same_song(other, &entry)));
@@ -919,7 +947,7 @@ fn agreeing_songs(wanted: &Wanted, entries: Vec<Entry>, near: bool) -> Vec<Vec<E
         others.push(song);
         songs = others;
     }
-    songs
+    (songs, review)
 }
 
 /// Keep one entry of each agreeing song. Only a single song can bind.
@@ -943,15 +971,15 @@ pub(crate) fn parse(key: &SourceKey, data: &Value) -> Option<Vec<Choice>> {
     if !data["error"].is_null() || !data["errorMessage"].is_null() {
         return None;
     }
-    let mut songs = agreeing_songs(&wanted, entries(&key.provider, data)?, true);
+    let (mut songs, mut review) = agreeing_songs(&wanted, entries(&key.provider, data)?, true);
     if songs.is_empty() && wanted.complete() {
-        songs = agreeing_songs(&wanted, entries(&key.provider, data)?, false);
+        (songs, review) = agreeing_songs(&wanted, entries(&key.provider, data)?, false);
         // Several versions with other lengths say nothing about ours.
         if songs.len() > 1 {
             songs.clear();
         }
     }
-    let bind = wanted.complete() && songs.len() == 1;
+    let bind = !review && wanted.complete() && songs.len() == 1;
     Some(
         songs
             .into_iter()
@@ -978,13 +1006,12 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     // A number from the files asks for no review: the store record stands
     // where no recording fits.
     let checked = wanted.clue.is_some() || wanted.by_code() || wanted.choose;
-    let agreeing = |near| -> Vec<&Value> {
-        rows.iter()
-            .filter(|row| row["video"] != true && agrees(&wanted, &musicbrainz_entry(row), near))
-            .collect()
+    let agreeing = |near| -> (Vec<&Value>, bool) {
+        let songs = rows.iter().filter(|row| row["video"] != true).collect();
+        ours(&wanted, songs, near, |row| musicbrainz_entry(row))
     };
     let numbered = wanted.isrc.is_some() && wanted.numbered();
-    let mut agreeing_rows = agreeing(true);
+    let (mut agreeing_rows, mut review) = agreeing(true);
     if agreeing_rows.is_empty() && numbered {
         agreeing_rows = rows
             .iter()
@@ -994,7 +1021,7 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     // One recording with another length is still our song. Of several, a store
     // may know the right one, so those do not end the search.
     if agreeing_rows.is_empty() && wanted.complete() {
-        agreeing_rows = agreeing(false);
+        (agreeing_rows, review) = agreeing(false);
         if agreeing_rows.len() != 1 || !complete {
             agreeing_rows.clear();
         }
@@ -1004,7 +1031,7 @@ pub(crate) fn parse_musicbrainz(key: &SourceKey, data: &Value) -> Option<Vec<Cho
     if agreeing.is_empty() && wanted.isrc.is_some() && !checked {
         return super::candidates::music("recording", data);
     }
-    let bind = agreeing.len() == 1 && complete && (wanted.complete() || numbered);
+    let bind = !review && agreeing.len() == 1 && complete && (wanted.complete() || numbered);
     let mut choices =
         super::candidates::music("recording", &serde_json::json!({"recordings": agreeing}))?;
     if let [only] = choices.as_mut_slice() {
