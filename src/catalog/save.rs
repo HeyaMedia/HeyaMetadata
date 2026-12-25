@@ -498,7 +498,13 @@ async fn artwork(tx: &mut Tx<'_>, item: &Subject<'_>, images: &[Image]) -> Resul
              AND (w.votes IS NULL OR (a.votes,a.score) IS NOT DISTINCT FROM (w.votes,w.score)))
            ON CONFLICT (item_id,provider,type,url) DO UPDATE SET
              thumbnail_url=excluded.thumbnail_url,language_id=excluded.language_id,
-             width=excluded.width,height=excluded.height,likes=excluded.likes,position=excluded.position,
+             width=excluded.width,height=excluded.height,likes=excluded.likes,
+             -- The place decides between equal pictures. New votes alone, which
+             -- change often, do not move one.
+             position=CASE WHEN (artwork.thumbnail_url,artwork.language_id,artwork.width,
+                 artwork.height,artwork.likes) IS DISTINCT FROM (excluded.thumbnail_url,
+                 excluded.language_id,excluded.width,excluded.height,excluded.likes)
+               THEN excluded.position ELSE artwork.position END,
              -- An answer that names a picture without its votes keeps them.
              votes=coalesce(excluded.votes,artwork.votes),score=coalesce(excluded.score,artwork.score)
              WHERE (artwork.thumbnail_url,artwork.language_id,artwork.width,artwork.height,artwork.likes)

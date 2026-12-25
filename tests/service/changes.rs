@@ -353,6 +353,15 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
     );
     // The same votes came back, so it is the same document as before.
     assert_eq!(before["version"], after["version"]);
+
+    // The order decides between pictures that are otherwise equal, so votes
+    // never move one, also when the kept answer lists them another way.
+    db.sql("UPDATE artwork SET votes=NULL,score=NULL,position=CASE url WHEN '/liked.jpg' THEN 9 ELSE 1 END")
+        .await;
+    service.cli(&["picture-votes"]).await;
+    assert_eq!(db.sql(votes).await, "/liked.jpg=12,/other.jpg=-");
+    let places = "SELECT string_agg(position::text,',' ORDER BY url) FROM artwork";
+    assert_eq!(db.sql(places).await, "9,1");
     running.stop().await;
 }
 
