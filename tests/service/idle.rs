@@ -57,6 +57,11 @@ async fn sample_processes(worker: u32, server: u32) -> Vec<Value> {
         .collect()
 }
 
+/// The jobs that are left, the newest change and the sources that are left.
+const WORK: &str = "SELECT count(*) FILTER(WHERE state IN ('running','available','scheduled')),
+    (SELECT last_change FROM service), (SELECT count(*) FROM sources WHERE state IN ('waiting','running'))
+    FROM river_job";
+
 #[tokio::test]
 #[ignore = "opt-in idle measurement, requires Docker and disposable PostgreSQL"]
 async fn idle_activity() {
@@ -77,15 +82,24 @@ async fn idle_activity() {
         (service.json(&["movie", "explain", "603"]).await["state"] == "ready").then_some(())
     })
     .await;
+    // A movie is ready before its other providers have answered. Idle begins
+    // when nothing is left and two looks in a row find the same.
+    let mut before = None;
+    let (quiet_jobs, quiet_calls) = eventually("the queue to run empty", async || {
+        let now = (db.sql(WORK).await, fixture.paths().values().sum::<usize>());
+        sleep(Duration::from_secs(2)).await;
+        let quiet = now.0.starts_with("0|") && now.0.ends_with("|0") && before == Some(now.clone());
+        before = Some(now.clone());
+        quiet.then_some(now)
+    })
+    .await;
     let start = Instant::now();
     loop {
         let transactions = pg
             .maintenance()
             .sql("SELECT xact_commit+xact_rollback FROM pg_stat_database WHERE datname='metadata'")
             .await;
-        let jobs = db.sql("SELECT count(*) FILTER(WHERE state IN ('running','available','scheduled')),
-            (SELECT last_change FROM service), (SELECT count(*) FROM sources WHERE state IN ('waiting','running'))
-            FROM river_job").await;
+        let jobs = db.sql(WORK).await;
         let elapsed = start.elapsed();
         let calls: usize = fixture.paths().values().sum();
         println!(
@@ -98,8 +112,8 @@ async fn idle_activity() {
                 "calls": calls,
             })
         );
-        assert_eq!(calls, 1);
-        assert_eq!(jobs, "0|1|0");
+        assert_eq!(calls, quiet_calls, "{:?}", fixture.paths());
+        assert_eq!(jobs, quiet_jobs);
         if elapsed >= run_for {
             break;
         }
