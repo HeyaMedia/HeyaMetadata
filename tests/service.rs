@@ -22,6 +22,8 @@ mod opt_in;
 mod part_releases;
 #[path = "service/people_join.rs"]
 mod people_join;
+#[path = "service/portraits.rs"]
+mod portraits;
 #[path = "service/previews.rs"]
 mod previews;
 #[path = "service/refusals.rs"]

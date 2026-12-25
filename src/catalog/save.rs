@@ -1224,17 +1224,20 @@ async fn mention<'a>(
              ), added AS (
                INSERT INTO artwork(item_id,provider,type,url)
                SELECT w.id,$4,$5,w.url FROM want w JOIN items i ON i.id=w.id
-               WHERE w.url IS NOT NULL AND i.image_id IS NULL
+               WHERE w.url IS NOT NULL AND (i.image_id IS NULL
+                 -- The portrait of a provider that is trusted less makes way.
+                 OR $5='profile' AND EXISTS (SELECT FROM artwork h WHERE h.id=i.image_id
+                   AND array_position($7,h.provider)>array_position($7,$4)))
                ON CONFLICT (item_id,provider,type,url) DO NOTHING RETURNING id,item_id
              ), timed AS (
                UPDATE songs s SET length_ms=w.length FROM want w
                WHERE s.item_id=w.id AND s.length_ms IS NULL AND w.length IS NOT NULL
                RETURNING s.item_id AS id
              ), shown AS (
-               UPDATE items i SET date=coalesce(i.date,w.date),image_id=coalesce(i.image_id,a.id)
+               UPDATE items i SET date=coalesce(i.date,w.date),image_id=coalesce(a.id,i.image_id)
                FROM want w LEFT JOIN added a ON a.item_id=w.id
                WHERE i.id=w.id AND (i.date IS NULL AND w.date IS NOT NULL
-                 OR i.image_id IS NULL AND a.id IS NOT NULL)
+                 OR a.id IS NOT NULL)
                RETURNING i.id
              )
              SELECT f.id FROM (
@@ -1242,6 +1245,9 @@ async fn mention<'a>(
                -- A track list shows the lengths.
                UNION SELECT r.item_id FROM relations r JOIN timed t ON t.id=r.other_id
                  WHERE r.type='store_track'
+               -- A title shows the portraits of its people.
+               UNION SELECT c.item_id FROM credits c JOIN added a ON a.item_id=c.person_id
+                 WHERE $5='profile'
              ) f
              WHERE EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=f.id)
                 OR EXISTS (SELECT FROM sources s WHERE s.item_id=f.id AND ",
@@ -1254,6 +1260,7 @@ async fn mention<'a>(
         .bind(provider)
         .bind(picture)
         .bind(with.iter().map(|w| w.3).collect::<Vec<_>>())
+        .bind(TRUST)
         .fetch_all(&mut **tx)
         .await?;
         if !filled.is_empty() {

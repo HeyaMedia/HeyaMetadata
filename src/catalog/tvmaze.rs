@@ -133,6 +133,8 @@ pub fn detail(key: &SourceKey, v: &Value) -> Option<Facts> {
             date: text(&entry["person"]["birthday"]),
             target,
             character: text(&entry["character"]["name"]),
+            // Shown only while nobody has a better one, with TVmaze's credit.
+            image: text(&entry["person"]["image"]["original"]),
             ..Default::default()
         });
     }
