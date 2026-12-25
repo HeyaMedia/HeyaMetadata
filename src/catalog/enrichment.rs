@@ -112,7 +112,49 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
     let gaps = gaps(tx, &item).await?;
     let keys: Vec<&SourceKey> = gaps.iter().map(|g| &g.1).collect();
     sources::queue(tx, item.id, &keys).await?;
-    Ok(keys.len() as u64)
+    Ok(keys.len() as u64 + seasons(tx, &item).await?)
+}
+
+/// Queue the page of every season that the record of a series names. Only that
+/// page lists the episodes, so a season does not wait until somebody opens it.
+async fn seasons(tx: &mut Transaction<'_, Postgres>, series: &Item) -> Result<u64> {
+    let kind = match series.api_kind.as_str() {
+        "tv" => "season",
+        "anime" => "anime_season",
+        _ => return Ok(0),
+    };
+    if !series.published {
+        return Ok(0);
+    }
+    // A series that changed its kind has pages under the former one.
+    let named: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT s.item_id,x.value FROM seasons s
+         JOIN external_ids x ON x.item_id=s.item_id AND x.provider='tmdb_order'
+         WHERE s.show_id=$1 AND NOT EXISTS (SELECT FROM sources q
+           WHERE q.item_id=s.item_id AND q.provider='tmdb'
+             AND q.section IN ('season','anime_season') AND q.key=x.value)
+         ORDER BY s.number,x.value",
+    )
+    .bind(series.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let pages: Vec<(i32, SourceKey)> = named
+        .into_iter()
+        .filter_map(|(season, order)| {
+            let ids = [("tmdb_order".to_owned(), order)].into_iter().collect();
+            let mut sections = lookup::automatic(kind, &ids).into_iter();
+            Some((
+                season,
+                sections.find(|(section, _)| *section == "detail")?.1,
+            ))
+        })
+        .collect();
+    let keys: Vec<&SourceKey> = pages.iter().map(|p| &p.1).collect();
+    let open = sources::unasked(tx, &keys).await?;
+    for &page in &open {
+        sources::queue(tx, pages[page].0, &[keys[page]]).await?;
+    }
+    Ok(open.len() as u64)
 }
 
 /// Walk the items that have answers, in stable batches. A name that is only

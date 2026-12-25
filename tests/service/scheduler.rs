@@ -303,14 +303,7 @@ async fn a_running_season_is_read_again() {
         );
         server.api().discover(&token, "tv", &id.to_string()).await;
     }
-    // A server asked for the seasons once.
-    db.sql(
-        "INSERT INTO sources(item_id,language_id,provider,section,key,state,retry_at)
-         SELECT n.item_id,s.language_id,'tmdb','season',s.key||'/1','waiting',now()
-         FROM seasons n JOIN sources s ON s.item_id=n.show_id
-           AND s.provider='tmdb' AND s.section='tv'",
-    )
-    .await;
+    // The record of a show asks for its seasons.
     let ready = "SELECT count(*) FROM sources WHERE section='season' AND state='ready'";
     eventually("both seasons", async || {
         (db.sql(ready).await == "2").then_some(())

@@ -203,3 +203,38 @@ async fn the_specials_of_two_entries_stay_apart() {
     let told = "SELECT count(*) FROM items WHERE changed_at>'2020-01-01'";
     assert_eq!(db.sql(told).await, "0", "the same answers again");
 }
+
+/// The record of a series names its seasons, and their own pages list the
+/// episodes. Each page is asked for once, whoever reads the series.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn every_season_that_a_series_names_is_queued() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "ALTER TABLE items ALTER COLUMN id RESTART WITH 100;
+         INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE VALUES(1,'show','A Show');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES(1,'show','tmdb','7')",
+    )
+    .await;
+    let seasons: Vec<_> = (0..3)
+        .map(|n| json!({"id": 70 + n, "season_number": n, "name": format!("Season {n}")}))
+        .collect();
+    let body = json!({"id": 7, "name": "A Show", "seasons": seasons});
+    answer(&db, "tmdb", "7", &body.to_string()).await;
+    service.cli(&["reparse", "--provider", "tmdb"]).await;
+    let queued = "SELECT string_agg(q.key||' '||q.section||' '||s.number||' '||q.state,', '
+             ORDER BY s.number)
+         FROM sources q JOIN seasons s ON s.item_id=q.item_id WHERE q.provider='tmdb'";
+    let show = db.sql("SELECT uuid FROM items WHERE id=1").await;
+    for _ in 0..2 {
+        service.cli(&["catalog", "enrich", &show]).await;
+        assert_eq!(
+            db.sql(queued).await,
+            "7/0 anime_season 0 waiting, 7/1 anime_season 1 waiting, 7/2 anime_season 2 waiting"
+        );
+    }
+}
