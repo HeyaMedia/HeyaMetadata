@@ -69,6 +69,13 @@ pub enum Command {
     /// Fill the type of store releases from the kept answers of Deezer and
     /// Apple. Nothing else is changed and no provider is asked.
     ReleaseTypes,
+    /// Note which shop page lists each album, from the kept answers of Deezer
+    /// and Apple. It goes on where it stopped and no shop is asked.
+    ShopPages {
+        /// Stop after this many answers.
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
+        limit: Option<i64>,
+    },
     /// Read the votes for pictures from the kept TMDB answers of films, series,
     /// anime and seasons. Nothing else is changed and no provider is asked.
     PictureVotes {

@@ -26,6 +26,8 @@ mod previews;
 mod refusals;
 #[path = "service/scheduler.rs"]
 mod scheduler;
+#[path = "service/shop_pages.rs"]
+mod shop_pages;
 #[path = "service/store_search.rs"]
 mod store_search;
 #[path = "service/support.rs"]

@@ -2,9 +2,110 @@
 //! name. A shop album carries only the name, so the page needs proof of its
 //! own before an album of it counts as an artist's.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use serde_json::Value;
+use sqlx::PgPool;
 
 use super::lookup::name_key as key;
+
+/// The artist page that an album's answer names, and its number of songs.
+fn page_of(provider: &str, body: &Value) -> Option<(String, Option<i32>)> {
+    let (artist, tracks) = match provider {
+        "deezer" => (&body["artist"]["id"], &body["nb_tracks"]),
+        "apple" => {
+            let album = body["results"]
+                .as_array()?
+                .iter()
+                .find(|row| row["wrapperType"] == "collection")?;
+            (&album["artistId"], &album["trackCount"])
+        }
+        _ => return None,
+    };
+    let page = artist.as_u64().filter(|id| *id > 0)?.to_string();
+    let tracks = tracks.as_i64().and_then(|n| i32::try_from(n).ok());
+    Some((page, tracks.filter(|n| *n > 0)))
+}
+
+/// Read the pages of albums from the kept answers, from where the last run
+/// stopped. No shop is asked, and a row that is there stays.
+pub(crate) async fn fill(pool: &PgPool, limit: Option<i64>) -> Result<()> {
+    const BATCH: i64 = 500;
+    let start = Instant::now();
+    let (mut read, mut added) = (0i64, 0u64);
+    loop {
+        let take = limit.map_or(BATCH, |limit| (limit - read).min(BATCH));
+        if take <= 0 {
+            break;
+        }
+        let mut tx = pool.begin().await?;
+        let after: i32 = sqlx::query_scalar("SELECT after_source FROM shop_fill FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows: Vec<(i32, i32, String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT s.id,s.item_id,s.provider,s.key,a.body
+             FROM sources s JOIN answers a ON a.source_id=s.id
+             WHERE s.id>$1 AND s.section='release' AND s.provider IN ('deezer','apple')
+             ORDER BY s.id LIMIT $2",
+        )
+        .bind(after)
+        .bind(take)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last().map(|row| row.0) else {
+            break;
+        };
+        read += i64::try_from(rows.len())?;
+        let (mut providers, mut albums, mut pages) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut releases, mut tracks) = (Vec::new(), Vec::new());
+        for (_, item, provider, album, body) in rows {
+            let body = crate::sources::unpack(&body)?;
+            let Some((page, count)) = serde_json::from_slice(&body)
+                .ok()
+                .and_then(|body| page_of(&provider, &body))
+            else {
+                continue;
+            };
+            if album.len() > 32 {
+                continue;
+            }
+            providers.push(provider);
+            albums.push(album);
+            pages.push(page);
+            releases.push(item);
+            tracks.push(count);
+        }
+        added += sqlx::query(
+            "INSERT INTO shop_albums(provider,album,page,release_id,tracks)
+             SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::int[],$5::int[])
+             ON CONFLICT (provider,album) DO NOTHING",
+        )
+        .bind(providers)
+        .bind(albums)
+        .bind(pages)
+        .bind(releases)
+        .bind(tracks)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query("UPDATE shop_fill SET after_source=$1")
+            .bind(last)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        println!(
+            "through source {last} · {read} answers read · {added} albums added · {} s",
+            start.elapsed().as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    println!("{read} answers read · {added} albums added");
+    Ok(())
+}
 
 /// An album as a shop page lists it.
 pub(crate) struct PageAlbum {

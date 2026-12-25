@@ -24,9 +24,9 @@ pub mod model;
 pub mod music;
 pub mod optional;
 mod orders;
-/// Not yet read by the matching: the table and the lookup come next.
+/// The proof is not yet read by the matching: the lookup comes next.
 #[allow(dead_code)]
-mod pages;
+pub(crate) mod pages;
 pub(crate) mod people;
 mod proof;
 pub(crate) mod read;
