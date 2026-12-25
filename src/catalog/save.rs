@@ -1634,15 +1634,15 @@ async fn discography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Res
 
 /// Album, single or EP, as a store says it of a release it lists. The names are
 /// those of the album types; stores have no name for a compilation.
-pub(crate) fn store_type(link: &Link) -> Option<&'static str> {
-    let title = link.title.to_lowercase();
+pub(crate) fn store_type(title: &str, said: Option<&str>) -> Option<&'static str> {
+    let title = title.to_lowercase();
     if title.ends_with(" - single") {
         return Some("Single");
     }
     if title.ends_with(" - ep") {
         return Some("EP");
     }
-    match link.role.as_deref()?.to_lowercase().as_str() {
+    match said?.to_lowercase().as_str() {
         "single" => Some("Single"),
         "ep" => Some("EP"),
         "album" | "compile" | "compilation" => Some("Album"),
@@ -1654,8 +1654,12 @@ pub(crate) fn store_type(link: &Link) -> Option<&'static str> {
 async fn release_types(tx: &mut Tx<'_>, found: &[(&Link, i32)]) -> Result<u64> {
     let (ids, names): (Vec<i32>, Vec<&str>) = found
         .iter()
-        .filter_map(|f| Some((f.1, store_type(f.0)?)))
+        .filter_map(|f| Some((f.1, store_type(&f.0.title, f.0.role.as_deref())?)))
         .unzip();
+    set_release_types(tx, ids, names).await
+}
+
+async fn set_release_types(tx: &mut Tx<'_>, ids: Vec<i32>, names: Vec<&str>) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
@@ -2297,6 +2301,10 @@ async fn links(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64
             continue;
         }
         let found = mention(tx, item.provider, kind, of).await?;
+        // A store's list of an artist's releases says what each one is.
+        if *kind == "release" {
+            changed += release_types(tx, &found).await?;
+        }
         let complete = item.full && types[relation.as_str()] == 1;
         changed += relate(tx, item, relation, &found, false, complete).await?;
     }
@@ -2339,6 +2347,12 @@ async fn links(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64
                 }
             }
         }
+    }
+    if item.kind == "release"
+        && let Some(said) = facts.release_type.as_deref()
+        && let Some(name) = store_type(facts.title.as_deref().unwrap_or(""), Some(said))
+    {
+        changed += set_release_types(tx, vec![item.id], vec![name]).await?;
     }
     changed += numbering(tx, item, &facts.links).await?;
     changed += discography(tx, item, &facts.links).await?;

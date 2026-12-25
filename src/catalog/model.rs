@@ -28,6 +28,9 @@ pub struct Facts {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub album_covers: BTreeMap<String, Image>,
     pub links: Vec<Link>,
+    /// What a store calls the release that its own answer is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_type: Option<String>,
     pub detail: Option<Detail>,
 }
 

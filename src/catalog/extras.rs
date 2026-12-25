@@ -92,6 +92,17 @@ fn cover(row: &Value) -> Option<String> {
         .filter(|s| s.starts_with("https://") && !s.contains('?'))
 }
 
+/// Apple calls every collection an album, also one of one track; its number of
+/// tracks says more.
+fn apple_type(row: &Value) -> Option<String> {
+    let said = text(&row["collectionType"])?;
+    Some(match (said.as_str(), row["trackCount"].as_i64()) {
+        ("Album", Some(1..=3)) => "Single".into(),
+        ("Album", Some(4..=6)) => "EP".into(),
+        _ => said,
+    })
+}
+
 fn add_catalog_item(
     f: &mut Facts,
     row: &Value,
@@ -137,15 +148,7 @@ fn add_catalog_item(
         duration_ms: row["trackTimeMillis"]
             .as_i64()
             .or_else(|| row["duration"].as_i64().and_then(|n| n.checked_mul(1000))),
-        role: text(&row["record_type"]).or_else(|| {
-            let said = text(&row["collectionType"])?;
-            // Apple calls every collection an album, also one of one track.
-            Some(match (said.as_str(), row["trackCount"].as_i64()) {
-                ("Album", Some(1..=3)) => "Single".into(),
-                ("Album", Some(4..=6)) => "EP".into(),
-                _ => said,
-            })
-        }),
+        role: text(&row["record_type"]).or_else(|| apple_type(row)),
         position: super::screen::number(&row["trackNumber"])
             .or_else(|| super::screen::number(&row["track_position"])),
         medium: super::screen::number(&row["discNumber"])
@@ -154,7 +157,10 @@ fn add_catalog_item(
             .or_else(|| text(&row["artist"]["name"]))
             .map(|name| Credit {
                 name,
-                id: None,
+                // The artist as Apple numbers them, to tell their page.
+                id: (scheme == "apple")
+                    .then(|| number_id(&row["artistId"]))
+                    .flatten(),
                 join_phrase: String::new(),
             })
             .into_iter()
@@ -268,6 +274,9 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
             if !artist {
                 song_context(&mut f, "deezer", v, key.kind == "recording");
                 f.date = text(&v["release_date"]);
+                if key.kind == "release" {
+                    f.release_type = text(&v["record_type"]);
+                }
                 if key.kind == "recording" {
                     picture(&mut f, "deezer", "recording", &v["album"]["cover_xl"], v);
                 }
@@ -320,6 +329,9 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
                     f.artwork.push(image("apple", "cover", path, head));
                 }
                 song_context(&mut f, "apple", head, category == "track");
+                if category == "collection" {
+                    f.release_type = apple_type(head);
+                }
                 f.detail = Some(if category == "track" {
                     Detail::Recording(Recording {
                         duration_ms: head["trackTimeMillis"].as_i64(),
@@ -559,4 +571,48 @@ fn numbered(name: &str) -> &str {
         .and_then(|s| s.rsplit_once(" ("))
         .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .map_or(name, |(name, _)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read(provider: &str, kind: &str, external: &str, answer: Value) -> Facts {
+        parse(&SourceKey::new(provider, kind, external, "und"), &answer).unwrap()
+    }
+
+    fn stated(facts: &Facts) -> Vec<(&str, Option<&str>)> {
+        facts
+            .links
+            .iter()
+            .filter(|l| l.relation == "store_release")
+            .map(|l| (l.title.as_str(), l.role.as_deref()))
+            .collect()
+    }
+
+    // The shapes are those of the stores' answers; the names are invented.
+    #[test]
+    fn every_store_answer_tells_what_a_release_is() {
+        let list = json!({"data":[{"id":1,"title":"Harbor","record_type":"ep"}],"total":1});
+        let facts = read("deezer", "artist", "7/albums", list);
+        assert_eq!(stated(&facts), [("Harbor", Some("ep"))]);
+
+        let own = json!({"id":1,"title":"Harbor","record_type":"single","nb_tracks":1});
+        let facts = read("deezer", "release", "1", own);
+        assert_eq!(facts.release_type.as_deref(), Some("single"));
+
+        let album = json!({"wrapperType":"collection","collectionType":"Album",
+            "collectionId":1,"collectionName":"Harbor","artistId":7,"artistName":"Nobody",
+            "trackCount":2});
+        let list = json!({"results":[
+            {"wrapperType":"artist","artistId":7,"artistName":"Nobody"}, album.clone()]});
+        let facts = read("apple", "artist", "7", list);
+        assert_eq!(stated(&facts), [("Harbor", Some("Single"))]);
+        let artist = facts.links[0].credits.first().and_then(|c| c.id.as_deref());
+        assert_eq!(artist, Some("7"));
+
+        let facts = read("apple", "release", "1", json!({"results":[album]}));
+        assert_eq!(facts.release_type.as_deref(), Some("Single"));
+    }
 }

@@ -686,12 +686,15 @@ const PASSES: [&str; 4] = [
 /// Fill the type of store releases from the kept answers of the stores. Nothing
 /// else is changed, no provider is asked, and what is known is kept.
 pub async fn release_types(pool: &PgPool) -> Result<()> {
+    use crate::catalog::save::store_type;
     // Answers are large; a batch of releases stays far under 2,000.
     const ANSWERS: i64 = 100;
     const RELEASES: usize = 2000;
     let mut unread = 0u64;
     for provider in ["deezer", "apple"] {
         let (mut after, mut filled) = (0i32, 0u64);
+        // What the answers say of each release; None where they differ.
+        let mut told = std::collections::BTreeMap::<String, Option<&str>>::new();
         loop {
             let rows: Vec<Kept> = sqlx::query_as(
                 "SELECT s.id,s.item_id,s.provider,s.section,s.key,
@@ -716,38 +719,60 @@ pub async fn release_types(pool: &PgPool) -> Result<()> {
                 let Outcome::Found(payload) = super::answered(&body, &row.claim.address()) else {
                     continue;
                 };
-                for link in payload
-                    .facts
+                let facts = &payload.facts;
+                // Artists' lists of releases, and pages that name a release.
+                for link in facts
                     .links
                     .iter()
-                    .filter(|l| l.relation == "release")
+                    .filter(|l| matches!(l.relation.as_str(), "store_release" | "release"))
                 {
                     let Some(target) = &link.target else { continue };
-                    if let Some(name) = crate::catalog::save::store_type(link) {
+                    if let Some(name) = store_type(&link.title, link.role.as_deref()) {
                         said.push((target.value.clone(), name));
                     }
                 }
+                // The answer of a release about itself.
+                if let Some(own) = facts.release_type.as_deref()
+                    && let Some(name) = store_type(facts.title.as_deref().unwrap_or(""), Some(own))
+                {
+                    said.push((row.claim.key.clone(), name));
+                }
             }
-            for batch in said.chunks(RELEASES) {
-                let (values, names): (Vec<&str>, Vec<&str>) =
-                    batch.iter().map(|(v, n)| (v.as_str(), *n)).unzip();
-                filled += sqlx::query(
-                    "UPDATE releases r SET type_id=t.id
-                     FROM unnest($1::text[],$2::text[]) u(value,name), external_ids x, terms t
-                     WHERE x.provider=$3 AND x.value=u.value AND x.kind='release'
-                       AND r.item_id=x.item_id AND r.album_id IS NULL AND r.type_id IS NULL
-                       AND t.family='album type' AND t.name=u.name",
-                )
-                .bind(values)
-                .bind(names)
-                .bind(provider)
-                .execute(pool)
-                .await?
-                .rows_affected();
+            for (value, name) in said {
+                let kept = told.entry(value).or_insert(Some(name));
+                if *kept != Some(name) {
+                    *kept = None;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            println!("{provider} · through source {after} · {filled} filled");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            println!(
+                "{provider} · through source {after} · {} releases told",
+                told.len()
+            );
         }
+        let disputed = told.values().filter(|name| name.is_none()).count();
+        let agreed: Vec<(&str, &str)> = told
+            .iter()
+            .filter_map(|(value, name)| Some((value.as_str(), (*name)?)))
+            .collect();
+        for batch in agreed.chunks(RELEASES) {
+            let (values, names): (Vec<&str>, Vec<&str>) = batch.iter().copied().unzip();
+            filled += sqlx::query(
+                "UPDATE releases r SET type_id=t.id
+                 FROM unnest($1::text[],$2::text[]) u(value,name), external_ids x, terms t
+                 WHERE x.provider=$3 AND x.value=u.value AND x.kind='release'
+                   AND r.item_id=x.item_id AND r.album_id IS NULL AND r.type_id IS NULL
+                   AND t.family='album type' AND t.name=u.name",
+            )
+            .bind(values)
+            .bind(names)
+            .bind(provider)
+            .execute(pool)
+            .await?
+            .rows_affected();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        println!("{provider}: {disputed} releases are told two types and got none");
         let empty: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM external_ids x JOIN releases r ON r.item_id=x.item_id
              WHERE x.provider=$1 AND x.kind='release' AND r.album_id IS NULL AND r.type_id IS NULL",
