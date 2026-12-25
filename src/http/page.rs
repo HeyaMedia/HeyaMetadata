@@ -118,6 +118,7 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
             "cleanup" => "Maintenance",
             "refresh" => "Catalogue refresh",
             "anidb_titles" => "AniDB titles",
+            "thexem_maps" => "TheXEM maps",
             "viewing_orders" => "Viewing orders",
             "anime_collections" => "Anime collections",
             _ => continue,

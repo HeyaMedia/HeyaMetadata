@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, FromRow, PgPool, types::Json};
 use uuid::Uuid;
 
-use super::anime::{absolute, order, seasons};
+use super::anime::{absolute, order};
 use super::{kind::derived_kind, model::*, save::TRUST};
 
 /// Release groups of one artist in a record. A page of links shows fewer.
@@ -188,7 +188,6 @@ struct Head {
     book_edition: Option<String>,
     countries: Vec<String>,
     languages: Vec<String>,
-    show_episodes: Option<i32>,
     listed: bool,
 }
 
@@ -225,7 +224,6 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS countries,
   ARRAY(SELECT t.code FROM unnest(coalesce(m.language_ids,sh.language_ids)) WITH ORDINALITY o(id,n)
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS languages,
-  coalesce(sh.episode_count,psh.episode_count) AS show_episodes,
   (i.kind::text NOT IN ('season','episode','collection') AND mr.item_id IS NULL
     AND NOT EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
     crate::sources::has_answer!("s"),
@@ -430,11 +428,14 @@ edges AS (
     runtime_minutes*60000,NULL
   FROM episodes WHERE season_id=ANY($1)
   UNION ALL
-  -- A mapped season lists episodes of the season it was split from.
-  SELECT m.item_id,e.item_id,'mapped_episode',NULL,e.number,NULL,NULL,NULL,NULL,NULL,
-    e.runtime_minutes*60000,NULL
-  FROM seasons m JOIN seasons o ON o.show_id=m.show_id AND o.number=1
+  -- A mapped season lists the episodes that TheXEM places in it, with the
+  -- season and number that their provider has for them.
+  SELECT m.item_id,e.item_id,'mapped_episode',NULL,n.number::int,e.number::real,NULL,NULL,
+    o.number,NULL,e.runtime_minutes*60000,NULL
+  FROM seasons m JOIN seasons o ON o.show_id=m.show_id AND o.number>=0
   JOIN episodes e ON e.season_id=o.item_id
+  JOIN episode_numbers n ON n.episode_id=e.item_id AND n.provider='thexem'
+    AND n.ordering='thexem' AND n.season=-m.number
   WHERE m.item_id=ANY($1) AND m.number<0
   UNION ALL
   -- A season with no episodes of its own lists those of season 1 numbered for it.
@@ -761,7 +762,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
                UNION SELECT e.item_id FROM seasons s JOIN episodes e ON e.season_id=s.item_id
                  WHERE s.show_id=ANY($1)
                UNION SELECT e.item_id FROM seasons m
-                 JOIN seasons o ON o.show_id=m.show_id AND o.number=1
+                 JOIN seasons o ON o.show_id=m.show_id AND o.number>=0
                  JOIN episodes e ON e.season_id=o.item_id
                  WHERE m.item_id=ANY($1) AND m.number<0))
              ORDER BY n.episode_id,n.ordering,n.season,n.number",
@@ -981,13 +982,13 @@ async fn read(
         found.into_values().collect()
     };
 
-    let thexem = seasons::placements(
-        numbers
-            .values()
-            .flatten()
-            .filter(|n| n.4 == "thexem")
-            .map(|n| (n.0, n.1.clone(), n.2, n.3.clone())),
-    );
+    // Where TheXEM's order shows an episode.
+    let shown: HashMap<i32, order::Slot> = numbers
+        .values()
+        .flatten()
+        .filter(|n| n.4 == "thexem" && n.1 == "thexem")
+        .filter_map(|n| Some((n.0, (n.2, n.3.parse().ok()?))))
+        .collect();
 
     let mut built = HashMap::new();
     for head in heads {
@@ -1174,44 +1175,33 @@ async fn read(
             .collect();
 
         let mut mine = edges.remove(&id).unwrap_or_default();
-        // TheXEM's split of a single season into several.
-        let listed = |relation: &str, edges: &[Edge]| -> Option<Vec<order::Part>> {
-            let episodes: Vec<&[Placement]> = edges
-                .iter()
-                .filter(|e| e.relation == relation && e.medium.is_none_or(|season| season == 1))
-                .filter_map(|e| thexem.get(&e.other_id).map(Vec::as_slice))
-                .collect();
-            order::split(&episodes, head.show_episodes?)
-        };
+        // The seasons that TheXEM makes of a show.
         let mapped = head.kind == "season" && head.number.is_some_and(|n| n < 0);
-        let split = if head.kind == "show" && head.anime && head.season_count == Some(1) {
-            listed("placement", &mine)
+        let rows: Vec<order::Row> = if head.kind == "show" {
+            mine.iter()
+                .filter(|e| e.relation == "placement")
+                .filter_map(|e| {
+                    let place = shown.get(&e.other_id).copied();
+                    Some((e.other_id, (e.medium?, e.position?), place))
+                })
+                .collect()
         } else {
-            None
+            Vec::new()
         };
+        let made = order::seasons(&rows);
+        let ordered = !made.new.is_empty();
+        let split = order::parts(&rows);
         if mapped {
-            let number = head.number.unwrap_or_default().abs();
-            let part = listed("mapped_episode", &mine)
-                .and_then(|parts| parts.into_iter().find(|p| p.season == number));
-            mine.retain_mut(|edge| {
-                if edge.relation != "mapped_episode" {
-                    return true;
+            for edge in &mut mine {
+                if edge.relation == "mapped_episode" {
+                    edge.relation = "episode".into();
                 }
-                let Some(part) = &part else {
-                    return false;
-                };
-                let position = edge.position.unwrap_or_default();
-                edge.relation = "episode".into();
-                edge.position = Some(position - part.first + 1);
-                // The number the provider has for it, shown as a placement.
-                edge.score = Some(position as f32);
-                (part.first..=part.last).contains(&position)
-            });
+            }
             mine.sort_by_key(|e| (e.relation.clone(), e.position));
         }
         // TVDB's positions for files that only give an absolute number.
         let mut absolutes = HashMap::<i32, Placement>::new();
-        if split.is_none() && head.kind == "show" && head.anime {
+        if !ordered && head.kind == "show" && head.anime {
             let aired: Vec<absolute::Aired<'_>> = mine
                 .iter()
                 .filter(|e| e.relation == "placement")
@@ -1291,7 +1281,7 @@ async fn read(
             .cloned()
             .unwrap_or_else(|| series_id.clone());
         let mut evidence = BTreeMap::new();
-        if !season_order.is_empty() || mapped {
+        if ordered || mapped {
             evidence.insert(
                 "season_order".to_owned(),
                 Evidence {
@@ -1525,13 +1515,21 @@ async fn read(
                 .filter(|n| *n < 0)
                 .map(|n| -n);
             if let Some(number) = part {
-                if split.is_none() {
+                if !made.new.contains(&number) {
                     continue;
                 }
                 edge.position = Some(number);
                 edge.provider = Some("thexem".into());
-            } else if split.is_some() && edge.relation == "season" && edge.position == Some(1) {
-                edge.relation = "source_season".into();
+            } else if (ordered || !made.kept.is_empty())
+                && head.kind == "show"
+                && edge.relation == "season"
+                && let Some(number) = edge.position.filter(|n| *n > 0)
+            {
+                if made.kept.contains(&number) {
+                    edge.provider = Some("thexem".into());
+                } else {
+                    edge.relation = "source_season".into();
+                }
             }
             let network = (edge.relation == "network").then_some("network");
             let target_kind = api_kind(&target.kind, target.anime, network);
@@ -1545,10 +1543,11 @@ async fn read(
             if mapped
                 && edge.relation == "episode"
                 && let Some(number) = edge.score.take()
+                && let Some(season) = edge.medium.take()
             {
                 places.push(Placement {
                     scheme: "tmdb_order".into(),
-                    season: 1,
+                    season,
                     episode: (number as i32).to_string(),
                     absolute: Some((number as i32).to_string()),
                 });

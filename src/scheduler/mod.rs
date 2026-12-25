@@ -23,10 +23,11 @@ pub(crate) struct Task {
 }
 
 /// The tasks there are, with their first schedule and whether it runs at once.
-const TASKS: [(&str, &str, bool); 8] = [
+const TASKS: [(&str, &str, bool); 9] = [
     ("cleanup", "17 * * * *", true),
     ("refresh", "*/15 * * * *", false),
     ("anidb_titles", "10 17 * * *", false),
+    ("thexem_maps", "20 5 * * *", true),
     // Hourly, for titles that have been read since. The packs once a day.
     ("viewing_orders", "40 * * * *", true),
     // After the orders, which go before these.

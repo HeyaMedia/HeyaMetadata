@@ -255,7 +255,12 @@ pub(crate) async fn save(
         if let Some(show) = show
             && matches!(provider, "tmdb" | "tvdb")
         {
-            written += super::aired::fill(tx, show, source_id).await?;
+            let filled = super::aired::fill(tx, show, source_id).await?;
+            if filled > 0 {
+                // TheXEM finds an episode by the TVDB number that it now has.
+                written += super::anime::seasons::place(tx, show, facts, provider).await?;
+            }
+            written += filled;
         }
     }
     if let Some(watch) = &facts.watch {

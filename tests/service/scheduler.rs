@@ -16,7 +16,12 @@ async fn refresh_takes_a_share_of_each_provider_that_is_on() {
         ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb,tvdb,tvmaze".into()),
     ]);
     service.cli(&["migrate"]).await;
-    for task in ["cleanup", "anime_collections", "viewing_orders"] {
+    for task in [
+        "cleanup",
+        "anime_collections",
+        "thexem_maps",
+        "viewing_orders",
+    ] {
         service.cli(&["cron", "pause", task]).await;
     }
     // A worker that starts says which providers have credentials. Wait for that,
@@ -108,11 +113,17 @@ async fn scheduler_roles_and_refresh() {
             "anime_collections",
             "artist_join",
             "cleanup",
+            "thexem_maps",
             "viewing_orders"
         ]
     );
-    // What follows is about one schedule. The other two are checked above.
-    for task in ["anime_collections", "artist_join", "viewing_orders"] {
+    // What follows is about one schedule. The others are checked above.
+    for task in [
+        "anime_collections",
+        "artist_join",
+        "thexem_maps",
+        "viewing_orders",
+    ] {
         service.cli(&["cron", "pause", task]).await;
     }
     service
@@ -247,7 +258,7 @@ async fn scheduler_roles_and_refresh() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        9
     );
     server.stop().await;
 }
@@ -385,7 +396,12 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
         ("HEYA_METADATA_REFRESH_PROVIDERS", "deezer".into()),
     ]);
     service.cli(&["migrate"]).await;
-    for task in ["cleanup", "anime_collections", "viewing_orders"] {
+    for task in [
+        "cleanup",
+        "anime_collections",
+        "thexem_maps",
+        "viewing_orders",
+    ] {
         service.cli(&["cron", "pause", task]).await;
     }
     // The provider's next start is an hour away, so nothing queued is fetched.

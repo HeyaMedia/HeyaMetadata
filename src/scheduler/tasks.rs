@@ -85,6 +85,13 @@ async fn execute(pool: &PgPool, name: &str) -> Result<Option<i64>> {
                 0
             }))
         }
+        "thexem_maps" => {
+            ensure!(
+                std::env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_none(),
+                "fixture mode"
+            );
+            Ok(Some(crate::catalog::anime::maps::sync(pool).await?))
+        }
         "artist_join" => Ok(Some(crate::catalog::artist_join::join(pool).await? as i64)),
         "viewing_orders" => Ok(Some(crate::catalog::viewing_orders::sync(pool).await?)),
         "anime_collections" => Ok(Some(crate::catalog::anime::collections::sync(pool).await?)),

@@ -400,11 +400,18 @@ For premiere dates and broadcast schedules, request `section=tvmaze`. A TVmaze I
 
 ### Anime season order
 
-Request `section=numbering` for a series with a TVDB ID. Heya splits a single TMDB season only when TheXEM covers all regular episodes exactly once under a consistent order. It prefers AniDB, then scene, then TVDB, and takes the first that covers every episode. Specials retain their original structure.
+Request `section=numbering` for a series with a TVDB ID. If TheXEM has a map for it, Heya shows its seasons, for anime and other series and for any number of seasons:
+
+- Scene seasons count. AniDB's count where the scene knows one season and AniDB several.
+- An episode is found in the map by its TVDB number. One that the map does not know keeps TVDB's place. Specials follow the map.
+- Seasons after the end of a map move on like its last two, if both moved whole and equally far.
+- Seasons of a map that would put two episodes on one place are left out. The series keeps its own order if nothing is left, if a season would go missing or if the seasons would lose their order.
+
+Each `placement` link of the series gives the place as a placement with the scheme `thexem`, beside those of `tvdb`, `scene` and `anidb`.
 
 An anime series without a TheXEM split can carry `heya_absolute` placements on its TVDB links. Each names the season, episode and absolute position. Heya publishes them only when the TVDB positions are unique and complete, and TVDB and TMDB have the same seasons.
 
-Follow `relation=season` on the series, then `relation=episode` on the season. `detail.data.season_order` gives the inclusive source ranges. Episode UUIDs and TMDB addresses remain stable. `relation=source_season` preserves the original season. To find a particular placement, use `GET /v1/catalog/{id}/links?order=thexem&season=2&number=1`. See [anime mappings](operations.md#anime-mappings) for imports and entry details.
+Follow `relation=season` on the series, then `relation=episode` on the season. For a series with one season at its provider, `detail.data.season_order` gives the inclusive source ranges. Episode UUIDs and TMDB addresses remain stable. `relation=source_season` preserves each original season that the order replaces. To find a particular placement, use `GET /v1/catalog/{id}/links?order=thexem&season=2&number=1`. See [anime mappings](operations.md#anime-mappings) for imports and entry details.
 
 ## Artists and releases
 

@@ -88,6 +88,7 @@ Schedules use five UTC cron fields. `set` enables the schedule from its next slo
 | `cleanup` | `17 * * * *` | Enabled, first run due immediately | Recover expired leases and remove [old data](#retention) |
 | `refresh` | `*/15 * * * *` | Paused | Admit at most five stale observations from the worker allowlist |
 | `anidb_titles` | `10 17 * * *` | Paused | Download the AniDB title list, at most once in 24 hours |
+| `thexem_maps` | `20 5 * * *` | Enabled, first run due immediately | Read which shows TheXEM has a map for, and ask for new maps and those older than a week |
 | `viewing_orders` | `40 * * * *` | Enabled | Bring the viewing orders up to date. The packs are downloaded at most once a day |
 | `anime_collections` | `50 * * * *` | Enabled | Read new [AniList relations](api.md#viewing-orders) and bring the anime collections up to date |
 | `musicbrainz_sync` | `25 * * * *` | Paused | Import the hourly packets that the feed has |
