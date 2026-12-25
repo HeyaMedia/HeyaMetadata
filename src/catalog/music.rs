@@ -224,6 +224,8 @@ fn release(f: &mut Facts, v: &Value) -> Option<Release> {
     media.sort_by_key(|m| m.position);
     f.links.sort_by_key(|l| (l.medium, l.position));
     Some(Release {
+        // Read from the release group when the document is made.
+        primary_type: None,
         media,
         barcode: text(&v["barcode"]),
         country: text(&v["country"]),

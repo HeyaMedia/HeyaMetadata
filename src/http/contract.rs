@@ -569,7 +569,7 @@ fn kind_examples() -> [KindExample; 16] {
             "UTA'S SONGS ONE PIECE FILM RED",
             "apple",
             "1636446787",
-            Some(json!({"media":[]})),
+            Some(json!({"primary_type":"Album","media":[]})),
         ),
         (
             "recording",
@@ -908,6 +908,15 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "versions":[{"entity_id":RELEASE,"source":"apple","title":"Zanmu","relation":"store_release"},
                         {"entity_id":"60000000-0000-4000-8000-000000000006","source":"musicbrainz","title":"残夢","relation":"release_group"}]}]}),
         ),
+        "artistMemberships" => wire::<heya_metadata_api::ArtistMemberships>(
+            json!({"artist_id":ID,"kind":"group","members":[{"id":null,"musicbrainz":null,"name":"Nobody Special",
+            "instruments":["drums"],"began":"2001","ended":null,"current":true,"original":true,
+            "source":"musicbrainz"}],"groups":[]}),
+        ),
+        "artistVideos" => wire::<heya_metadata_api::ArtistVideos>(
+            json!({"artist_id":ID,"videos":[{"youtube":"abcdefghijk","title":"Harbor","recording":ID,
+            "featured":false}]}),
+        ),
         "catalogBulk" => json!({
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
@@ -1080,6 +1089,8 @@ mod tests {
                         "LinkPage" => validate!(LinkPage),
                         "ChangePage" => validate!(ChangePage),
                         "Discography" => validate!(Discography),
+                        "ArtistMemberships" => validate!(ArtistMemberships),
+                        "ArtistVideos" => validate!(ArtistVideos),
                         "Snapshot" => validate!(Snapshot),
                         "StudioSearch" => validate!(crate::http::directory::StudioSearch),
                         "StudioTitles" => validate!(crate::http::directory::StudioTitles),

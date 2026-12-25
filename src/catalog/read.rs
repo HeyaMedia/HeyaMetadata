@@ -169,6 +169,7 @@ struct Head {
     ended: Option<bool>,
     end_date: Option<String>,
     album_type: Option<String>,
+    release_kind: Option<String>,
     other_types: Vec<String>,
     release_status: Option<String>,
     script: Option<String>,
@@ -199,7 +200,7 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
   coalesce(se.show_id,es.show_id) AS show_id,e.production_code,etype.name AS episode_type,
   gender.name AS gender,department.name AS department,p.died,p.birth_place,
   atype.name AS artist_type,area.title AS area,country.code AS country,a.ended,a.end_date,
-  ptype.name AS album_type,
+  ptype.name AS album_type,coalesce(rtype.name,gtype.name) AS release_kind,
   ARRAY(SELECT t.name FROM unnest(al.other_type_ids) WITH ORDINALITY o(id,n)
         JOIN terms t ON t.id=o.id ORDER BY o.n) AS other_types,
   rstatus.name AS release_status,script.name AS script,r.barcode,
@@ -239,6 +240,9 @@ LEFT JOIN terms department ON department.id=p.department_id
 LEFT JOIN terms atype ON atype.id=a.type_id
 LEFT JOIN terms country ON country.id=coalesce(a.country_id,r.country_id)
 LEFT JOIN terms ptype ON ptype.id=al.type_id
+LEFT JOIN terms rtype ON rtype.id=r.type_id
+LEFT JOIN albums ga ON ga.item_id=r.album_id
+LEFT JOIN terms gtype ON gtype.id=ga.type_id
 LEFT JOIN terms rstatus ON rstatus.id=r.status_id
 LEFT JOIN terms script ON script.id=r.script_id
 LEFT JOIN terms wtype ON wtype.id=w.type_id
@@ -1233,6 +1237,7 @@ async fn read(
                     *media.entry(edge.medium.unwrap_or(1)).or_default() += 1;
                 }
                 Detail::Release(Release {
+                    primary_type: head.release_kind,
                     barcode: head.barcode,
                     country: head.country,
                     script: head.script,
