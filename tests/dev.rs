@@ -267,7 +267,10 @@ fn exercise(service: &str, mode: &str, worker: bool) {
         fs::create_dir(base.join("migrations")).unwrap();
         fs::write(base.join("migrations/0002_example.sql"), "SELECT 1;").unwrap();
         launcher.wait("pending migration", || {
-            launcher.log().contains("database readiness").then_some(())
+            launcher
+                .log()
+                .contains("database is not ready")
+                .then_some(())
         });
         assert_eq!(launcher.pid(), Some(last));
         assert!(alive(last));
