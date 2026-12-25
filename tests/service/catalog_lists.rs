@@ -237,3 +237,135 @@ async fn an_entry_that_stands_for_no_one_lists_no_releases() {
         );
     }
 }
+
+/// The media server binds a file by the TVDB episode ID that it states. It
+/// reads these links, so their shape is held here: real rows of Firefly, whose
+/// last episodes TMDb has as specials.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_placement_link_gives_the_tvdb_id_and_place() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "placements"]).await;
+    let show = "01a2a3ab-b6a1-7b4d-bebe-43163314ebc3";
+    // uuid, title, date, TMDb season and number, TMDb, TVDB, TVDB season, number, absolute
+    let episodes = [
+        (
+            "01a2ac7f-9698-7c96-b36c-1adb1c9f3424",
+            "Trash",
+            "2003-06-28",
+            0,
+            1,
+            4257250,
+            298002,
+            1,
+            13,
+            11,
+        ),
+        (
+            "01a2ac7f-9699-7107-87ef-f04ef91e1cee",
+            "The Message",
+            "2003-07-15",
+            0,
+            2,
+            4257251,
+            298003,
+            1,
+            14,
+            12,
+        ),
+        (
+            "01a2ac7f-9699-720e-b89a-d1fe9e6b9674",
+            "Heart of Gold",
+            "2003-08-19",
+            0,
+            3,
+            4257252,
+            298001,
+            1,
+            12,
+            13,
+        ),
+        (
+            "01a2a3b6-a835-7b86-aab0-1c6a30a04cf5",
+            "The Train Job",
+            "2002-09-20",
+            1,
+            1,
+            1048594,
+            297989,
+            1,
+            1,
+            2,
+        ),
+        (
+            "01a2a3b6-a93c-7a63-81a1-afd117724b39",
+            "Bushwhacked",
+            "2002-09-27",
+            1,
+            2,
+            1048595,
+            297990,
+            1,
+            2,
+            3,
+        ),
+    ];
+    let mut sql = format!(
+        "INSERT INTO items(uuid,kind,title,date) VALUES('{show}','show','Firefly','2002-09-20');
+         INSERT INTO shows(item_id,anime) SELECT id,false FROM items WHERE uuid='{show}';
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,kind,p,v FROM items,(VALUES('tmdb','1437'),('tvdb','78874')) x(p,v)
+             WHERE uuid='{show}';"
+    );
+    for season in 0..2 {
+        sql += &format!(
+            "INSERT INTO items(uuid,kind,title) VALUES(gen_random_uuid(),'season','Season {season}');
+             INSERT INTO seasons(item_id,show_id,number) SELECT i.id,s.id,{season}
+                 FROM items i,items s WHERE i.title='Season {season}' AND s.uuid='{show}';"
+        );
+    }
+    for (id, title, date, season, number, tmdb, tvdb, aired, place, absolute) in episodes {
+        sql += &format!(
+            "INSERT INTO items(uuid,kind,title,date) VALUES('{id}','episode','{title}','{date}');
+             INSERT INTO episodes(item_id,season_id,number) SELECT i.id,s.item_id,{number}
+                 FROM items i,seasons s WHERE i.uuid='{id}' AND s.number={season};
+             INSERT INTO external_ids(item_id,kind,provider,value)
+                 SELECT id,kind,p,v FROM items,(VALUES('tmdb','{tmdb}'),('tvdb','{tvdb}')) x(p,v)
+                 WHERE uuid='{id}';
+             INSERT INTO episode_numbers(episode_id,ordering,season,number,provider)
+                 SELECT id,o,n,v,'tvdb' FROM items,
+                     (VALUES('tvdb',{aired},'{place}'),('tvdb absolute',0,'{absolute}')) x(o,n,v)
+                 WHERE uuid='{id}';"
+        );
+    }
+    db.sql(&sql).await;
+    let running = service.start("serve").await;
+    let path = format!("/v1/catalog/{show}/links?relation=placement");
+    let page = running.api().authenticated(&token, &path, 200).await;
+    let links = page["links"].as_array().unwrap();
+    assert_eq!(links.len(), 5, "{page}");
+    for link in links {
+        // No source, and the target by TMDb: TVDB's ID is beside it.
+        assert!(link["source"].is_null(), "{link}");
+        assert_eq!(link["target"]["scheme"], "tmdb", "{link}");
+        let row = episodes
+            .iter()
+            .find(|e| link["entity_id"] == e.0)
+            .expect("an episode of the rows");
+        assert_eq!(link["external_ids"]["tvdb"], row.6.to_string(), "{link}");
+        let place = link["placements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["scheme"] == "tvdb")
+            .unwrap();
+        assert_eq!(place["season"], row.7, "{link}");
+        assert_eq!(place["episode"], row.8.to_string(), "{link}");
+    }
+    if let Ok(out) = std::env::var("HEYA_FIXTURE_OUT") {
+        std::fs::write(out, serde_json::to_vec_pretty(&page).unwrap()).unwrap();
+    }
+}
