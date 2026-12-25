@@ -24,9 +24,9 @@ pub async fn connect() -> Result<PgPool> {
         .context("set HEYA_METADATA_DATABASE_URL to a dedicated PostgreSQL database")?;
     PgPoolOptions::new()
         // Sixteen workers can each hold one while waiting for a lock, beside
-        // two dozen requests of one client.
-        .max_connections(40)
-        .acquire_timeout(Duration::from_secs(5))
+        // the requests. Those beyond wait here for a moment.
+        .max_connections(56)
+        .acquire_timeout(Duration::from_secs(20))
         // SQLx asks each connection whether it lives before it hands it out.
         // That trip doubles the wait of a short statement, so only ask after
         // a pause.

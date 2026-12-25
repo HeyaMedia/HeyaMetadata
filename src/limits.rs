@@ -22,13 +22,13 @@ pub(crate) const ALL_QUEUE: i64 = 500;
 /// them. Beyond this they count like any other.
 const CLIENT_SLOW: i64 = 1_000;
 const ALL_SLOW: i64 = 5_000;
-/// Requests one client may have in progress at once. A lookup is mostly
-/// database round trips, and they slow each other down well before this.
-pub(crate) const CLIENT_REQUESTS: u32 = 24;
+/// Requests one client may have in progress at once. Most only read what is
+/// here already. What asks a provider is held back by the queue instead.
+pub(crate) const CLIENT_REQUESTS: u32 = 64;
 
 /// Requests one client may start in a minute. A media server that imports a
-/// library stays far below this, and one that is idle sends a few an hour.
-const CLIENT_MINUTE: u32 = 1_200;
+/// library stays below this, and one that is idle asks once a minute what changed.
+const CLIENT_MINUTE: u32 = 12_000;
 
 /// The minute, and what each client started in it.
 static MINUTE: LazyLock<Mutex<(u64, HashMap<u64, u32>)>> = LazyLock::new(Default::default);

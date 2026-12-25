@@ -89,3 +89,29 @@ debug = "line-tables-only"
 # cache, and omit debug info just for the frequently relinked server.
 [profile.dev.package.heya-metadata]
 debug = 0
+
+# Documents are compressed and read as JSON while a media server waits.
+# Unoptimised, that took most of the time of an answer.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sqlx-postgres]
+opt-level = 3
