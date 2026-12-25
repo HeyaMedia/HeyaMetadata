@@ -760,7 +760,7 @@ async fn targets(pool: &PgPool, ids: &[i32], language: &str) -> Result<HashMap<i
         .fetch_all(pool)
         .await?
         .into_iter()
-        .map(|t| (t.id, t))
+        .map(|t| (t.id, t.named()))
         .collect())
 }
 

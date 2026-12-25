@@ -97,6 +97,46 @@ async fn a_joined_store_release_parts_and_comes_back() {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_row_and_the_page_say_one_title() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "rows"]).await;
+    let release = "00000000-0000-4000-8000-000000000002";
+    let artist = "00000000-0000-4000-8000-000000000003";
+    db.sql(&format!(
+        "INSERT INTO items(uuid,kind,title) VALUES
+             ('{release}','release','Tide'),('{artist}','artist','Someone');
+         INSERT INTO musicbrainz_records(item_id,sequence) SELECT id,1 FROM items;
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         INSERT INTO releases(item_id) SELECT id FROM items WHERE kind='release';
+         INSERT INTO titles(item_id,position,is_primary,provider,type,title)
+             SELECT id,1,false,'deezer','main','Tide (Deluxe)' FROM items WHERE kind='release';
+         INSERT INTO relations(item_id,other_id,position,type,provider)
+             SELECT a.id,r.id,0,'release','musicbrainz' FROM items a, items r
+             WHERE a.kind='artist' AND r.kind='release';"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    let page = running
+        .api()
+        .authenticated(&token, &format!("/v1/catalog/{release}"), 200)
+        .await;
+    assert_eq!(page["record"]["title"], "Tide (Deluxe)", "{page}");
+    let rows = running
+        .api()
+        .authenticated(
+            &token,
+            &format!("/v1/catalog/{artist}/links?relation=release"),
+            200,
+        )
+        .await;
+    assert_eq!(rows["links"][0]["title"], "Tide (Deluxe)", "{rows}");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_linked_release_of_another_programme_is_not_joined() {
     let pg = Postgres::start("256m").await;
     // The shop's single is 157 seconds; MusicBrainz links it to a release with
