@@ -38,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && groupadd --gid 10001 heya \
     && useradd --uid 10001 --gid heya --create-home --shell /usr/sbin/nologin heya
 COPY --from=server /usr/local/bin/heya-metadata /usr/local/bin/
+COPY LICENSE /usr/share/doc/heya/
 LABEL org.opencontainers.image.title="Heya Metadata" \
       org.opencontainers.image.source="https://github.com/HeyaMedia/HeyaMetadata"
 USER 10001:10001

@@ -1,5 +1,6 @@
 # Only files needed to compile the release binary enter the build context.
 **
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !build.rs
