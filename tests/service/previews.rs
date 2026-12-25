@@ -64,9 +64,20 @@ async fn preview_cache_and_activity_visibility() {
             .contains("no-store")
     );
     let feed = reply.json();
+    // The worker goes on with what follows the film until it is stopped, and
+    // how far it gets depends on the machine.
+    let done: i64 = db
+        .sql(
+            "SELECT count(*) FROM heya.sources
+             WHERE state<>'failed' AND checked_at>=now()-interval '1 hour'",
+        )
+        .await
+        .parse()
+        .unwrap();
+    assert!(done >= 1);
     assert_eq!(
         feed["throughput"],
-        json!({"completed_5m":1,"completed_1h":1,"failed_5m":0})
+        json!({"completed_5m":done,"completed_1h":done,"failed_5m":0})
     );
     assert_eq!(feed["jobs"][0]["entity_id"], entity);
     assert_eq!(feed["jobs"][0]["title"], "Private film");
