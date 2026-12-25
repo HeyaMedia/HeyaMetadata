@@ -327,6 +327,13 @@ async fn a_running_season_is_read_again() {
         "/3/tv/5/season/1",
         season(5, &[(1, "2031-02-01"), (2, today.as_str())]),
     );
+    // A second season is announced.
+    let mut announced = show(5, true);
+    announced["seasons"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"season_number": 2, "name": "Season 2", "air_date": "2031-06-01"}));
+    fixture.document("/3/tv/5", announced);
     db.sql("UPDATE sources SET checked_at=now()-interval '25 hours'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
@@ -343,6 +350,17 @@ async fn a_running_season_is_read_again() {
         .await,
         "1"
     );
+    eventually("the announced season", async || {
+        (db.sql(
+            "SELECT count(*) FROM seasons n JOIN items w ON w.id=n.show_id
+             WHERE w.title='Show 5'",
+        )
+        .await
+            == "2")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(fixture.count("/3/tv/6"), 1);
     assert_eq!(fixture.count("/3/tv/5/season/1"), 2);
     assert_eq!(fixture.count("/3/tv/6/season/1"), 1);
     // An episode airs today, so the season is due again after six hours.

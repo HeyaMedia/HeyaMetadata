@@ -171,9 +171,10 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
                                    AND ei.date BETWEEN to_char(current_date-2,'YYYY-MM-DD')
                                                    AND to_char(current_date+1,'YYYY-MM-DD'))
                                THEN interval '6 hours' ELSE interval '24 hours' END)
-                       -- These list the episodes in the record of the show.
-                       -- AniDB allows few requests a day.
-                       OR (s.section IN ('tv','anime') AND s.provider IN ('tvdb','anilist')
+                       -- The record of the show names a new season and says when
+                       -- it ends; TVDB and others list the episodes there. AniDB
+                       -- allows few requests a day.
+                       OR (s.section IN ('tv','anime') AND s.provider IN ('tmdb','tvdb','anilist')
                            AND s.checked_at<now()-interval '24 hours'
                            OR s.section='anime' AND s.provider='anidb'
                            AND s.checked_at<now()-interval '3 days')
