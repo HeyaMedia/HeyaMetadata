@@ -14,6 +14,8 @@ mod document_fields;
 mod edition_songs;
 #[path = "service/fixtures.rs"]
 mod fixtures;
+#[path = "service/lead.rs"]
+mod lead;
 #[path = "service/limits.rs"]
 mod limits;
 #[path = "service/lookups.rs"]

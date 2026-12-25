@@ -293,6 +293,16 @@ impl Service {
     }
 
     pub async fn start(&self, role: &str) -> RunningService {
+        let ready = match role {
+            "worker" => Some("worker started"),
+            "cron" => Some("scheduler started"),
+            _ => None,
+        };
+        self.start_until(role, ready).await
+    }
+
+    /// Start a role and wait for its address, or for a message in its log.
+    pub async fn start_until(&self, role: &str, ready: Option<&str>) -> RunningService {
         let data = tempfile::tempdir().unwrap();
         let log = File::create(data.path().join("service.log")).unwrap();
         let mut command = self.command(data.path());
@@ -329,9 +339,11 @@ impl Service {
                         assert!(address.ip().is_loopback());
                         return Some(format!("http://{address}"));
                     }
-                    if (role == "worker" && fields["message"] == "worker started")
-                        || (role == "cron" && fields["message"] == "scheduler started")
-                    {
+                    if ready.is_some_and(|ready| {
+                        fields["message"]
+                            .as_str()
+                            .is_some_and(|message| message.starts_with(ready))
+                    }) {
                         return None;
                     }
                 }
@@ -355,7 +367,12 @@ impl RunningService {
         self.child.id().expect("running child")
     }
 
-    fn log(&self) -> String {
+    /// End it at once, as a crash does.
+    pub async fn kill(mut self) {
+        self.child.kill().await.expect("kill service role");
+    }
+
+    pub fn log(&self) -> String {
         fs::read_to_string(self.data.path().join("service.log")).unwrap_or_default()
     }
 

@@ -6,6 +6,7 @@ mod db;
 mod http;
 mod items;
 mod jobs;
+mod lead;
 mod limits;
 mod movies;
 mod musicbrainz;
@@ -207,11 +208,8 @@ async fn roles(
             Ok(())
         });
     }
-    if worker {
-        tasks.spawn(jobs::work(pool.clone(), stop.clone()));
-    }
-    if cron {
-        tasks.spawn(scheduler::run(pool.clone(), stop.clone()));
+    if worker || cron {
+        tasks.spawn(lead::run(pool.clone(), stop.clone(), worker, cron));
     }
     let first = tokio::select! {
         _=shutdown()=>None,

@@ -36,9 +36,11 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
         )
         .unwrap();
     }
+    // A server without a worker says whether another process is one.
+    let worker = crate::lead::worker(&pool).await.unwrap_or("unknown");
     write!(
         out,
-        r#"</div></section><section class="kpi"><h2>{}Job queue</h2><div class="kpi-pair"><div><b class="big" data-stat="queue.running">{}</b><small>running</small></div><div><b class="big" data-stat="queue.waiting">{}</b><small>waiting</small></div></div><svg class="spark js-only" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill"/><path class="spark-line"/></svg><p class="kpi-note">Deferred <b data-stat="deferred">{deferred}</b> · Discarded <b data-stat="queue.discarded">{}</b></p></section>"#,
+        r#"</div></section><section class="kpi"><h2>{}Job queue</h2><div class="kpi-pair"><div><b class="big" data-stat="queue.running">{}</b><small>running</small></div><div><b class="big" data-stat="queue.waiting">{}</b><small>waiting</small></div></div><svg class="spark js-only" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"><path class="spark-fill"/><path class="spark-line"/></svg><p class="kpi-note">Deferred <b data-stat="deferred">{deferred}</b> · Discarded <b data-stat="queue.discarded">{}</b></p><p class="kpi-note">worker: {worker}</p></section>"#,
         icon("pulse"),
         s.queue.running,
         s.queue.waiting,

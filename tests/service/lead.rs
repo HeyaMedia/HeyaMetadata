@@ -1,0 +1,68 @@
+use super::support::{Postgres, Service, eventually};
+
+/// The process ID in the name of the connection that holds the worker lock, and
+/// the number of that connection's backend.
+const HOLDER: &str = "SELECT coalesce((SELECT split_part(a.application_name,' ',3)||' '||a.pid
+    FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+    WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1
+        AND (l.classid::bigint<<32 | l.objid::bigint)=x'484559414d440001'::bigint),'')";
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn one_worker_at_a_time() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let holder = async || {
+        db.sql(HOLDER)
+            .await
+            .split_once(' ')
+            .map(|(process, backend)| (process.to_owned(), backend.to_owned()))
+    };
+    let done = async |count: &str| {
+        eventually("the queued jobs", async || {
+            (db.sql("SELECT count(*) FROM river_job WHERE kind='probe' AND state='completed'")
+                .await
+                == count)
+                .then_some(())
+        })
+        .await;
+    };
+
+    let first = service.start("worker").await;
+    let (process, _) = holder().await.expect("a holder");
+    assert_eq!(process, first.pid().to_string());
+    // The second says who holds the lock and runs nothing.
+    let second = service
+        .start_until("worker", Some("another process holds the work lock"))
+        .await;
+    assert!(!second.log().contains("worker started"));
+    service.cli(&["queue-ping"]).await;
+    done("1").await;
+    assert!(!second.log().contains("worker started"));
+
+    // The first is killed hard: the second takes over.
+    first.kill().await;
+    let wanted = second.pid().to_string();
+    let (_, backend) = eventually("the second takes over", async || {
+        holder().await.filter(|(process, _)| *process == wanted)
+    })
+    .await;
+    service.cli(&["queue-ping"]).await;
+    done("2").await;
+
+    // Its connection is cut: it stops, takes the lock again and goes on.
+    db.sql(&format!("SELECT pg_terminate_backend({backend})"))
+        .await;
+    eventually("the lock is taken again", async || {
+        holder()
+            .await
+            .filter(|(process, next)| *process == wanted && *next != backend)
+    })
+    .await;
+    assert!(second.log().contains("lost the work lock"));
+    service.cli(&["queue-ping"]).await;
+    done("3").await;
+    second.stop().await;
+}
