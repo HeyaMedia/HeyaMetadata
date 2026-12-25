@@ -76,6 +76,8 @@ An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops
 
 Store entries with the same ISRC are one song. Entries with the same artist, title, version and duration are also one song. Exactly one song can bind. A request without a duration or artist only returns candidates.
 
+A store release becomes a MusicBrainz release when an ID, a web address or an ISRC proves it, unless its songs speak against it: another number of songs, or half of the lengths or more (for a single, its length) more than 3 seconds apart. The store's edition and date stay where MusicBrainz names none.
+
 A MusicBrainz recording found by ISRC must meet the same rules. Several agreeing recordings become candidates. If MusicBrainz returns recordings and none agree, a person must choose among them. An unknown ISRC leaves the Deezer song.
 
 A Deezer number (`hints.clue`) or an ISRC (`hints.isrc`) from the files is stronger than a name. The record it leads to is the answer when title and version agree and the length is within 3 seconds, whoever is credited. `(Original Mix)` and `(prod. …)` do not count as part of the title here. MusicBrainz is still searched by name first. An ISRC is looked up in MusicBrainz, then at Deezer. If several recordings with that ISRC fit, a person chooses. If the files hold both and the Deezer record has another ISRC, the artist must agree too. A number that does not fit changes nothing.

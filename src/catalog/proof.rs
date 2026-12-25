@@ -199,9 +199,95 @@ pub(super) async fn musicbrainz(tx: &mut Tx<'_>, item: i32, facts: &Facts) -> Re
     .bind(target)
     .fetch_one(&mut **tx)
     .await?;
-    if refused {
+    if refused || (kind == "release" && other_programme(tx, facts, target).await?) {
         return Ok(item);
     }
     items::merge(tx, item, target).await?;
     Ok(target)
+}
+
+/// Whether the songs of a store release show that the record is another one,
+/// whatever its links say.
+async fn other_programme(tx: &mut Tx<'_>, facts: &Facts, record: i32) -> Result<bool> {
+    let shop: Vec<Option<i64>> = facts
+        .links
+        .iter()
+        .filter(|l| l.relation == "track")
+        .map(|l| l.duration_ms)
+        .collect();
+    if shop.is_empty() {
+        return Ok(false);
+    }
+    let held: Vec<Option<i32>> = sqlx::query_scalar(
+        "SELECT nullif(coalesce(t.length_ms,s.length_ms),-1)
+         FROM tracks t LEFT JOIN songs s ON s.item_id=t.song_id
+         WHERE t.release_id=$1 AND t.part=1 AND NOT coalesce(s.is_video,false)",
+    )
+    .bind(record)
+    .fetch_all(&mut **tx)
+    .await?;
+    let held: Vec<Option<i64>> = held.into_iter().map(|l| l.map(i64::from)).collect();
+    Ok(differ(&shop, &held))
+}
+
+/// Two track lists are of different releases if they do not have the same
+/// number of songs, or half of the lengths or more have no partner: for a
+/// single, its one length. An unknown length speaks neither way, and nor does
+/// an empty list.
+fn differ(left: &[Option<i64>], right: &[Option<i64>]) -> bool {
+    // As far as two lengths of one cut are apart.
+    const SAME_CUT_MS: i64 = 3000;
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left.len() != right.len() {
+        return true;
+    }
+    let sorted = |list: &[Option<i64>]| {
+        let mut known: Vec<i64> = list.iter().flatten().copied().filter(|l| *l > 0).collect();
+        known.sort_unstable();
+        known
+    };
+    let (ours, theirs) = (sorted(left), sorted(right));
+    let (mut a, mut b, mut paired) = (0, 0, 0);
+    while a < ours.len() && b < theirs.len() {
+        if ours[a].abs_diff(theirs[b]) <= SAME_CUT_MS.unsigned_abs() {
+            (a, b, paired) = (a + 1, b + 1, paired + 1);
+        } else if ours[a] < theirs[b] {
+            a += 1;
+        } else {
+            b += 1;
+        }
+    }
+    // A length without a partner counts only if the other list has one left over.
+    let apart = ours.len().min(theirs.len()) - paired;
+    apart > 0 && apart * 2 >= left.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::differ;
+
+    fn seconds(list: &[i64]) -> Vec<Option<i64>> {
+        list.iter().map(|&s| (s > 0).then_some(s * 1000)).collect()
+    }
+
+    #[test]
+    fn a_link_holds_unless_the_songs_say_otherwise() {
+        let differs = |a: &[i64], b: &[i64]| differ(&seconds(a), &seconds(b));
+        assert!(!differs(&[200, 180, 240], &[238, 201, 182]));
+        assert!(
+            !differs(&[200, 180, 240], &[200, 180, 300]),
+            "one other song"
+        );
+        assert!(
+            differs(&[200, 180, 240, 210], &[200, 180, 300, 400]),
+            "half"
+        );
+        assert!(differs(&[157], &[214]), "a single");
+        assert!(differs(&[157], &[157, 214]), "the number");
+        assert!(!differs(&[157], &[0]), "unknown");
+        assert!(!differs(&[0, 180], &[200, 180]), "unknown");
+        assert!(!differs(&[], &[157]) && !differs(&[157], &[]));
+    }
 }

@@ -361,7 +361,23 @@ async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u6
     .bind(known.get(item.language).copied())
     .fetch_one(&mut **tx)
     .await?;
-    Ok(changed as u64)
+    let mut changed = changed as u64;
+    // MusicBrainz replaces the date of the release itself, and may have none.
+    if item.kind == "release"
+        && let Some(date) = day(facts.date.as_deref())
+    {
+        changed += sqlx::query(
+            "UPDATE titles SET begin_date=$3 WHERE item_id=$1 AND provider=$2
+               AND type='main' AND begin_date IS DISTINCT FROM $3",
+        )
+        .bind(item.id)
+        .bind(item.provider)
+        .bind(date)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    Ok(changed)
 }
 
 async fn descriptions(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {

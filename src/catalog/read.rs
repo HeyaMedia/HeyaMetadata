@@ -262,6 +262,8 @@ struct Title {
     r#type: String,
     title: String,
     provider: String,
+    /// On the main title of a release from a shop: the date that the shop gave.
+    begin_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -563,7 +565,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
             "SELECT t.item_id,l.code AS language,
                CASE WHEN t.type='search hint' AND EXISTS (SELECT FROM artist_credit_names n
                  WHERE n.artist_id=t.item_id AND n.name=t.title) THEN 'credited'
-                 ELSE t.type END AS type,t.title,t.provider FROM titles t
+                 ELSE t.type END AS type,t.title,t.provider,t.begin_date FROM titles t
              LEFT JOIN terms l ON l.id=t.language_id WHERE t.item_id=ANY($1)
              ORDER BY t.item_id,t.position,t.id",
         ),
@@ -869,10 +871,26 @@ async fn read(
             })
             .min_by_key(|t| (t.0, t.1));
         // `items.title` stands for the English name.
-        let title = match best {
+        let mut title = match best {
             Some((rank, _, found)) if rank <= 2 => found.title.clone(),
             _ => head.title.clone(),
         };
+        // Where MusicBrainz names a release, what its shops say of the edition
+        // and, without a date of its own, of the date still holds.
+        let mut shop_date = None;
+        if head.kind == "release" && names.iter().any(|t| t.provider == "musicbrainz") {
+            let mut shops: Vec<&Title> = names
+                .iter()
+                .filter(|t| t.r#type == "main" && t.provider != "musicbrainz")
+                .collect();
+            shops.sort_by_key(|t| trust(&t.provider));
+            title = super::edition_title::with_edition(
+                title,
+                head.disambiguation.as_deref(),
+                shops.iter().map(|t| t.title.as_str()),
+            );
+            shop_date = shops.iter().find_map(|t| t.begin_date.clone());
+        }
         let text = |types: &[&str]| {
             described
                 .iter()
@@ -1475,7 +1493,7 @@ async fn read(
             overview,
             aliases: aliases.into_iter().collect(),
             names: known,
-            date: head.date,
+            date: head.date.or(shop_date),
             genres: genre_names,
             lyrics: lyrics.remove(&id).and_then(|mut l| l.pop()).map(
                 |(_, key, instrumental, plain, synced)| Lyrics {

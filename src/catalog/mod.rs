@@ -11,6 +11,7 @@ mod coverage;
 mod crosswalk;
 pub mod discography;
 pub(crate) mod documents;
+mod edition_title;
 pub(crate) mod editions;
 pub(crate) mod enrichment;
 pub mod episodic;
