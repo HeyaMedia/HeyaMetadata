@@ -4,6 +4,8 @@
 mod anime_entries;
 #[path = "service/artist_join.rs"]
 mod artist_join;
+#[path = "service/catalog_lists.rs"]
+mod catalog_lists;
 #[path = "service/changes.rs"]
 mod changes;
 #[path = "service/edition_songs.rs"]

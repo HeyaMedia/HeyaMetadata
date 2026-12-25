@@ -370,6 +370,24 @@ edges AS (
       (SELECT nullif(s.length_ms,-1) FROM songs s WHERE s.item_id=other_id) END,NULL
   FROM relations WHERE item_id=ANY($1)
   UNION ALL
+  -- What MusicBrainz relates stays in its own table, read from both ends.
+  SELECT k.id,found.other_id,found.relation,'musicbrainz',found.position,NULL,found.role,
+    NULL,NULL,NULL,NULL,NULL
+  FROM wanted k JOIN LATERAL (
+    SELECT x.other_id,x.position,y.name AS role,
+      CASE o.kind::text WHEN 'song' THEN 'recording' ELSE o.kind::text END AS relation
+    FROM (
+      SELECT to_id AS other_id,type_id,from_position AS position FROM links
+        WHERE from_id=k.id AND from_position IS NOT NULL
+      UNION ALL
+      SELECT from_id,type_id,to_position FROM links
+        WHERE to_id=k.id AND to_position IS NOT NULL
+    ) x
+    JOIN link_types y ON y.id=x.type_id
+    JOIN items o ON o.id=x.other_id AND o.kind::text IN ('artist','work','song','event')
+    ORDER BY x.position,x.other_id LIMIT $2
+  ) found ON true
+  UNION ALL
   SELECT show_id,item_id,'season',NULL,number,NULL,NULL,NULL,NULL,NULL,NULL,NULL
   FROM seasons WHERE show_id=ANY($1)
   UNION ALL
@@ -464,6 +482,8 @@ struct Target {
     providers: Vec<String>,
     values: Vec<String>,
     disambiguation: Option<String>,
+    /// Album, single or EP.
+    release_type: Option<String>,
     /// The titles that shops give a release that MusicBrainz names.
     shop_titles: Vec<String>,
     musicbrainz: bool,
@@ -515,6 +535,9 @@ SELECT i.id,i.uuid,i.kind::text AS kind,
   ARRAY(SELECT x.value FROM external_ids x WHERE x.item_id=i.id
     ORDER BY x.provider,x.value) AS values,
   i.disambiguation,
+  (SELECT t.name FROM terms t WHERE t.id=coalesce(
+    (SELECT type_id FROM albums WHERE item_id=i.id),
+    (SELECT type_id FROM releases WHERE item_id=i.id))) AS release_type,
   ARRAY(SELECT t.title FROM titles t WHERE i.kind='release' AND t.item_id=i.id
     AND t.type='main' AND t.provider<>'musicbrainz'
     AND EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
@@ -1440,6 +1463,7 @@ async fn read(
                 placements: places,
                 position: edge.position,
                 score: edge.score.map(f64::from),
+                release_type: target.release_type.clone(),
                 date: target.date.clone(),
                 image: target.url.clone(),
                 image_thumbnail: target.thumbnail_url.clone(),

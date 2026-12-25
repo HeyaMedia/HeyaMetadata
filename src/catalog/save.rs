@@ -1638,6 +1638,10 @@ async fn discography(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Res
             .execute(&mut **tx)
             .await?
             .rows_affected();
+        }
+        // The chart itself, in its order: its songs are only credited above.
+        if item.kind == "artist" && relation == "top_track" {
+            changed += relate(tx, item, "top_track", &found, false, true).await?;
         } else if item.kind == "song" && kind == "release" {
             changed += relate(tx, item, "release", &found, false, false).await?;
         }

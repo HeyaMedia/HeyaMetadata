@@ -246,7 +246,7 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
                     continue;
                 }
                 add_catalog_item(&mut f, row, "deezer", kind, relation)?;
-                if relation == "similar" {
+                if matches!(relation, "similar" | "top_track") {
                     f.links.last_mut()?.position = Some(index as i32 + 1);
                 }
             }
