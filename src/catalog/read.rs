@@ -937,6 +937,29 @@ async fn read(
         .into_iter()
         .collect();
     let targets = targets(pool, &pointed, language).await?;
+    // What shops say of the words: of each song, and of the tracks of a shop's
+    // release, which say more of that release.
+    let marked: Vec<(Option<i32>, i32, String)> = sqlx::query_as(
+        "SELECT NULL::int,item_id,explicit::text FROM songs
+         WHERE item_id=ANY($1) AND explicit IS NOT NULL
+         UNION ALL
+         SELECT item_id,other_id,explicit::text FROM relations
+         WHERE item_id=ANY($2) AND type='store_track' AND explicit IS NOT NULL",
+    )
+    .bind(
+        pointed
+            .iter()
+            .copied()
+            .chain(heads.iter().map(|h| h.id))
+            .collect::<Vec<_>>(),
+    )
+    .bind(heads.iter().map(|h| h.id).collect::<Vec<_>>())
+    .fetch_all(pool)
+    .await?;
+    let marks: HashMap<(Option<i32>, i32), Explicit> = marked
+        .into_iter()
+        .filter_map(|(release, song, mark)| Some(((release, song), Explicit::named(&mark)?)))
+        .collect();
     if let Some(faces) = faces {
         faces.extend(targets.values().map(|target| (target.uuid, target.face())));
     }
@@ -1457,6 +1480,7 @@ async fn read(
                 video: head.is_video,
                 isrcs: head.isrcs.unwrap_or_default(),
                 disambiguation: head.disambiguation,
+                explicit: marks.get(&(None, id)).copied(),
             }),
             "work" => Detail::Work(Work {
                 category: head.work_type,
@@ -1577,7 +1601,19 @@ async fn read(
                     .entry("musicbrainz".into())
                     .or_insert_with(|| named.value.clone());
             }
+            let explicit = matches!(
+                edge.relation.as_str(),
+                "track" | "store_track" | "top_track"
+            )
+            .then(|| {
+                marks
+                    .get(&(Some(id), edge.other_id))
+                    .or_else(|| marks.get(&(None, edge.other_id)))
+                    .copied()
+            })
+            .flatten();
             links.push(Link {
+                explicit,
                 title: match part {
                     Some(number) => format!("Season {number}"),
                     None => edge.title.unwrap_or_else(|| target.title.clone()),

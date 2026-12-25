@@ -1064,19 +1064,26 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
             .rows_affected();
             changed + book_people(tx, item, book).await?
         }
+        // Only shops say it, also of what MusicBrainz has.
+        Detail::Recording(recording) if item.music => {
+            mark_songs(tx, &[(item.id, recording.explicit)]).await?
+        }
         // Store records add to what MusicBrainz has, or fill an item of their own.
-        Detail::Recording(recording) if !item.music => sqlx::query(
-            "UPDATE songs SET length_ms=coalesce(length_ms,$2),
+        Detail::Recording(recording) if !item.music => {
+            mark_songs(tx, &[(item.id, recording.explicit)]).await?
+                + sqlx::query(
+                    "UPDATE songs SET length_ms=coalesce(length_ms,$2),
                isrcs=coalesce(isrcs,nullif($3::text[],'{}'))
              WHERE item_id=$1 AND (length_ms IS NULL AND $2 IS NOT NULL
                OR isrcs IS NULL AND cardinality($3::text[])>0)",
-        )
-        .bind(item.id)
-        .bind(recording.duration_ms.and_then(|v| i32::try_from(v).ok()))
-        .bind(&recording.isrcs)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected(),
+                )
+                .bind(item.id)
+                .bind(recording.duration_ms.and_then(|v| i32::try_from(v).ok()))
+                .bind(&recording.isrcs)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        }
         Detail::Release(release) if !item.music => {
             let country = optional(tx, "country", release.country.as_deref()).await?;
             sqlx::query(
@@ -1290,7 +1297,42 @@ async fn mention<'a>(
             items::changed_many(tx, &filled).await?;
         }
     }
+    if items::kind(kind) == "song" {
+        let marks: Vec<(i32, Option<Explicit>)> = named
+            .iter()
+            .zip(&found)
+            .map(|(link, id)| (*id, link.explicit))
+            .collect();
+        mark_songs(tx, &marks).await?;
+    }
     Ok(named.into_iter().zip(found).collect())
+}
+
+/// Keep what shops say of the songs' words. Of two that differ the greater one
+/// stays, so that a song one shop calls explicit is held to be.
+async fn mark_songs(tx: &mut Tx<'_>, songs: &[(i32, Option<Explicit>)]) -> Result<u64> {
+    let (ids, marks): (Vec<i32>, Vec<&str>) = songs
+        .iter()
+        .filter_map(|(id, mark)| Some((*id, mark.as_ref()?.name())))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let changed: Vec<i32> = sqlx::query_scalar(
+        "UPDATE songs s SET explicit=greatest(s.explicit,w.mark)
+         FROM (SELECT id,max(mark::explicit_mark) AS mark
+               FROM unnest($1::int[],$2::text[]) x(id,mark) GROUP BY id) w
+         WHERE s.item_id=w.id AND s.explicit IS DISTINCT FROM greatest(s.explicit,w.mark)
+         RETURNING s.item_id",
+    )
+    .bind(ids)
+    .bind(marks)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !changed.is_empty() {
+        items::changed_many(tx, &changed).await?;
+    }
+    Ok(changed.len() as u64)
 }
 
 /// People who worked on the item.
@@ -1507,23 +1549,28 @@ async fn relate(
         .unzip();
     let changed: i64 = sqlx::query_scalar(
         "WITH want AS (
-           SELECT DISTINCT ON (item_id,other_id) * FROM unnest($3::int[],$4::int[],$5::int[],$6::real[])
-             w(item_id,other_id,position,score)
+           SELECT DISTINCT ON (item_id,other_id) item_id,other_id,position,score,
+             mark::explicit_mark AS explicit
+           FROM unnest($3::int[],$4::int[],$5::int[],$6::real[],$9::text[])
+             w(item_id,other_id,position,score,mark)
            WHERE item_id<>other_id ORDER BY item_id,other_id,position,score DESC NULLS LAST
          ), del AS (
            DELETE FROM relations r WHERE $7 AND r.item_id=$8 AND r.type=$2 AND r.provider=$1
              AND r.other_id NOT IN (SELECT other_id FROM want) RETURNING 1
          ), up AS (
-           INSERT INTO relations(item_id,other_id,provider,type,position,score)
-           SELECT item_id,other_id,$1,$2,position,score FROM want w
+           INSERT INTO relations(item_id,other_id,provider,type,position,score,explicit)
+           SELECT item_id,other_id,$1,$2,position,score,explicit FROM want w
            WHERE NOT EXISTS (SELECT FROM relations r WHERE r.item_id=w.item_id AND r.type=$2
              AND r.other_id=w.other_id AND r.provider=$1
-             AND (r.position,r.score)
-               IS NOT DISTINCT FROM (coalesce(w.position,r.position),w.score))
+             AND (r.position,r.score,r.explicit)
+               IS NOT DISTINCT FROM (coalesce(w.position,r.position),w.score,
+                 coalesce(w.explicit,r.explicit)))
            ON CONFLICT (item_id,type,other_id,provider) DO UPDATE
-             SET position=coalesce(excluded.position,relations.position),score=excluded.score
-             WHERE (relations.position,relations.score) IS DISTINCT FROM
-               (coalesce(excluded.position,relations.position),excluded.score)
+             SET position=coalesce(excluded.position,relations.position),score=excluded.score,
+               explicit=coalesce(excluded.explicit,relations.explicit)
+             WHERE (relations.position,relations.score,relations.explicit) IS DISTINCT FROM
+               (coalesce(excluded.position,relations.position),excluded.score,
+                coalesce(excluded.explicit,relations.explicit))
            RETURNING 1
          ) SELECT (SELECT count(*) FROM del)+(SELECT count(*) FROM up)",
     )
@@ -1540,6 +1587,12 @@ async fn relate(
     )
     .bind(complete && !reverse)
     .bind(item.id)
+    .bind(
+        links
+            .iter()
+            .map(|l| l.0.explicit.map(Explicit::name))
+            .collect::<Vec<_>>(),
+    )
     .fetch_one(&mut **tx)
     .await?;
     Ok(changed as u64)

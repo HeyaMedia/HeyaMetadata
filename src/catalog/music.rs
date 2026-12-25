@@ -528,6 +528,7 @@ pub fn normalize(key: &SourceKey, v: &Value) -> Option<Facts> {
             video: v["video"].as_bool(),
             isrcs: strings(&v["isrcs"]),
             disambiguation,
+            explicit: None,
         }),
         "work" => Detail::Work(Work {
             category: text(&v["type"]),

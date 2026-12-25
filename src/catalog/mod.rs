@@ -18,6 +18,7 @@ mod edition_title;
 pub(crate) mod editions;
 pub(crate) mod enrichment;
 pub mod episodic;
+pub(crate) mod explicit;
 pub mod extras;
 pub(crate) mod find;
 pub mod fingerprint;

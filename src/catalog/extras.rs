@@ -92,6 +92,26 @@ fn cover(row: &Value) -> Option<String> {
         .filter(|s| s.starts_with("https://") && !s.contains('?'))
 }
 
+/// What a shop's row says of a song's words. Deezer also has numbers for
+/// "not known" and "no advice", which say nothing.
+pub(crate) fn mark(scheme: &str, row: &Value) -> Option<Explicit> {
+    match scheme {
+        "deezer" => match row["explicit_content_lyrics"].as_i64()? {
+            0 => Some(Explicit::NotExplicit),
+            1 | 4 => Some(Explicit::Explicit),
+            3 => Some(Explicit::Clean),
+            _ => None,
+        },
+        "apple" => match row["trackExplicitness"].as_str()? {
+            "notExplicit" => Some(Explicit::NotExplicit),
+            "explicit" => Some(Explicit::Explicit),
+            "cleaned" => Some(Explicit::Clean),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Apple calls every collection an album, also one of one track; its number of
 /// tracks says more.
 fn apple_type(row: &Value) -> Option<String> {
@@ -138,6 +158,7 @@ fn add_catalog_item(
         relation: relation.into(),
         title,
         external_ids,
+        explicit: (kind == "recording").then(|| mark(scheme, row)).flatten(),
         target: Some(Reference {
             kind: kind.into(),
             scheme: scheme.into(),
@@ -300,6 +321,7 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
                 }
                 "recording" => Detail::Recording(Recording {
                     isrcs: text(&v["isrc"]).into_iter().collect(),
+                    explicit: mark("deezer", v),
                     duration_ms: v["duration"].as_i64()?.checked_mul(1000),
                     ..Default::default()
                 }),
@@ -345,6 +367,7 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
                 f.detail = Some(if category == "track" {
                     Detail::Recording(Recording {
                         duration_ms: head["trackTimeMillis"].as_i64(),
+                        explicit: mark("apple", head),
                         ..Default::default()
                     })
                 } else {
@@ -599,6 +622,21 @@ mod tests {
             .filter(|l| l.relation == "store_release")
             .map(|l| (l.title.as_str(), l.role.as_deref()))
             .collect()
+    }
+
+    #[test]
+    fn a_shops_row_says_what_the_words_are() {
+        let deezer = |code: u8| mark("deezer", &json!({"explicit_content_lyrics": code}));
+        assert_eq!(deezer(0), Some(Explicit::NotExplicit));
+        assert_eq!(deezer(1), Some(Explicit::Explicit));
+        assert_eq!(deezer(3), Some(Explicit::Clean));
+        // Not known, and no advice.
+        assert_eq!((deezer(2), deezer(6)), (None, None));
+        let apple = |said: &str| mark("apple", &json!({"trackExplicitness": said}));
+        assert_eq!(apple("cleaned"), Some(Explicit::Clean));
+        assert_eq!(apple("notExplicit"), Some(Explicit::NotExplicit));
+        assert_eq!(mark("apple", &json!({})), None);
+        assert!(Explicit::Explicit > Explicit::Clean && Explicit::Clean > Explicit::NotExplicit);
     }
 
     // The shapes are those of the stores' answers; the names are invented.

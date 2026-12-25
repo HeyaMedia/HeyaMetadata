@@ -202,6 +202,7 @@ pub fn push_link(f: &mut Facts, v: &Value, relation: &str, kind: &str) {
         value: id.to_string(),
     });
     let link = Link {
+        explicit: None,
         release_type: None,
         overview: text(&v["overview"]),
         source: None,

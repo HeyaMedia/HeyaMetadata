@@ -149,6 +149,12 @@ pub enum Command {
         #[arg(long, default_value_t = 300, value_parser=clap::value_parser!(u32).range(1..))]
         per_minute: u32,
     },
+    /// Read what Deezer and Apple say of songs' words from their kept answers.
+    /// No shop is asked. Without --apply it only counts.
+    ExplicitMarks {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Apply embedded database and River migrations.
     Migrate,
     /// Run a file of SQL steps against the database of the service.

@@ -89,6 +89,7 @@ async fn start() -> Result<()> {
             movies::reparse(&pool, provider.as_deref(), limit, &item).await?;
         }
         Command::ReleaseTypes => movies::release_types(&pool).await?,
+        Command::ExplicitMarks { apply } => catalog::explicit::marks(&pool, apply).await?,
         Command::AnnounceReleaseTypes {
             before,
             list,
