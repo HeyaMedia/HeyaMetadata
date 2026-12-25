@@ -98,10 +98,10 @@ async fn a_refusal_by_listenbrainz_does_not_pause_it() {
     .await;
     let worker = service.start("worker").await;
     eventually("the refusal", async || {
-        (db.sql("SELECT coalesce(error,'') FROM sources WHERE provider='listenbrainz'")
+        (!db.sql("SELECT coalesce(error,'') FROM sources WHERE provider='listenbrainz'")
             .await
-            != "")
-            .then_some(())
+            .is_empty())
+        .then_some(())
     })
     .await;
     assert_eq!(

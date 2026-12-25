@@ -63,7 +63,7 @@ docker run --rm --env-file "$HEYA_ENV_FILE" -p 127.0.0.1:3071:3071 "$image" serv
 
 Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers.
 
-`serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. All `/v1` routes still require an installation token.
+`serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. An address without a token may have 3,000 new documents made a minute; set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that. Forwarding headers count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`; `cf-connecting-ip` counts only when that address is Cloudflare's. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges. All `/v1` routes still require an installation token.
 
 Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 

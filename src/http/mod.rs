@@ -184,7 +184,7 @@ pub fn router(pool: PgPool) -> anyhow::Result<Router> {
 }
 
 async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {
-    let mut stats = stats::read(&pool).await.map_err(ApiError::unavailable)?;
+    let mut stats = stats::shared(&pool).await.map_err(ApiError::unavailable)?;
     stats.image_cache = browse::cache::stats().await;
     Ok(Json(stats))
 }

@@ -464,6 +464,20 @@ fn file(address: &DocumentAddress) -> PathBuf {
         ))
 }
 
+/// Whether the document at this address is on disk, so that reading it makes
+/// nothing.
+pub(crate) async fn made(address: &DocumentAddress) -> bool {
+    tokio::fs::try_exists(file(address)).await.unwrap_or(false)
+}
+
+/// Whether it is known without asking the database what the document of this
+/// record holds. Only large ones are kept in a file.
+pub(crate) async fn planned(id: Uuid) -> bool {
+    let fresh = |p: &&Arc<Plan>| p.root == id && p.made.elapsed() < KNOWN_FOR;
+    let held = plans().values().find(fresh).is_some();
+    held || tokio::fs::try_exists(Plan::file(id)).await.unwrap_or(false)
+}
+
 /// The compressed document at an address, or nothing when it has another
 /// address by now.
 pub(crate) async fn open(pool: &PgPool, address: &DocumentAddress) -> Result<Option<Vec<u8>>> {

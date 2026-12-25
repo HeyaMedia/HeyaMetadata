@@ -9,14 +9,15 @@ use crate::catalog::{
     flows::{self, Submission},
     lookup, translations,
 };
+use aide::OperationInput;
 use aide::axum::{
     ApiRouter,
     routing::{get_with, post_with},
 };
 use axum::{
     Extension, Json,
-    extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -30,8 +31,10 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, HashSet},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 /// Questions of one request that are worked on at the same time.
@@ -457,6 +460,58 @@ struct DocumentPath {
     version: String,
 }
 
+/// The address that the connection comes from.
+struct Peer(Option<IpAddr>);
+impl OperationInput for Peer {}
+impl<S: Sync> FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        Ok(Self(peer.map(|peer| peer.0.ip())))
+    }
+}
+
+/// Documents that callers without a token have in the making at once. The
+/// rest of the places stay free for media servers, which have one.
+static STRANGERS: Semaphore = Semaphore::const_new(4);
+
+/// A caller that is neither the operator nor a client with a token.
+async fn stranger(pool: &PgPool, headers: &HeaderMap) -> Result<bool, ApiError> {
+    if crate::http::browse::operator() {
+        return Ok(false);
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
+    let Some((_, token)) = token else {
+        return Ok(true);
+    };
+    Ok(crate::clients::identify(pool, token)
+        .await
+        .map_err(ApiError::unavailable)?
+        .is_none())
+}
+
+/// One of the strangers' turns to have something made. None after a wait that
+/// is too long: they queue up behind each other.
+async fn turn() -> Result<Option<SemaphorePermit<'static>>, ApiError> {
+    match tokio::time::timeout(Duration::from_secs(5), STRANGERS.acquire()).await {
+        Ok(turn) => turn.map(Some).map_err(ApiError::unavailable),
+        Err(_) => Ok(None),
+    }
+}
+
+fn too_many_documents() -> Response {
+    let mut response = crate::http::too_many_requests().into_response();
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    response
+}
+
 /// To the current version. Caches ask again after a minute.
 fn redirect(address: &DocumentAddress) -> Response {
     (
@@ -479,16 +534,37 @@ struct CurrentPath {
 async fn current(
     State(pool): State<PgPool>,
     Path(path): Path<CurrentPath>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let lang = lookup::read_locale(Some(&path.language)).ok_or_else(catalog::invalid)?;
+    // What a record's document holds may have to be worked out first. A
+    // stranger takes a turn for that, and it counts as a making when the
+    // document is not there either. Its making at the address that this leads
+    // to counts once more.
+    let asks = !documents::planned(path.id).await && stranger(&pool, &headers).await?;
+    let _turn = if asks {
+        let Some(turn) = turn().await? else {
+            return Ok(too_many_documents());
+        };
+        Some(turn)
+    } else {
+        None
+    };
     let places = documents::places(&pool, &[path.id], lang, |_| Duration::from_secs(60))
         .await
         .map_err(ApiError::unavailable)?;
-    places
+    let address = places
         .get(&path.id)
         .and_then(|place| place.address.as_ref())
-        .map(redirect)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))?;
+    if asks
+        && !documents::made(address).await
+        && !crate::http::browse::stranger_may_make(&headers, peer)
+    {
+        return Ok(too_many_documents());
+    }
+    Ok(redirect(address))
 }
 
 /// The same bytes for everybody, so it needs no token and any cache may keep
@@ -496,6 +572,7 @@ async fn current(
 async fn document(
     State(pool): State<PgPool>,
     Path(path): Path<DocumentPath>,
+    Peer(peer): Peer,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
@@ -511,6 +588,19 @@ async fn document(
         id: path.id,
         language: path.language,
         version: path.version,
+    };
+    // A document that exists is never held back, only the making of one.
+    let asks = !documents::made(&address).await && stranger(&pool, &headers).await?;
+    if asks && !crate::http::browse::stranger_may_make(&headers, peer) {
+        return Ok(too_many_documents());
+    }
+    let _turn = if asks {
+        let Some(turn) = turn().await? else {
+            return Ok(too_many_documents());
+        };
+        Some(turn)
+    } else {
+        None
     };
     let Some(body) = documents::open(&pool, &address)
         .await

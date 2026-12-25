@@ -97,7 +97,12 @@ async fn a_provider_without_a_key_rests_only_when_it_refuses_everything() {
     becomes(&db, "203", "waiting request_refused 0").await;
     let rest = "SELECT round(extract(epoch FROM next_start_at-now())/300) FROM heya.providers WHERE provider='deezer'";
     assert_eq!(db.sql(rest).await, "1");
-    let row = deezer().await;
+    // The figures are up to some seconds old.
+    let row = eventually("the refusal on the status page", async || {
+        let row = deezer().await;
+        (!row["reason"].is_null()).then_some(row)
+    })
+    .await;
     assert_eq!(row["paused"], false);
     assert_eq!(row["reason"], "requests_refused");
     let since = row["since"].clone();

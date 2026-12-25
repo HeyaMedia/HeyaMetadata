@@ -2,8 +2,10 @@ use heya_metadata_api::StoppedProvider;
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Stats {
     pub service: &'static str,
     pub version: &'static str,
@@ -19,7 +21,7 @@ pub struct Stats {
     pub image_cache: Option<ImageCacheStats>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ImageCacheStats {
     pub files: usize,
     pub bytes: u64,
@@ -29,14 +31,14 @@ pub struct ImageCacheStats {
     pub failures: u64,
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Queue {
     pub waiting: i64,
     pub running: i64,
     pub discarded: i64,
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Movies {
     pub cached: i64,
     pub fresh: i64,
@@ -44,7 +46,7 @@ pub struct Movies {
     pub failed: i64,
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Catalog {
     pub movies: i64,
     pub tv: i64,
@@ -53,7 +55,7 @@ pub struct Catalog {
     pub total: i64,
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Provider {
     pub provider: String,
     pub paused: bool,
@@ -107,6 +109,23 @@ pub async fn stopped(pool: &PgPool) -> sqlx::Result<Vec<StoppedProvider>> {
 }
 
 const RFC3339: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS"Z"'"#;
+
+/// The counts of at most some seconds ago. Those who ask at the same time get
+/// one measurement, so that open status pages cost the same however many.
+pub(crate) async fn shared(pool: &PgPool) -> sqlx::Result<Stats> {
+    const AGE: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<(Instant, Stats)>> = Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((at, stats)) = last.as_ref()
+        && at.elapsed() < AGE
+    {
+        return Ok(stats.clone());
+    }
+    let started = Instant::now();
+    let stats = read(pool).await?;
+    *last = Some((started, stats.clone()));
+    Ok(stats)
+}
 
 pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
     // Small reads that do not depend on each other, asked at the same time.

@@ -10,7 +10,7 @@ use std::fmt::Write;
 // The page renders a complete snapshot. With JavaScript it refreshes in place
 // from /stats and /stats/activity through the data-stat and data-field hooks.
 pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError> {
-    let s = crate::stats::read(&pool)
+    let s = crate::stats::shared(&pool)
         .await
         .map_err(ApiError::unavailable)?;
     let deferred: i64 = s.providers.iter().map(|p| p.deferred).sum();

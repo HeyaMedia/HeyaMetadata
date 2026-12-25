@@ -26,6 +26,8 @@ mod lookups;
 mod mirror;
 #[path = "service/numbers.rs"]
 mod numbers;
+#[path = "service/open_limits.rs"]
+mod open_limits;
 #[path = "service/idle.rs"]
 mod opt_in;
 #[path = "service/part_releases.rs"]

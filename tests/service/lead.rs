@@ -1,3 +1,7 @@
+use std::time::Duration;
+
+use tokio::time::sleep;
+
 use super::support::{Postgres, Service, eventually};
 
 /// The process ID in the name of the connection that holds the worker lock, and
@@ -65,4 +69,35 @@ async fn one_worker_at_a_time() {
     service.cli(&["queue-ping"]).await;
     done("3").await;
     second.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_worker_that_is_still_ending_keeps_its_lock() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let worker = service.start("worker").await;
+    let held = db.sql(HOLDER).await;
+    let process = worker.pid();
+
+    // Nothing can read the sources, so the fetching cannot end for a while:
+    // longer than the database keeps a quiet connection.
+    let blocked = db.sql_within(
+        "BEGIN; LOCK TABLE heya.sources IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(45); COMMIT",
+        Duration::from_secs(60),
+    );
+    let stopping = async {
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(unsafe { libc::kill(process as i32, libc::SIGTERM) }, 0);
+        sleep(Duration::from_secs(35)).await;
+        db.sql(HOLDER).await
+    };
+    let (_, later) = tokio::join!(blocked, stopping);
+    assert_eq!(
+        later, held,
+        "the lock was given up with a task still running"
+    );
+    worker.stop().await;
 }

@@ -3,18 +3,30 @@
 //! forwarded address can be forged when a request skips the proxy. Provider
 //! budgets and queue limits still apply behind both.
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(60);
 /// Forget the oldest windows rather than grow without bound.
 const VISITORS: usize = 20_000;
 
+/// Documents that one address without a token may have made in a minute, and a
+/// quarter of what all of them may. Hundreds of media servers can share one.
+static DOCUMENTS: LazyLock<u32> = LazyLock::new(|| {
+    std::env::var("HEYA_METADATA_STRANGER_DOCUMENTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3_000)
+});
+
 /// Requests per minute for one visitor, then for everyone together.
 fn allowance(action: &str) -> (u32, u32) {
     match action {
         "youtube" | "preview" => (60, 1200),
         "queue" => (12, 240),
+        // What a view of a published record still lacks.
+        "parts" => (12, 240),
+        "document" => (*DOCUMENTS, DOCUMENTS.saturating_mul(4)),
         // A miss asks up to three sources.
         "search" => (10, 60),
         _ => (30, 600),

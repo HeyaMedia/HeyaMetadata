@@ -59,7 +59,7 @@ pub(crate) async fn run(
             tasks.spawn(crate::scheduler::run(pool.clone(), turn.clone()));
         }
         let mut ended = None;
-        let lost = loop {
+        let mut lost = loop {
             tokio::select! {
                 () = turn.cancelled() => break false,
                 joined = tasks.join_next() => {
@@ -76,10 +76,25 @@ pub(crate) async fn run(
         };
         turn.cancel();
         WORKS_HERE.store(false, Ordering::Relaxed);
-        while let Some(joined) = tasks.join_next().await {
-            match joined? {
-                Err(error) if lost => tracing::warn!("a role ended without the lock: {error:#}"),
-                other => other?,
+        // The locks stay ours while a task may still work: the database gives
+        // them up when their connection is quiet for too long.
+        loop {
+            tokio::select! {
+                joined = tasks.join_next() => {
+                    let Some(joined) = joined else { break };
+                    match joined? {
+                        Err(error) if lost => {
+                            tracing::warn!("a role ended without the lock: {error:#}");
+                        }
+                        other => other?,
+                    }
+                }
+                () = tokio::time::sleep(BEAT), if !lost => {
+                    if !alive(&mut held).await {
+                        tracing::warn!("lost the work lock while the roles ended");
+                        lost = true;
+                    }
+                }
             }
         }
         if let Some(joined) = ended {

@@ -1,5 +1,6 @@
 //! The catalogue website. Record detail reads share the API enrichment path.
 use super::ApiError;
+use std::sync::LazyLock;
 mod audio;
 mod availability;
 pub(super) mod cache;
@@ -115,25 +116,162 @@ fn same_site(headers: &axum::http::HeaderMap) -> bool {
         || origin == ui::public_origin()
 }
 
-/// Who is asking, for the per-visitor allowance: the address the proxy saw, or
-/// the connecting address.
+/// Who is asking, for the per-visitor allowance.
 fn visitor(req: &Request) -> String {
-    let forwarded = |name: &str| {
-        req.headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0.ip());
+    address(req.headers(), peer)
+}
+
+/// Whether a connection comes from a network of our own, where the proxy is:
+/// loopback, a private network or Tailscale.
+fn proxy(peer: std::net::IpAddr) -> bool {
+    match peer.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+
+/// Where Cloudflare connects from, as published at cloudflare.com/ips.
+const CLOUDFLARE: &str = "173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,
+    141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,
+    198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,
+    2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,
+    2c0f:f248::/32";
+
+/// Whose word about a visitor is taken: `HEYA_METADATA_CLOUDFLARE_RANGES`,
+/// or the published ranges.
+static EDGES: LazyLock<Vec<(std::net::IpAddr, u32)>> = LazyLock::new(|| {
+    let set = std::env::var("HEYA_METADATA_CLOUDFLARE_RANGES").ok();
+    ranges(set.as_deref().unwrap_or(CLOUDFLARE))
+});
+
+/// Networks written as address/bits, with commas between. What is not one is
+/// left out, so that a mistake trusts nobody more.
+fn ranges(list: &str) -> Vec<(std::net::IpAddr, u32)> {
+    list.split(',')
+        .filter_map(|range| {
+            let (address, bits) = range.trim().split_once('/')?;
+            let address: std::net::IpAddr = address.parse().ok()?;
+            let bits: u32 = bits.parse().ok()?;
+            let most = if address.is_ipv4() { 32 } else { 128 };
+            (bits > 0 && bits <= most).then_some((address, bits))
+        })
+        .collect()
+}
+
+fn edge(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr::{V4, V6};
+    let address = address.to_canonical();
+    EDGES.iter().any(|&(range, bits)| match (range, address) {
+        (V4(range), V4(address)) => (range.to_bits() ^ address.to_bits()) >> (32 - bits) == 0,
+        (V6(range), V6(address)) => (range.to_bits() ^ address.to_bits()) >> (128 - bits) == 0,
+        _ => false,
+    })
+}
+
+/// The address of who asks. Only a proxy is believed about somebody else's. It
+/// adds what it saw at the end of `x-forwarded-for`; what stands before that,
+/// anybody can write. `cf-connecting-ip` passes a proxy from anybody, so it is
+/// believed when what the proxy saw is Cloudflare, or when it names nothing.
+fn address(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    let said = |name: &str| {
+        peer.filter(|peer| proxy(*peer))?;
+        let value = headers.get_all(name).iter().next_back()?.to_str().ok()?;
+        value
+            .rsplit(',')
+            .next()?
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
     };
-    forwarded("cf-connecting-ip")
-        .or_else(|| forwarded("x-forwarded-for"))
-        .or_else(|| {
-            req.extensions()
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|peer| peer.0.ip().to_string())
+    let seen = said("x-forwarded-for");
+    let cloudflare = seen.is_none_or(edge);
+    cloudflare
+        .then(|| said("cf-connecting-ip"))
+        .flatten()
+        .or(seen)
+        .or(peer)
+        .map(|address| match address.to_canonical() {
+            // Whoever has one IPv6 address has all of its /64.
+            std::net::IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+            v4 => v4.to_string(),
         })
         .unwrap_or_default()
+}
+
+/// Count one document that a stranger has the service make. False when the
+/// address, or all strangers together, have had too many.
+pub(super) fn stranger_may_make(
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> bool {
+    limits::allow(&address(headers, peer), "document")
+}
+
+#[cfg(test)]
+mod address_tests {
+    #[test]
+    fn only_a_proxy_is_believed_about_an_address() {
+        let ask = |peer: &str, name: &'static str, value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            super::address(&headers, Some(peer.parse().unwrap()))
+        };
+        let visitor = "203.0.113.7";
+        for peer in [
+            "127.0.0.1",
+            "10.42.0.9",
+            "100.64.1.2",
+            "::ffff:192.168.1.4",
+            "fd00::5",
+        ] {
+            assert_eq!(ask(peer, "cf-connecting-ip", visitor), visitor, "{peer}");
+            // The proxy appends. The first names are whatever was sent to it.
+            let listed = format!("198.51.100.1, {visitor}");
+            assert_eq!(ask(peer, "x-forwarded-for", &listed), visitor, "{peer}");
+        }
+        for (peer, itself) in [
+            ("198.51.100.20", "198.51.100.20"),
+            ("2001:db8::1", "2001:db8::/64"),
+        ] {
+            assert_eq!(ask(peer, "cf-connecting-ip", visitor), itself);
+            assert_eq!(ask(peer, "x-forwarded-for", visitor), itself);
+        }
+        // All of one /64 are one, and the next one is another.
+        let v6 = |address| ask("10.0.0.1", "cf-connecting-ip", address);
+        assert_eq!(v6("2001:db8:1:2::1"), v6("2001:db8:1:2:ffff:ffff:ffff:9"));
+        assert_ne!(v6("2001:db8:1:2::1"), v6("2001:db8:1:3::1"));
+
+        // Behind a proxy that says what it saw, only Cloudflare is believed
+        // about who it serves.
+        let both = |seen: &str, said: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-forwarded-for", seen.parse().unwrap());
+            headers.insert("cf-connecting-ip", said.parse().unwrap());
+            super::address(&headers, Some("10.0.0.1".parse().unwrap()))
+        };
+        for edge in [
+            "104.16.0.1",
+            "172.71.255.255",
+            "::ffff:162.158.3.4",
+            "2606:4700::17",
+        ] {
+            assert_eq!(both(edge, visitor), visitor, "{edge}");
+        }
+        // A direct caller cannot choose what it is counted by.
+        for caller in ["198.51.100.20", "104.32.0.1", "172.72.0.1"] {
+            assert_eq!(both(caller, visitor), caller);
+        }
+    }
 }
 
 /// Rank the lists that read whole tables before the first visitor asks for

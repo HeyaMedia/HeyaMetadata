@@ -925,7 +925,8 @@ pub(super) async fn detail(
             found = item(&pool, id).await?;
         }
     }
-    if may_ask && found.published {
+    // A visitor has a small allowance. Beyond it the page is shown as it is.
+    if may_ask && found.published && (operator() || limits::allow(&visitor(&req), "parts")) {
         catalog::enrichment::on_read_item(&pool, found.id);
         catalog::translations::request_later(&pool, &[id], lang);
     }

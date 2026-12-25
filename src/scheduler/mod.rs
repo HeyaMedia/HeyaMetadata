@@ -76,7 +76,7 @@ pub enum Command {
     Run { name: String },
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, schemars::JsonSchema)]
 pub struct Schedule {
     pub name: String,
     pub expression: String,
