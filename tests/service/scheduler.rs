@@ -397,9 +397,15 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
          INSERT INTO external_ids(item_id,kind,provider,value)
              SELECT id,'artist','deezer',id::text FROM items;
          INSERT INTO sources(item_id,provider,section,key,state,checked_at)
-             SELECT id,'deezer','top_tracks',id::text||'/top','ready',
+             SELECT id,'deezer','artist',id::text||'/top','ready',
                  now()-CASE title WHEN 'old' THEN interval '41 days' ELSE interval '5 days' END
-             FROM items WHERE title<>'unasked';",
+             FROM items WHERE title<>'unasked';
+         -- MusicBrainz lists the albums of an artist it knows.
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE title='old';
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+             SELECT id,'deezer','artist',id::text||'/albums','ready',now()-interval '41 days'
+             FROM items WHERE title='old';",
     )
     .await;
     service.cli(&["cron", "run", "refresh"]).await;
@@ -412,10 +418,11 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
     .await;
     assert_eq!(
         db.sql(
-            "SELECT string_agg(i.title||' '||s.state, ', ' ORDER BY i.title)
+            "SELECT string_agg(i.title||' '||split_part(s.key,'/',2)||' '||s.state, ', '
+                 ORDER BY i.title,s.key)
              FROM sources s JOIN items i ON i.id=s.item_id",
         )
         .await,
-        "new ready, old waiting"
+        "new top ready, old albums ready, old top waiting"
     );
 }

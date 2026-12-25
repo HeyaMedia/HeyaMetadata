@@ -722,7 +722,7 @@ pub async fn queue_artist_lists(
         let Some((item, id)) = found else { continue };
         let mut tx = pool.begin().await?;
         let key = format!("{id}/{path}");
-        let source = sources::request(&mut tx, Some(item), "deezer", section, &key, "und").await?;
+        let source = sources::request(&mut tx, Some(item), "deezer", "artist", &key, "und").await?;
         let waiting: bool = sqlx::query_scalar("SELECT state='waiting' FROM sources WHERE id=$1")
             .bind(source)
             .fetch_one(&mut *tx)

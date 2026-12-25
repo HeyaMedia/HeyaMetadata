@@ -137,16 +137,20 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
                  SELECT s.id FROM sources s JOIN items i ON i.id=s.item_id
                  WHERE s.provider=p.provider
                    AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
-                   -- An artist's lists exist only where a server asked for them.
-                   -- Their address is the ID and the name of the list.
-                   AND s.section IN ('movie','tv','anime','artist','release_group','release','person',
-                                     'top_tracks','discography','similar')
+                   AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
+                   -- A shop's lists of an artist, which exist where a server
+                   -- asked for them, have the ID and the list as their address.
                    AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
-                              AND e.provider=s.provider AND e.value=CASE WHEN s.section IN ('top_tracks','discography','similar')
+                              AND e.provider=s.provider
+                              AND e.value=CASE WHEN s.provider='deezer' AND s.section='artist'
                                   THEN split_part(s.key,'/',1) ELSE s.key END)
+                   -- Albums are listed by MusicBrainz for those it knows.
+                   AND NOT (s.provider='deezer' AND s.key LIKE '%/albums' AND EXISTS(
+                       SELECT FROM musicbrainz_records m WHERE m.item_id=i.id))
                    -- Lists queued together do not all come due on one day.
-                   AND (s.checked_at<now()-interval '1 day'*(30+CASE WHEN s.section
-                            IN ('top_tracks','discography','similar') THEN s.id%10 ELSE 0 END) OR s.checked_at<now()-interval '1 day'
+                   AND (s.checked_at<now()-interval '1 day'*(30+CASE WHEN s.key LIKE '%/%'
+                            THEN s.id%10 ELSE 0 END) OR s.checked_at<now()-interval '1 day'
+                        AND s.key NOT LIKE '%/%'
                         AND (s.checked_at<now()-interval '7 days' AND s.section IN ('artist','tv','anime')
                              OR i.date>=to_char(current_date-90,'YYYY-MM-DD')))
                  ORDER BY s.checked_at,s.id LIMIT greatest(1,90000/p.interval_ms)

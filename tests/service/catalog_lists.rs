@@ -68,7 +68,7 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
              SELECT r.id,1000000,s.id,1 FROM items r, items s
              WHERE r.kind='release' AND s.kind='song' AND s.title='Anchor Stone';
          INSERT INTO sources(item_id,provider,section,key,state)
-             SELECT id,'deezer','top_tracks','900/top','ready' FROM items WHERE title='Someone';
+             SELECT id,'deezer','artist','900/top','ready' FROM items WHERE title='Someone';
          INSERT INTO answers(source_id,checksum,body)
              SELECT id,decode(repeat('00',32),'hex'),'\\x{chart}'::bytea FROM sources;"
     ))
