@@ -16,7 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{FingerprintJob, Outcome, Provider, SourceKey, provider::Reply, video::Video};
 use crate::{
-    catalog::{enrichment, flows, model::Facts},
+    catalog::{
+        enrichment, flows,
+        model::{Facts, Link},
+    },
     items,
     sources::{self, Finish},
 };
@@ -689,6 +692,27 @@ const PASSES: [&str; 4] = [
         'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
+/// The Deezer ID that an artist's MusicBrainz web addresses name.
+async fn address_id(pool: &PgPool, item: i32) -> Result<Option<String>> {
+    let addresses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT url,type FROM websites
+         WHERE item_id=$1 AND provider='musicbrainz' AND NOT ended",
+    )
+    .bind(item)
+    .fetch_all(pool)
+    .await?;
+    let links: Vec<_> = addresses
+        .into_iter()
+        .map(|(title, role)| Link {
+            relation: "url".into(),
+            title,
+            role: Some(role),
+            ..Default::default()
+        })
+        .collect();
+    Ok(crate::catalog::music::crosswalks("artist", &links).remove("deezer"))
+}
+
 /// Queue a shop's list of each artist in a file, one record ID a line, in the
 /// order of the file. A list that has a fresh answer stays. Discographies are
 /// only for artists that MusicBrainz does not know: it lists the rest.
@@ -708,18 +732,25 @@ pub async fn queue_artist_lists(
     for line in text.split_whitespace() {
         let uuid: uuid::Uuid = line.parse()?;
         read += 1;
-        let found: Option<(i32, String)> = sqlx::query_as(
-            "SELECT i.id,e.value FROM items i
-             JOIN external_ids e ON e.item_id=i.id AND e.kind='artist' AND e.provider='deezer'
-             WHERE i.uuid=$1 AND ($2<>'discography'
-                 OR NOT EXISTS(SELECT FROM musicbrainz_records m WHERE m.item_id=i.id))
-             ORDER BY e.value LIMIT 1",
+        let found: Option<(i32, Option<String>)> = sqlx::query_as(
+            "SELECT i.id,(SELECT e.value FROM external_ids e WHERE e.item_id=i.id
+                 AND e.kind='artist' AND e.provider='deezer' ORDER BY e.value LIMIT 1)
+             FROM items i WHERE i.uuid=$1 AND i.kind='artist' AND ($2<>'discography'
+                 OR NOT EXISTS(SELECT FROM musicbrainz_records m WHERE m.item_id=i.id))",
         )
         .bind(uuid)
         .bind(section)
         .fetch_optional(pool)
         .await?;
-        let Some((item, id)) = found else { continue };
+        let Some((item, mut id)) = found else {
+            continue;
+        };
+        // An artist whose shop page MusicBrainz names has that ID, as the
+        // document says, with or without a row for it.
+        if id.is_none() {
+            id = address_id(pool, item).await?;
+        }
+        let Some(id) = id else { continue };
         let mut tx = pool.begin().await?;
         let key = format!("{id}/{path}");
         let source = sources::request(&mut tx, Some(item), "deezer", "artist", &key, "und").await?;

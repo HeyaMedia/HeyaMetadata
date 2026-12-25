@@ -156,3 +156,50 @@ async fn a_show_says_where_and_when_it_is_broadcast() {
     assert_eq!(broadcast["next"]["title"], "Flood", "{page}");
     assert_eq!(series["next_air_date"], "2999-01-06", "{page}");
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_chart_is_asked_for_by_the_shop_id_of_a_web_address() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // A row, an address, an address of an album, and two artists' addresses.
+    let mut sql = String::new();
+    for n in 1..=4 {
+        sql.push_str(&format!(
+            "INSERT INTO items(id,uuid,kind,title) OVERRIDING SYSTEM VALUE
+                 VALUES({n},'00000000-0000-4000-8000-00000000000{n}','artist','A{n}');"
+        ));
+    }
+    sql.push_str(
+        "INSERT INTO external_ids(item_id,kind,provider,value) VALUES(1,'artist','deezer','11');
+         INSERT INTO websites(item_id,provider,type,url) VALUES
+             (2,'musicbrainz','free streaming','https://www.deezer.com/artist/22'),
+             (3,'musicbrainz','free streaming','https://www.deezer.com/album/33'),
+             (4,'musicbrainz','free streaming','https://www.deezer.com/artist/44'),
+             (4,'musicbrainz','free streaming','https://www.deezer.com/artist/45');",
+    );
+    db.sql(&sql).await;
+    let list = std::env::temp_dir().join(format!("chart-ids-{}.txt", std::process::id()));
+    let ids: Vec<String> = (1..=4)
+        .map(|n| format!("00000000-0000-4000-8000-00000000000{n}"))
+        .collect();
+    std::fs::write(&list, ids.join("\n")).unwrap();
+    service
+        .cli(&[
+            "queue-artist-lists",
+            "--list",
+            list.to_str().unwrap(),
+            "--section",
+            "top_tracks",
+            "--per-minute",
+            "600",
+        ])
+        .await;
+    std::fs::remove_file(&list).unwrap();
+    let asked = db
+        .sql("SELECT string_agg(item_id||':'||key,' ' ORDER BY item_id) FROM sources")
+        .await;
+    assert_eq!(asked.trim(), "1:11/top 2:22/top");
+}
