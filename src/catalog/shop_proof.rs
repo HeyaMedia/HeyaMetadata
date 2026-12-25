@@ -19,6 +19,9 @@ struct Album {
     barcode: Option<String>,
     title: String,
     songs: Option<i64>,
+    /// As it is written and dated, to show what proved a page.
+    name: String,
+    date: Option<String>,
 }
 
 /// The albums of a set, as another set can be compared with them.
@@ -27,6 +30,8 @@ struct Marks {
     ids: HashSet<i32>,
     codes: HashSet<String>,
     titles: HashSet<(String, i64)>,
+    /// The titles alone, to fetch by.
+    named: HashSet<String>,
 }
 
 /// A barcode without its leading zeros. Some fields hold a catalogue number.
@@ -42,6 +47,7 @@ impl Marks {
         self.ids.extend(&other.ids);
         self.codes.extend(other.codes.iter().cloned());
         self.titles.extend(other.titles.iter().cloned());
+        self.named.extend(other.named.iter().cloned());
     }
 
     fn of(albums: &[Album]) -> Self {
@@ -49,6 +55,7 @@ impl Marks {
         for album in albums {
             marks.ids.insert(album.id);
             marks.codes.extend(code(album.barcode.as_deref()));
+            marks.named.insert(album.title.clone());
             if let Some(songs) = album.songs.filter(|n| *n > 0) {
                 marks.titles.insert((album.title.clone(), songs));
             }
@@ -85,7 +92,7 @@ fn disputed(albums: &[Album], own: &Marks, others: &Marks) -> bool {
 /// The albums of one shop page, as a shop's answers about them say.
 async fn listed(pool: &PgPool, provider: &str, page: &str) -> sqlx::Result<Vec<Album>> {
     sqlx::query_as(
-        "SELECT i.id,r.barcode,fold(i.title) AS title,coalesce(s.tracks::bigint,
+        "SELECT i.id,r.barcode,fold(i.title) AS title,i.title AS name,i.date,coalesce(s.tracks::bigint,
              nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0)) AS songs
          FROM shop_albums s JOIN items i ON i.id=s.release_id
          JOIN releases r ON r.item_id=s.release_id
@@ -97,16 +104,29 @@ async fn listed(pool: &PgPool, provider: &str, page: &str) -> sqlx::Result<Vec<A
     .await
 }
 
-/// The MusicBrainz releases of these artists.
-async fn releases(pool: &PgPool, artists: &[i32]) -> sqlx::Result<Vec<Album>> {
+/// The MusicBrainz releases of these artists that could be one of the albums:
+/// by ID, barcode or title. An artist can have tens of thousands, and counting
+/// the songs of all of them takes many seconds. The barcode is compared without
+/// the space around it and the zeros in front, as `code` writes it; SQL keeps
+/// no other rule of `code`, so it fetches no less than `code` accepts.
+async fn releases(pool: &PgPool, artists: &[i32], albums: &Marks) -> sqlx::Result<Vec<Album>> {
+    let ids: Vec<i32> = albums.ids.iter().copied().collect();
+    let codes: Vec<&str> = albums.codes.iter().map(String::as_str).collect();
+    let titles: Vec<&str> = albums.named.iter().map(String::as_str).collect();
     sqlx::query_as(
-        "SELECT DISTINCT i.id,r.barcode,fold(i.title) AS title,
-           nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0) AS songs
-         FROM artist_credit_names n JOIN releases r ON r.artist_credit_id=n.artist_credit_id
-         JOIN musicbrainz_records m ON m.item_id=r.item_id JOIN items i ON i.id=r.item_id
-         WHERE n.artist_id=ANY($1)",
+        "WITH found AS MATERIALIZED (
+           SELECT DISTINCT i.id,r.barcode,fold(i.title) AS title,i.title AS name,i.date
+           FROM artist_credit_names n JOIN releases r ON r.artist_credit_id=n.artist_credit_id
+           JOIN musicbrainz_records m ON m.item_id=r.item_id JOIN items i ON i.id=r.item_id
+           WHERE n.artist_id=ANY($1) AND (i.id=ANY($2)
+             OR ltrim(btrim(r.barcode,E' \\t\\n\\r\\f'),'0')=ANY($3) OR fold(i.title)=ANY($4)))
+         SELECT f.*,nullif((SELECT count(*) FROM tracks t WHERE t.release_id=f.id),0) AS songs
+         FROM found f",
     )
     .bind(artists)
+    .bind(ids)
+    .bind(codes)
+    .bind(titles)
     .fetch_all(pool)
     .await
 }
@@ -158,19 +178,16 @@ pub async fn read(pool: &PgPool, artist: Uuid, record: Uuid) -> Result<Option<Mo
     if pages.is_empty() {
         return Ok(Some(proof));
     }
-    let others = namesakes(pool, &name, artist_id).await?;
-    let own = Marks::of(&releases(pool, &[artist_id]).await?);
-    let others = Marks::of(&releases(pool, &others).await?);
+    let mut shown = Vec::with_capacity(pages.len());
     for (provider, page) in pages {
-        let (proven, against) = judge(&listed(pool, &provider, &page).await?, &own, &others);
-        proof.page_proven |= proven;
-        proof.page_disputed |= against;
+        shown.push(listed(pool, &provider, &page).await?);
     }
     // Releases that the service made from a shop and that no page is noted for
     // say nothing for the artist, but they can speak against.
     let loose: Vec<Album> = sqlx::query_as(
         "SELECT i.id,r.barcode,fold(i.title) AS title,
-           nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0) AS songs
+           nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0) AS songs,
+           i.title AS name,i.date
          FROM artist_credit_names n JOIN releases r ON r.artist_credit_id=n.artist_credit_id
          JOIN items i ON i.id=r.item_id
          WHERE n.artist_id=$1
@@ -180,47 +197,115 @@ pub async fn read(pool: &PgPool, artist: Uuid, record: Uuid) -> Result<Option<Mo
     .bind(artist_id)
     .fetch_all(pool)
     .await?;
+    let mut asked = Marks::of(&loose);
+    for page in &shown {
+        asked.add(&Marks::of(page));
+    }
+    let others = namesakes(pool, &name, artist_id).await?;
+    let own = Marks::of(&releases(pool, &[artist_id], &asked).await?);
+    let others = Marks::of(&releases(pool, &others, &asked).await?);
+    for page in &shown {
+        let (proven, against) = judge(page, &own, &others);
+        proof.page_proven |= proven;
+        proof.page_disputed |= against;
+    }
     proof.page_disputed |= disputed(&loose, &own, &others);
     Ok(Some(proof))
 }
 
+/// Why a shop's own artist record is a MusicBrainz artist.
+pub(crate) struct Owner {
+    pub(crate) artist: i32,
+    /// Albums of the page that say so.
+    pub(crate) albums: usize,
+    /// MusicBrainz artists of the name that have releases.
+    pub(crate) namesakes: i64,
+    /// One of those albums: its title at the shop, the release it is, that
+    /// release's number of songs and date, and what matched.
+    pub(crate) example: [String; 5],
+}
+
+/// What of an album of the page says that it is one of these releases.
+fn example(page: &[Album], releases: &[Album]) -> Option<[String; 5]> {
+    let same_code = |a: &Album, r: &Album| {
+        code(a.barcode.as_deref()).is_some_and(|c| code(r.barcode.as_deref()) == Some(c))
+    };
+    let same_title = |a: &Album, r: &Album| {
+        a.songs.is_some_and(|n| n >= 2) && a.songs == r.songs && a.title == r.title
+    };
+    let rules: [(&str, &dyn Fn(&Album, &Album) -> bool); 3] = [
+        ("barcode", &same_code),
+        ("the release itself", &|a, r| a.id == r.id),
+        ("title and number of songs", &same_title),
+    ];
+    rules.iter().find_map(|(what, same)| {
+        page.iter().find_map(|a| {
+            let r = releases.iter().find(|r| same(a, r))?;
+            Some([
+                a.name.clone(),
+                r.name.clone(),
+                r.songs.map_or_else(String::new, |n| n.to_string()),
+                r.date.clone().unwrap_or_default(),
+                (*what).to_owned(),
+            ])
+        })
+    })
+}
+
 /// The MusicBrainz artist that a shop's own artist record is, by the albums of
-/// its one page, and how many of them say so. Exactly one artist of the name is
-/// proven by them, and no release of the record is one of another.
+/// its one page. Exactly one artist of the name is proven by them, and no
+/// release of the record is one of another.
 pub(crate) async fn owner(
     pool: &PgPool,
     record: i32,
     name: &str,
     provider: &str,
     page: &str,
-) -> sqlx::Result<Option<(i32, usize)>> {
+) -> sqlx::Result<Option<Owner>> {
     let page = listed(pool, provider, page).await?;
     if page.is_empty() {
         return Ok(None);
     }
-    let named = namesakes(pool, name, record).await?;
-    let mut marks = Vec::with_capacity(named.len());
-    for id in named {
-        marks.push((id, Marks::of(&releases(pool, &[id]).await?)));
+    let credited = credited(pool, record).await?;
+    let mut asked = Marks::of(&page);
+    asked.add(&Marks::of(&credited));
+    let mut found = Vec::new();
+    for id in namesakes(pool, name, record).await? {
+        let releases = releases(pool, &[id], &asked).await?;
+        found.push((id, Marks::of(&releases), releases));
     }
-    let mut proven = marks
+    let mut proven = found
         .iter()
-        .filter(|(_, own)| page.iter().any(|album| own.holds(album, 2)));
-    let (Some((only, own)), None) = (proven.next(), proven.next()) else {
+        .filter(|(_, own, _)| page.iter().any(|album| own.holds(album, 2)));
+    let (Some((only, own, releases)), None) = (proven.next(), proven.next()) else {
         return Ok(None);
     };
     let mut others = Marks::default();
-    for (id, marks) in &marks {
+    for (id, marks, _) in &found {
         if id != only {
             others.add(marks);
         }
     }
-    let credited = credited(pool, record).await?;
     if disputed(&page, own, &others) || disputed(&credited, own, &others) {
         return Ok(None);
     }
-    let count = page.iter().filter(|album| own.holds(album, 2)).count();
-    Ok(Some((*only, count)))
+    let Some(example) = example(&page, releases) else {
+        return Ok(None);
+    };
+    let namesakes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM unnest($1::int[]) a(id) WHERE EXISTS (
+           SELECT FROM artist_credit_names n JOIN releases r ON r.artist_credit_id=n.artist_credit_id
+           JOIN musicbrainz_records m ON m.item_id=r.item_id WHERE n.artist_id=a.id)",
+    )
+    .bind(found.iter().map(|(id, ..)| *id).collect::<Vec<_>>())
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(Owner {
+        artist: *only,
+        albums: page.iter().filter(|album| own.holds(album, 2)).count(),
+        namesakes,
+        example,
+    }))
 }
 
 /// The MusicBrainz artists of a name, without one item.
@@ -239,7 +324,8 @@ async fn namesakes(pool: &PgPool, name: &str, except: i32) -> sqlx::Result<Vec<i
 async fn credited(pool: &PgPool, artist: i32) -> sqlx::Result<Vec<Album>> {
     sqlx::query_as(
         "SELECT i.id,r.barcode,fold(i.title) AS title,
-           nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0) AS songs
+           nullif((SELECT count(*) FROM tracks t WHERE t.release_id=r.item_id),0) AS songs,
+           i.title AS name,i.date
          FROM artist_credit_names n JOIN releases r ON r.artist_credit_id=n.artist_credit_id
          JOIN items i ON i.id=r.item_id
          WHERE n.artist_id=$1
@@ -260,6 +346,8 @@ mod tests {
             barcode: (!barcode.is_empty()).then(|| barcode.into()),
             title: title.into(),
             songs: Some(songs),
+            name: title.into(),
+            date: None,
         }
     }
 

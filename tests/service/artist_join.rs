@@ -121,12 +121,20 @@ async fn a_shop_artist_that_its_albums_prove_is_joined() {
     ))
     .await;
     let said = service.cli(&["join-shop-artists"]).await;
-    assert!(said.contains("Echo\tdeezer\t7\t1"), "{said}");
+    // With what proves it.
+    let row = "Echo\tdeezer\t7\t1\t1\tHarbour\tHarbour\t\t\tbarcode\t";
+    assert!(said.contains(row), "{said}");
     assert!(!said.contains("Reed"), "{said}");
     assert!(!said.contains("Mira"), "{said}");
     assert_eq!(db.sql("SELECT count(*) FROM heya.item_merges").await, "0");
 
     let rows = tempfile::tempdir().unwrap();
+    let only = rows.path().join("only");
+    std::fs::write(&only, format!("{}\n", id(5))).unwrap();
+    let said = service
+        .cli(&["join-shop-artists", "--only", only.to_str().unwrap()])
+        .await;
+    assert!(!said.contains("Echo"), "{said}");
     let into = rows.path().join("run");
     service
         .cli(&["join-shop-artists", "--apply", into.to_str().unwrap()])

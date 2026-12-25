@@ -83,6 +83,8 @@ struct Found {
     store: Uuid,
     artist: Uuid,
     albums: usize,
+    namesakes: i64,
+    example: [String; 5],
 }
 
 /// An artist without a MusicBrainz record that has one ID, that of a shop page.
@@ -93,6 +95,22 @@ struct ShopArtist {
     name: String,
     provider: String,
     page: String,
+}
+
+/// Those of these records that are shop artists with albums noted for their page.
+async fn shop_artists_of(pool: &PgPool, records: &[Uuid]) -> Result<Vec<ShopArtist>> {
+    Ok(sqlx::query_as(
+        "SELECT i.id,i.uuid,i.title AS name,x.provider,x.value AS page
+         FROM items i JOIN external_ids x ON x.item_id=i.id
+         WHERE i.uuid=ANY($1) AND x.kind='artist' AND x.provider IN ('apple','deezer')
+           AND NOT EXISTS (SELECT FROM musicbrainz_records r WHERE r.item_id=i.id)
+           AND NOT EXISTS (SELECT FROM external_ids y
+               WHERE y.item_id=i.id AND (y.provider,y.value)<>(x.provider,x.value))
+           AND EXISTS (SELECT FROM shop_albums s WHERE s.provider=x.provider AND s.page=x.value)",
+    )
+    .bind(records)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The next shop artists with albums noted for their page, from `at`, which
@@ -134,9 +152,15 @@ async fn proven(pool: &PgPool, pages: &[ShopArtist], most: usize) -> Result<Vec<
         if found.len() == most {
             break;
         }
-        let Some((artist, albums)) =
-            shop_proof::owner(pool, shop.id, &shop.name, &shop.provider, &shop.page).await?
-        else {
+        let started = Instant::now();
+        let owner =
+            shop_proof::owner(pool, shop.id, &shop.name, &shop.provider, &shop.page).await?;
+        let taken = started.elapsed();
+        if taken.as_secs() >= 1 {
+            let ms = taken.as_millis() as u64;
+            tracing::warn!(name = %shop.name, page = %shop.page, ms, "slow to judge a shop artist");
+        }
+        let Some(owner) = owner else {
             continue;
         };
         // An artist with a page of that shop keeps the two apart.
@@ -144,7 +168,7 @@ async fn proven(pool: &PgPool, pages: &[ShopArtist], most: usize) -> Result<Vec<
             "SELECT i.uuid FROM items i WHERE i.id=$1 AND NOT EXISTS
                (SELECT FROM external_ids x WHERE x.item_id=i.id AND x.provider=$2)",
         )
-        .bind(artist)
+        .bind(owner.artist)
         .bind(&shop.provider)
         .fetch_optional(pool)
         .await?;
@@ -155,7 +179,9 @@ async fn proven(pool: &PgPool, pages: &[ShopArtist], most: usize) -> Result<Vec<
                 page: shop.page.clone(),
                 store: shop.uuid,
                 artist,
-                albums,
+                albums: owner.albums,
+                namesakes: owner.namesakes,
+                example: owner.example,
             });
         }
     }
@@ -189,7 +215,20 @@ pub(crate) async fn join_shop_artists(
     pool: &PgPool,
     into: Option<&std::path::Path>,
     limit: Option<usize>,
+    only: Option<&std::path::Path>,
 ) -> Result<()> {
+    // Each line's first ID is a shop artist, as in the list this prints.
+    let only: Option<Vec<Uuid>> = match only {
+        Some(file) => Some(
+            tokio::fs::read_to_string(file)
+                .await
+                .context("the list of shop artists cannot be read")?
+                .lines()
+                .filter_map(|line| line.split('\t').find_map(|field| field.parse().ok()))
+                .collect(),
+        ),
+        None => None,
+    };
     if let Some(directory) = into {
         tokio::fs::create_dir(directory)
             .await
@@ -197,9 +236,14 @@ pub(crate) async fn join_shop_artists(
     }
     let limit = limit.unwrap_or(usize::MAX);
     let (mut looked, mut found) = (0, Vec::new());
-    for provider in ["apple", "deezer"] {
-        let mut at = (provider.to_owned(), String::new());
-        while at.0 == provider && found.len() < limit {
+    if let Some(records) = &only {
+        let pages = shop_artists_of(pool, records).await?;
+        looked = pages.len();
+        found = proven(pool, &pages, limit).await?;
+    }
+    for provider in ["apple", "deezer"].iter().filter(|_| only.is_none()) {
+        let mut at = ((*provider).to_owned(), String::new());
+        while at.0 == *provider && found.len() < limit {
             let pages = shop_artists(pool, &mut at, LOOKED_AT).await?;
             looked += pages.len();
             let more = limit - found.len();
@@ -207,17 +251,25 @@ pub(crate) async fn join_shop_artists(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
-    println!("name\tshop\tpage\talbums\tshop artist\tartist");
-    for Found {
-        name,
-        provider,
-        page,
-        albums,
-        store,
-        artist,
-    } in &found
-    {
-        println!("{name}\t{provider}\t{page}\t{albums}\t{store}\t{artist}");
+    println!(
+        "name\tshop\tpage\talbums\tnamesakes\tshop title\trelease\tsongs\tdate\tmatched\tshop artist\tartist"
+    );
+    for one in &found {
+        let example = one
+            .example
+            .clone()
+            .map(|text| text.replace(['\t', '\n'], " "));
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            one.name,
+            one.provider,
+            one.page,
+            one.albums,
+            one.namesakes,
+            example.join("\t"),
+            one.store,
+            one.artist
+        );
     }
     let joined = match into {
         Some(directory) => apply(pool, directory, &found).await?,

@@ -143,6 +143,9 @@ pub enum Command {
         /// At most this many.
         #[arg(long)]
         limit: Option<usize>,
+        /// Only the shop artists in this file, one a line, as the list has them.
+        #[arg(long)]
+        only: Option<std::path::PathBuf>,
     },
     /// Note the shop's date of each MusicBrainz release without one, from the
     /// kept answers. No provider is asked.
