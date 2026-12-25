@@ -663,3 +663,14 @@ fn a_store_release_goes_under_the_one_group_of_its_name() {
     assert_eq!(holds(7), [7]);
     assert_eq!(holds(8), [8]);
 }
+
+#[test]
+fn a_store_release_does_not_go_under_another_kind() {
+    let mb = |role| row(1, "musicbrainz", "Closer", "2020-03-01", role);
+    let store = |role| row(2, "deezer", "Closer", "2020-02-01", role);
+    for (record, release) in [("Album", "single"), ("Single", "album"), ("Album", "ep")] {
+        assert_eq!(group(vec![mb(record), store(release)]).len(), 2);
+    }
+    // Where one side does not say what it is, the name decides.
+    assert_eq!(group(vec![mb("Album"), store("")]).len(), 1);
+}

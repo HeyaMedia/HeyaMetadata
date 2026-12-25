@@ -524,9 +524,11 @@ impl Candidate {
             Some(kind) if kind.eq_ignore_ascii_case("album") => return Some("album"),
             _ => {}
         }
+        let role = self.row.link.role.as_deref().unwrap_or("");
         match self.category {
             "singles" => Some("single"),
             "eps" => Some("ep"),
+            _ if role.eq_ignore_ascii_case("album") => Some("album"),
             _ if self.row.sequence.as_ref().is_some_and(|s| s.len() > 6) => Some("album"),
             _ => None,
         }
@@ -534,10 +536,10 @@ impl Candidate {
 }
 
 // A store's release that belongs to no release group goes under the artist's
-// group of its name, when the years are at most one apart. Of an album and a
-// single of one name it takes the one of its own kind. When that does not leave
-// exactly one, it stays by itself. This groups what is shown; no release is
-// changed.
+// group of its name, when the years are at most one apart. It never goes under
+// a group of another kind: a title song's single does not vanish into its
+// album. Where several groups remain, it takes the one of its own kind, or
+// stays by itself. This groups what is shown; no release is changed.
 fn adopt(groups: &mut [Group]) {
     let of_group = |c: &Candidate| c.row.link.relation == "release_group" || c.row.parent.is_some();
     let year = |c: &Candidate| c.year().and_then(|year| year.parse::<i32>().ok());
@@ -574,21 +576,21 @@ fn adopt(groups: &mut [Group]) {
                     && compatible(groups[j].iter().chain(&groups[i]))
             })
             .collect();
-        let chosen = match near.as_slice() {
-            [one] => Some(*one),
-            _ => {
-                let mine = groups[i].iter().find_map(Candidate::kind);
-                let mut same = near.iter().copied().filter(|&j| {
-                    mine.is_some()
-                        && groups[j]
-                            .iter()
-                            .filter(|c| of_group(c))
-                            .find_map(Candidate::kind)
-                            == mine
-                });
-                same.next().filter(|_| same.next().is_none())
-            }
+        let mine = groups[i].iter().find_map(Candidate::kind);
+        let theirs = |j: usize| {
+            groups[j]
+                .iter()
+                .filter(|c| of_group(c))
+                .find_map(Candidate::kind)
         };
+        let mut fits: Vec<usize> = near
+            .into_iter()
+            .filter(|&j| mine.is_none() || theirs(j).is_none() || theirs(j) == mine)
+            .collect();
+        if fits.len() > 1 {
+            fits.retain(|&j| mine.is_some() && theirs(j) == mine);
+        }
+        let chosen = fits.first().copied().filter(|_| fits.len() == 1);
         if let Some(j) = chosen {
             let releases = std::mem::take(&mut groups[i]);
             groups[j][0].evidence.push(Basis::TitleAndYear);
