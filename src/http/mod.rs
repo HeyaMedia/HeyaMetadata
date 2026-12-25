@@ -7,7 +7,6 @@ mod error;
 mod exchange;
 mod flows;
 mod health;
-mod lyrics;
 mod movies;
 mod orders;
 mod page;
@@ -86,7 +85,6 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(flows::routes())
         .merge(exchange::routes())
         .merge(subtitles::routes())
-        .merge(lyrics::routes())
         .merge(orders::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
