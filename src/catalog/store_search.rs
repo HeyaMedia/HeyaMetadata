@@ -1064,6 +1064,17 @@ fn musicbrainz_entry(row: &Value) -> Entry {
     }
 }
 
+/// The record of one Deezer album. Without the limit it lists 25 of its songs.
+pub(crate) fn deezer_album(
+    client: &reqwest::Client,
+    origin: &str,
+    id: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .get(format!("{origin}/album/{id}"))
+        .query(&[("limit", "500")])
+}
+
 /// One search request with the artist and title, and nothing else.
 pub(crate) fn request(
     client: &reqwest::Client,
@@ -1095,7 +1106,7 @@ pub(crate) fn request(
     // The same requests as for the record itself.
     if let Some(id) = &wanted.check {
         let request = match key.provider.as_str() {
-            "deezer" => client.get(format!("{origin}/album/{id}")),
+            "deezer" => deezer_album(client, origin, id),
             "apple" => client.get(format!("{origin}/lookup")).query(&[
                 ("id", id.as_str()),
                 ("entity", "song"),

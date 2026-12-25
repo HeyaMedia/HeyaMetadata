@@ -199,13 +199,21 @@ impl Provider {
                     "release" | "release_group" | "album_preview" => "album",
                     _ => return Err(Outcome::invalid("kind the provider does not serve")),
                 };
-                self.client
-                    .get(format!(
-                        "{}/{path}/{}",
-                        self.base("api.deezer.com"),
-                        key.external
-                    ))
-                    .query(&[("limit", "100")])
+                if path == "album" {
+                    crate::catalog::store_search::deezer_album(
+                        &self.client,
+                        &self.base("api.deezer.com"),
+                        &key.external,
+                    )
+                } else {
+                    self.client
+                        .get(format!(
+                            "{}/{path}/{}",
+                            self.base("api.deezer.com"),
+                            key.external
+                        ))
+                        .query(&[("limit", "100")])
+                }
             }
             "discogs" => {
                 let path = match key.kind.as_str() {
