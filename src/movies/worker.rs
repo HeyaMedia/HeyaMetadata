@@ -689,11 +689,15 @@ pub async fn release_types(pool: &PgPool) -> Result<()> {
     // Answers are large; a batch of releases stays far under 2,000.
     const ANSWERS: i64 = 100;
     const RELEASES: usize = 2000;
+    let mut unread = 0u64;
     for provider in ["deezer", "apple"] {
         let (mut after, mut filled) = (0i32, 0u64);
         loop {
-            let rows: Vec<(i32, String, Vec<u8>)> = sqlx::query_as(
-                "SELECT s.id,s.key,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+            let rows: Vec<Kept> = sqlx::query_as(
+                "SELECT s.id,s.item_id,s.provider,s.section,s.key,
+                    coalesce(t.code,'und') AS language,s.attempts,a.body
+                 FROM sources s JOIN answers a ON a.source_id=s.id
+                 LEFT JOIN terms t ON t.id=s.language_id
                  WHERE s.id>$1 AND s.provider=$2 ORDER BY s.id LIMIT $3",
             )
             .bind(after)
@@ -702,19 +706,13 @@ pub async fn release_types(pool: &PgPool) -> Result<()> {
             .fetch_all(pool)
             .await?;
             let Some(last) = rows.last() else { break };
-            after = last.0;
+            after = last.claim.id;
             let mut said = Vec::new();
-            let claims: Vec<Kept> = sqlx::query_as(
-                "SELECT s.id,s.item_id,s.provider,s.section,s.key,
-                    coalesce(t.code,'und') AS language,s.attempts,a.body
-                 FROM sources s JOIN answers a ON a.source_id=s.id
-                 LEFT JOIN terms t ON t.id=s.language_id WHERE s.id=ANY($1)",
-            )
-            .bind(rows.iter().map(|row| row.0).collect::<Vec<_>>())
-            .fetch_all(pool)
-            .await?;
-            for row in &claims {
-                let body = sources::unpack(&row.body)?;
+            for row in &rows {
+                let Ok(body) = sources::unpack(&row.body) else {
+                    unread += 1;
+                    continue;
+                };
                 let Outcome::Found(payload) = super::answered(&body, &row.claim.address()) else {
                     continue;
                 };
@@ -759,6 +757,7 @@ pub async fn release_types(pool: &PgPool) -> Result<()> {
         .await?;
         println!("{provider}: {filled} filled, {empty} store releases without a type");
     }
+    println!("{unread} kept answers could not be unpacked");
     Ok(())
 }
 
