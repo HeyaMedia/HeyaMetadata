@@ -104,7 +104,7 @@ pub(super) async fn packet(
         // Every hour changes recordings. When no later packet has any, the
         // feed is behind. Otherwise this one was skipped: its records come
         // with their next change, or with the next full export.
-        let last = head.unwrap_or(n).min(n + 48);
+        let last = head.unwrap_or(n);
         for later in n + 1..=last {
             if let Some(path) = src.packet(later, "recording").await? {
                 tokio::fs::remove_file(path).await?;
@@ -145,4 +145,36 @@ pub(super) async fn packet(
         "Updated MusicBrainz packet"
     );
     Ok(true)
+}
+
+/// A packet none of whose files was published is asked for once a day for this
+/// long after it was noted.
+const ASKED_DAYS: i32 = 28;
+
+/// Ask again for the whole gaps that are due. A late packet writes only the
+/// records that no newer packet has written.
+pub(super) async fn retry_gaps(
+    conn: &mut PgConnection,
+    src: &Source,
+    writer: &mut Writer,
+    state: &State,
+    head: i64,
+) -> Result<()> {
+    let due: Vec<i32> = sqlx::query_scalar(
+        "UPDATE musicbrainz_updates SET asked_at=now()
+         WHERE missing_kinds @> $1 AND sequence<=$2
+           AND applied_at>now()-make_interval(days=>$3)
+           AND coalesce(asked_at<now()-interval '23 hours',true)
+         RETURNING sequence",
+    )
+    .bind(TYPES)
+    // The newest hours are looked at on every run.
+    .bind(i32::try_from(state.sequence - RECHECK_PACKETS)?)
+    .bind(ASKED_DAYS)
+    .fetch_all(&mut *conn)
+    .await?;
+    for n in due {
+        packet(conn, src, writer, state, n.into(), Some(head)).await?;
+    }
+    Ok(())
 }

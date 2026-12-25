@@ -54,43 +54,99 @@ pub(super) async fn run(
     allow_removals: bool,
 ) -> Result<()> {
     store::lock(conn).await?;
-    let oldest = update::state(conn).await?.map_or(0, |s| s.snapshot);
+    src.sweep()?;
+    let state = update::state(conn).await?;
+    let loaded = state.is_some();
+    let oldest = state.map_or(0, |s| s.snapshot);
     let kinds = super::selection(types)?;
+    let whole = kinds.len() == TYPES.len();
     let mut writer = Writer::load(conn).await?;
     let inventory = src.inventory().await?;
     let mut seen = Seen::default();
     let mut sequence = None;
+    let mut refused = Vec::new();
     for &kind in &kinds {
-        eprintln!("Verifying {kind} archive");
-        let path = src.snapshot(&inventory, kind).await?;
-        let n = compare(conn, &mut writer, &path, kind, oldest, &mut seen)
-            .await
-            .with_context(|| format!("reconcile {kind}"))?;
-        tokio::fs::remove_file(path).await?;
+        let checksum = inventory.checksum(kind)?;
+        // A run that failed later has finished this type of this export.
+        let applied: Option<i32> = sqlx::query_scalar(
+            "SELECT sequence FROM musicbrainz_export_types WHERE kind=$1 AND checksum=$2",
+        )
+        .bind(kind)
+        .bind(checksum)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let n = if let Some(n) = applied {
+            eprintln!("{kind} is applied from this export already");
+            i64::from(n)
+        } else {
+            eprintln!("Verifying {kind} archive");
+            let path = src.snapshot(&inventory, kind).await?;
+            let n = compare(conn, &mut writer, &path, kind, oldest, &mut seen)
+                .await
+                .with_context(|| format!("reconcile {kind}"))?;
+            tokio::fs::remove_file(path).await?;
+            n
+        };
         ensure!(
             sequence.replace(n).is_none_or(|s| s == n),
             "mixed snapshot sequences"
         );
+        if applied.is_some() {
+            continue;
+        }
+        // Each type on its own, so that one refusal does not undo the others.
+        match remove(conn, kind, n, &seen, allow_removals).await? {
+            Some(refusal) => refused.push(refusal),
+            None => finish(conn, kind, checksum, n).await?,
+        }
     }
     let n = sequence.context("empty snapshot")?;
-    remove(conn, &kinds, n, &seen, allow_removals).await?;
+    ensure!(
+        refused.is_empty(),
+        "the export lacks more than one percent: {}. Nothing of these types was removed; \
+         use --allow-removals if that is right",
+        refused.join(", ")
+    );
 
     let mut tx = conn.begin().await?;
-    sqlx::query(
-        "INSERT INTO musicbrainz_updates(sequence,snapshot) VALUES ($1,true)
-         ON CONFLICT (sequence) DO UPDATE SET snapshot=true,applied_at=now()",
-    )
-    .bind(i32::try_from(n)?)
-    .execute(&mut *tx)
-    .await?;
+    // Only a whole export says how far every type is. A part of one moves no
+    // checkpoint; into empty tables it sets the first.
+    if whole || !loaded {
+        sqlx::query(
+            "INSERT INTO musicbrainz_updates(sequence,snapshot) VALUES ($1,true)
+             ON CONFLICT (sequence) DO UPDATE SET snapshot=true,applied_at=now()",
+        )
+        .bind(i32::try_from(n)?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM musicbrainz_export_types")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Note that a type of an export is applied.
+async fn finish(conn: &mut PgConnection, kind: &str, checksum: &str, n: i64) -> Result<()> {
+    let mut tx = conn.begin().await?;
     // The export covers what hourly files lacked until then.
     sqlx::query(
-        "UPDATE musicbrainz_updates SET missing_kinds=nullif(ARRAY(
-             SELECT unnest(missing_kinds) EXCEPT SELECT unnest($2::text[])),'{}')
+        "UPDATE musicbrainz_updates SET missing_kinds=nullif(array_remove(missing_kinds,$2),'{}')
          WHERE sequence<=$1 AND missing_kinds IS NOT NULL",
     )
     .bind(i32::try_from(n)?)
-    .bind(&kinds)
+    .bind(kind)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO musicbrainz_export_types(kind,checksum,sequence) VALUES($1,$2,$3)
+         ON CONFLICT(kind) DO UPDATE SET checksum=excluded.checksum,
+             sequence=excluded.sequence,applied_at=now()",
+    )
+    .bind(kind)
+    .bind(checksum)
+    .bind(i32::try_from(n)?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -221,60 +277,45 @@ async fn write_page(
     Ok(count.records)
 }
 
-/// Remove the records of `kinds` that the export does not have and that no
-/// newer packet has written. Nothing is removed when too many of one kind are
-/// gone, unless allowed.
+/// Remove the records of a type that the export does not have and that no
+/// newer packet has written. Nothing is removed when too many are gone, unless
+/// allowed; the answer then says how many.
 async fn remove(
     conn: &mut PgConnection,
-    kinds: &[&str],
+    kind: &str,
     n: i64,
     seen: &Seen,
     allow: bool,
-) -> Result<()> {
-    let mut wanted: HashMap<&str, (usize, Vec<i32>)> = TYPES
-        .iter()
-        .filter(|k| kinds.contains(k))
-        .map(|&k| (k, (0, Vec::new())))
-        .collect();
+) -> Result<Option<String>> {
+    let (mut held, mut gone) = (0, Vec::new());
     let mut last = 0;
     loop {
-        let rows: Vec<(i32, String, i32)> = sqlx::query_as(
-            "SELECT r.item_id,i.kind::text,r.sequence FROM musicbrainz_records r
-             JOIN items i ON i.id=r.item_id
+        let rows: Vec<(i32, i32)> = sqlx::query_as(
+            "SELECT r.item_id,r.sequence FROM musicbrainz_records r
+             JOIN items i ON i.id=r.item_id AND i.kind=$2::item_kind
              WHERE r.item_id>$1 ORDER BY r.item_id LIMIT 200000",
         )
         .bind(last)
+        .bind(names::item_kind(kind))
         .fetch_all(&mut *conn)
         .await?;
         let Some(end) = rows.last() else { break };
         last = end.0;
-        for (id, kind, sequence) in rows {
-            if let Some((held, gone)) = names::of_item(&kind).and_then(|k| wanted.get_mut(k)) {
-                *held += 1;
-                if i64::from(sequence) <= n && !seen.has(id) {
-                    gone.push(id);
-                }
-            }
-        }
+        held += rows.len();
+        gone.extend(
+            rows.iter()
+                .filter(|&&(id, sequence)| i64::from(sequence) <= n && !seen.has(id))
+                .map(|&(id, _)| id),
+        );
     }
-    let too_many: Vec<String> = wanted
-        .iter()
-        .filter(|(_, (held, gone))| gone.len() * 100 > *held)
-        .map(|(kind, (held, gone))| format!("{kind} {} of {held}", gone.len()))
-        .collect();
-    ensure!(
-        allow || too_many.is_empty(),
-        "the export lacks more than one percent: {}. Nothing was removed; \
-         use --allow-removals if that is right",
-        too_many.join(", ")
-    );
-    for (kind, (_, gone)) in wanted {
-        for part in gone.chunks(REMOVALS) {
-            write::remove(conn, part).await?;
-        }
-        if !gone.is_empty() {
-            eprintln!("{kind} · {} removed", gone.len());
-        }
+    if !allow && gone.len() * 100 > held {
+        return Ok(Some(format!("{kind} {} of {held}", gone.len())));
     }
-    Ok(())
+    for part in gone.chunks(REMOVALS) {
+        write::remove(conn, part).await?;
+    }
+    if !gone.is_empty() {
+        eprintln!("{kind} · {} removed", gone.len());
+    }
+    Ok(None)
 }

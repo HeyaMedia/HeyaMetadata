@@ -39,6 +39,7 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
         .workers(workers)
         .queue("default", QueueConfig::new(4))
         .queue("maintenance", QueueConfig::new(1))
+        .queue("imports", QueueConfig::new(1))
         .job_timeout(Duration::from_secs(90))
         .soft_stop_timeout(Duration::from_secs(15))
         .build()?;

@@ -18,6 +18,8 @@ const API: &str = "https://metabrainz.org/api/musicbrainz";
 const SIGNER: &str = "D5E63B4BDCCE195642948684B8FC2375C777580F";
 const TOKEN: &str = "HEYA_METADATA_METABRAINZ_TOKEN";
 const SMALL: u64 = 64 << 10;
+/// The download folders of an import, inside `musicbrainz` of the data folder.
+const FOLDER: &str = "import-";
 
 pub(super) struct Source {
     client: Client,
@@ -59,12 +61,34 @@ impl Source {
                 // Multi-GB downloads stay in the data directory, not a small /tmp.
                 let downloads = crate::storage::dir("musicbrainz");
                 std::fs::create_dir_all(&downloads)?;
-                tempfile::tempdir_in(downloads)?
+                tempfile::Builder::new()
+                    .prefix(FOLDER)
+                    .tempdir_in(downloads)?
             },
         })
     }
 
+    /// Remove the folders that killed imports left. Only the holder of the
+    /// import lock may call this: nobody else downloads then.
+    pub fn sweep(&self) -> Result<()> {
+        let own = self.temporary.path();
+        let downloads = own.parent().context("download folder without a parent")?;
+        for entry in std::fs::read_dir(downloads)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(FOLDER)
+                && entry.file_type()?.is_dir()
+                && entry.path() != own
+            {
+                eprintln!("Removing {}", entry.path().display());
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     async fn file(&self, name: &str, remote: &str, limit: u64) -> Result<Option<PathBuf>> {
+        // Another import can have swept the folder while this one slept.
+        fs::create_dir_all(self.temporary.path()).await?;
         let path = self.temporary.path().join(name);
         let mut out = fs::File::create(&path).await?;
         if let Some(dir) = &self.directory {
@@ -240,14 +264,7 @@ impl Source {
 
     pub async fn snapshot(&self, inventory: &Inventory, kind: &str) -> Result<PathBuf> {
         let name = format!("{kind}.tar.xz");
-        let expected = inventory
-            .sums
-            .lines()
-            .find_map(|line| {
-                let (hash, file) = line.split_once(' ')?;
-                (file.trim().trim_start_matches('*') == name).then_some(hash)
-            })
-            .with_context(|| format!("missing {name} in signed inventory"))?;
+        let expected = inventory.checksum(kind)?;
         // A previous job may have already downloaded the large releases file.
         // Never trust the file name alone or unlink an operator's original.
         if self.directory.is_none()
@@ -294,4 +311,18 @@ async fn checksum(path: &Path) -> Result<String> {
 pub(super) struct Inventory {
     pub(super) date: String,
     sums: String,
+}
+
+impl Inventory {
+    /// The SHA-256 of the archive of a type.
+    pub(super) fn checksum(&self, kind: &str) -> Result<&str> {
+        let name = format!("{kind}.tar.xz");
+        self.sums
+            .lines()
+            .find_map(|line| {
+                let (hash, file) = line.split_once(' ')?;
+                (file.trim().trim_start_matches('*') == name).then_some(hash)
+            })
+            .with_context(|| format!("missing {name} in signed inventory"))
+    }
 }

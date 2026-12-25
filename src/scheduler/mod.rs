@@ -234,15 +234,17 @@ async fn tick(pool: &PgPool, jobs: &Client, manual: Option<&str>) -> Result<usiz
                     .bind(&name)
                     .fetch_one(&mut *tx)
                     .await?;
+            // A full import runs for days. The other tasks do not wait for it.
+            let queue = if name == "musicbrainz_snapshot" {
+                "imports"
+            } else {
+                "maintenance"
+            };
             jobs.insert(Task {
                 name: name.clone(),
                 run,
             })
-            .opts(
-                InsertOpts::default()
-                    .with_queue("maintenance")
-                    .with_max_attempts(1),
-            )
+            .opts(InsertOpts::default().with_queue(queue).with_max_attempts(1))
             .tx(&mut tx)
             .await?;
             count += 1;

@@ -442,3 +442,32 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
         "new top ready, old albums ready, old top waiting"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_full_import_has_a_queue_of_its_own() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    service.cli(&["cron", "run", "musicbrainz_snapshot"]).await;
+    service.cli(&["cron", "run", "cleanup"]).await;
+    assert_eq!(
+        db.sql(
+            "SELECT string_agg(args->>'name'||' '||queue,', ' ORDER BY id) FROM river_job
+             WHERE kind='maintenance'"
+        )
+        .await,
+        "musicbrainz_snapshot imports, cleanup maintenance"
+    );
+    // The worker serves both queues.
+    let worker = service.start("worker").await;
+    eventually("both tasks", async || {
+        (db.sql("SELECT count(*) FROM task_runs WHERE finished_at IS NOT NULL")
+            .await
+            == "2")
+            .then_some(())
+    })
+    .await;
+    worker.stop().await;
+}

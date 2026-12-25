@@ -140,6 +140,7 @@ impl Command {
                 let src = Source::new(verification.keyring, directory, true)?;
                 loop {
                     store::lock(&mut conn).await?;
+                    src.sweep()?;
                     let mut state = loaded_state(&mut conn).await?;
                     let mut writer = write::Writer::load(&mut conn).await?;
                     let head = src.latest().await?;
@@ -148,7 +149,16 @@ impl Command {
                     // its omitted types, even when the head has not advanced.
                     let start = state.snapshot.max(state.sequence - RECHECK_PACKETS);
                     for n in start + 1..=state.sequence {
-                        update::packet(&mut conn, &src, &mut writer, &state, n, Some(head)).await?;
+                        if let Err(error) =
+                            update::packet(&mut conn, &src, &mut writer, &state, n, Some(head))
+                                .await
+                        {
+                            tracing::warn!(
+                                packet = n,
+                                error = %format!("{error:#}"),
+                                "could not read a late MusicBrainz file"
+                            );
+                        }
                     }
                     let mut applied = 0;
                     while state.sequence < head && max_packets.is_none_or(|max| applied < max) {
@@ -160,6 +170,16 @@ impl Command {
                         }
                         state.sequence = next;
                         applied += 1;
+                    }
+                    // Last, and only said when it fails: a late file that is
+                    // broken must not hold back the packets after it.
+                    if let Err(error) =
+                        update::retry_gaps(&mut conn, &src, &mut writer, &state, head).await
+                    {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "could not ask again for a missing MusicBrainz packet"
+                        );
                     }
                     if !follow {
                         return Ok(());
@@ -177,6 +197,7 @@ impl Command {
             } => {
                 let src = Source::new(verification.keyring, Some(directory), false)?;
                 store::lock(&mut conn).await?;
+                src.sweep()?;
                 let state = loaded_state(&mut conn).await?;
                 let mut writer = write::Writer::load(&mut conn).await?;
                 update::packet(&mut conn, &src, &mut writer, &state, sequence, None)
