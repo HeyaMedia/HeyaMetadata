@@ -87,12 +87,7 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         return Ok(0);
     }
     let pages = pages(tx, show, &series).await?;
-    let english: HashMap<&str, &String> = pages
-        .iter()
-        .filter(|(language, _)| language.starts_with("en"))
-        .flat_map(|(_, facts)| &facts.links)
-        .filter_map(|link| Some((link.target.as_ref()?.value.as_str(), &link.title)))
-        .collect();
+    let english = english(&pages);
     let agreed = super::agreed::identify(tx, show, &listed, &english).await?;
     let (free, ask) = free(tx, show, &listed, &english).await?;
     enrichment::episodes(tx, &ask).await?;
@@ -388,8 +383,22 @@ async fn translated(tx: &mut Tx<'_>, pages: &[(String, Facts)]) -> Result<u64> {
     Ok(changed)
 }
 
+/// The English names by TVDB ID.
+pub(super) fn english(pages: &[(String, Facts)]) -> HashMap<&str, &String> {
+    pages
+        .iter()
+        .filter(|(language, _)| language.starts_with("en"))
+        .flat_map(|(_, facts)| &facts.links)
+        .filter_map(|link| Some((link.target.as_ref()?.value.as_str(), &link.title)))
+        .collect()
+}
+
 /// The kept lists of names, each with its language.
-async fn pages(tx: &mut Tx<'_>, show: i32, series: &str) -> Result<Vec<(String, Facts)>> {
+pub(super) async fn pages(
+    tx: &mut Tx<'_>,
+    show: i32,
+    series: &str,
+) -> Result<Vec<(String, Facts)>> {
     let kept: Vec<(String, String, String, Vec<u8>)> = sqlx::query_as(
         "SELECT s.section,s.key,t.code,a.body FROM sources s JOIN answers a ON a.source_id=s.id
          JOIN terms t ON t.id=s.language_id

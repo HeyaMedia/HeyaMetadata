@@ -1,6 +1,6 @@
 //! TMDB users enter TVDB episode IDs by hand. A wrong one would join two
 //! different episodes, so the series' own TVDB list has to support it.
-use super::{Tx, model::*};
+use super::{Tx, agreed, aired, model::*};
 use crate::{sources, sources::SourceKey};
 use anyhow::Result;
 
@@ -72,8 +72,8 @@ pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -
     let Some(id) = facts.ids.get("tvdb") else {
         return Ok(false);
     };
-    let lists: Vec<(i32, String, String)> = sqlx::query_as(concat!(
-        "SELECT t.id,t.section,t.key FROM episodes e JOIN seasons s ON s.item_id=e.season_id
+    let lists: Vec<(i32, i32, String, String)> = sqlx::query_as(concat!(
+        "SELECT s.show_id,t.id,t.section,t.key FROM episodes e JOIN seasons s ON s.item_id=e.season_id
              JOIN sources t ON t.item_id=s.show_id AND t.provider='tvdb' AND ",
         crate::sources::has_answer!("t"),
         " AND t.section IN ('tv','anime') AND t.key !~ '/'
@@ -82,7 +82,7 @@ pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -
     .bind(episode)
     .fetch_all(&mut **tx)
     .await?;
-    for (source, section, key) in lists {
+    for (show, source, section, key) in lists {
         let Some(body) = sources::body(tx, source).await? else {
             continue;
         };
@@ -96,7 +96,12 @@ pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -
                 .is_some_and(|t| t.scheme == "tvdb" && t.value == *id)
         });
         if let Some(named) = named {
-            return Ok(differs(facts, named));
+            if differs(facts, named) {
+                return Ok(true);
+            }
+            let pages = aired::pages(tx, show, &key).await?;
+            let english = aired::english(&pages);
+            return agreed::belongs_elsewhere(tx, show, episode, id, &list.links, &english).await;
         }
     }
     Ok(false)

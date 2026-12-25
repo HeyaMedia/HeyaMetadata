@@ -326,6 +326,85 @@ async fn day_and_title_give_a_tvdb_id() {
     assert_eq!(db.sql(ids).await, "10:71:1/1 11:78:1/8 16:99:-");
 }
 
+/// People entered the ID of the episode before or after on TMDB's pages. Day and
+/// title of the kept TVDB answer put each back, and the pages do not undo it.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_tvdb_id_of_another_episode_goes_back_to_it() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // 10 to 12 are shifted by one, 13 and 14 swapped on one day. The ID of 15
+    // has another name there and no episode that it fits better.
+    db.sql(
+        "INSERT INTO items(id,kind,title,date) OVERRIDING SYSTEM VALUE VALUES
+           (1,'show','A Show',NULL),(3,'season','Season 1',NULL),
+           (10,'episode','First','2020-01-01'),(11,'episode','Second','2020-01-08'),
+           (12,'episode','Third','2020-01-15'),(13,'episode','Evening','2020-01-22'),
+           (14,'episode','Night','2020-01-22'),(15,'episode','Our Name','2020-01-29');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(3,1,1);
+         INSERT INTO episodes(item_id,season_id,number)
+             SELECT i,3,i-9 FROM generate_series(10,15) i;
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT i,'episode','tmdb',490+i FROM generate_series(10,15) i;
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+           (1,'show','tvdb','7'),(3,'season','tmdb_order','9/1'),
+           (11,'episode','tvdb','71'),(12,'episode','tvdb','72'),
+           (13,'episode','tvdb','75'),(14,'episode','tvdb','74'),(15,'episode','tvdb','76');
+         INSERT INTO titles(item_id,is_primary,provider,type,title)
+             VALUES(11,true,'tvdb','translation','First');
+         INSERT INTO episode_numbers(episode_id,provider,ordering,season,number)
+             VALUES(11,'tvdb','tvdb',1,'1'),(12,'tvdb','tvdb',1,'2');
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+             VALUES(3,'tmdb','anime_season','9/1','ready',now())",
+    )
+    .await;
+    let episodes: Vec<_> = [
+        (71, "First", "2020-01-01"),
+        (72, "Second", "2020-01-08"),
+        (73, "Third", "2020-01-15"),
+        (74, "Evening", "2020-01-22"),
+        (75, "Night", "2020-01-22"),
+        (76, "Their Name", "2020-03-01"),
+    ]
+    .iter()
+    .map(|(id, name, date)| {
+        json!({"id": id, "seriesId": 7, "seasonNumber": 1, "number": id - 70,
+            "aired": date, "name": name})
+    })
+    .collect();
+    let show = json!({"data": {"id": 7, "name": "A Show", "episodes": episodes}});
+    answer(&db, "tvdb", "7", &show.to_string()).await;
+    service.cli(&["reparse", "--provider", "tvdb"]).await;
+    let ids = "SELECT string_agg(x.item_id||':'||x.value||':'||coalesce(n.number,'-'),' '
+             ORDER BY x.item_id)
+         FROM external_ids x JOIN episodes e ON e.item_id=x.item_id
+         LEFT JOIN episode_numbers n ON n.episode_id=x.item_id AND n.provider='tvdb'
+         WHERE x.provider='tvdb'";
+    let right = "10:71:1 11:72:2 12:73:3 13:74:4 14:75:5 15:76:6";
+    assert_eq!(db.sql(ids).await, right);
+    let names = "SELECT count(*) FROM titles WHERE provider='tvdb' AND item_id=11";
+    assert_eq!(db.sql(names).await, "0", "the name came with the ID");
+
+    for (item, name, date, tvdb) in [
+        (12, "Third", "2020-01-15", 72),
+        (13, "Evening", "2020-01-22", 75),
+    ] {
+        let key = format!("9/1/{}", item - 9);
+        let page = json!({"id": 490 + item, "name": name, "air_date": date,
+            "episode_number": item - 9, "season_number": 1, "external_ids": {"tvdb_id": tvdb}});
+        answer(&db, "tmdb", &key, &page.to_string()).await;
+        db.sql(&format!(
+            "UPDATE sources SET item_id={item},section='anime_episode' WHERE key='{key}'"
+        ))
+        .await;
+    }
+    service.cli(&["reparse", "--provider", "tmdb"]).await;
+    assert_eq!(db.sql(ids).await, right);
+}
+
 /// TVDB has episodes that TMDB lacks. They fill a place that nobody else names,
 /// once TMDB has said all it knows.
 #[tokio::test]
