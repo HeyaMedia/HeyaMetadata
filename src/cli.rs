@@ -69,6 +69,22 @@ pub enum Command {
     /// Fill the type of store releases from the kept answers of Deezer and
     /// Apple. Nothing else is changed and no provider is asked.
     ReleaseTypes,
+    /// Tell servers that store releases say what they are, so that they read
+    /// them again. Only change rows are written and no provider is asked.
+    AnnounceReleaseTypes {
+        /// Only releases unchanged since this time, such as
+        /// 2026-12-25T03:30:00Z. A second run passes over those already told.
+        #[arg(long)]
+        before: String,
+        /// Only the records listed in this file, one ID a line.
+        #[arg(long)]
+        list: Option<std::path::PathBuf>,
+        /// Stop after this many releases.
+        #[arg(long, value_parser=clap::value_parser!(i64).range(1..))]
+        limit: Option<i64>,
+        #[arg(long, default_value_t = 500, value_parser=clap::value_parser!(i64).range(10..=5000))]
+        per_minute: i64,
+    },
     /// Note which shop page lists each album, from the kept answers of Deezer
     /// and Apple. It goes on where it stopped and no shop is asked.
     ShopPages {

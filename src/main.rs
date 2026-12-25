@@ -85,6 +85,15 @@ async fn start() -> Result<()> {
             movies::reparse(&pool, provider.as_deref(), limit).await?;
         }
         Command::ReleaseTypes => movies::release_types(&pool).await?,
+        Command::AnnounceReleaseTypes {
+            before,
+            list,
+            limit,
+            per_minute,
+        } => {
+            movies::announce_release_types(&pool, &before, list.as_deref(), limit, per_minute)
+                .await?;
+        }
         Command::ShopPages { limit } => catalog::pages::fill(&pool, limit).await?,
         Command::PictureVotes { limit, per_minute } => {
             movies::picture_votes(&pool, limit, per_minute).await?;

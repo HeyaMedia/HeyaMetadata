@@ -683,6 +683,61 @@ const PASSES: [&str; 4] = [
         'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
+/// Write a change row for each typed store release, a tenth of a minute's
+/// share at a time. A told release is newer than `before`, so a run that
+/// stopped goes on where it was.
+pub async fn announce_release_types(
+    pool: &PgPool,
+    before: &str,
+    list: Option<&std::path::Path>,
+    limit: Option<i64>,
+    per_minute: i64,
+) -> Result<()> {
+    let listed = match list {
+        Some(path) => Some(
+            tokio::fs::read_to_string(path)
+                .await?
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<uuid::Uuid>, _>>()?,
+        ),
+        None => None,
+    };
+    let (mut after, mut told) = (0i32, 0i64);
+    let started = std::time::Instant::now();
+    loop {
+        let share = (per_minute / 10).min(limit.map_or(i64::MAX, |limit| limit - told));
+        if share == 0 {
+            break;
+        }
+        let ids: Vec<i32> = sqlx::query_scalar(
+            "SELECT r.item_id FROM releases r JOIN items i ON i.id=r.item_id
+             WHERE r.item_id>$1 AND r.type_id IS NOT NULL AND r.album_id IS NULL
+               AND i.changed_at<$2::timestamptz AND ($3::uuid[] IS NULL OR i.uuid=ANY($3))
+             ORDER BY r.item_id LIMIT $4",
+        )
+        .bind(after)
+        .bind(before)
+        .bind(&listed)
+        .bind(share)
+        .fetch_all(pool)
+        .await?;
+        let Some(&last) = ids.last() else {
+            break;
+        };
+        let mut tx = pool.begin().await?;
+        crate::items::changed_many(&mut tx, &ids).await?;
+        tx.commit().await?;
+        after = last;
+        told += i64::try_from(ids.len())?;
+        let rate = told as f64 * 60.0 / started.elapsed().as_secs_f64().max(6.0);
+        println!("{told} releases told · through item {after} · {rate:.0} a minute");
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
+    println!("{told} releases told");
+    Ok(())
+}
+
 /// Fill the type of store releases from the kept answers of the stores. Nothing
 /// else is changed, no provider is asked, and what is known is kept.
 pub async fn release_types(pool: &PgPool) -> Result<()> {
