@@ -256,6 +256,11 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
             "deezer"
         }
         "deezer" => {
+            if key.kind == "release"
+                && let Some(n) = v["nb_tracks"].as_u64()
+            {
+                f.metrics.insert("store.tracks".into(), n as _);
+            }
             if number_id(&v["id"])? != id {
                 return None;
             }
@@ -314,6 +319,11 @@ pub fn parse(key: &SourceKey, v: &Value) -> Option<Facts> {
                 return None;
             }
             f.title = Some(text(&head[format!("{category}Name")])?);
+            if key.kind == "release"
+                && let Some(n) = head["trackCount"].as_u64()
+            {
+                f.metrics.insert("store.tracks".into(), n as _);
+            }
             f.genres = text(&head["primaryGenreName"]).into_iter().collect();
             if artist {
                 for row in rows.take(100) {

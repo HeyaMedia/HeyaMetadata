@@ -76,7 +76,7 @@ An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops
 
 Store entries with the same ISRC are one song. Entries with the same artist, title, version and duration are also one song. Exactly one song can bind. A request without a duration or artist only returns candidates.
 
-A store release becomes a MusicBrainz release when an ID, a web address or an ISRC proves it, unless its songs speak against it: another number of songs, or half of the lengths or more (for a single, its length) more than a tenth apart, and at least 3 seconds. The store's edition and date stay where MusicBrainz names none.
+A store release becomes a MusicBrainz release when an ID, a web address or an ISRC proves it, unless its songs speak against it: another number of songs, or more than half of the lengths (for a single, its length) more than a tenth apart, and at least 3 seconds. The number is the store's own: a list that stops early says nothing about it. The store's edition and date stay where MusicBrainz names none.
 
 `part-releases` takes a store release out of a MusicBrainz release it should not have joined, from its kept answer. `shop-dates` notes the store's date on releases that have none. Both write what stood before to a file.
 

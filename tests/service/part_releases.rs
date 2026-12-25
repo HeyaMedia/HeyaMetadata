@@ -9,10 +9,10 @@ use serde_json::json;
 use super::support::{Postgres, Service};
 
 /// The kept answer of a single of one song of 157 seconds, as a `bytea` literal.
-fn single() -> String {
+fn single(count: u32) -> String {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(
-        json!({"id":901,"title":"Tide (Deluxe)","nb_tracks":1,"release_date":"2024-03-01",
+        json!({"id":901,"title":"Tide (Deluxe)","nb_tracks":count,"release_date":"2024-03-01",
             "record_type":"single","upc":"0000000000901","artist":{"id":900,"name":"Someone"},
             "tracks":{"data":[{"id":902,"title":"Tide","duration":157,
                 "artist":{"id":900,"name":"Someone"}}]}})
@@ -36,7 +36,7 @@ async fn a_joined_store_release_parts_and_comes_back() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let answer = single();
+    let answer = single(1);
     let was = "00000000-0000-7000-8000-000000000001";
     let now = "00000000-0000-4000-8000-000000000002";
     db.sql(&format!(
@@ -101,11 +101,13 @@ async fn a_linked_release_of_another_programme_is_not_joined() {
     let pg = Postgres::start("256m").await;
     // The shop's single is 157 seconds; MusicBrainz links it to a release with
     // these songs. A length of 0 is unknown.
-    for (name, songs, joined) in [
-        ("longer", &[214][..], false),
-        ("within", &[170], true),
-        ("more", &[157, 214], false),
-        ("unknown", &[0], true),
+    for (name, count, songs, joined) in [
+        ("longer", 1, &[214][..], false),
+        ("within", 1, &[170], true),
+        ("more", 1, &[157, 214], false),
+        // The shop has two songs and its list stops after one.
+        ("cut", 2, &[157, 214], true),
+        ("unknown", 1, &[0], true),
     ] {
         let db = pg.database(name).await;
         let service = Service::metadata(db.url());
@@ -140,7 +142,7 @@ async fn a_linked_release_of_another_programme_is_not_joined() {
              INSERT INTO answers(source_id,checksum,body)
                  SELECT id,decode(repeat('00',32),'hex'),{answer} FROM sources;",
             count = songs.len(),
-            answer = single(),
+            answer = single(count),
         ))
         .await;
         service.cli(&["reparse", "--provider", "deezer"]).await;

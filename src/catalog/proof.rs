@@ -215,7 +215,12 @@ async fn other_programme(tx: &mut Tx<'_>, facts: &Facts, record: i32) -> Result<
         .filter(|l| l.relation == "store_track")
         .map(|l| l.duration_ms)
         .collect();
-    if shop.is_empty() {
+    // The shop's own number of songs. A long list may come cut short.
+    let count = facts
+        .metrics
+        .get("store.tracks")
+        .map_or(shop.len(), |&n| n as usize);
+    if count == 0 {
         return Ok(false);
     }
     let held: Vec<Option<i32>> = sqlx::query_scalar(
@@ -227,21 +232,21 @@ async fn other_programme(tx: &mut Tx<'_>, facts: &Facts, record: i32) -> Result<
     .fetch_all(&mut **tx)
     .await?;
     let held: Vec<Option<i64>> = held.into_iter().map(|l| l.map(i64::from)).collect();
-    Ok(differ(&shop, &held))
+    Ok(differ(count, &shop, &held))
 }
 
-/// Two track lists are of different releases if they do not have the same
-/// number of songs, or half of the lengths or more have no partner: for a
-/// single, its one length. An unknown length speaks neither way, and nor does
-/// an empty list.
-fn differ(left: &[Option<i64>], right: &[Option<i64>]) -> bool {
+/// A release of `count` songs is another one than a track list if the numbers
+/// differ, or if more than half of the lengths that it has of them find no
+/// partner: for a single, its one length. An unknown length speaks neither
+/// way, and nor does an empty list on the other side.
+fn differ(count: usize, left: &[Option<i64>], right: &[Option<i64>]) -> bool {
     // Masters and fades of one song differ by up to a tenth of its length, and
     // short ones by some seconds.
     let leeway = |a: i64, b: i64| (a.max(b) / 10).max(3000).unsigned_abs();
-    if left.is_empty() || right.is_empty() {
+    if right.is_empty() {
         return false;
     }
-    if left.len() != right.len() {
+    if count != right.len() {
         return true;
     }
     let sorted = |list: &[Option<i64>]| {
@@ -262,7 +267,7 @@ fn differ(left: &[Option<i64>], right: &[Option<i64>]) -> bool {
     }
     // A length without a partner counts only if the other list has one left over.
     let apart = ours.len().min(theirs.len()) - paired;
-    apart > 0 && apart * 2 >= left.len()
+    apart * 2 > left.len()
 }
 
 #[cfg(test)]
@@ -275,22 +280,35 @@ mod tests {
 
     #[test]
     fn a_link_holds_unless_the_songs_say_otherwise() {
-        let differs = |a: &[i64], b: &[i64]| differ(&seconds(a), &seconds(b));
+        let differs = |a: &[i64], b: &[i64]| differ(a.len(), &seconds(a), &seconds(b));
         assert!(!differs(&[200, 180, 240], &[238, 201, 182]));
         assert!(
             !differs(&[200, 180, 240], &[200, 180, 300]),
             "one other song"
         );
         assert!(
-            differs(&[200, 180, 240, 210], &[200, 180, 300, 400]),
+            !differs(&[200, 180, 240, 210], &[200, 180, 300, 400]),
             "half"
         );
+        assert!(
+            differs(&[200, 180, 240, 210], &[200, 290, 300, 400]),
+            "most"
+        );
+        assert!(!differs(&[200, 180], &[200, 300]), "one of two");
         assert!(differs(&[157], &[214]), "a single");
         assert!(!differs(&[213], &[228]), "a tenth");
         assert!(!differs(&[20], &[23]) && differs(&[20], &[24]), "seconds");
         assert!(differs(&[157], &[157, 214]), "the number");
         assert!(!differs(&[157], &[0]), "unknown");
         assert!(!differs(&[0, 180], &[200, 180]), "unknown");
-        assert!(!differs(&[], &[157]) && !differs(&[157], &[]));
+        assert!(!differs(&[157], &[]));
+        // Two of four songs listed: the number counts, the lengths that are there.
+        let cut = seconds(&[200, 180]);
+        assert!(!differ(4, &cut, &seconds(&[200, 180, 240, 210])));
+        assert!(
+            differ(4, &cut, &seconds(&[200, 180, 240, 210, 190])),
+            "number"
+        );
+        assert!(differ(4, &cut, &seconds(&[300, 400, 250, 260])), "lengths");
     }
 }
