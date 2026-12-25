@@ -171,12 +171,11 @@ pub fn anidb(xml: &[u8]) -> Result<Facts> {
         });
     }
     for e in anime.episodes.episode {
+        // Openings, endings, trailers and parodies are no episodes.
         let role = match e.epno.category {
             1 => "regular",
             2 => "special",
-            3 => "credits",
-            4 => "trailer",
-            5 => "parody",
+            3..=5 => continue,
             _ => "other",
         };
         let title = e
@@ -361,7 +360,7 @@ mod tests {
                 .iter()
                 .filter_map(|l| l.role.as_deref())
                 .collect::<Vec<_>>(),
-            ["special", "credits", "trailer", "parody"]
+            ["special"]
         );
         assert!(f.links.iter().all(|l| l.placements[0].absolute.is_none()));
     }

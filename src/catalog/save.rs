@@ -207,7 +207,10 @@ pub(crate) async fn save(
     };
     // A show can hold several entries, each with an answer of its own.
     let siblings = super::anime_sources::siblings(tx, source_id, item_id).await?;
-    written += titles(tx, &item, facts, siblings.is_some()).await?;
+    written += titles(tx, &item, facts).await?;
+    if let Some(siblings) = &siblings {
+        written += entry_names(tx, &item, facts.links.iter().chain(siblings)).await?;
+    }
     written += descriptions(tx, &item, facts).await?;
     written += ratings(tx, &item, &facts.ratings).await?;
     written += artwork(tx, &item, &facts.artwork).await?;
@@ -281,21 +284,11 @@ fn original_language(detail: Option<&Detail>) -> Option<&str> {
     }
 }
 
-async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts, entry: bool) -> Result<u64> {
+async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u64> {
     let original = original_language(facts.detail.as_ref()).unwrap_or_default();
     // (language, type, title)
     let mut wanted = Vec::<(&str, &str, &str)>::new();
     let mut seen = BTreeSet::new();
-    let entries = facts
-        .links
-        .iter()
-        .filter(|l| l.relation == "entry_title")
-        .flat_map(|l| {
-            l.titles
-                .iter()
-                .map(|(tag, title)| (tag.as_str(), "translation", title.as_str()))
-                .chain([("", "alias", l.title.as_str())])
-        });
     let all = facts
         .title
         .iter()
@@ -312,7 +305,6 @@ async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts, entry: bool)
                 .iter()
                 .map(|(tag, t)| (tag.as_str(), "translation", t.as_str())),
         )
-        .chain(entries)
         .chain(facts.aliases.iter().map(|t| ("", "alias", t.as_str())));
     for (tag, kind, title) in all {
         let tag = if tag == "und" { "" } else { tag };
@@ -359,7 +351,7 @@ async fn titles(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts, entry: bool)
     )
     .bind(wanted.iter().map(|w| w.1).collect::<Vec<_>>())
     .bind(wanted.iter().map(|w| w.2).collect::<Vec<_>>())
-    .bind(item.full && !entry)
+    .bind(item.full)
     .bind(known.get(item.language).copied())
     .fetch_one(&mut **tx)
     .await?;
@@ -2000,11 +1992,19 @@ async fn named<'a>(
            SELECT DISTINCT ON (id) * FROM unnest($1::int[],$2::text[],$3::text[],$4::text[],$5::text[])
              w(id,title,date,overview,url) ORDER BY id
          ), renamed AS (
-           UPDATE items i SET title=coalesce(nullif(w.title,''),i.title),date=coalesce(w.date,i.date)
-           FROM want w WHERE i.id=w.id
+           UPDATE items i SET title=w.title,date=w.date
+           FROM (SELECT w.id,
+                   CASE WHEN k.other AND i.title !~ '^Episode [0-9]+$' THEN i.title
+                     ELSE coalesce(nullif(w.title,''),i.title) END AS title,
+                   CASE WHEN k.other THEN coalesce(i.date,w.date)
+                     ELSE coalesce(w.date,i.date) END AS date
+                 FROM want w JOIN items i ON i.id=w.id CROSS JOIN LATERAL (
+                   -- What another provider says of an episode comes before AniDB.
+                   SELECT $6='anidb' AND EXISTS (SELECT FROM external_ids x WHERE x.item_id=i.id
+                     AND x.provider NOT IN ('anidb','season')) AS other) k) w
+           WHERE i.id=w.id
              AND NOT EXISTS (SELECT FROM sources s WHERE s.item_id=i.id AND ", crate::sources::has_answer!("s"), ")
-             AND (i.title,i.date) IS DISTINCT FROM
-               (coalesce(nullif(w.title,''),i.title),coalesce(w.date,i.date))
+             AND (i.title,i.date) IS DISTINCT FROM (w.title,w.date)
            RETURNING i.id
          ), described AS (
            INSERT INTO descriptions(item_id,provider,type,text)
@@ -2139,6 +2139,182 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
     Ok(changed)
 }
 
+/// The episodes of an entry that its answer can place by their number. Each
+/// entry counts from one, so a number that two of them use needs the date of the
+/// episode that stands there. The regular episodes belong to the season that
+/// holds the entry, whose number comes back too. Beside those that another
+/// provider lists, or without such a season, none is added.
+async fn placeable<'a>(
+    tx: &mut Tx<'_>,
+    show: &Subject<'_>,
+    episodes: &[&'a Link],
+    siblings: &[Link],
+) -> Result<(Vec<&'a Link>, i32)> {
+    fn special(link: &Link) -> Option<&str> {
+        let place = link.placements.first()?;
+        (link.role.as_deref() == Some("special")).then_some(place.episode.as_str())
+    }
+    let entry = episodes
+        .iter()
+        .find_map(|l| l.external_ids.get("anidb_parent"));
+    let taken: BTreeSet<&str> = siblings.iter().filter_map(special).collect();
+    let dated: Vec<(i32, Option<String>)> = sqlx::query_as(
+        "SELECT e.number,i.date FROM episodes e JOIN seasons s ON s.item_id=e.season_id
+         JOIN items i ON i.id=e.item_id WHERE s.show_id=$1 AND s.number=0",
+    )
+    .bind(show.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let same_day = |link: &Link, number: &str| {
+        let number = number.trim_start_matches(char::is_alphabetic).parse().ok();
+        let date = day(link.date.as_deref());
+        date.is_some() && dated.iter().any(|d| Some(d.0) == number && d.1 == date)
+    };
+    // The season, the numbers in it that are known, and whether new ones may
+    // come. In a season of two entries a number says nothing.
+    let (home, held, adds): (i32, Vec<i32>, bool) = sqlx::query_as(
+        "WITH own AS (SELECT s.item_id,s.number FROM seasons s
+             JOIN external_ids x ON x.item_id=s.item_id AND x.provider='anidb' AND x.value=$2
+             WHERE s.show_id=$1 AND s.number>0 ORDER BY s.number LIMIT 1),
+           home AS (SELECT * FROM own UNION ALL
+             SELECT item_id,number FROM seasons
+             WHERE show_id=$1 AND number=1 AND NOT EXISTS (SELECT FROM own))
+         SELECT coalesce((SELECT number FROM home),1),
+           array(SELECT number FROM episodes WHERE season_id IN (SELECT item_id FROM home)),
+           ($3 OR EXISTS (SELECT FROM own))
+           AND (SELECT count(*) FROM external_ids x JOIN home ON home.item_id=x.item_id
+                WHERE x.provider='anidb')<2
+           AND NOT EXISTS (SELECT FROM episodes e JOIN external_ids x ON x.item_id=e.item_id
+             WHERE e.season_id IN (SELECT item_id FROM home)
+               AND x.provider NOT IN ('anidb','season'))",
+    )
+    .bind(show.id)
+    .bind(entry)
+    .bind(!siblings.iter().any(|l| l.relation == "episode"))
+    .fetch_one(&mut **tx)
+    .await?;
+    let fits = |link: &Link| match link.role.as_deref() {
+        Some("special") => {
+            special(link).is_some_and(|number| !taken.contains(number) || same_day(link, number))
+        }
+        Some("regular") => {
+            adds || link
+                .placements
+                .first()
+                .and_then(|p| p.episode.parse().ok())
+                .is_some_and(|number| held.contains(&number))
+        }
+        Some(_) => false,
+        None => true,
+    };
+    let placed = episodes.iter().copied().filter(|l| fits(l)).collect();
+    Ok((placed, home))
+}
+
+/// Specials that found no place in season 0 stay as items of their own, so that
+/// a later answer can place them by their ID.
+async fn loose_specials(tx: &mut Tx<'_>, provider: &str, episodes: &[&Link]) -> Result<u64> {
+    let specials: Vec<(&Link, [(&str, &str); 1])> = episodes
+        .iter()
+        .filter(|l| matches!(l.role.as_deref(), Some("special" | "other")))
+        .filter_map(|l| {
+            let target = l.target.as_ref()?;
+            Some((*l, [(target.scheme.as_str(), target.value.as_str())]))
+        })
+        .collect();
+    let wanted: Vec<(&str, &[(&str, &str)])> = specials
+        .iter()
+        .map(|(link, id)| (link.title.as_str(), &id[..]))
+        .collect();
+    let found = items::find_or_create_many(tx, "episode", &wanted).await?;
+    let links = found.into_iter().zip(specials.iter().map(|s| s.0));
+    named(tx, provider, links).await
+}
+
+/// The names that a provider gives the entries of a show. They belong to the
+/// season or the title of its own that holds the entry, so that a show is not
+/// called by its third season. The first season, or the only entry, names the
+/// show too.
+async fn entry_names<'a>(
+    tx: &mut Tx<'_>,
+    show: &Subject<'_>,
+    links: impl Iterator<Item = &'a Link>,
+) -> Result<u64> {
+    // (entry, language, type, title)
+    let mut wanted = BTreeSet::<(&str, &str, &str, &str)>::new();
+    for link in links.filter(|l| l.relation == "entry_title") {
+        let Some(target) = &link.target else {
+            continue;
+        };
+        let entry = target.value.as_str();
+        for (tag, title) in &link.titles {
+            let tag = if tag == "und" { "" } else { tag };
+            wanted.insert((entry, tag, "translation", title));
+        }
+        if !link.titles.values().any(|title| *title == link.title) {
+            wanted.insert((entry, "", "alias", &link.title));
+        }
+    }
+    wanted.retain(|w| !w.3.trim().is_empty());
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let known = languages(tx, wanted.iter().map(|w| w.1)).await?;
+    let changed: Vec<i32> = sqlx::query_scalar(
+        "WITH said AS MATERIALIZED (
+           SELECT * FROM unnest($3::text[],$4::int2[],$5::text[],$6::text[])
+             w(entry,language_id,type,title)
+         ), held AS MATERIALIZED (
+           SELECT x.value AS entry,x.item_id FROM external_ids x
+           WHERE x.kind IN ('show','season') AND x.provider='anidb'
+             AND x.value IN (SELECT entry FROM said)
+         ), want AS MATERIALIZED (
+           SELECT DISTINCT h.item_id,s.language_id,s.type,s.title
+           FROM said s JOIN held h USING(entry)
+           UNION SELECT $1,s.language_id,s.type,s.title FROM said s
+           WHERE (SELECT count(DISTINCT entry) FROM said)=1
+              OR s.entry IN (SELECT h.entry FROM held h JOIN seasons n ON n.item_id=h.item_id
+                             WHERE n.show_id=$1 AND n.number=1)
+         ), del AS (
+           DELETE FROM titles t WHERE t.provider=$2
+             AND t.item_id IN (SELECT item_id FROM held UNION SELECT $1)
+             AND NOT EXISTS (SELECT FROM want w WHERE w.item_id=t.item_id AND w.type=t.type
+               AND w.title=t.title AND w.language_id IS NOT DISTINCT FROM t.language_id)
+           RETURNING item_id
+         ), ins AS (
+           INSERT INTO titles(item_id,language_id,position,is_primary,provider,type,title)
+           SELECT w.item_id,w.language_id,1,w.type='translation',$2,w.type,w.title FROM want w
+           WHERE NOT EXISTS (SELECT FROM titles t WHERE t.item_id=w.item_id AND t.provider=$2
+             AND t.type=w.type AND t.title=w.title
+             AND t.language_id IS NOT DISTINCT FROM w.language_id)
+           RETURNING item_id
+         )
+         SELECT item_id FROM del UNION SELECT item_id FROM ins",
+    )
+    .bind(show.id)
+    .bind(show.provider)
+    .bind(wanted.iter().map(|w| w.0).collect::<Vec<_>>())
+    .bind(
+        wanted
+            .iter()
+            .map(|w| known.get(w.1).copied())
+            .collect::<Vec<_>>(),
+    )
+    .bind(wanted.iter().map(|w| w.2).collect::<Vec<_>>())
+    .bind(wanted.iter().map(|w| w.3).collect::<Vec<_>>())
+    .fetch_all(&mut **tx)
+    .await?;
+    let others: Vec<i32> = changed
+        .iter()
+        .copied()
+        .filter(|id| *id != show.id)
+        .collect();
+    if !others.is_empty() {
+        items::changed_many(tx, &others).await?;
+    }
+    Ok(changed.len() as u64)
+}
+
 /// Names of episodes in another language, from TVDB's translation pages.
 async fn translated(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u64> {
     let (mut values, mut titles, mut overviews) = (Vec::new(), Vec::new(), Vec::new());
@@ -2270,7 +2446,10 @@ async fn links(
     let mut members = Vec::new();
     // Relations by type and the kind of their target.
     let mut related = BTreeMap::<(String, &str), Vec<&Link>>::new();
-    for link in facts.links.iter().chain(siblings) {
+    let others = siblings
+        .iter()
+        .filter(|l| !matches!(l.relation.as_str(), "episode" | "entry_title"));
+    for link in facts.links.iter().chain(others) {
         match link.relation.as_str() {
             "cast" | "crew" | "guest_stars" | "creator" => people.push(link),
             "filmography" => credited.push(link),
@@ -2362,9 +2541,10 @@ async fn links(
             changed += moved;
         } else if item.kind == "show" {
             // AniDB lists the episodes of an entry without seasons: the regular
-            // ones are season 1, the others season 0.
+            // ones go to the season of the entry, the specials to season 0.
             let mut by_season = BTreeMap::<i32, Vec<Link>>::new();
-            for link in &episodes_of {
+            let (placed, home) = placeable(tx, item, &episodes_of, siblings).await?;
+            for link in placed {
                 let Some(place) = link.placements.first() else {
                     continue;
                 };
@@ -2372,9 +2552,10 @@ async fn links(
                 let Ok(number) = number.trim_start_matches(char::is_alphabetic).parse() else {
                     continue;
                 };
-                let mut link = (*link).clone();
+                let mut link = link.clone();
                 link.position = Some(number);
-                by_season.entry(place.season.min(1)).or_default().push(link);
+                let season = if place.season == 0 { 0 } else { home };
+                by_season.entry(season).or_default().push(link);
             }
             if !by_season.is_empty() {
                 let wanted: Vec<(i32, Option<&Link>)> =
@@ -2388,6 +2569,7 @@ async fn links(
                     }
                 }
             }
+            changed += loose_specials(tx, item.provider, &episodes_of).await?;
         }
     }
     if item.kind == "release"

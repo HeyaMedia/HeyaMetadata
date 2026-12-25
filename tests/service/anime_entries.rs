@@ -72,6 +72,18 @@ async fn an_entry_keeps_the_relations_of_the_others() {
         ))
         .await
     };
+    // The seasons that hold the two entries.
+    db.sql(
+        "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE
+             VALUES(2,'season','Season 1'),(3,'season','Season 2');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1),(3,1,2);
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             VALUES(2,'season','anidb','10'),(3,'season','anidb','20');
+         INSERT INTO titles(item_id,is_primary,provider,type,title)
+             VALUES(1,false,'anilist','alias','Entry 20')",
+    )
+    .await;
     anidb(&db, 10, &[(30, "Sequel"), (31, "Summary")]).await;
     anidb(&db, 20, &[(40, "Sequel"), (31, "Summary")]).await;
     assert_eq!(
@@ -99,10 +111,11 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     let liked =
         "recommendation Liked 500 1 9, recommendation Liked 501 2 8, recommendation Liked 502 1 7";
     assert_eq!(read("anilist").await, liked);
-    // Both seasons' names stay names of the show.
-    let names = "SELECT string_agg(DISTINCT title,', ' ORDER BY title) FROM titles
-         WHERE item_id=1 AND provider='anilist'";
-    assert_eq!(db.sql(names).await, "Entry 10, Entry 20");
+    // The first season's name is the show's too, that of the second is not.
+    let names = "SELECT string_agg(i.id||' '||t.title,', ' ORDER BY i.id,t.title)
+         FROM titles t JOIN items i ON i.id=t.item_id
+         WHERE i.id IN (1,2,3) AND t.provider='anilist'";
+    assert_eq!(db.sql(names).await, "1 Entry 10, 2 Entry 10, 3 Entry 20");
     // Without news nothing is written, whichever entry is read last.
     db.sql("UPDATE items SET changed_at='2020-01-01' WHERE id=1")
         .await;
@@ -110,4 +123,83 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     read("anidb").await;
     let told = "SELECT changed_at>'2020-01-01' FROM items WHERE id=1";
     assert_eq!(db.sql(told).await, "f");
+}
+
+/// Each entry numbers its specials from one, and lists openings and trailers
+/// beside them. None of them takes the place of another.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_specials_of_two_entries_stay_apart() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // TMDB lists season 1 and the first special.
+    db.sql(
+        "ALTER TABLE items ALTER COLUMN id RESTART WITH 100;
+         INSERT INTO items(id,kind,title,date) OVERRIDING SYSTEM VALUE VALUES
+           (1,'show','A Show',NULL),(2,'season','Season 1',NULL),(3,'season','Specials',NULL),
+           (4,'season','Season 2',NULL),(5,'episode','One','2020-01-01'),
+           (6,'episode','The Special','2020-05-01');
+         INSERT INTO shows(item_id,anime) VALUES(1,true) ON CONFLICT DO NOTHING;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1),(3,1,0),(4,1,2);
+         INSERT INTO episodes(item_id,season_id,number) VALUES(5,2,1),(6,3,1);
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+           (1,'show','tvdb','7'),(2,'season','anidb','10'),(4,'season','anidb','20'),
+           (5,'episode','tmdb','500'),(6,'episode','tmdb','600')",
+    )
+    .await;
+    // (ID, type, number, date, title)
+    let entry = async |id: u32, list: &[(u32, u8, &str, &str, &str)]| {
+        let list: String = list
+            .iter()
+            .map(|(id, category, number, date, title)| {
+                format!(
+                    "<episode id=\"{id}\"><epno type=\"{category}\">{number}</epno>\
+                     <airdate>{date}</airdate><title xml:lang=\"en\">{title}</title></episode>"
+                )
+            })
+            .collect();
+        let body = format!(
+            "<anime id=\"{id}\"><type>TV Series</type><titles>\
+             <title xml:lang=\"en\" type=\"main\">Entry {id}</title></titles>\
+             <episodes>{list}</episodes></anime>"
+        );
+        answer(&db, "anidb", &format!("7/{id}/{id}"), &body).await;
+    };
+    let first = [
+        (101, 1, "1", "2020-01-01", "AniDB One"),
+        (102, 2, "S1", "2020-05-01", "AniDB Special"),
+        (103, 2, "S2", "2020-06-01", "Second Special"),
+        (104, 3, "C1", "2020-01-01", "Opening"),
+        (105, 4, "T1", "2019-12-01", "Trailer"),
+    ];
+    let later = [
+        (201, 1, "1", "2021-01-01", "Two One"),
+        (202, 1, "2", "2021-01-08", "Two Two"),
+        (203, 2, "S1", "2021-05-01", "Later Special"),
+        (204, 3, "C2", "2021-01-01", "Ending"),
+    ];
+    let read = async || {
+        service.cli(&["reparse", "--provider", "anidb"]).await;
+        db.sql(
+            "SELECT string_agg(coalesce(s.number||'/'||e.number,'-')||' '||i.title||' '||
+                   (SELECT string_agg(x.provider||x.value,'+' ORDER BY x.provider)
+                    FROM external_ids x WHERE x.item_id=i.id),', '
+                   ORDER BY s.number,e.number,i.title)
+             FROM items i LEFT JOIN episodes e ON e.item_id=i.id
+             LEFT JOIN seasons s ON s.item_id=e.season_id WHERE i.kind='episode'",
+        )
+        .await
+    };
+    entry(10, &first).await;
+    entry(20, &later).await;
+    let all = "0/1 The Special anidb102+tmdb600, 0/2 Second Special anidb103, 1/1 One anidb101+tmdb500, \
+               2/1 Two One anidb201, 2/2 Two Two anidb202, \
+               - Later Special anidb203";
+    assert_eq!(read().await, all);
+    db.sql("UPDATE items SET changed_at='2020-01-01'").await;
+    assert_eq!(read().await, all);
+    let told = "SELECT count(*) FROM items WHERE changed_at>'2020-01-01'";
+    assert_eq!(db.sql(told).await, "0", "the same answers again");
 }

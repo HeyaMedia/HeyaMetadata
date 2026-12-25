@@ -213,8 +213,8 @@ pub fn parse(key: &SourceKey, body: &[u8]) -> Option<Facts> {
     Some(facts)
 }
 
-/// What the kept answers for the other entries of the show relate it to. A
-/// save replaces the relations of its provider, and an answer for one entry
+/// What the kept answers for the other entries of the show relate it to, with
+/// their names and episodes. A save replaces what its provider said, and an answer for one entry
 /// says nothing against those of another. None for any other answer.
 pub(super) async fn siblings(
     conn: &mut PgConnection,
@@ -255,7 +255,7 @@ pub(super) async fn siblings(
         links.extend(facts.into_iter().flat_map(|f| f.links).filter(|l| {
             matches!(
                 l.relation.as_str(),
-                "recommendation" | "related_anime" | "franchise"
+                "recommendation" | "related_anime" | "franchise" | "entry_title" | "episode"
             )
         }));
     }
