@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/artists/{id}/guests?name=` says which artist of a name shares a credit with another artist, so that a guest whose name several artists have can be linked.
+
 ## 0.1.19 - 2026-12-26
 
 ### Added

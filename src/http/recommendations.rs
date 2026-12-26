@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use heya_metadata_api::{ArtistMemberships, ArtistVideos, MoveProof};
+use heya_metadata_api::{ArtistGuests, ArtistMemberships, ArtistVideos, MoveProof};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -39,6 +39,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("artistMoveProof").summary("Judge whether an album record is this artist's")
             .description("For a media server that would move an album between artists of one name. Says whether MusicBrainz credits the record to the artist, and whether releases that MusicBrainz credits prove or dispute the artist's shop pages. Releases made from a shop do not count. Reads saved data only.")
             .response::<200,Json<MoveProof>>()))
+        .api_route("/v1/artists/{id}/guests",get_with(guests,|op|shared::authenticated("Music",op)
+            .id("artistGuests").summary("Find which artist of a name is a guest of this one")
+            .description("For a credit such as \"Artist, Guest\" when several artists have the guest's name. Lists those that MusicBrainz credits together with this artist on a recording or a release. Exactly one is a proof. Reads saved data only.")
+            .response::<200,Json<ArtistGuests>>()))
         .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::authenticated("Music",op)
             .id("artistVideos").summary("Read an artist's official videos")
             .description("MusicBrainz video recordings with a YouTube link. Reads saved data and the local mirror only.")
@@ -126,6 +130,29 @@ async fn memberships(
 struct MoveQuery {
     /// The album or release record that would move.
     record: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GuestQuery {
+    /// The guest's name as printed.
+    #[schemars(length(min = 1, max = 500))]
+    name: String,
+}
+
+async fn guests(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Path(p): Path<RecommendationIdentity>,
+    Query(query): Query<GuestQuery>,
+) -> Result<Json<ArtistGuests>, ApiError> {
+    let artist = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    crate::catalog::guests::read(&pool, artist, &query.name)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(missing)
 }
 
 async fn move_proof(

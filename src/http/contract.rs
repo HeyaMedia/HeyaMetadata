@@ -914,6 +914,9 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "instruments":["drums"],"began":"2001","ended":null,"current":true,"original":true,
             "source":"musicbrainz"}],"groups":[]}),
         ),
+        "artistGuests" => {
+            wire::<heya_metadata_api::ArtistGuests>(json!({"artist_id":ID,"guests":[RELEASE]}))
+        }
         "artistMoveProof" => wire::<heya_metadata_api::MoveProof>(
             json!({"artist_id":ID,"credited":false,"page_proven":true,"page_disputed":false}),
         ),
@@ -1134,6 +1137,7 @@ mod tests {
                         "ArtistMemberships" => validate!(ArtistMemberships),
                         "ArtistVideos" => validate!(ArtistVideos),
                         "MoveProof" => validate!(MoveProof),
+                        "ArtistGuests" => validate!(ArtistGuests),
                         "Snapshot" => validate!(Snapshot),
                         "StudioSearch" => validate!(crate::http::directory::StudioSearch),
                         "StudioTitles" => validate!(crate::http::directory::StudioTitles),

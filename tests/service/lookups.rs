@@ -133,3 +133,57 @@ async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
         "{page}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "guests"]).await;
+    // Ada sang with the first Alex. The second one only shares an unused credit
+    // with her, and one that a shop made.
+    db.sql(&format!(
+        "INSERT INTO artist_credits(id) VALUES (1000000),(1000001),(1000002);
+         INSERT INTO items(uuid,kind,title) VALUES
+             ('{ADA}','artist','Ada'),('{FIRST_ALEX}','artist','Alex'),
+             ('{SECOND_ALEX}','artist','Alex'),
+             ('00000000-0000-4000-8000-0000000000e1','song','Together'),
+             ('00000000-0000-7000-8000-0000000000e2','song','From A Shop');
+         INSERT INTO musicbrainz_records(item_id,sequence)
+             SELECT id,1 FROM items WHERE title<>'From A Shop';
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             SELECT c.credit,i.id,c.place,i.title FROM (VALUES
+                 (1000000,'{ADA}'::uuid,0),(1000000,'{FIRST_ALEX}',1),
+                 (1000001,'{ADA}',0),(1000001,'{SECOND_ALEX}',1),
+                 (1000002,'{ADA}',0),(1000002,'{SECOND_ALEX}',1)) c(credit,artist,place)
+             JOIN items i ON i.uuid=c.artist;
+         INSERT INTO songs(item_id,artist_credit_id)
+             SELECT id,CASE title WHEN 'Together' THEN 1000000 ELSE 1000002 END
+             FROM items WHERE kind='song';"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let ask = async |artist: &str, name: &str| {
+        let path = format!("/v1/artists/{artist}/guests?name={name}");
+        api.authenticated(&token, &path, 200).await["guests"].clone()
+    };
+    assert_eq!(ask(ADA, "alex").await, json!([FIRST_ALEX]));
+    assert_eq!(
+        ask(ADA, "Ada").await,
+        json!([]),
+        "nobody is their own guest"
+    );
+    assert_eq!(ask(ADA, "Nobody").await, json!([]));
+    assert_eq!(ask(SECOND_ALEX, "Alex").await, json!([]));
+    api.authenticated(
+        &token,
+        "/v1/artists/00000000-0000-4000-8000-0000000000ff/guests?name=Alex",
+        404,
+    )
+    .await;
+    running.stop().await;
+}

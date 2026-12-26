@@ -24,6 +24,7 @@ pub(crate) mod find;
 pub mod fingerprint;
 pub mod flows;
 pub mod found;
+pub mod guests;
 mod kind;
 pub mod lookup;
 pub mod model;
