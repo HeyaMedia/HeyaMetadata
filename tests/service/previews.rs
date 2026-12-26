@@ -31,7 +31,7 @@ fn webp_files(path: &Path) -> usize {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn preview_cache_and_activity_visibility() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let cache = tempfile::tempdir().unwrap();

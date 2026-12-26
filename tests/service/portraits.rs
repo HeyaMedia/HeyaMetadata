@@ -23,7 +23,7 @@ async fn answer(db: &Database<'_>, provider: &str, section: &str, key: &str, bod
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_portrait_of_tvmaze_fills_the_gap_until_tmdb_has_one() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

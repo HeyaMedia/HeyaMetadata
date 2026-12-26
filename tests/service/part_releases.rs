@@ -32,7 +32,7 @@ fn single(count: u32) -> String {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_joined_store_release_parts_and_comes_back() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -98,7 +98,7 @@ async fn a_joined_store_release_parts_and_comes_back() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_row_and_the_page_say_one_title() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -138,7 +138,7 @@ async fn a_row_and_the_page_say_one_title() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_linked_release_of_another_programme_is_not_joined() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     // The shop's single is 157 seconds; MusicBrainz links it to a release with
     // these songs. A length of 0 is unknown.
     for (name, count, songs, joined) in [

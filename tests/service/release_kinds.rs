@@ -135,7 +135,7 @@ const CASES: &[(&str, &[&str], u32, &str)] = &[
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_release_without_a_kind_gets_one_until_a_source_says() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

@@ -8,13 +8,13 @@ use super::support::{Postgres, Service, eventually};
 /// the number of that connection's backend.
 const HOLDER: &str = "SELECT coalesce((SELECT split_part(a.application_name,' ',3)||' '||a.pid
     FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
-    WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1
+    WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 AND a.datname=current_database()
         AND (l.classid::bigint<<32 | l.objid::bigint)=x'484559414d440001'::bigint),'')";
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn one_worker_at_a_time() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -74,7 +74,7 @@ async fn one_worker_at_a_time() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_worker_that_is_still_ending_keeps_its_lock() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

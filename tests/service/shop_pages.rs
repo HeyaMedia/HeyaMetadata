@@ -24,7 +24,7 @@ fn kept(answer: Value) -> String {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn the_pages_of_kept_album_answers_are_noted_once() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -78,7 +78,7 @@ async fn the_pages_of_kept_album_answers_are_noted_once() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_fetched_album_notes_its_page() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     for path in ["/search/album", "/search"] {
@@ -134,7 +134,7 @@ async fn a_fetched_album_notes_its_page() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_listed_store_album_moves_and_comes_back() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -216,7 +216,7 @@ async fn a_listed_store_album_moves_and_comes_back() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn musicbrainz_releases_say_whether_an_album_can_move() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

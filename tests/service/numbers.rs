@@ -24,7 +24,7 @@ fn track(id: u64, title: &str, isrc: &str) -> Value {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn numbers_from_the_files_lead_to_a_song() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     for path in ["/search/track", "/search"] {

@@ -13,7 +13,7 @@ const SECOND_ALEX: &str = "00000000-0000-4000-8000-0000000000b2";
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_lookup_finds_offers_or_misses() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -78,7 +78,7 @@ async fn a_lookup_finds_offers_or_misses() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -137,7 +137,7 @@ async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

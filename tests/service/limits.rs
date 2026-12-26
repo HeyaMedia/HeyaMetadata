@@ -15,7 +15,7 @@ fn film(id: usize) -> Value {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_full_queue_and_a_paused_or_busy_provider() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     let mut service = Service::metadata(db.url());

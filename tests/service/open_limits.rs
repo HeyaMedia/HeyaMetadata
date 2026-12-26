@@ -13,7 +13,7 @@ const MINUTE: usize = 40;
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_address_without_a_token_may_make_only_so_many_documents() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let mut service = Service::metadata(db.url());
     service

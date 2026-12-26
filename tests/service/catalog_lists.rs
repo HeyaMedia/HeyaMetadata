@@ -21,7 +21,7 @@ fn kept(answer: &Value) -> String {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_artist_lists_types_relationships_and_its_chart() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -100,7 +100,7 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_show_says_where_and_when_it_is_broadcast() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -160,7 +160,7 @@ async fn a_show_says_where_and_when_it_is_broadcast() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_chart_is_asked_for_by_the_shop_id_of_a_web_address() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -207,7 +207,7 @@ async fn a_chart_is_asked_for_by_the_shop_id_of_a_web_address() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_entry_that_stands_for_no_one_lists_no_releases() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -244,7 +244,7 @@ async fn an_entry_that_stands_for_no_one_lists_no_releases() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_placement_link_gives_the_tvdb_id_and_place() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

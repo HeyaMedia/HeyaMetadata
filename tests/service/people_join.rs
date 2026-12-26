@@ -3,7 +3,7 @@ use super::support::{Postgres, Service, eventually};
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn people_of_one_name_in_one_cast_are_joined() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

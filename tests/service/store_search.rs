@@ -67,7 +67,7 @@ fn stores(stub: &Movies) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn the_stores_answer_what_musicbrainz_does_not_know() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     stores(&stub);

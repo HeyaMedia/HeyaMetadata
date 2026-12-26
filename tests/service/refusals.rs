@@ -50,7 +50,7 @@ fn answer(fixture: &Movies, name: &str) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_provider_without_a_key_rests_only_when_it_refuses_everything() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());

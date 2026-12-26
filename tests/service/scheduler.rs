@@ -7,7 +7,7 @@ use super::support::{Postgres, Service, eventually};
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn refresh_takes_a_share_of_each_provider_that_is_on() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -90,7 +90,7 @@ async fn refresh_takes_a_share_of_each_provider_that_is_on() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn scheduler_roles_and_refresh() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -269,7 +269,7 @@ async fn scheduler_roles_and_refresh() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_running_season_is_read_again() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -387,7 +387,7 @@ async fn a_running_season_is_read_again() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn the_chart_of_an_artist_is_read_again_after_a_month() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -446,7 +446,7 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_full_import_has_a_queue_of_its_own() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

@@ -67,7 +67,7 @@ const WORK: &str = "SELECT count(*) FILTER(WHERE state IN ('running','available'
 async fn idle_activity() {
     let run_for = duration("HEYA_IDLE_SECONDS", 1800);
     let interval = duration("HEYA_IDLE_INTERVAL", 300);
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let fixture = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -95,9 +95,8 @@ async fn idle_activity() {
     .await;
     let start = Instant::now();
     loop {
-        let transactions = pg
-            .maintenance()
-            .sql("SELECT xact_commit+xact_rollback FROM pg_stat_database WHERE datname='metadata'")
+        let transactions = db
+            .sql("SELECT xact_commit+xact_rollback FROM pg_stat_database WHERE datname=current_database()")
             .await;
         let jobs = db.sql(WORK).await;
         let elapsed = start.elapsed();

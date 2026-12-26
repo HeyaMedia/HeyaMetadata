@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, Method, RequestBuilder, header::HeaderMap};
@@ -9,11 +10,14 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
     process::Command as AsyncCommand,
+    sync::OnceCell,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
 
-const WAIT: Duration = Duration::from_secs(20);
+/// How long a test waits for a state before it counts as stuck. A slow or busy
+/// machine must reach the state within it, so no test may measure with it.
+const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 const EVERY_PROVIDER: &str = "acoustid,anidb,anilist,anime_lists,apple,apple_music,coverart,deezer,\
     discogs,fanart,kitsu,lastfm,listenbrainz,lrclib,mal,musicbrainz,omdb,openopus,spotify,thexem,\
@@ -56,27 +60,78 @@ fn text(output: Output, operation: &str, succeeded: bool) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-pub struct Container(String);
+/// The server that all tests share.
+static SHARED: OnceCell<Arc<Server>> = OnceCell::const_new();
 
-impl Container {
-    pub async fn start(image: &str, args: &[&str], secret: (&str, &str)) -> Self {
-        let container = Self(format!("heya-rust-test-{}", Uuid::new_v4()));
-        let output = capture(
-            AsyncCommand::new("docker")
-                .args(["run", "--rm", "-d", "--name", &container.0, "-e", secret.0])
-                .args(args)
-                .arg(image)
-                .env(secret.0, secret.1),
-            Duration::from_secs(120),
-        )
+/// The migrated database that the others are copied from.
+const TEMPLATE: &str = "migrated";
+
+/// PostgreSQL runs until its standard input closes. That happens at the end of
+/// the test program too, however it ends, so no container stays behind.
+/// Nothing here has to survive a crash.
+const SCRIPT: &str = "docker-entrypoint.sh postgres \
+    -c fsync=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0 \
+    -c max_connections=1000 >/tmp/postgres.log 2>&1 & exec cat >/dev/null";
+
+/// A container with PostgreSQL.
+struct Server {
+    name: String,
+    base: String,
+    container: Child,
+    template: OnceCell<()>,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let password = Uuid::new_v4().simple().to_string();
+        let name = format!("heya-rust-test-{}", Uuid::new_v4());
+        let container = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "-i",
+                "--name",
+                &name,
+                "--tmpfs",
+                "/var/lib/postgresql:rw,size=6g",
+                // Parallel queries of all tests share it.
+                "--shm-size",
+                "1g",
+                "-p",
+                "127.0.0.1::5432",
+                "-e",
+                "POSTGRES_PASSWORD",
+                "--entrypoint",
+                "sh",
+                "postgres:18-alpine",
+                "-c",
+                SCRIPT,
+            ])
+            .env("POSTGRES_PASSWORD", &password)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start disposable PostgreSQL");
+        let mut server = Self {
+            name,
+            base: String::new(),
+            container,
+            template: OnceCell::new(),
+        };
+        eventually("PostgreSQL readiness", async || {
+            if let Some(status) = server.container.try_wait().unwrap() {
+                panic!("disposable PostgreSQL ended: {status}");
+            }
+            server
+                .exec(&["pg_isready", "-qh", "127.0.0.1", "-U", "postgres"])
+                .await
+                .status
+                .success()
+                .then_some(())
+        })
         .await;
-        text(output, "start disposable container", true);
-        container
-    }
-
-    pub async fn binding(&self, port: &str) -> std::net::SocketAddr {
         let output = capture(
-            AsyncCommand::new("docker").args(["port", &self.0, port]),
+            AsyncCommand::new("docker").args(["port", &server.name, "5432/tcp"]),
             WAIT,
         )
         .await;
@@ -84,7 +139,41 @@ impl Container {
             .parse()
             .unwrap();
         assert!(address.ip().is_loopback());
-        address
+        server.base = format!("postgres://postgres:{password}@{address}");
+        server
+    }
+
+    /// Run a statement that belongs to no test database.
+    async fn run(&self, sql: &str) {
+        let output = self
+            .exec(&[
+                "psql",
+                "-U",
+                "postgres",
+                "-Xqc",
+                sql,
+                "-v",
+                "ON_ERROR_STOP=1",
+            ])
+            .await;
+        text(output, sql, true);
+    }
+
+    /// Migrate the template once, with the service itself. PostgreSQL copies
+    /// only a database that nobody uses, so it takes no connections afterwards.
+    async fn template(&self) {
+        self.template
+            .get_or_init(|| async {
+                self.run(&format!("CREATE DATABASE {TEMPLATE}")).await;
+                Service::metadata(format!("{}/{TEMPLATE}", self.base))
+                    .cli(&["migrate"])
+                    .await;
+                self.run(&format!(
+                    "ALTER DATABASE {TEMPLATE} WITH ALLOW_CONNECTIONS false"
+                ))
+                .await;
+            })
+            .await;
     }
 
     async fn exec(&self, args: &[&str]) -> Output {
@@ -94,7 +183,7 @@ impl Container {
     async fn exec_within(&self, args: &[&str], limit: Duration) -> Output {
         capture(
             AsyncCommand::new("docker")
-                .args(["exec", &self.0])
+                .args(["exec", &self.name])
                 .args(args),
             limit,
         )
@@ -102,91 +191,66 @@ impl Container {
     }
 }
 
-impl Drop for Container {
-    fn drop(&mut self) {
-        let Ok(mut cleanup) = Command::new("docker")
-            .args(["rm", "-f", "-v", &self.0])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            eprintln!("Could not remove test container {}", self.0);
-            return;
-        };
-        let deadline = Instant::now() + WAIT;
-        while matches!(cleanup.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(POLL);
-        }
-        if !matches!(cleanup.try_wait(), Ok(Some(status)) if status.success()) {
-            let _ = cleanup.kill();
-            let _ = cleanup.wait();
-            eprintln!("Could not confirm removal of test container {}", self.0);
-        }
-    }
-}
-
+/// The databases of one test, on the server that all tests share. They go away
+/// with it.
+///
+/// They are copies of one template, so tables have the same number in each: a
+/// query on `pg_locks` or `pg_stat_activity` has to name its database.
 pub struct Postgres {
-    container: Container,
-    base: String,
+    server: Arc<Server>,
+    databases: Mutex<Vec<String>>,
 }
 
 impl Postgres {
-    pub async fn start(storage: &str) -> Self {
-        let password = Uuid::new_v4().simple().to_string();
-        let container = Container::start(
-            "postgres:18-alpine",
-            &[
-                "--tmpfs",
-                &format!("/var/lib/postgresql:rw,size={storage}"),
-                "-p",
-                "127.0.0.1::5432",
-            ],
-            ("POSTGRES_PASSWORD", &password),
-        )
-        .await;
-        eventually("PostgreSQL readiness", async || {
-            container
-                .exec(&["pg_isready", "-qh", "127.0.0.1", "-U", "postgres"])
-                .await
-                .status
-                .success()
-                .then_some(())
-        })
-        .await;
-        let address = container.binding("5432/tcp").await;
-        Self {
-            container,
-            base: format!("postgres://postgres:{password}@{address}"),
-        }
-    }
-
-    pub fn maintenance(&self) -> Database<'_> {
-        Database {
-            postgres: self,
-            name: "postgres",
-        }
-    }
-
-    pub async fn database<'a>(&'a self, name: &'a str) -> Database<'a> {
-        assert!(!name.is_empty() && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'_')));
-        self.maintenance()
-            .sql(&format!("CREATE DATABASE \"{name}\""))
+    pub async fn start() -> Self {
+        let server = SHARED
+            .get_or_init(|| async { Arc::new(Server::start().await) })
             .await;
+        Self {
+            server: server.clone(),
+            databases: Mutex::default(),
+        }
+    }
+
+    /// A new database with every migration.
+    pub async fn database(&self, name: &str) -> Database<'_> {
+        assert!(!name.is_empty() && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'_')));
+        self.server.template().await;
+        let name = format!("{name}_{}", Uuid::new_v4().simple());
+        self.server
+            .run(&format!("CREATE DATABASE \"{name}\" TEMPLATE {TEMPLATE}"))
+            .await;
+        self.databases.lock().unwrap().push(name.clone());
         Database {
-            postgres: self,
+            server: &self.server,
             name,
         }
     }
 }
 
+impl Drop for Postgres {
+    fn drop(&mut self) {
+        for name in self.databases.lock().unwrap().drain(..) {
+            let drop = format!("DROP DATABASE \"{name}\" WITH (FORCE)");
+            let dropped = Command::new("docker")
+                .args(["exec", &self.server.name])
+                .args(["psql", "-U", "postgres", "-Xqc", &drop])
+                .status();
+            if !dropped.is_ok_and(|status| status.success()) {
+                eprintln!("Could not remove the database {name}");
+            }
+        }
+    }
+}
+
 pub struct Database<'a> {
-    postgres: &'a Postgres,
-    name: &'a str,
+    server: &'a Server,
+    name: String,
 }
 
 impl Database<'_> {
     pub fn url(&self) -> String {
-        format!("{}/{}", self.postgres.base, self.name)
+        format!("{}/{}", self.server.base, self.name)
     }
 
     pub async fn sql(&self, sql: &str) -> String {
@@ -195,15 +259,14 @@ impl Database<'_> {
 
     pub async fn sql_within(&self, sql: &str, limit: Duration) -> String {
         let output = self
-            .postgres
-            .container
+            .server
             .exec_within(
                 &[
                     "psql",
                     "-U",
                     "postgres",
                     "-d",
-                    self.name,
+                    &self.name,
                     "-XqAt",
                     "-v",
                     "ON_ERROR_STOP=1",

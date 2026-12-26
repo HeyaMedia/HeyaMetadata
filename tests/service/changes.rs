@@ -34,7 +34,7 @@ fn address(document: &Value) -> String {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_item_keeps_its_answer_while_a_refresh_fails() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -96,7 +96,7 @@ async fn an_item_keeps_its_answer_while_a_refresh_fails() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn changes_documents_merges_and_retirements() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -239,7 +239,7 @@ fn commit(items: &[&str]) -> String {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_item_has_one_row_and_a_reader_misses_nothing() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -301,7 +301,7 @@ async fn an_item_has_one_row_and_a_reader_misses_nothing() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn pictures_carry_the_votes_of_the_kept_answer() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     let mut service = Service::metadata(db.url());
@@ -368,7 +368,7 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn each_anime_entry_keeps_its_poster() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let stub = Movies::start().await;
     let mut service = Service::metadata(db.url());

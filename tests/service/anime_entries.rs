@@ -52,7 +52,7 @@ async fn anilist(db: &Database<'_>, entry: u32, media: u32, liked: &[(u32, u32)]
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_entry_keeps_the_relations_of_the_others() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -140,7 +140,7 @@ async fn an_entry_keeps_the_relations_of_the_others() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn the_specials_of_two_entries_stay_apart() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -227,7 +227,7 @@ async fn the_specials_of_two_entries_stay_apart() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn every_season_that_a_series_names_is_queued() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -262,7 +262,7 @@ async fn every_season_that_a_series_names_is_queued() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn day_and_title_give_a_tvdb_id() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -341,7 +341,7 @@ async fn day_and_title_give_a_tvdb_id() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_tvdb_id_of_another_episode_goes_back_to_it() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -420,7 +420,7 @@ async fn a_tvdb_id_of_another_episode_goes_back_to_it() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_episode_that_only_tvdb_has_fills_its_place() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -574,7 +574,7 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_episode_without_a_place_takes_that_of_its_twin() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

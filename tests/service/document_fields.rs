@@ -59,7 +59,7 @@ fn names(value: &Value, path: &str, found: &mut BTreeSet<String>) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_full_record_of_each_kind_keeps_its_fields() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

@@ -33,7 +33,7 @@ INSERT INTO discs(release_id,position,track_count)
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn offered_release_groups_count_the_songs_of_their_editions() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

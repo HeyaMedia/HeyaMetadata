@@ -87,7 +87,7 @@ async fn show(db: &Database<'_>, id: i32, anime: bool, seasons: Seasons<'_>) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn thexem_orders_a_show_with_any_number_of_seasons() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;

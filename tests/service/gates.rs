@@ -43,7 +43,7 @@ async fn shared_name(db: &Database<'_>) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn listener_counts_wait_for_the_gate_and_rest_when_told() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let fixture = Movies::start().await;
     fixture.request_route(LISTENERS, |_, _| {
         let mut headers = HeaderMap::new();
@@ -82,7 +82,7 @@ async fn listener_counts_wait_for_the_gate_and_rest_when_told() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_refusal_by_listenbrainz_does_not_pause_it() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let fixture = Movies::start().await;
     fixture.route(
         "/similar-artists/json",
@@ -121,7 +121,7 @@ async fn the_next_claim_keeps_its_gap_to_a_second_request() {
     const OLD: &str = "11111111-1111-4111-8111-111111111111";
     const NEW: &str = "22222222-2222-4222-8222-222222222222";
     const OTHER: &str = "33333333-3333-4333-8333-333333333333";
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let fixture = Movies::start().await;
     let asked: Arc<Mutex<Vec<(String, Instant)>>> = Default::default();
     for id in [OLD, NEW, OTHER] {
@@ -172,7 +172,7 @@ async fn the_next_claim_keeps_its_gap_to_a_second_request() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn failed_work_says_why_in_the_log() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let fixture = Movies::start().await;
     fixture.route(
         "/anime-list-mini.json",

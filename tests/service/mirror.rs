@@ -10,7 +10,7 @@ use super::support::{Postgres, Service};
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn unsigned_musicbrainz_inventory_does_not_publish() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
@@ -106,7 +106,7 @@ fn trusted(service: &mut Service, root: &Path) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn an_export_is_applied_type_by_type_and_a_part_moves_no_checkpoint() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let mut service = Service::metadata(db.url());
     let sandbox = tempfile::tempdir().unwrap();
@@ -190,7 +190,7 @@ async fn an_hour_without_files_is_asked_for_again_and_stays_older() {
         "series",
         "work",
     ];
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let mut service = Service::metadata(db.url());
     let sandbox = tempfile::tempdir().unwrap();

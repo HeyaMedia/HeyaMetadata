@@ -14,7 +14,7 @@ const EVERYTHING: &str = "SELECT string_agg(line, E'\n' ORDER BY line) FROM (
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_joined_store_artist_can_be_put_back() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let mut service = Service::metadata(db.url());
     let home = tempfile::tempdir().unwrap();
@@ -71,7 +71,7 @@ async fn a_joined_store_artist_can_be_put_back() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_shop_artist_that_its_albums_prove_is_joined() {
-    let pg = Postgres::start("256m").await;
+    let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
