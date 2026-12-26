@@ -442,6 +442,10 @@ impl Reply {
 }
 
 impl Api {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     pub fn request(&self, method: Method, path: &str, token: Option<&str>) -> RequestBuilder {
         let request = self
             .client

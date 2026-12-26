@@ -217,6 +217,25 @@ pub(super) fn stranger_may_make(
     limits::allow(&address(headers, peer), "document")
 }
 
+/// The visitor behind a request, for whoever counts them.
+pub(crate) fn caller(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    address(headers, peer)
+}
+
+/// Count one request of the public MusicBrainz API. After too many it gives
+/// the seconds to wait.
+pub(crate) fn may_ask_musicbrainz(caller: &str, search: bool) -> Result<(), u64> {
+    let action = if search {
+        "musicbrainz search"
+    } else {
+        "musicbrainz"
+    };
+    if limits::allow(caller, action) {
+        return Ok(());
+    }
+    Err(limits::renews(caller, action))
+}
+
 #[cfg(test)]
 mod address_tests {
     #[test]

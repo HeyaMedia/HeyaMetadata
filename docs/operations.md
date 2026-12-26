@@ -41,6 +41,7 @@ The service keeps everything in one PostgreSQL 18 database. All tables are in th
 | `HEYA_METADATA_DATABASE_URL` | None, required | The PostgreSQL database of every role |
 | `HEYA_METADATA_LISTEN` | `127.0.0.1:3071` | HTTP listener |
 | `HEYA_METADATA_MUSICBRAINZ_LISTEN` | Off | Separate listener for the [MusicBrainz API](musicbrainz.md#answer-the-musicbrainz-api). Trusted network only |
+| `HEYA_METADATA_MUSICBRAINZ_PUBLIC` | `false` | Answer the [MusicBrainz API](musicbrainz.md#answer-the-musicbrainz-api) at the ordinary address too, for everybody, with an allowance for each visitor |
 | `HEYA_METADATA_PUBLIC_URL` | None | Base address of the public site |
 | `HEYA_METADATA_CRON` | `false` | Run the scheduler in `serve` or `worker` |
 | `HEYA_METADATA_WORKER` | `false` | Run a worker in `serve` |

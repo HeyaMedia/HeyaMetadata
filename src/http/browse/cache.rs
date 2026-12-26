@@ -311,7 +311,7 @@ async fn serve(
     headers: HeaderMap,
 ) -> Response {
     let Some(key) = file.strip_suffix(".webp").filter(|s| valid(s)) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     };
     let result = tokio::time::timeout(Duration::from_secs(40), cache.resolve(key)).await;
     let Ok(Some((data, source))) = result else {

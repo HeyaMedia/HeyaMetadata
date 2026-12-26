@@ -5,6 +5,21 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- The MusicBrainz API (`/ws/2`) can be public at the ordinary address: set `HEYA_METADATA_MUSICBRAINZ_PUBLIC=true`. Each visitor has an allowance a minute, and all of them share a few database connections of their own.
+- Answers of the MusicBrainz API are compressed, say how long a cache may keep them and have an `ETag`.
+
+### Changed
+
+- The API documentation and `/openapi.json` may be cached for an hour.
+- Text can also travel as Zstandard, for clients that read it.
+- Fonts are no longer compressed a second time.
+
+### Fixed
+
+- An answer that did not say how long it holds, such as an unknown address, could be kept by a proxy. It is now never stored.
+
 ## 0.1.20 - 2026-12-26
 
 ### Added

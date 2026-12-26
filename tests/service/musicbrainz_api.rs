@@ -289,3 +289,183 @@ async fn the_musicbrainz_api_answers_from_our_copy() {
     }
     running.stop().await;
 }
+
+/// An answer with what a cache reads of it.
+struct Answer {
+    code: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .map_or("", |value| value.to_str().unwrap())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_public_musicbrainz_api_can_be_cached_and_has_limits() {
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let mut service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    service
+        .settings
+        .insert("HEYA_METADATA_MUSICBRAINZ_PUBLIC", "true".into());
+    let running = service.start("serve").await;
+    let origin = running.api().origin().to_owned();
+    // Without automatic decoding, to see what is sent.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .build()
+        .unwrap();
+    let ask = async |path: &str, headers: &[(&str, &str)]| {
+        let mut request = client.get(format!("{origin}{path}"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let answer = request.send().await.unwrap();
+        Answer {
+            code: answer.status().as_u16(),
+            headers: answer.headers().clone(),
+            body: answer.bytes().await.unwrap().to_vec(),
+        }
+    };
+    const NEVER: &str = "private, no-store";
+
+    // While our copy is not complete, nothing is final.
+    let early = ask(&format!("/ws/2/artist/{}", id(1)), &[]).await;
+    assert_eq!((early.code, early.header("cache-control")), (503, NEVER));
+    assert_eq!(early.header("retry-after"), "2");
+    db.sql(TREE).await;
+    super::support::eventually("the copy", async || {
+        let answer = ask(&format!("/ws/2/artist/{}", id(1)), &[]).await;
+        (answer.code == 200).then_some(())
+    })
+    .await;
+
+    // A good answer: an hour at the edge, with a tag that needs no new answer.
+    let path = format!("/ws/2/release/{}?inc=recordings+artist-credits", id(20));
+    let plain = ask(&path, &[]).await;
+    assert_eq!(plain.code, 200);
+    let kept = plain.header("cache-control");
+    assert!(
+        kept.starts_with("public, max-age=300") && !kept.contains("s-maxage"),
+        "{kept}"
+    );
+    let edge = plain.header("cdn-cache-control");
+    assert!(
+        edge.starts_with("public, max-age=3600") && edge.contains("stale-if-error"),
+        "{edge}"
+    );
+    assert_eq!(plain.header("x-robots-tag"), "noindex");
+    assert_eq!(
+        plain.header("link"),
+        "",
+        "core data is in the public domain"
+    );
+    let tag = plain.header("etag").to_owned();
+    let same = ask(&path, &[("if-none-match", &tag)]).await;
+    assert_eq!((same.code, same.body.len()), (304, 0));
+    assert_eq!(same.header("etag"), tag);
+    assert_eq!(same.header("cache-control"), kept);
+    // Compressed for who takes it, and only that makes a difference to caches.
+    for way in ["zstd", "br"] {
+        let answer = ask(&path, &[("accept-encoding", way)]).await;
+        assert_eq!(answer.header("content-encoding"), way);
+    }
+    let zipped = ask(&path, &[("accept-encoding", "gzip")]).await;
+    assert_eq!(zipped.header("content-encoding"), "gzip");
+    assert!(zipped.body.len() < plain.body.len());
+    let vary = |answer: &Answer| -> Vec<String> {
+        let all = answer.headers.get_all("vary").iter();
+        all.map(|value| value.to_str().unwrap().to_lowercase())
+            .collect()
+    };
+    assert_eq!(vary(&zipped), ["accept-encoding"]);
+    let xml = ask(&path, &[("accept", "application/xml, text/html")]).await;
+    assert_eq!(xml.header("content-type"), "application/json");
+    assert_eq!(xml.body, plain.body);
+    let tagged = ask(&format!("/ws/2/artist/{}?inc=tags", id(1)), &[]).await;
+    assert!(
+        tagged.header("link").contains("by-nc-sa"),
+        "tags have a licence"
+    );
+    // A new packet changes the tag.
+    db.sql("INSERT INTO musicbrainz_updates(sequence,snapshot,applied_at) VALUES (2,false,now()+interval '1 minute')")
+        .await;
+    super::support::eventually("the new tag", async || {
+        let answer = ask(&path, &[("if-none-match", &tag)]).await;
+        (answer.code == 200 && answer.header("etag") != tag).then_some(())
+    })
+    .await;
+
+    // Errors: some for minutes, also for a browser, and none for longer.
+    let html = [("accept", "text/html")];
+    let gone = ask(&format!("/ws/2/artist/{}", id(99)), &html).await;
+    assert_eq!(
+        (gone.code, gone.header("content-type")),
+        (404, "application/json")
+    );
+    assert_eq!(gone.header("cache-control"), "public, max-age=60");
+    let wrong = ask("/ws/2/artist?query=nonsense:x", &[]).await;
+    assert_eq!(
+        (wrong.code, wrong.header("cache-control")),
+        (400, "public, max-age=300")
+    );
+    let format = ask("/ws/2/artist?query=ada&fmt=xml", &[]).await;
+    assert_eq!(format.code, 400);
+    for path in [
+        "/missing",
+        "/images/none",
+        "/v1/changes",
+        "/health/ready",
+        "/stats",
+    ] {
+        assert_eq!(
+            ask(path, &[]).await.header("cache-control"),
+            NEVER,
+            "{path}"
+        );
+    }
+    let rules = ask("/robots.txt", &[]).await;
+    assert!(
+        String::from_utf8(rules.body)
+            .unwrap()
+            .contains("Disallow: /ws/\n")
+    );
+    let docs = ask("/openapi.json", &[]).await;
+    let again = ask("/openapi.json", &[("if-none-match", docs.header("etag"))]).await;
+    assert_eq!((again.code, again.body.len()), (304, 0));
+
+    // Too many searches of one visitor. The proxy names the visitors. What a
+    // visitor has already costs nothing.
+    let from = |n: u8| [("x-forwarded-for", format!("203.0.113.{n}"))];
+    let search = "/ws/2/artist?query=ada";
+    let mut last = 200;
+    let mut tag = String::new();
+    for _ in 0..61 {
+        let [(name, address)] = from(7);
+        let answer = ask(search, &[(name, &address)]).await;
+        last = answer.code;
+        if last == 200 {
+            tag = answer.header("etag").to_owned();
+        } else {
+            assert_eq!(answer.header("cache-control"), NEVER);
+            let wait: u64 = answer.header("retry-after").parse().unwrap();
+            assert!((1..=61).contains(&wait), "{wait}");
+        }
+    }
+    assert_eq!(last, 429);
+    let [(name, address)] = from(7);
+    let kept = ask(search, &[(name, &address), ("if-none-match", &tag)]).await;
+    assert_eq!(kept.code, 304);
+    let [(name, address)] = from(8);
+    assert_eq!(ask(search, &[(name, &address)]).await.code, 200);
+    running.stop().await;
+}

@@ -43,6 +43,10 @@ pub enum Command {
         /// a trusted network.
         #[arg(long, env = "HEYA_METADATA_MUSICBRAINZ_LISTEN")]
         musicbrainz_listen: Option<SocketAddr>,
+        /// Answer the MusicBrainz API (/ws/2) at the ordinary address too, for
+        /// anybody who reaches it. Each visitor has an allowance a minute.
+        #[arg(long, env = "HEYA_METADATA_MUSICBRAINZ_PUBLIC")]
+        musicbrainz_public: bool,
         /// Run the scheduler alongside HTTP.
         #[arg(long, env = "HEYA_METADATA_CRON")]
         cron: bool,

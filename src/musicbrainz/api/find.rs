@@ -482,14 +482,16 @@ impl Mirror {
         Ok(hits)
     }
 
+    /// The answer, and whether it was cut short because of its time.
     pub(super) async fn answer_search(
         &self,
         kind: &str,
         text: &str,
         limit: i64,
         offset: i64,
-    ) -> Result<Value, Failure> {
+    ) -> Result<(Value, bool), Failure> {
         let find = Find::read(kind, text)?;
+        let mut cut = false;
         let credited = !(find.artist.is_empty() && find.artists.is_empty());
         let direct = !find.ids.is_empty() || find.barcode.is_some() || find.isrc.is_some();
         let released = !matches!(kind, "artist" | "label") && !direct;
@@ -516,6 +518,7 @@ impl Mirror {
                 // request fails: "nothing found" would not be true.
                 Err(error) if super::out_of_time(&error) && released && !find.title.is_empty() => {
                     way = Way::SameTitle;
+                    cut = true;
                     if credited {
                         same = self.ranked(kind, &find, way, limit, offset).await?;
                     }
@@ -570,10 +573,11 @@ impl Mirror {
                 Some(doc)
             })
             .collect();
-        Ok(json!({
+        let answer = json!({
             "count": total,
             "offset": offset,
             (format!("{kind}s")): list,
-        }))
+        });
+        Ok((answer, cut))
     }
 }

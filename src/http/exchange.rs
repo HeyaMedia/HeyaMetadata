@@ -611,15 +611,7 @@ async fn document(
             .await
             .map_err(ApiError::unavailable)?
             .ok_or_else(missing)?;
-        let location = format!(
-            "/v1/documents/{}/{}/{}",
-            next.language, next.id, next.version
-        );
-        return Ok((
-            StatusCode::TEMPORARY_REDIRECT,
-            [(header::LOCATION, location)],
-        )
-            .into_response());
+        return Ok(redirect(&next));
     };
     let zipped = headers
         .get(header::ACCEPT_ENCODING)

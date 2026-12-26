@@ -24,13 +24,17 @@ use aide::{
 use axum::{
     Json, Router,
     extract::{MatchedPath, Request, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
+use sha2::Digest;
 use sqlx::PgPool;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{
+    CompressionLayer,
+    predicate::{NotForContentType, Predicate, SizeAbove},
+};
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
@@ -134,7 +138,47 @@ macro_rules! asset {
 
 pub use browse::warm;
 
-pub fn router(pool: PgPool) -> anyhow::Result<Router> {
+/// Zstandard, Brotli or gzip for text, whichever the client offers, at levels that cost little time. Pictures, fonts
+/// and event streams stay as they are, as does what is compressed already.
+pub(crate) fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(
+        SizeAbove::new(256)
+            .and(NotForContentType::IMAGES)
+            .and(NotForContentType::SSE)
+            .and(NotForContentType::const_new("font/")),
+    )
+}
+
+/// The description of the API only changes with the program.
+fn description(spec: &OpenApi) -> anyhow::Result<axum::routing::MethodRouter> {
+    let body = axum::body::Bytes::from(serde_json::to_vec(spec)?);
+    let tag = format!("W/\"{}\"", hex::encode(&sha2::Sha256::digest(&body)[..12]));
+    Ok(get(move |headers: axum::http::HeaderMap| async move {
+        let kept = [("etag", tag.as_str()), ("cache-control", DOCS)];
+        if matches_tag(&headers, &tag) {
+            return (StatusCode::NOT_MODIFIED, kept).into_response();
+        }
+        (kept, [("content-type", "application/json")], body).into_response()
+    }))
+}
+
+const DOCS: &str = "public, max-age=3600, stale-while-revalidate=86400";
+
+/// Whether the caller already has the answer with this weak tag.
+pub(crate) fn matches_tag(headers: &axum::http::HeaderMap, tag: &str) -> bool {
+    let bare = tag.trim_start_matches("W/");
+    headers
+        .get_all("if-none-match")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|one| one == "*" || one.trim_start_matches("W/") == bare)
+}
+
+/// The website and the API. `musicbrainz` is the read-only pool of the public
+/// MusicBrainz API, when that is answered here too.
+pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Router> {
     let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
@@ -171,15 +215,26 @@ pub fn router(pool: PgPool) -> anyhow::Result<Router> {
         )
         .with_state(pool)
         .layer(axum::Extension(jobs))
-        .route("/openapi.json", get(move || async move { Json(spec) }))
-        .merge(docs)
+        .route("/openapi.json", description(&spec)?)
+        .merge(
+            docs.route_layer(middleware::map_response(async |mut page: Response| {
+                page.headers_mut()
+                    .insert("cache-control", HeaderValue::from_static(DOCS));
+                page
+            })),
+        )
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") })
         .layer(middleware::from_fn(browse::errors))
         .layer(middleware::from_fn(browse::identify))
-        .layer(middleware::from_fn(crate::limits::gate))
+        .layer(middleware::from_fn(crate::limits::gate));
+    // Its errors stay JSON for browsers too, because caches keep some of them.
+    let app = match musicbrainz {
+        Some(reader) => app.merge(crate::musicbrainz::api::public(reader)),
+        None => app,
+    };
+    let app = app
         .layer(middleware::from_fn(access_log))
-        // Brotli or gzip for every client, local or behind the proxy.
-        .layer(CompressionLayer::new());
+        .layer(compression());
     browse::cache::attach(app)
 }
 
@@ -208,7 +263,6 @@ async fn access_log(request: Request, next: Next) -> Response {
             .get("content-type")
             .is_none_or(|t| t != "application/json")
     {
-        use axum::response::IntoResponse;
         let status = response.status();
         let problem = match status {
             StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
@@ -228,10 +282,13 @@ async fn access_log(request: Request, next: Next) -> Response {
         .as_ref()
         .is_some_and(|p| p.as_str().starts_with("/v1/documents/"))
         && (response.status() == StatusCode::OK || response.status().is_redirection());
-    if no_cache && !public {
+    // What does not say how long it holds would be kept by a proxy as that
+    // sees fit, also an error or something that is still being fetched.
+    let silent = !response.headers().contains_key("cache-control");
+    if no_cache && !public || silent {
         response.headers_mut().insert(
             "cache-control",
-            axum::http::HeaderValue::from_static("private, no-store"),
+            HeaderValue::from_static("private, no-store"),
         );
     }
     response
@@ -254,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn live_and_docs_are_available_without_a_database() {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let app = router(pool).unwrap();
+        let app = router(pool, None).unwrap();
         for path in [
             "/health/live",
             "/docs",
@@ -269,6 +326,13 @@ mod tests {
                 .unwrap();
             assert!(res.headers().contains_key("x-request-id"));
             assert_eq!(res.status(), if path == "/missing" { 404 } else { 200 });
+            let keeps = res.headers()["cache-control"].to_str().unwrap().to_owned();
+            let docs = path.starts_with("/docs") || path == "/openapi.json";
+            assert_eq!(
+                keeps,
+                if docs { DOCS } else { "private, no-store" },
+                "{path}"
+            );
             let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
             assert!(!body.is_empty());
             if path == "/openapi.json" {

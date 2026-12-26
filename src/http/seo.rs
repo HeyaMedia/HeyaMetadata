@@ -30,7 +30,8 @@ pub(super) fn routes() -> Router<PgPool> {
 
 /// Machine endpoints and actions stay out of the crawl. Images stay in, so
 /// search engines can show posters. Cloudflare adds its AI rules in front.
-const DISALLOW: [&str; 10] = [
+const DISALLOW: [&str; 11] = [
+    "/ws/",
     "/catalog/tiles",
     "/catalog/suggest",
     "/catalog/*/graph.json",
@@ -382,7 +383,7 @@ mod tests {
     #[test]
     fn robots_keeps_machine_endpoints_out() {
         let text = rules();
-        assert!(text.starts_with("User-agent: *\nDisallow: /catalog/tiles\n"));
+        assert!(text.starts_with("User-agent: *\nDisallow: /ws/\nDisallow: /catalog/tiles\n"));
         for path in [
             "/catalog/*/graph.json",
             "/catalog/*/lookup/",

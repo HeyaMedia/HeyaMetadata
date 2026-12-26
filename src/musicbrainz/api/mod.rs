@@ -1,6 +1,7 @@
 //! The read side of the MusicBrainz web service, `/ws/2`, from our own copy.
-//! It has a port of its own that is off unless asked for, because its clients
-//! cannot sign in. JSON only.
+//! Its clients cannot sign in, so it is off unless asked for: on a port of its
+//! own for a trusted network, and at the ordinary address for everybody. JSON
+//! only, whatever `Accept` says, so that a cache cannot mix up two formats.
 mod find;
 mod query;
 mod read;
@@ -8,30 +9,60 @@ mod read;
 use super::pg::Mirror;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Requests at work at the same time. Each needs one connection.
-pub(crate) const AT_ONCE: u32 = 4;
+const AT_ONCE: u32 = 4;
+/// One more than that, so that the question which packet our copy holds, which
+/// the website shares, never waits behind the searches.
+pub(crate) const CONNECTIONS: u32 = AT_ONCE + 1;
 /// How long one more waits for its turn.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// The same for the public, where others wait behind it.
+const PUBLIC_PATIENCE: Duration = Duration::from_secs(1);
+/// Requests that one visitor may have at work, so that nobody takes all places.
+const EACH: u32 = 2;
+/// No sensible query is longer.
+const LONGEST: usize = 8_000;
+
+/// How long an answer holds: for the client, and for the proxy in front of us.
+/// `s-maxage` would switch off the two stale rules there.
+type Keep = [(&'static str, &'static str); 2];
+const fn keep(client: &'static str, edge: &'static str) -> Keep {
+    [("cache-control", client), ("cdn-cache-control", edge)]
+}
+/// A new packet comes every hour.
+const WHOLE: Keep = keep(
+    "public, max-age=300, stale-while-revalidate=86400",
+    "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=86400",
+);
+/// A search that was cut short can find more the next time, and the next
+/// packet can bring what is missing.
+const SHORT: Keep = keep("public, max-age=60", "public, max-age=300");
+/// A request that cannot be understood stays so until the next release.
+const WRONG: Keep = keep("public, max-age=300", "public, max-age=300");
+const NEVER: Keep = keep("private, no-store", "no-store");
 
 #[derive(Debug)]
 struct Failure {
     status: StatusCode,
     text: String,
+    /// Seconds after which it is worth asking again.
+    wait: u64,
 }
 
 impl Failure {
@@ -39,18 +70,28 @@ impl Failure {
         Self {
             status: StatusCode::BAD_REQUEST,
             text: text.into(),
+            wait: 0,
         }
     }
     fn missing() -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             text: "Not Found".into(),
+            wait: 0,
         }
     }
     fn busy() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             text: "The server is busy. Please try again.".into(),
+            wait: 2,
+        }
+    }
+    fn too_many(wait: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            text: "Your requests are exceeding the allowable rate limit.".into(),
+            wait,
         }
     }
 }
@@ -72,6 +113,7 @@ impl From<sqlx::Error> for Failure {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             text: "Internal error".into(),
+            wait: 0,
         }
     }
 }
@@ -91,10 +133,18 @@ impl IntoResponse for Failure {
             "error": self.text,
             "help": "For usage, please see: https://musicbrainz.org/development/mmd",
         }));
-        if self.status == StatusCode::SERVICE_UNAVAILABLE {
-            return (self.status, [(header::RETRY_AFTER, "2")], body).into_response();
+        let kept = match self.status {
+            StatusCode::NOT_FOUND => SHORT,
+            StatusCode::BAD_REQUEST => WRONG,
+            _ => NEVER,
+        };
+        let mut answer = (self.status, kept, body).into_response();
+        if self.wait > 0 {
+            answer
+                .headers_mut()
+                .insert(header::RETRY_AFTER, self.wait.into());
         }
-        (self.status, body).into_response()
+        answer
     }
 }
 
@@ -233,6 +283,44 @@ fn compact(value: &mut Value) {
 struct Api {
     pool: PgPool,
     turns: Arc<Semaphore>,
+    /// Requests at work by visitor. None on the port in the trusted network.
+    visitors: Option<Arc<Mutex<HashMap<String, u32>>>>,
+}
+
+/// One of the requests that a visitor may have at work.
+struct Place(Arc<Mutex<HashMap<String, u32>>>, String);
+
+impl Place {
+    fn take(open: &Arc<Mutex<HashMap<String, u32>>>, visitor: &str) -> Option<Self> {
+        let mut all = open.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = all.entry(visitor.to_owned()).or_default();
+        if *own >= EACH {
+            return None;
+        }
+        *own += 1;
+        Some(Self(open.clone(), visitor.to_owned()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(own) = all.get_mut(&self.1) {
+            *own -= 1;
+            if *own == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
+struct Peer(Option<IpAddr>);
+impl<S: Sync> FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        Ok(Self(peer.map(|peer| peer.0.ip())))
+    }
 }
 
 type Asked = HashMap<String, String>;
@@ -248,70 +336,175 @@ fn number(asked: &Asked, name: &str, or: i64) -> Result<i64, Failure> {
 
 const KINDS: &[&str] = &["artist", "label", "recording", "release", "release-group"];
 
+/// Tags, genres, ratings and annotations are not in the public domain as the
+/// rest of MusicBrainz is.
+fn licensed(asked: &Asked) -> bool {
+    let inc = asked.get("inc").map_or("", String::as_str);
+    asked.contains_key("query")
+        || inc
+            .split(['+', ' '])
+            .any(|name| ["annotation", "genres", "ratings", "tags"].contains(&name))
+}
+const LICENSE: &str = r#"<https://creativecommons.org/licenses/by-nc-sa/3.0/>; rel="license""#;
+
+/// The same request gives the same answer until the copy or the program
+/// changes, so the tag needs no answer.
+fn tag(kind: &str, id: Option<&str>, asked: &Asked, version: u64) -> String {
+    let asked: BTreeMap<_, _> = asked.iter().collect();
+    let all = json!([kind, id, asked, version, crate::VERSION]).to_string();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(all);
+    format!("W/\"{}\"", hex::encode(&digest[..12]))
+}
+
 impl Api {
-    async fn answer(&self, kind: &str, id: Option<&str>, asked: &Asked) -> Result<Value, Failure> {
+    async fn respond(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        asked: &Asked,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Response {
+        let mut answer = match self.answer(kind, id, asked, headers, peer).await {
+            Ok(answer) => answer,
+            Err(failure) => failure.into_response(),
+        };
+        let out = answer.headers_mut();
+        out.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+        if licensed(asked) {
+            out.insert(header::LINK, HeaderValue::from_static(LICENSE));
+        }
+        answer
+    }
+
+    async fn answer(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        asked: &Asked,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Result<Response, Failure> {
         if asked.get("fmt").is_some_and(|format| format != "json") {
             return Err(Failure::bad("only fmt=json is supported"));
         }
         if !KINDS.contains(&kind) && !(kind == "isrc" && id.is_some()) {
             return Err(Failure::missing());
         }
-        let Ok(Ok(_turn)) = tokio::time::timeout(PATIENCE, self.turns.acquire()).await else {
-            return Err(Failure::busy());
-        };
-        let Some(mirror) = Mirror::published(&self.pool).await? else {
-            return Err(Failure::busy());
-        };
-        let inc = asked.get("inc").map_or("", String::as_str);
-        if let Some(id) = id {
-            if kind == "isrc" {
-                return mirror
-                    .answer_isrc(id, &Inc::read("recording", false, inc)?)
-                    .await;
-            }
-            let id: Uuid = id.parse().map_err(|_| Failure::bad("Invalid mbid."))?;
-            return mirror
-                .answer_lookup(kind, id, &Inc::read(kind, false, inc)?)
-                .await;
+        if asked.values().any(|text| text.len() > LONGEST) {
+            return Err(Failure::bad("the request is too long"));
         }
-        let limit = number(asked, "limit", 25)?.clamp(1, 100);
-        let offset = number(asked, "offset", 0)?;
-        if let Some(query) = asked.get("query") {
-            return mirror.answer_search(kind, query, limit, offset).await;
-        }
-        mirror
-            .answer_browse(kind, asked, &Inc::read(kind, true, inc)?, limit, offset)
+        let mirror = tokio::time::timeout(PATIENCE, Mirror::published(&self.pool))
             .await
+            .map_err(|_| Failure::busy())??
+            .ok_or_else(Failure::busy)?;
+        let tag = tag(kind, id, asked, mirror.version);
+        let kept = ([(header::ETAG, tag.as_str())], WHOLE);
+        if crate::http::matches_tag(headers, &tag) {
+            return Ok((StatusCode::NOT_MODIFIED, kept).into_response());
+        }
+        let _place = match &self.visitors {
+            None => None,
+            Some(open) => {
+                let caller = crate::http::browse::caller(headers, peer);
+                let search = asked.contains_key("query");
+                crate::http::browse::may_ask_musicbrainz(&caller, search)
+                    .map_err(Failure::too_many)?;
+                Some(Place::take(open, &caller).ok_or_else(|| Failure::too_many(1))?)
+            }
+        };
+        let patience = if self.visitors.is_some() {
+            PUBLIC_PATIENCE
+        } else {
+            PATIENCE
+        };
+        let Ok(Ok(_turn)) = tokio::time::timeout(patience, self.turns.acquire()).await else {
+            return Err(Failure::busy());
+        };
+        let (body, cut) = read(&mirror, kind, id, asked).await?;
+        Ok(if cut {
+            (SHORT, Json(body)).into_response()
+        } else {
+            (kept, Json(body)).into_response()
+        })
     }
+}
+
+/// The answer, and whether it was cut short.
+async fn read(
+    mirror: &Mirror,
+    kind: &str,
+    id: Option<&str>,
+    asked: &Asked,
+) -> Result<(Value, bool), Failure> {
+    let inc = asked.get("inc").map_or("", String::as_str);
+    if let Some(id) = id {
+        let body = if kind == "isrc" {
+            mirror
+                .answer_isrc(id, &Inc::read("recording", false, inc)?)
+                .await?
+        } else {
+            let id: Uuid = id.parse().map_err(|_| Failure::bad("Invalid mbid."))?;
+            mirror
+                .answer_lookup(kind, id, &Inc::read(kind, false, inc)?)
+                .await?
+        };
+        return Ok((body, false));
+    }
+    let limit = number(asked, "limit", 25)?.clamp(1, 100);
+    let offset = number(asked, "offset", 0)?;
+    if let Some(query) = asked.get("query") {
+        return mirror.answer_search(kind, query, limit, offset).await;
+    }
+    let body = mirror
+        .answer_browse(kind, asked, &Inc::read(kind, true, inc)?, limit, offset)
+        .await?;
+    Ok((body, false))
 }
 
 async fn list(
     State(api): State<Api>,
     Path(kind): Path<String>,
     Query(asked): Query<Asked>,
-) -> Result<Json<Value>, Failure> {
-    Ok(Json(api.answer(&kind, None, &asked).await?))
+    Peer(peer): Peer,
+    headers: HeaderMap,
+) -> Response {
+    api.respond(&kind, None, &asked, &headers, peer).await
 }
 
 async fn one(
     State(api): State<Api>,
     Path((kind, id)): Path<(String, String)>,
     Query(asked): Query<Asked>,
-) -> Result<Json<Value>, Failure> {
-    Ok(Json(api.answer(&kind, Some(&id), &asked).await?))
+    Peer(peer): Peer,
+    headers: HeaderMap,
+) -> Response {
+    api.respond(&kind, Some(&id), &asked, &headers, peer).await
 }
 
-/// Nothing but `/ws/2`. The pool only reads and ends long statements.
-pub(crate) fn router(pool: PgPool) -> Router {
+fn routes(pool: PgPool, visitors: Option<Arc<Mutex<HashMap<String, u32>>>>) -> Router {
     Router::new()
         .route("/ws/2/{kind}", get(list))
         .route("/ws/2/{kind}/", get(list))
         .route("/ws/2/{kind}/{id}", get(one))
-        .fallback(async || Failure::missing())
         .with_state(Api {
             pool,
             turns: Arc::new(Semaphore::new(AT_ONCE as usize)),
+            visitors,
         })
+}
+
+/// Nothing but `/ws/2`, for a trusted network. The pool only reads and ends
+/// long statements.
+pub(crate) fn router(pool: PgPool) -> Router {
+    routes(pool, None)
+        .fallback(async || Failure::missing())
+        .layer(crate::http::compression())
+}
+
+/// The same for everybody, with an allowance for each visitor.
+pub(crate) fn public(pool: PgPool) -> Router {
+    routes(pool, Some(Arc::default()))
 }
 
 #[cfg(test)]

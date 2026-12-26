@@ -72,7 +72,22 @@ The importer accepts schema 31 and JSON schema 1. A compressed export file can r
 
 Programs that ask MusicBrainz can ask this service instead. It answers the read requests of `/ws/2` from our own copy, as JSON.
 
-This is off by default. Set `HEYA_METADATA_MUSICBRAINZ_LISTEN`, for example to `0.0.0.0:3073`, or start with `serve --musicbrainz-listen`. The API gets a port of its own and never answers on the ordinary address. It asks for no token, so keep the port inside a trusted network.
+It asks for no token and is off by default. There are two ways to switch it on, and both can be on together:
+
+- `HEYA_METADATA_MUSICBRAINZ_LISTEN`, for example `0.0.0.0:3073`, gives it a port of its own without limits for each caller. Keep that port inside a trusted network.
+- `HEYA_METADATA_MUSICBRAINZ_PUBLIC=true` answers `/ws/2` at the ordinary address too, for everybody who reaches it.
+
+At the public address a visitor may send 60 searches and 120 other requests a minute, all at once or spread out, and have two at work at the same time. After that the answer is 429 with `Retry-After`. All visitors together have four places and a few database connections of their own. When the places are taken, the answer is 503 after a second.
+
+Good answers can be cached: five minutes by the client, and an hour by a proxy that reads `CDN-Cache-Control`, such as Cloudflare. They have an `ETag` that changes with each packet. A search that was cut short and a missing record may be kept for five minutes. 429, 503 and other failures are never cached. Answers from a cache do not count against a visitor.
+
+Answers are JSON whatever `Accept` says. A client that needs XML has to ask MusicBrainz.
+
+### Licence
+
+The core data of MusicBrainz is in the public domain (CC0). Annotations, tags, genres and ratings are under [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/): name MusicBrainz as the source, do not use them commercially, and share changes under the same terms. Every search and each request whose `inc` asks for them says so in a `Link` header with `rel="license"`.
+
+### Supported requests
 
 | Request | Supported |
 | --- | --- |

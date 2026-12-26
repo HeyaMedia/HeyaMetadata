@@ -29,6 +29,10 @@ fn allowance(action: &str) -> (u32, u32) {
         "document" => (*DOCUMENTS, DOCUMENTS.saturating_mul(4)),
         // A miss asks up to three sources.
         "search" => (10, 60),
+        // The public MusicBrainz API: one request a second as at the original,
+        // twice that for what one ID names, and all of it may come at once.
+        "musicbrainz" => (120, 2400),
+        "musicbrainz search" => (60, 600),
         _ => (30, 600),
     }
 }
@@ -88,6 +92,19 @@ fn allow_at(visitor: &str, action: &'static str, now: Instant) -> bool {
             .entry(action)
             .or_insert_with(fresh)
             .take(now, all)
+}
+
+/// The seconds until this visitor's allowance for an action renews.
+pub(super) fn renews(visitor: &str, action: &'static str) -> u64 {
+    let now = Instant::now();
+    let ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let own = ledger
+        .as_ref()
+        .and_then(|ledger| ledger.visitors.get(&(visitor.to_owned(), action)));
+    let left = own.map_or(WINDOW, |w| {
+        WINDOW.saturating_sub(now.duration_since(w.start))
+    });
+    left.as_secs() + 1
 }
 
 /// Search engines and link previews read pages but never start lookups.

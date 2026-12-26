@@ -18,11 +18,13 @@ mod stats;
 mod storage;
 mod terms;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result};
+use axum::serve::{ListenerExt, TapIo};
 use clap::Parser;
 use cli::{Cli, Command};
+use tokio::net::{TcpListener, TcpStream};
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");
@@ -71,13 +73,14 @@ async fn start() -> Result<()> {
         Command::Serve {
             listen,
             musicbrainz_listen,
+            musicbrainz_public,
             worker,
             cron,
         } => {
             // The local dev watcher owns the scheduler unless explicitly split out.
             let dev_cron = std::env::var("HEYA_METADATA_DEV_ASSETS").as_deref() == Ok("1")
                 && std::env::var_os("HEYA_METADATA_CRON").is_none();
-            let http = Some((listen, musicbrainz_listen));
+            let http = Some((listen, musicbrainz_listen, musicbrainz_public));
             roles(&pool, http, worker, cron || dev_cron).await?;
         }
         Command::Worker { cron } => roles(&pool, None, true, cron).await?,
@@ -184,41 +187,56 @@ async fn shutdown() {
     tracing::info!("draining active requests and jobs");
 }
 
+/// Send the end of an answer at once, and not when the caller has confirmed
+/// what came before it.
+fn at_once(socket: TcpListener) -> TapIo<TcpListener, fn(&mut TcpStream)> {
+    socket.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "could not send without a delay");
+        }
+    })
+}
+
 async fn roles(
     pool: &sqlx::PgPool,
-    http: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
+    http: Option<(SocketAddr, Option<SocketAddr>, bool)>,
     worker: bool,
     cron: bool,
 ) -> Result<()> {
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-    if let Some((listen, musicbrainz)) = http {
-        let socket = tokio::net::TcpListener::bind(listen)
+    if let Some((listen, musicbrainz, public)) = http {
+        let socket = TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
-        let router = http::router(pool.clone())?;
+        // Strangers have connections of their own, so that they take none from
+        // the website, the media servers or the port in the trusted network.
+        let reader = public
+            .then(|| db::reader(musicbrainz::api::CONNECTIONS))
+            .transpose()?;
+        let router = http::router(pool.clone(), reader)?;
         tokio::spawn(http::warm(pool.clone()));
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
         let done = stop.clone().cancelled_owned();
         tasks.spawn(async move {
             // The peer address tells the operator at the server from visitors.
             axum::serve(
-                socket,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                at_once(socket),
+                router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(done)
             .await?;
             Ok(())
         });
         if let Some(listen) = musicbrainz {
-            let socket = tokio::net::TcpListener::bind(listen)
+            let socket = TcpListener::bind(listen)
                 .await
                 .context("bind the listener of the MusicBrainz API")?;
-            let router = musicbrainz::api::router(db::reader(musicbrainz::api::AT_ONCE)?);
+            let router = musicbrainz::api::router(db::reader(musicbrainz::api::CONNECTIONS)?);
             tracing::info!(listen=%socket.local_addr()?,"answering the MusicBrainz API");
             let done = stop.clone().cancelled_owned();
             tasks.spawn(async move {
-                axum::serve(socket, router)
+                axum::serve(at_once(socket), router)
                     .with_graceful_shutdown(done)
                     .await?;
                 Ok(())
