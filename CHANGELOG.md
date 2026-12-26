@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.28 - 2026-12-26
+
 ### Fixed
 
 - A series no longer has a joined genre beside its parts, such as "Action" and "Action & Adventure". Where only the joined genre is known, its parts are given.
