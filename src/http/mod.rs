@@ -10,6 +10,7 @@ mod health;
 mod movies;
 mod orders;
 mod page;
+mod reach;
 mod recommendations;
 mod seo;
 mod shared;
@@ -88,6 +89,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(flows::routes())
         .merge(exchange::routes())
         .merge(orders::routes())
+        .merge(reach::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
                 "serverToken",

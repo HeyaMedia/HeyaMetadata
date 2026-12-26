@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `POST /v1/reach` tells a media server its public address and tries one port there. It connects only to the address that asks, and stores nothing.
+
 ### Fixed
 
 - An episode takes its new TheTVDB ID when TheTVDB removed the old one and lists the episode again. The day or the title must agree.

@@ -33,6 +33,8 @@ fn allowance(action: &str) -> (u32, u32) {
         // twice that for what one ID names, and all of it may come at once.
         "musicbrainz" => (120, 2400),
         "musicbrainz search" => (60, 600),
+        // A media server's own address and port.
+        "reach" => (5, 120),
         _ => (30, 600),
     }
 }

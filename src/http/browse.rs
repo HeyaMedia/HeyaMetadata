@@ -165,7 +165,7 @@ fn ranges(list: &str) -> Vec<(std::net::IpAddr, u32)> {
         .collect()
 }
 
-fn edge(address: std::net::IpAddr) -> bool {
+pub(super) fn edge(address: std::net::IpAddr) -> bool {
     use std::net::IpAddr::{V4, V6};
     let address = address.to_canonical();
     EDGES.iter().any(|&(range, bits)| match (range, address) {
@@ -197,15 +197,44 @@ fn address(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> S
         .flatten()
         .or(seen)
         .or(peer)
-        .map(|address| match address.to_canonical() {
-            // Whoever has one IPv6 address has all of its /64.
-            std::net::IpAddr::V6(v6) => {
-                let [a, b, c, d, ..] = v6.segments();
-                format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
-            }
-            v4 => v4.to_string(),
-        })
+        .map(counted)
         .unwrap_or_default()
+}
+
+/// What an address is counted as.
+fn counted(address: std::net::IpAddr) -> String {
+    match address.to_canonical() {
+        // Whoever has one IPv6 address has all of its /64.
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        v4 => v4.to_string(),
+    }
+}
+
+/// The one address that Cloudflare vouches for, or none. The service connects
+/// to it, so nothing weaker counts: the request came through our proxy, that
+/// saw Cloudflare, and Cloudflare names one caller.
+pub(super) fn vouched(
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    peer.filter(|peer| proxy(*peer))?;
+    let seen = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let seen = seen.to_str().ok()?.rsplit(',').next()?.trim();
+    seen.parse().ok().filter(|seen| edge(*seen))?;
+    let mut named = headers.get_all("cf-connecting-ip").iter();
+    let (Some(address), None) = (named.next(), named.next()) else {
+        return None;
+    };
+    let address: std::net::IpAddr = address.to_str().ok()?.trim().parse().ok()?;
+    Some(address.to_canonical())
+}
+
+/// Count one question about a caller's own address or port.
+pub(super) fn may_reach(address: std::net::IpAddr) -> bool {
+    limits::allow(&counted(address), "reach")
 }
 
 /// Count one document that a stranger has the service make. False when the
@@ -289,6 +318,44 @@ mod address_tests {
         // A direct caller cannot choose what it is counted by.
         for caller in ["198.51.100.20", "104.32.0.1", "172.72.0.1"] {
             assert_eq!(both(caller, visitor), caller);
+        }
+    }
+}
+
+#[cfg(test)]
+mod vouched_tests {
+    #[test]
+    fn only_cloudflare_through_the_proxy_vouches() {
+        let ask = |peer: &str, seen: &[&str], named: &[&str]| {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in seen {
+                headers.append("x-forwarded-for", value.parse().unwrap());
+            }
+            for value in named {
+                headers.append("cf-connecting-ip", value.parse().unwrap());
+            }
+            super::vouched(&headers, peer.parse().ok()).map(|ip| ip.to_string())
+        };
+        let caller = Some("8.8.8.8".to_owned());
+        assert_eq!(ask("10.0.0.1", &["104.16.0.1"], &["8.8.8.8"]), caller);
+        let mapped = ask("10.0.0.1", &["1.2.3.4, 104.16.0.1"], &["::ffff:8.8.8.8"]);
+        assert_eq!(mapped, caller);
+        for (peer, seen, named) in [
+            // Straight to the service, or past Cloudflare to the proxy.
+            ("104.16.0.1", &["104.16.0.1"][..], &["8.8.8.8"][..]),
+            ("", &["104.16.0.1"], &["8.8.8.8"]),
+            ("10.0.0.1", &["198.51.100.20"], &["8.8.8.8"]),
+            ("10.0.0.1", &["104.16.0.1, 198.51.100.20"], &["8.8.8.8"]),
+            ("10.0.0.1", &["104.16.0.1", "198.51.100.20"], &["8.8.8.8"]),
+            // What `address` still takes.
+            ("10.0.0.1", &[], &["8.8.8.8"]),
+            ("10.0.0.1", &["104.16.0.1"], &[]),
+            // Not exactly one address.
+            ("10.0.0.1", &["104.16.0.1"], &["8.8.8.8", "8.8.8.8"]),
+            ("10.0.0.1", &["104.16.0.1"], &["8.8.8.8, 1.2.3.4"]),
+            ("10.0.0.1", &["104.16.0.1"], &["here"]),
+        ] {
+            assert_eq!(ask(peer, seen, named), None, "{peer} {seen:?} {named:?}");
         }
     }
 }
