@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.24 - 2026-12-26
+
 ### Added
 
 - `POST /v1/catalog/genres` returns only the genres of up to 500 items. A media server can take over a new genre rule with it, without reading each record again.
