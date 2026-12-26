@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.25 - 2026-12-26
+
 ### Added
 
 - `POST /v1/reach` tells a media server its public address and tries one port there. It connects only to the address that asks, and stores nothing.
