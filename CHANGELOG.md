@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.21 - 2026-12-26
+
 ### Added
 
 - The MusicBrainz API (`/ws/2`) can be public at the ordinary address: set `HEYA_METADATA_MUSICBRAINZ_PUBLIC=true`. Each visitor has an allowance a minute, and all of them share a few database connections of their own.
