@@ -311,7 +311,8 @@ async fn day_and_title_give_a_tvdb_id() {
          LEFT JOIN episode_numbers n ON n.episode_id=x.item_id AND n.provider='tvdb'
          WHERE x.provider='tvdb'";
     service.cli(&["reparse", "--provider", "tvdb"]).await;
-    assert_eq!(db.sql(ids).await, "10:71:1/1 11:72:1/9 16:99:-");
+    // TVDB does not list 99 any more.
+    assert_eq!(db.sql(ids).await, "10:71:1/1 11:72:1/9 16:77:1/7");
     db.sql("UPDATE items SET changed_at='2020-01-01'").await;
     service.cli(&["reparse", "--provider", "tvdb"]).await;
     let told = "SELECT count(*) FROM items WHERE changed_at>'2020-01-01'";
@@ -324,7 +325,7 @@ async fn day_and_title_give_a_tvdb_id() {
         .await;
     service.cli(&["reparse", "--provider", "tmdb"]).await;
     // TVDB's 77 is of another day and title, so somebody entered it by hand.
-    assert_eq!(db.sql(ids).await, "10:71:1/1 11:72:1/9 16:99:-");
+    assert_eq!(db.sql(ids).await, "10:71:1/1 11:72:1/9 16:77:1/7");
     let page = page
         .to_string()
         .replace("77", "78")
@@ -333,7 +334,7 @@ async fn day_and_title_give_a_tvdb_id() {
     db.sql("UPDATE sources SET item_id=11,section='anime_episode' WHERE key='9/1/2'")
         .await;
     service.cli(&["reparse", "--provider", "tmdb"]).await;
-    assert_eq!(db.sql(ids).await, "10:71:1/1 11:78:1/8 16:99:-");
+    assert_eq!(db.sql(ids).await, "10:71:1/1 11:78:1/8 16:77:1/7");
 }
 
 /// People entered the ID of the episode before or after on TMDB's pages. Day and
@@ -399,6 +400,8 @@ async fn a_tvdb_id_of_another_episode_goes_back_to_it() {
     assert_eq!(db.sql(names).await, "0", "the name came with the ID");
 
     for (item, name, date, tvdb) in [
+        // TVDB does not list this one.
+        (11, "Second", "2020-01-08", 60),
         (12, "Third", "2020-01-15", 72),
         (13, "Evening", "2020-01-22", 75),
     ] {

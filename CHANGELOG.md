@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- An episode takes its new TheTVDB ID when TheTVDB removed the old one and lists the episode again. The day or the title must agree.
+
 ## 0.1.24 - 2026-12-26
 
 ### Added

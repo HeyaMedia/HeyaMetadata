@@ -8,6 +8,9 @@
 //! People enter the ID on that page by hand, sometimes that of the episode
 //! before or after. Day and title together count for more than the page, and
 //! the page for more than one of the two.
+//!
+//! TVDB also drops episodes and lists them anew. An ID that is not in the list
+//! any more gives way when the list says which one the episode has now.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -25,6 +28,8 @@ use crate::{items, sources};
 #[derive(sqlx::FromRow)]
 struct Held {
     id: i32,
+    season: i32,
+    number: i32,
     date: String,
     titles: Vec<String>,
     /// Its TVDB IDs.
@@ -75,7 +80,7 @@ impl<'a> Lists<'a> {
         english: &HashMap<&str, &String>,
     ) -> Result<Self> {
         let held: Vec<Held> = sqlx::query_as(
-            "SELECT i.id,i.date,
+            "SELECT i.id,s.number AS season,e.number,i.date,
                array_append(array(SELECT t.title FROM titles t
                  WHERE t.item_id=i.id AND t.provider<>'tvdb'),i.title) AS titles,
                array(SELECT x.value FROM external_ids x
@@ -151,6 +156,48 @@ impl<'a> Lists<'a> {
             && ours.is_disjoint(theirs)
             && self.agreeing.iter().filter(|a| a.contains(&listed)).count() == 1
     }
+
+    /// The episodes whose TVDB ID is gone from the list, each with the listed
+    /// one that it is now: the only one of its day and title, or that at its
+    /// place when one of the two agrees. `all` is every ID of the list.
+    fn renewed(&self, all: &BTreeSet<&str>) -> Vec<(usize, usize)> {
+        let taken: BTreeSet<&str> = self
+            .held
+            .iter()
+            .flat_map(|held| held.ids.iter().map(String::as_str))
+            .collect();
+        let sure: HashMap<usize, usize> = pairs(&self.agreeing).into_iter().collect();
+        let claimed: BTreeSet<usize> = self.agreeing.iter().flatten().copied().collect();
+        let mut found = Vec::new();
+        for (at, held) in self.held.iter().enumerate() {
+            if held.ids.is_empty() || held.ids.iter().any(|id| all.contains(id.as_str())) {
+                continue;
+            }
+            let there = || {
+                let listed = self.links.iter().position(|link| {
+                    link.placements.iter().any(|place| {
+                        place.scheme == "tvdb"
+                            && place.season == held.season
+                            && place.episode == held.number.to_string()
+                    })
+                })?;
+                let aired = self.links[listed].date.as_deref().and_then(day);
+                let near = day(&held.date)
+                    .zip(aired)
+                    .is_some_and(|(ours, theirs)| ours.abs_diff(theirs) <= 1);
+                let named = !self.ours[at].is_disjoint(&self.theirs[listed]);
+                // Nothing else may ask for either of them.
+                let free = self.agreeing[at].is_empty() && !claimed.contains(&listed);
+                (free && (near || named)).then_some(listed)
+            };
+            if let Some(listed) = sure.get(&at).copied().or_else(there)
+                && !taken.contains(self.id(listed))
+            {
+                found.push((at, listed));
+            }
+        }
+        found
+    }
 }
 
 /// Whether this TVDB ID, which TMDB names for the episode, is that of another
@@ -169,12 +216,13 @@ pub(super) async fn belongs_elsewhere(
 }
 
 /// Give the episodes of a show the TVDB IDs that day and title prove, and take
-/// back those that these prove wrong. `listed` is what TVDB has aired,
-/// `english` its English names by ID.
+/// back those that these prove wrong. `listed` is what TVDB has aired, `all`
+/// every ID that it lists and `english` its English names by ID.
 pub(super) async fn identify(
     tx: &mut Tx<'_>,
     show: i32,
     listed: &[Link],
+    all: &BTreeSet<&str>,
     english: &HashMap<&str, &String>,
 ) -> Result<u64> {
     let mut lists = Lists::read(tx, show, listed, english).await?;
@@ -186,12 +234,17 @@ pub(super) async fn identify(
     for (at, id) in &wrong {
         lists.held[*at].ids.retain(|held| held != id);
     }
+    let renewed = lists.renewed(all);
+    for (at, _) in &renewed {
+        let gone = std::mem::take(&mut lists.held[*at].ids);
+        wrong.extend(gone.into_iter().map(|id| (*at, id)));
+    }
     let wrong: Vec<(i32, String)> = wrong
         .into_iter()
         .map(|(at, id)| (lists.held[at].id, id))
         .collect();
     take_back(tx, &wrong).await?;
-    let given = give(tx, &lists).await?;
+    let given = give(tx, &lists, &renewed).await?;
     let mut changed: Vec<i32> = wrong.iter().map(|w| w.0).chain(given).collect();
     if changed.is_empty() {
         return Ok(0);
@@ -238,14 +291,16 @@ async fn take_back(tx: &mut Tx<'_>, wrong: &[(i32, String)]) -> Result<()> {
         .await?;
     }
     save::choose(tx, &episodes).await?;
-    tracing::info!(?wrong, "these TVDB IDs belong to other episodes");
+    tracing::info!(?wrong, "took back these TVDB IDs");
     Ok(())
 }
 
 /// The episodes that got an ID.
-async fn give(tx: &mut Tx<'_>, lists: &Lists<'_>) -> Result<Vec<i32>> {
+async fn give(tx: &mut Tx<'_>, lists: &Lists<'_>, renewed: &[(usize, usize)]) -> Result<Vec<i32>> {
     let (mut episodes, mut ids) = (Vec::new(), Vec::new());
-    for (ours, theirs) in pairs(&lists.agreeing) {
+    let mut partners: BTreeSet<(usize, usize)> = pairs(&lists.agreeing).into_iter().collect();
+    partners.extend(renewed);
+    for (ours, theirs) in partners {
         if lists.held[ours].ids.is_empty() {
             episodes.push(lists.held[ours].id);
             ids.push(lists.id(theirs));
@@ -335,6 +390,65 @@ mod tests {
         assert_eq!(name("The Hunt, Part 2"), name("Hunt (2)"));
         assert_ne!(name("The Hunt (1)"), name("The Hunt (2)"));
         assert_ne!(name("第3話 出発"), None);
+    }
+
+    #[test]
+    fn an_id_that_is_gone_gives_way_to_the_one_at_its_place() {
+        let link = |id: &str, episode: i32, date: &str| Link {
+            title: format!("Listed {id}"),
+            target: Some(Reference {
+                kind: "episode".into(),
+                scheme: "tvdb".into(),
+                value: id.into(),
+            }),
+            date: Some(date.into()),
+            placements: vec![Placement {
+                scheme: "tvdb".into(),
+                season: 1,
+                episode: episode.to_string(),
+                absolute: None,
+            }],
+            ..Default::default()
+        };
+        let held = |number, date: &str, id: &str| Held {
+            id: number,
+            season: 1,
+            number,
+            date: date.into(),
+            titles: Vec::new(),
+            ids: vec![id.into()],
+        };
+        let links = [
+            link("11", 1, "2020-01-01"),
+            link("12", 2, "2020-01-08"),
+            link("13", 3, "2020-01-15"),
+            link("14", 4, "2020-01-22"),
+            link("15", 5, "2020-01-29"),
+        ];
+        let named = |name: &str| BTreeSet::from([name.to_owned()]);
+        let lists = Lists {
+            held: vec![
+                held(1, "2020-01-01", "1"),
+                // Still listed.
+                held(2, "2020-01-08", "12"),
+                // Neither day nor title.
+                held(3, "2021-05-05", "3"),
+                // Another episode has the one at its place.
+                held(4, "2020-01-22", "4"),
+                held(9, "2020-02-01", "14"),
+                // The title is enough.
+                held(5, "2021-05-05", "5"),
+            ],
+            links: links.iter().collect(),
+            ours: ["a", "b", "c", "d", "x", "e"].map(named).into(),
+            theirs: ["A", "B", "C", "D", "e"].map(named).into(),
+            agreeing: vec![Vec::new(); 6],
+        };
+        let all = BTreeSet::from(["11", "12", "13", "14", "15"]);
+        assert_eq!(lists.renewed(&all), [(0, 0), (5, 4)]);
+        // An episode that is to come is listed too.
+        let all = BTreeSet::from(["1", "5", "11", "12", "13", "14", "15"]);
+        assert_eq!(lists.renewed(&all), []);
     }
 
     #[test]

@@ -67,7 +67,7 @@ fn differs(tmdb: &Facts, tvdb: &Link) -> bool {
 }
 
 /// Whether the TVDB ID that a TMDB episode names belongs to another episode,
-/// by the series' own TVDB list.
+/// by the series' own TVDB list, or is one that TVDB dropped.
 pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -> Result<bool> {
     let Some(id) = facts.ids.get("tvdb") else {
         return Ok(false);
@@ -102,6 +102,25 @@ pub(super) async fn contradicted(tx: &mut Tx<'_>, episode: i32, facts: &Facts) -
             let pages = aired::pages(tx, show, &key).await?;
             let english = aired::english(&pages);
             return agreed::belongs_elsewhere(tx, show, episode, id, &list.links, &english).await;
+        }
+        // TVDB has dropped this one, and the episode has one that is listed.
+        let listed: Vec<&str> = list
+            .links
+            .iter()
+            .filter_map(|link| link.target.as_ref())
+            .filter(|target| target.scheme == "tvdb")
+            .map(|target| target.value.as_str())
+            .collect();
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM external_ids WHERE item_id=$1 AND kind='episode'
+               AND provider='tvdb' AND value=ANY($2))",
+        )
+        .bind(episode)
+        .bind(listed)
+        .fetch_one(&mut **tx)
+        .await?;
+        if known {
+            return Ok(true);
         }
     }
     Ok(false)

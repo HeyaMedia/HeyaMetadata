@@ -8,7 +8,7 @@
 //! same episode. A name or a day only tells which page to ask.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -72,6 +72,13 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
     };
     let since = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400;
     let today = day("1970-01-01").unwrap_or_default() + since as i64;
+    let all: BTreeSet<String> = facts
+        .links
+        .iter()
+        .filter(|link| link.relation == "placement")
+        .filter_map(|link| Some(link.target.as_ref()?.value.clone()))
+        .collect();
+    let all: BTreeSet<&str> = all.iter().map(String::as_str).collect();
     let listed: Vec<Link> = facts
         .links
         .into_iter()
@@ -88,7 +95,7 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
     }
     let pages = pages(tx, show, &series).await?;
     let english = english(&pages);
-    let agreed = super::agreed::identify(tx, show, &listed, &english).await?;
+    let agreed = super::agreed::identify(tx, show, &listed, &all, &english).await?;
     let (free, ask) = free(tx, show, &listed, &english).await?;
     enrichment::episodes(tx, &ask).await?;
     let mut filled = agreed;
