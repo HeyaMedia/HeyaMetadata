@@ -577,7 +577,13 @@ async fn an_answer_stays_at_the_edge_until_a_record_in_it_changes() {
     assert!(held(&release).await);
     // A new record can belong into a search, so that one holds for a short time.
     assert!(!held("/ws/2/artist?query=ada").await);
-    let page = api.get(&format!("/catalog/{}", id(1)), 200).await;
+    // Pages for the operator are never held, and a call without a proxy is one.
+    // A crawler starts no lookup that would change the page again.
+    let page = api
+        .request(reqwest::Method::GET, &format!("/catalog/{}", id(1)), None)
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("user-agent", "Googlebot/2.1");
+    let page = api.send(page, 200).await;
     let tag = page.headers["cache-tag"].to_str().unwrap().to_owned();
     assert!(
         page.headers["cdn-cache-control"]
