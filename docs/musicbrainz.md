@@ -91,7 +91,9 @@ This is off by default. Set `HEYA_METADATA_MUSICBRAINZ_LISTEN`, for example to `
 Differences from the original:
 
 - A search finds only names that hold every word. The original also lists names with some of them.
-- A search for a title without an artist ranks and counts at most the first few thousand that fit.
+- A search for a title without an artist ranks and counts at most the first few thousand that fit. When recordings, releases or release groups with exactly this title fill the page, only those are searched and counted.
+- A search for an artist without a title ranks and counts at most 2,000 records. Browsing gives all of them.
+- A search with very common words ends after a few seconds. It then gives the records with exactly this title, or status 503 when there are none.
 - A form or field that is not supported answers 400, never an empty list.
 - An ID that MusicBrainz merged into another answers 404. Our copy does not know what it became.
 - There is no XML, and nothing can be submitted.

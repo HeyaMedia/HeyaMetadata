@@ -528,7 +528,8 @@ fn parse_links(text: Option<String>) -> Result<Vec<Link>> {
 }
 
 fn track_query() -> String {
-    let lists = credit_lists("coalesce(t.artist_credit_id,c.artist_credit_id)");
+    // `c` and `a` are taken inside the lists.
+    let lists = credit_lists("coalesce(t.artist_credit_id,w.artist_credit_id)");
     let fields: Vec<(&str, String)> = [
         ("release", "r.uuid".to_owned()),
         ("medium", "m.position".into()),
@@ -542,7 +543,7 @@ fn track_query() -> String {
         ("title", "coalesce(t.title,s.title)".into()),
         (
             "length",
-            "nullif(coalesce(t.length_ms,c.length_ms),-1)".into(),
+            "nullif(coalesce(t.length_ms,w.length_ms),-1)".into(),
         ),
         ("recording", "s.uuid".into()),
     ]
@@ -552,7 +553,7 @@ fn track_query() -> String {
     format!(
         "SELECT ({})::text FROM items r JOIN tracks t ON t.release_id=r.id
          JOIN discs m ON m.id=t.disc_id
-         JOIN items s ON s.id=t.song_id LEFT JOIN songs c ON c.item_id=s.id
+         JOIN items s ON s.id=t.song_id LEFT JOIN songs w ON w.item_id=s.id
          WHERE r.uuid=ANY($1) AND r.kind='release'
          ORDER BY r.uuid,m.position,t.part,t.position",
         pairs(&fields)

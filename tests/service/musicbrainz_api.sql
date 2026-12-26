@@ -31,6 +31,10 @@ INSERT INTO item_genres(item_id,genre_id,votes,provider)
 INSERT INTO artist_credits(id) VALUES (1000000);
 INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
     SELECT 1000000,id,0,title FROM items WHERE title='Ada Lane';
+-- "Morning" is sung by the band, which only the song says.
+INSERT INTO artist_credits(id) VALUES (1000001);
+INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+    SELECT 1000001,id,0,title FROM items WHERE title='The Ada Lane Tribute Band';
 INSERT INTO albums(item_id,artist_credit_id,type_id)
     SELECT id,1000000,CASE title WHEN 'One Song' THEN 30002 ELSE 30001 END FROM items WHERE kind='album';
 INSERT INTO releases(item_id,album_id,artist_credit_id,status_id,barcode)
@@ -39,7 +43,7 @@ INSERT INTO releases(item_id,album_id,artist_credit_id,status_id,barcode)
 INSERT INTO release_labels(release_id,label_id,position,catalog_number)
     SELECT r.id,l.id,0,'SL 1' FROM items r,items l WHERE r.kind='release' AND l.kind='label';
 INSERT INTO songs(item_id,artist_credit_id,length_ms,isrcs)
-    SELECT id,1000000,200000,CASE WHEN title<>'Morning' THEN ARRAY['QQAAA2600001'] END
+    SELECT id,CASE title WHEN 'Morning' THEN 1000001 ELSE 1000000 END,200000,CASE WHEN title<>'Morning' THEN ARRAY['QQAAA2600001'] END
     FROM items WHERE kind='song';
 INSERT INTO discs(id,release_id,track_count,position)
     SELECT 1000000,id,2,1 FROM items WHERE kind='release';

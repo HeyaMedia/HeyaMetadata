@@ -156,7 +156,20 @@ async fn the_musicbrainz_api_answers_from_our_copy() {
     let release = port.ask(&path, &[("inc", inc), ("fmt", "json")], 200).await;
     let track = &release["media"][0]["tracks"][1];
     assert_eq!(track["recording"]["id"], id(31), "{release}");
-    assert_eq!(track["artist-credit"][0]["name"], "Ada Lane", "{release}");
+    let credits: Vec<Vec<&str>> = release["media"][0]["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| {
+            let names = track["artist-credit"].as_array().unwrap().iter();
+            names.map(|name| name["name"].as_str().unwrap()).collect()
+        })
+        .collect();
+    assert_eq!(
+        credits,
+        [["The Ada Lane Tribute Band"], ["Ada Lane"]],
+        "each track has the credit of its own song: {release}"
+    );
     assert_eq!(release["release-group"]["title"], "First Light");
     let bare = port.ask(&path, &[], 200).await;
     for field in [
@@ -234,7 +247,8 @@ async fn the_musicbrainz_api_answers_from_our_copy() {
         assert_eq!(page["releases"][0]["media"][0]["track-count"], 2);
     }
     let songs = port.ask("/ws/2/recording", &[("artist", &by)], 200).await;
-    assert_eq!(songs["recording-count"], 2, "{songs}");
+    assert_eq!(ids(&songs["recordings"]), [id(31)], "{songs}");
+    assert_eq!(songs["recording-count"], 1, "{songs}");
 
     // What we do not have or do not understand is never an empty list.
     for (path, asked, code) in [

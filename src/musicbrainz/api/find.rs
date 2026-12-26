@@ -8,11 +8,15 @@ use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
-/// Candidates read before they are ranked. More than that are only counted up
-/// to here.
+/// Names of artists and labels read before they are ranked. More than that are
+/// only counted up to here.
 const CAP: i64 = 20_000;
-/// Titles read when no artist narrows them down.
+/// The same for titles without an artist, and for an artist without a title.
 const TITLES: i64 = 2_000;
+/// How long a search may take in all its words, and then by the same title.
+/// Both together stay well below the limit of a request.
+const WIDE: &str = "3s";
+const NARROW: &str = "4s";
 /// Hits that a second criterion may still reorder.
 const RANKED: i64 = 500;
 
@@ -262,7 +266,8 @@ fn credits(find: &Find, texts: &mut Texts) -> String {
 /// How recordings, releases and release groups are found.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
-    /// Among all that the artists have.
+    /// Among all that the artists have. The title and the other fields decide
+    /// in the same join, so that only what fits is read.
     Artist,
     Title,
     /// Only by the same title, which is quick for the commonest too.
@@ -295,14 +300,20 @@ fn released(kind: &str, find: &Find, way: Way, texts: &mut Texts) -> String {
         let isrc = texts.put(isrc);
         format!("SELECT s.item_id AS id FROM songs s WHERE s.isrcs @> ARRAY[{isrc}]")
     } else if way == Way::Artist {
-        format!(
-            "SELECT s.item_id AS id FROM {table} s
-             WHERE s.artist_credit_id IN (SELECT artist_credit_id FROM cr) LIMIT {CAP}"
-        )
+        // Without anything else all are equally good, so some are enough.
+        if find.title.is_empty() && find.dates.is_none() && find.types.is_empty() {
+            format!(
+                "SELECT s.item_id AS id FROM {table} s
+                 WHERE s.artist_credit_id IN (SELECT artist_credit_id FROM cr)
+                 ORDER BY s.item_id LIMIT {TITLES}"
+            )
+        } else {
+            String::new()
+        }
     } else {
         // Without an artist the nearest titles are enough. With one, a limit
         // here could hide the right hit, so the time limit has to end it.
-        let cap = if credited && way == Way::Title {
+        let cap = if credited {
             String::new()
         } else {
             format!("LIMIT {TITLES}")
@@ -371,10 +382,15 @@ fn released(kind: &str, find: &Find, way: Way, texts: &mut Texts) -> String {
     let wanted = wanted
         .iter()
         .fold(String::new(), |all, one| all + " AND " + one);
-    format!(
-        "{with}SELECT i.id,({raw})::float8 AS raw FROM (SELECT DISTINCT id FROM ({candidates}) y) k
-         JOIN items i ON i.id=k.id AND i.kind='{item}' JOIN {table} d ON d.item_id=i.id WHERE true{wanted}"
-    )
+    let from = if candidates.is_empty() {
+        format!("{table} d JOIN items i ON i.id=d.item_id AND i.kind='{item}'")
+    } else {
+        format!(
+            "(SELECT DISTINCT id FROM ({candidates}) y) k
+             JOIN items i ON i.id=k.id AND i.kind='{item}' JOIN {table} d ON d.item_id=i.id"
+        )
+    };
+    format!("{with}SELECT i.id,({raw})::float8 AS raw FROM {from} WHERE true{wanted}")
 }
 
 /// Which of equally good hits comes first: the one that is used more.
@@ -455,28 +471,15 @@ impl Mirror {
         for text in &texts.0 {
             query = query.bind(text);
         }
-        query.fetch_all(&self.pool).await
-    }
-
-    /// Whether the artists asked for have so few of these that all are read.
-    async fn few(&self, kind: &str, find: &Find) -> sqlx::Result<bool> {
-        let mut texts = Texts::default();
-        let sql = format!(
-            "WITH cr AS MATERIALIZED ({}) SELECT count(*) FROM (SELECT 1 FROM {} s
-             WHERE s.artist_credit_id IN (SELECT artist_credit_id FROM cr) LIMIT {CAP}+1) x",
-            credits(find, &mut texts),
-            table(kind)
-        );
-        let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
-            .persistent(false)
-            .bind(&find.ids)
-            .bind(&find.artists)
-            .bind(0_i64)
-            .bind(0_i64);
-        for text in &texts.0 {
-            query = query.bind(text);
-        }
-        Ok(query.fetch_one(&self.pool).await? <= CAP)
+        let patience = if way == Way::SameTitle { NARROW } else { WIDE };
+        let mut work = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(patience)
+            .execute(&mut *work)
+            .await?;
+        let hits = query.fetch_all(&mut *work).await?;
+        work.commit().await?;
+        Ok(hits)
     }
 
     pub(super) async fn answer_search(
@@ -489,27 +492,36 @@ impl Mirror {
         let find = Find::read(kind, text)?;
         let credited = !(find.artist.is_empty() && find.artists.is_empty());
         let direct = !find.ids.is_empty() || find.barcode.is_some() || find.isrc.is_some();
-        let mut way = Way::Title;
-        if !direct && credited && (find.title.is_empty() || self.few(kind, &find).await?) {
-            way = Way::Artist;
-        }
+        let released = !matches!(kind, "artist" | "label") && !direct;
+        let mut way = if released && credited {
+            Way::Artist
+        } else {
+            Way::Title
+        };
         let mut same = Vec::new();
-        if way == Way::Title && !credited && !direct && !matches!(kind, "artist" | "label") {
-            // The commonest titles alone fill the list, and all that hold such
-            // a word are too many to read.
+        if released && !credited && !find.title.is_empty() {
+            // The same titles come first. When they fill the page, the many
+            // others that hold these words are not read.
             same = self
                 .ranked(kind, &find, Way::SameTitle, limit, offset)
                 .await?;
-            if same.first().is_some_and(|hit| hit.2 >= TITLES) {
-                way = Way::SameTitle;
-            }
         }
-        let mut hits = if way == Way::SameTitle {
+        let full = i64::try_from(same.len()).is_ok_and(|found| found >= limit);
+        let mut hits = if full {
+            way = Way::SameTitle;
             same
         } else {
             match self.ranked(kind, &find, way, limit, offset).await {
-                Err(error) if super::out_of_time(&error) && !same.is_empty() => {
+                // The same title is quick to find. When there is none, the
+                // request fails: "nothing found" would not be true.
+                Err(error) if super::out_of_time(&error) && released && !find.title.is_empty() => {
                     way = Way::SameTitle;
+                    if credited {
+                        same = self.ranked(kind, &find, way, limit, offset).await?;
+                    }
+                    if same.is_empty() {
+                        return Err(error.into());
+                    }
                     same
                 }
                 other => other?,

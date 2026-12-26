@@ -9,6 +9,11 @@ A release moves them under its version.
 
 - `GET /v1/artists/{id}/guests?name=` says which artist of a name shares a credit with another artist, so that a guest whose name several artists have can be linked.
 
+### Fixed
+
+- MusicBrainz API: a release with `inc=recordings` was answered with status 503. Tracks without an artist credit of their own now get the one of their recording.
+- MusicBrainz API: searches for the recordings of an artist with very many, and for very common titles, are quicker and no longer run into the time limit.
+
 ## 0.1.19 - 2026-12-26
 
 ### Added
