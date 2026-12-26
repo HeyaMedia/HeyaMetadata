@@ -28,7 +28,8 @@ use tokio::{
 
 const CONNECT: Duration = Duration::from_secs(3);
 const WAIT: Duration = Duration::from_secs(5);
-const MOST_BYTES: u64 = 1024;
+/// A proxy before the server can add many headers.
+const MOST_BYTES: u64 = 8 * 1024;
 /// Checks in progress at once, for everybody together.
 static PLACES: Semaphore = Semaphore::const_new(8);
 
@@ -39,7 +40,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             op.id("reach")
                 .tag("Service")
                 .summary("Read your public address and check one port there")
-                .description("Without `port` it only tells the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge. Make a new secret for each check. Needs no token. Nothing is stored.")
+                .description("Without `port` it only tells the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge, with a `Content-Length` and not in chunks. Make a new secret for each check. At port 443 most servers speak TLS only, so no answer there gives `open: null`. Needs no token. Nothing is stored.")
                 .response::<200, Json<Reach>>()
                 .response::<400, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -65,8 +66,9 @@ struct Reach {
     open: Option<bool>,
     /// The service has the same public address as the caller. Then an answer
     /// shows that the router forwards the port, and not that it can be reached
-    /// from elsewhere. No answer shows nothing.
-    same_address: bool,
+    /// from elsewhere. No answer shows nothing. Null when no port was asked for,
+    /// or when the service does not know its own address.
+    same_address: Option<bool>,
 }
 
 /// The public address of the caller, when Cloudflare vouches for it.
@@ -132,7 +134,7 @@ async fn check(Caller(address): Caller, body: axum::body::Bytes) -> Result<Json<
         return Ok(Json(Reach {
             address: None,
             open: None,
-            same_address: false,
+            same_address: None,
         }));
     };
     if !browse::may_reach(address) {
@@ -142,7 +144,7 @@ async fn check(Caller(address): Caller, body: axum::body::Bytes) -> Result<Json<
         return Ok(Json(Reach {
             address: Some(address),
             open: None,
-            same_address: false,
+            same_address: None,
         }));
     };
     let _place = PLACES
@@ -155,15 +157,27 @@ async fn check(Caller(address): Caller, body: axum::body::Bytes) -> Result<Json<
         // neighbour behind the same address is closed, filtered or in use.
         sleep_until(end).await;
     }
-    let same_address = own_address().await == Some(address);
-    Ok(Json(result(address, open, same_address)))
+    let same_address = own_address(address.is_ipv4())
+        .await
+        .map(|own| same_home(own, address));
+    Ok(Json(result(address, port, open, same_address)))
 }
 
-fn result(address: IpAddr, open: bool, same_address: bool) -> Reach {
+/// A "no" counts only from another home, and where plain HTTP can be expected.
+fn result(address: IpAddr, port: u16, open: bool, same_address: Option<bool>) -> Reach {
+    let sure = open || same_address == Some(false) && port != 443;
     Reach {
         address: Some(address),
-        open: (open || !same_address).then_some(open),
+        open: sure.then_some(open),
         same_address,
+    }
+}
+
+/// Every device of a home has an IPv6 address of its own in the same /64.
+fn same_home(own: IpAddr, other: IpAddr) -> bool {
+    match (own.to_canonical(), other.to_canonical()) {
+        (IpAddr::V6(own), IpAddr::V6(other)) => own.segments()[..4] == other.segments()[..4],
+        (own, other) => own == other,
     }
 }
 
@@ -207,34 +221,44 @@ async fn knock(to: SocketAddr, secret: &[u8; 32]) -> bool {
     matches!(timeout(WAIT, talk).await, Ok(Some(true)))
 }
 
-/// The public address of this service, which it learns by asking itself
-/// through Cloudflare. A home connection changes its address now and then.
-async fn own_address() -> Option<IpAddr> {
-    const KEEP: Duration = Duration::from_secs(600);
-    static KNOWN: Mutex<Option<(Instant, Option<IpAddr>)>> = Mutex::const_new(None);
+/// The public address of this service over IPv4 or IPv6, which it learns by
+/// asking itself through Cloudflare. A home connection changes its address now
+/// and then. None when it cannot tell, which is asked again sooner.
+async fn own_address(v4: bool) -> Option<IpAddr> {
+    type Known = Mutex<Option<(Instant, Option<IpAddr>)>>;
+    static KNOWN: [Known; 2] = [Mutex::const_new(None), Mutex::const_new(None)];
+    let mut known = KNOWN[usize::from(v4)].lock().await;
+    if let Some((at, address)) = *known
+        && at.elapsed() < Duration::from_secs(if address.is_some() { 600 } else { 60 })
+    {
+        return address;
+    }
+    let address = ask_own_address(v4).await;
+    *known = Some((Instant::now(), address));
+    address
+}
+
+async fn ask_own_address(v4: bool) -> Option<IpAddr> {
     #[derive(Deserialize)]
     struct Told {
         address: Option<IpAddr>,
     }
-    let mut known = KNOWN.lock().await;
-    if let Some((at, address)) = *known
-        && at.elapsed() < KEEP
-    {
-        return address;
-    }
-    let ask = async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(CONNECT)
-            .build()
-            .ok()?;
-        let answer = client.post(super::public_address("/v1/reach")).send();
-        let body = answer.await.ok()?.error_for_status().ok()?.bytes().await;
-        serde_json::from_slice::<Told>(&body.ok()?).ok()?.address
+    let from: IpAddr = if v4 {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
     };
-    let address = ask.await;
-    *known = Some((Instant::now(), address));
-    address
+    let client = reqwest::Client::builder()
+        .local_address(from)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CONNECT)
+        .build()
+        .ok()?;
+    let answer = client.post(super::public_address("/v1/reach")).send().await;
+    let answer = answer.ok()?.error_for_status().ok()?;
+    let told: Told = serde_json::from_slice(&answer.bytes().await.ok()?).ok()?;
+    told.address.filter(|ip| ip.is_ipv4() == v4)
 }
 
 #[cfg(test)]
@@ -272,7 +296,7 @@ mod tests {
             |c| format!("HTTP/1.1 200 OK\r\n\r\n{}", hex::encode(c)),
             |c| format!("HTTP/1.1 302 Found\r\n\r\n{}", proof(&SECRET, &c)),
             |c| {
-                let long = " ".repeat(2000);
+                let long = " ".repeat(9000);
                 format!("HTTP/1.1 200 OK\r\n\r\n{}{long}", proof(&SECRET, &c))
             },
             |_| "SSH-2.0-OpenSSH\r\n".into(),
@@ -334,11 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn a_no_from_the_same_home_says_nothing() {
+    fn a_no_counts_only_when_it_is_sure() {
         let ip = "8.8.8.8".parse().unwrap();
-        assert_eq!(result(ip, true, true).open, Some(true));
-        assert_eq!(result(ip, false, true).open, None);
-        assert_eq!(result(ip, false, false).open, Some(false));
+        for same in [Some(true), Some(false), None] {
+            assert_eq!(result(ip, 443, true, same).open, Some(true));
+            assert_eq!(result(ip, 443, false, same).open, None);
+        }
+        assert_eq!(result(ip, 3070, false, Some(false)).open, Some(false));
+        assert_eq!(result(ip, 3070, false, Some(true)).open, None);
+        assert_eq!(result(ip, 3070, false, None).open, None);
+    }
+
+    #[test]
+    fn a_home_has_one_ipv4_address_or_one_ipv6_network() {
+        let same = |a: &str, b: &str| same_home(a.parse().unwrap(), b.parse().unwrap());
+        assert!(same("8.8.8.8", "8.8.8.8"));
+        assert!(!same("8.8.8.8", "8.8.8.9"));
+        assert!(same("2a01:4f8:1:2::1", "2a01:4f8:1:2:ffff::9"));
+        assert!(!same("2a01:4f8:1:2::1", "2a01:4f8:1:3::1"));
+        assert!(!same("8.8.8.8", "2a01:4f8::1"));
     }
 
     /// Who asks without Cloudflare learns nothing and moves nothing.
@@ -359,7 +397,7 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
             (status, body)
         };
-        let nothing = serde_json::json!({"address":null,"open":null,"same_address":false});
+        let nothing = serde_json::json!({"address":null,"open":null,"same_address":null});
         let secret = "ab".repeat(32);
         let full = format!(r#"{{"port":3070,"secret":"{secret}"}}"#);
         for body in [String::new(), "{}".into(), full] {
