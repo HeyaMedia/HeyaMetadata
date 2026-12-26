@@ -134,7 +134,10 @@ async fn a_provider_without_a_key_rests_only_when_it_refuses_everything() {
     for name in ["101", "201", "202", "203", "204"] {
         becomes(&db, name, "ready - 0").await;
     }
-    assert_eq!(deezer().await["reason"], Value::Null);
+    eventually("no refusal on the status page", async || {
+        deezer().await["reason"].is_null().then_some(())
+    })
+    .await;
     worker.stop().await;
     server.stop().await;
 }
