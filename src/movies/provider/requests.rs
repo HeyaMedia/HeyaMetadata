@@ -17,7 +17,6 @@ impl Provider {
     }
     pub(super) async fn prepare(
         &self,
-        pool: &sqlx::PgPool,
         key: &SourceKey,
         continuation: Option<&str>,
         input: Option<&crate::catalog::fingerprint::Input>,
@@ -44,7 +43,7 @@ impl Provider {
                 )),
                 login_step: None,
             }),
-            _ => self.music(pool, key, continuation, input).await,
+            _ => self.music(key, continuation, input).await,
         }
     }
 }

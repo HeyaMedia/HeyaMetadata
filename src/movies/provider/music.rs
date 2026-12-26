@@ -52,7 +52,6 @@ pub(super) fn merged_redirect(kind: &str, original: &str, location: &str) -> Opt
 impl Provider {
     pub(super) async fn music(
         &self,
-        pool: &sqlx::PgPool,
         key: &SourceKey,
         continuation: Option<&str>,
         input: Option<&crate::catalog::fingerprint::Input>,

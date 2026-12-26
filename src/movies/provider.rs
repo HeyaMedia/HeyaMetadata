@@ -241,7 +241,7 @@ impl Provider {
                 login_step: None,
             }
         } else {
-            match self.prepare(pool, key, continuation, input).await {
+            match self.prepare(key, continuation, input).await {
                 Ok(request) => request,
                 Err(outcome) => return outcome,
             }
