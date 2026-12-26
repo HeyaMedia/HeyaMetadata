@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.17 - 2026-12-26
+
+0.1.16 was tagged but never published. This is the same service with two of its release checks mended.
+
 ## 0.1.16 - 2026-12-26
 
 ### Added
