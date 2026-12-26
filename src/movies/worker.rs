@@ -551,7 +551,7 @@ async fn keep_record(pool: &PgPool, key: &SourceKey, body: &[u8]) -> Result<()> 
 }
 
 /// The ID that a source was asked for, under the name that items know it by.
-fn asked<'a>(key: &'a SourceKey) -> (&'a str, &'a str) {
+fn asked(key: &SourceKey) -> (&str, &str) {
     let external = key.external.as_str();
     let first = external.split('/').next().unwrap_or(external);
     match key.provider.as_str() {

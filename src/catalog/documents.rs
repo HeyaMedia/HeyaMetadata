@@ -115,7 +115,9 @@ impl Plan {
         let (head, rows) = body.split_at_checked(24)?;
         let number = |bytes: &[u8]| Some(i64::from_le_bytes(bytes.try_into().ok()?));
         let items = rows
-            .chunks_exact(28)
+            .as_chunks::<28>()
+            .0
+            .iter()
             .map(|row| {
                 Some((
                     i32::from_le_bytes(row[..4].try_into().ok()?),
@@ -585,7 +587,9 @@ async fn previous(address: &DocumentAddress) -> Option<Previous> {
         let mut text = String::new();
         GzDecoder::new(&body[..]).read_to_string(&mut text).ok()?;
         let faces = faces
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .filter_map(|row| {
                 let (id, face) = row.split_at(16);
                 Some((
@@ -867,7 +871,10 @@ async fn build(
                 .try_for_each(|json| write(&mut out, json))
         })?;
         static RENEWED: AtomicUsize = AtomicUsize::new(0);
-        if RENEWED.fetch_add(1, Ordering::Relaxed) % CHECK_EVERY == 0 {
+        if RENEWED
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(CHECK_EVERY)
+        {
             tokio::spawn(check(pool.clone(), lang.clone(), plan.clone(), records));
         }
         faces

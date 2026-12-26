@@ -115,3 +115,7 @@ opt-level = 3
 
 [profile.dev.package.sqlx-postgres]
 opt-level = 3
+
+[lints.clippy]
+# Rows of a query are read as tuples, beside the SQL that names their columns.
+type_complexity = "allow"

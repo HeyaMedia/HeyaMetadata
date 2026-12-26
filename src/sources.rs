@@ -405,11 +405,11 @@ pub(crate) async fn finish(
 
 /// False for a provider that is paused or that no worker is set up to ask.
 pub(crate) async fn enabled(conn: &mut PgConnection, provider: &str) -> sqlx::Result<bool> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT coalesce((SELECT NOT paused AND blocked_until IS DISTINCT FROM 'infinity'
                           FROM providers WHERE provider=$1),true)",
     )
     .bind(provider)
     .fetch_one(conn)
-    .await?)
+    .await
 }

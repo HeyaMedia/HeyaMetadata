@@ -166,6 +166,7 @@ impl Provider {
         Reply { outcome, hold, raw }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         pool: &sqlx::PgPool,

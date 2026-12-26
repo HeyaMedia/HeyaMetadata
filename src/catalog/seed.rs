@@ -31,6 +31,7 @@ enum SeedFile {
     Coverage(coverage::Plan),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Task {
     Discover(Discovery, Vec<String>),
     Section(Uuid, String),

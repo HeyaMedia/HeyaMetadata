@@ -384,6 +384,7 @@ fn progress_panel(out: &mut String, item: &Explanation, kind: &str) {
     write!(out, r#"<div data-enrich="/catalog/{}/enrichment" data-revision="{}" data-language="{}" data-kind="{}"></div>"#,r.id,item.result.revision,esc(&r.language),esc(kind)).unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn header(
     pool: &PgPool,
     item: &Explanation,

@@ -448,7 +448,7 @@ fn discogs_text(text: &str, artist: &Value) -> String {
         ["groups", "members", "aliases"]
             .iter()
             .flat_map(|key| list(&artist[*key]))
-            .find(|row| number_id(&row["id"]).is_some_and(|found| found.to_string() == id))
+            .find(|row| number_id(&row["id"]).is_some_and(|found| found == id))
             .and_then(|row| super::screen::text(&row["name"]))
     };
     let mut lines = Vec::new();
