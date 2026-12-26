@@ -14,6 +14,8 @@ A release moves them under its version.
 - Titles that a person is known for.
 - Published queue and request limits, so that a media server can pace itself.
 - AcoustID scores, lengths and albums in fingerprint answers.
+- Limits for callers without a token. `HEYA_METADATA_CLOUDFLARE_RANGES` names the networks whose word about a visitor is taken.
+- One worker and one scheduler at a time, held by a lock in the database.
 
 ### Changed
 
@@ -23,11 +25,13 @@ A release moves them under its version.
 - The `archive` and `catalog rebuild` commands are gone. `reparse` reads the kept answers again.
 - Records of music, movies and episodes are published side by side.
 - AniDB lookups send our user agent, keep a daily limit and respect bans.
+- Lyrics are gone. A media server asks LRCLIB itself.
 - Merged MusicBrainz records are followed, and empty provider answers count as missing.
 
 ### Fixed
 
 - Wrong TVDB episode IDs from TMDB are dropped.
+- Two titles that name different remixers are no longer one song.
 
 ## 0.1.15 - 2026-12-22
 
