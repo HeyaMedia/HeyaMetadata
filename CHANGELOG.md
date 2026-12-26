@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.18 - 2026-12-26
+
+### Removed
+
+- The status page no longer lists media servers, and the service no longer counts what each of them asks. Only the limits that protect the service remain: they count the requests of the current minute and the open ones, in memory.
+
 ## 0.1.17 - 2026-12-26
 
 0.1.16 was tagged but never published. This is the same service with two of its release checks mended.

@@ -44,9 +44,6 @@ impl FromRequestParts<PgPool> for Actor {
             .await
             .map_err(ApiError::unavailable)?
             .ok_or_else(unauthorized)?;
-        if let Some(route) = parts.extensions.get::<axum::extract::MatchedPath>() {
-            crate::limits::count(client, route.as_str());
-        }
         Ok(Self(client))
     }
 }

@@ -77,41 +77,6 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
         r#"</div></section><section class="activity"><div class="title-row"><h2>Recent activity</h2><a class="reset" href="/stats/activity">Activity JSON</a></div><ol class="feed" data-local><li class="feed-empty">Lookups appear here as the worker runs them.</li></ol></section></div>"#
     )
     .unwrap();
-    let asked = crate::limits::asked();
-    if !asked.is_empty() {
-        let mut clients: Vec<_> = asked.iter().map(|a| a.client).collect();
-        clients.sort_unstable();
-        clients.dedup();
-        write!(
-            out,
-            r#"<section class="task-list"><div class="title-row"><h2>Media servers</h2><span class="total">{}</span><small>Requests since the service started, at most 24 hours</small></div><div class="queue-grid">"#,
-            clients.len()
-        )
-        .unwrap();
-        for client in clients {
-            let own = || asked.iter().filter(|a| a.client == client);
-            // The page is public, so it shows no name.
-            write!(
-                out,
-                r#"<article class="queue-card"><div class="q-name"><b>{}</b><small>{} in the last full hour</small></div><span class="pill">{}</span><dl class="kpi-list">"#,
-                &client.simple().to_string()[..8],
-                own().map(|a| a.hour).sum::<u64>(),
-                own().map(|a| a.day).sum::<u64>()
-            )
-            .unwrap();
-            for a in own() {
-                write!(
-                    out,
-                    "<div><dt>{}</dt><dd>{}</dd></div>",
-                    esc(a.route.trim_start_matches("/v1/")),
-                    a.day
-                )
-                .unwrap();
-            }
-            out.push_str("</dl></article>");
-        }
-        out.push_str("</div></section>");
-    }
     out.push_str(r#"<section class="task-list"><div class="title-row"><h2>Scheduled work</h2><small>UTC</small></div><div class="queue-grid">"#);
     for task in s.schedules {
         let title = match task.name.as_str() {
