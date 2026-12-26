@@ -3,9 +3,10 @@ set -euo pipefail
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+# GitHub compiles and tests each push, and publishes a tag only after that.
 # Keep Git's ref stream separate from the tools' stdin. A new remote
 # branch has no base, so scan its entire reachable history.
-while read -r _local_ref local_oid remote_ref remote_oid <&3; do
+while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
     [[ "$local_oid" =~ ^0+$ ]] && continue
     range="$local_oid"
     if git cat-file -e "$remote_oid^{commit}" 2>/dev/null; then
@@ -21,15 +22,4 @@ while read -r _local_ref local_oid remote_ref remote_oid <&3; do
         scripts/check-tree "$snapshot"
         (cd "$snapshot" && cargo audit)
     fi
-    # Only a release tag compiles the service.
-    [[ "$remote_ref" =~ ^refs/tags/[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-    # Reuse cached dependencies, even when the working tree has other edits.
-    target=$(cargo metadata --no-deps --format-version 1 --locked |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-    (
-        cd "$snapshot"
-        export CARGO_TARGET_DIR="$target"
-        cargo clippy --locked --workspace --all-targets -- -D warnings
-        cargo test --locked --workspace
-    )
 done 3<&0

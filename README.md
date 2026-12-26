@@ -82,7 +82,7 @@ Run `make fmt` to format the workspace. Review the diff and stage the changes yo
 Run `git hook run pre-commit` with Git 2.36 or later to check the staged files again.
 
 - Commits check staged files for whitespace errors, private files, leaked credentials and Rust formatting. The hook leaves your staging choices intact.
-- Pushes scan outgoing history and check the exact committed files with rustfmt, RustSec, strict Clippy and the Rust tests. The advisory update requires network access.
+- Pushes scan outgoing history and check the exact committed files with rustfmt and RustSec. The advisory update requires network access. GitHub runs strict Clippy and all tests for each push.
 - Run `make secrets`, `make check` and `make audit` manually as needed. Release CI also runs [integration tests](docs/operations.md#verification) and checks the container.
 
 ## Guides
