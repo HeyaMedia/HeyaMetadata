@@ -17,12 +17,13 @@ fn viewing_orders() {
     files.sort();
     let mut list = String::from("const OWN: &[(&str, &str)] = &[\n");
     for file in files {
-        let path = file.to_str().expect("a UTF-8 path");
         let name = file
             .file_name()
             .and_then(|n| n.to_str())
             .expect("a UTF-8 name");
-        list += &format!("    ({name:?}, include_str!({path:?})),\n");
+        // The text itself: a path would outlive the checkout it was built from.
+        let text = fs::read_to_string(&file).expect("a readable viewing order");
+        list += &format!("    ({name:?}, {text:?}),\n");
     }
     list += "];\n";
     let out = env::var("OUT_DIR").expect("cargo sets the output directory");
