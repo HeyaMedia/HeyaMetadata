@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.19 - 2026-12-26
+
 ### Added
 
 - The read requests of the MusicBrainz API (`/ws/2`), answered from our own copy for programs such as SoulSync. It is off by default and has a port of its own: set `HEYA_METADATA_MUSICBRAINZ_LISTEN`.
