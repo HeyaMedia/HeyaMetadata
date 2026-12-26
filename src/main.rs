@@ -70,13 +70,15 @@ async fn start() -> Result<()> {
         Command::Musicbrainz(command) => command.run(&pool).await?,
         Command::Serve {
             listen,
+            musicbrainz_listen,
             worker,
             cron,
         } => {
             // The local dev watcher owns the scheduler unless explicitly split out.
             let dev_cron = std::env::var("HEYA_METADATA_DEV_ASSETS").as_deref() == Ok("1")
                 && std::env::var_os("HEYA_METADATA_CRON").is_none();
-            roles(&pool, Some(listen), worker, cron || dev_cron).await?;
+            let http = Some((listen, musicbrainz_listen));
+            roles(&pool, http, worker, cron || dev_cron).await?;
         }
         Command::Worker { cron } => roles(&pool, None, true, cron).await?,
         Command::Cron { action: None } => roles(&pool, None, false, true).await?,
@@ -184,13 +186,13 @@ async fn shutdown() {
 
 async fn roles(
     pool: &sqlx::PgPool,
-    http: Option<std::net::SocketAddr>,
+    http: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
     worker: bool,
     cron: bool,
 ) -> Result<()> {
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-    if let Some(listen) = http {
+    if let Some((listen, musicbrainz)) = http {
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
@@ -208,6 +210,20 @@ async fn roles(
             .await?;
             Ok(())
         });
+        if let Some(listen) = musicbrainz {
+            let socket = tokio::net::TcpListener::bind(listen)
+                .await
+                .context("bind the listener of the MusicBrainz API")?;
+            let router = musicbrainz::api::router(db::reader(musicbrainz::api::AT_ONCE)?);
+            tracing::info!(listen=%socket.local_addr()?,"answering the MusicBrainz API");
+            let done = stop.clone().cancelled_owned();
+            tasks.spawn(async move {
+                axum::serve(socket, router)
+                    .with_graceful_shutdown(done)
+                    .await?;
+                Ok(())
+            });
+        }
     }
     if worker || cron {
         tasks.spawn(lead::run(pool.clone(), stop.clone(), worker, cron));

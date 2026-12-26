@@ -38,6 +38,11 @@ pub enum Command {
         /// HTTP socket address.
         #[arg(long, env = "HEYA_METADATA_LISTEN", default_value = "127.0.0.1:3071")]
         listen: SocketAddr,
+        /// Also answer the read requests of the MusicBrainz API (/ws/2) at this
+        /// address, from our own copy. It asks for no token, so keep it inside
+        /// a trusted network.
+        #[arg(long, env = "HEYA_METADATA_MUSICBRAINZ_LISTEN")]
+        musicbrainz_listen: Option<SocketAddr>,
         /// Run the scheduler alongside HTTP.
         #[arg(long, env = "HEYA_METADATA_CRON")]
         cron: bool,

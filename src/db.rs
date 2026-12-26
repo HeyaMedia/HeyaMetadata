@@ -19,9 +19,33 @@ const SCHEMA: &str = "heya";
 // smaller one. The objects are temporary, so other releases never see them.
 const PENDING_CHANGES: &str = include_str!("pending_changes.sql");
 
-pub async fn connect() -> Result<PgPool> {
+fn options() -> Result<PgConnectOptions> {
     let url = env::var("HEYA_METADATA_DATABASE_URL")
         .context("set HEYA_METADATA_DATABASE_URL to a dedicated PostgreSQL database")?;
+    // Statements are short and have many parts. Compiling them takes longer
+    // than running them.
+    Ok(url.parse::<PgConnectOptions>()?.options([
+        ("jit", "off"),
+        // The data is on NVMe, where a random read costs hardly more.
+        ("random_page_cost", "1.1"),
+        ("effective_cache_size", "20GB"),
+        ("search_path", SCHEMA),
+    ]))
+}
+
+/// A few connections for guests: they can only read, and a statement that
+/// takes long is ended.
+pub(crate) fn reader(connections: u32) -> Result<PgPool> {
+    Ok(PgPoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(options()?.options([
+            ("default_transaction_read_only", "on"),
+            ("statement_timeout", "10s"),
+        ])))
+}
+
+pub async fn connect() -> Result<PgPool> {
     PgPoolOptions::new()
         // Sixteen workers can each hold one while waiting for a lock, beside
         // the requests. Those beyond wait here for a moment.
@@ -45,17 +69,7 @@ pub async fn connect() -> Result<PgPool> {
                 Ok(())
             })
         })
-        .connect_with(
-            // Statements are short and have many parts. Compiling them takes
-            // longer than running them.
-            url.parse::<PgConnectOptions>()?.options([
-                ("jit", "off"),
-                // The data is on NVMe, where a random read costs hardly more.
-                ("random_page_cost", "1.1"),
-                ("effective_cache_size", "20GB"),
-                ("search_path", SCHEMA),
-            ]),
-        )
+        .connect_with(options()?)
         .await
         .context("connect to PostgreSQL")
 }

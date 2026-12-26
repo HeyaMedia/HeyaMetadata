@@ -67,3 +67,33 @@ Review [MusicBrainz data licensing](https://musicbrainz.org/doc/About/Data_Licen
 Reserve space in `HEYA_METADATA_DATA_DIR` for the largest compressed archive. Downloads go to its `musicbrainz` folder. Set `HEYA_METADATA_MUSICBRAINZ_CACHE_DIR` to reuse a download from the same filesystem.
 
 The importer accepts schema 31 and JSON schema 1. A compressed export file can reach 64 GiB and an hourly file 2 GiB.
+
+## Answer the MusicBrainz API
+
+Programs that ask MusicBrainz can ask this service instead. It answers the read requests of `/ws/2` from our own copy, as JSON.
+
+This is off by default. Set `HEYA_METADATA_MUSICBRAINZ_LISTEN`, for example to `0.0.0.0:3073`, or start with `serve --musicbrainz-listen`. The API gets a port of its own and never answers on the ordinary address. It asks for no token, so keep the port inside a trusted network.
+
+| Request | Supported |
+| --- | --- |
+| Lookup | `artist`, `label`, `recording`, `release`, `release-group`, `isrc` |
+| Browse | `release-group` and `recording` by `artist`; `release` by `artist`, `label`, `recording` or `release-group`; filters `type` and `status` |
+| Search | `artist`, `label`, `recording`, `release`, `release-group` |
+
+`inc` works as in the original. Search takes phrases, words, `AND`, and `OR` between values of one field. The fields are:
+
+- `artist`: `artist`, `alias`, `sortname`, `arid`
+- `label`: `label`, `alias`, `sortname`, `laid`
+- `recording`: `recording`, `artist`, `arid`, `rid`, `isrc`
+- `release`: `release`, `artist`, `arid`, `reid`, `barcode`
+- `release-group`: `releasegroup`, `artist`, `arid`, `rgid`, `firstreleasedate` as a range, `primarytype`
+
+Differences from the original:
+
+- A search finds only names that hold every word. The original also lists names with some of them.
+- A search for a title without an artist ranks and counts at most the first few thousand that fit.
+- A form or field that is not supported answers 400, never an empty list.
+- An ID that MusicBrainz merged into another answers 404. Our copy does not know what it became.
+- There is no XML, and nothing can be submitted.
+
+At most four requests run at the same time, on connections that can only read. A statement ends after ten seconds. A request that finds no place answers 503 with `Retry-After`.

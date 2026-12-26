@@ -448,12 +448,14 @@ fn item_query(kind: &str, condition: &str, links: bool) -> Result<String> {
 
 /// Which relationships of a record to read.
 #[derive(Clone, Copy)]
-enum Only {
+pub(super) enum Only {
     All,
     /// Those with artists and works.
     Credits,
     /// Those with artists.
     Artists,
+    /// Those with artists, and web addresses.
+    ArtistsAndAddresses,
 }
 
 /// The web addresses of record `i`, as relationships.
@@ -467,7 +469,7 @@ const ADDRESSES: &str = "SELECT NULL::int AS ord, json_build_object(
 
 /// The relationships that the document of record `i` lists, from either
 /// side, as one JSON list.
-fn links_column(only: Only) -> String {
+pub(super) fn links_column(only: Only) -> String {
     let attributes = |column: &str, value: &str| {
         format!(
             "CASE WHEN {column} IS NULL THEN '[]'::json ELSE
@@ -480,7 +482,7 @@ fn links_column(only: Only) -> String {
         let filter = match only {
             Only::All => String::new(),
             Only::Credits => format!("AND {kind} IN ('artist','work')"),
-            Only::Artists => format!("AND {kind}='artist'"),
+            Only::Artists | Only::ArtistsAndAddresses => format!("AND {kind}='artist'"),
         };
         format!(
             "SELECT l.{own}_position AS ord, json_build_object(
@@ -508,7 +510,7 @@ fn links_column(only: Only) -> String {
         )
     };
     let addresses = match only {
-        Only::All => format!("UNION ALL {ADDRESSES}"),
+        Only::All | Only::ArtistsAndAddresses => format!("UNION ALL {ADDRESSES}"),
         Only::Credits | Only::Artists => String::new(),
     };
     format!(
@@ -666,7 +668,7 @@ impl Mirror {
     }
 
     /// The groups of releases, asked for by the releases.
-    async fn groups_of(&self, releases: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
+    pub(super) async fn groups_of(&self, releases: &[Uuid]) -> Result<HashMap<Uuid, Value>> {
         let sql = item_query(
             "release-group",
             "i.id IN (SELECT d.album_id FROM items r JOIN releases d ON d.item_id=r.id
@@ -845,7 +847,7 @@ impl Mirror {
         ))
     }
 
-    async fn real_names(&self, docs: &mut HashMap<Uuid, Value>) -> Result<()> {
+    pub(super) async fn real_names(&self, docs: &mut HashMap<Uuid, Value>) -> Result<()> {
         let mut wanted = BTreeSet::new();
         for doc in docs.values_mut() {
             record::credited(doc, &mut |artist| {
@@ -861,7 +863,7 @@ impl Mirror {
         Ok(())
     }
 
-    async fn tracks(&self, releases: &[Uuid]) -> Result<Vec<Track>> {
+    pub(super) async fn tracks(&self, releases: &[Uuid]) -> Result<Vec<Track>> {
         let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(track_query()))
             .bind(releases)
             .fetch_all(&self.pool)
