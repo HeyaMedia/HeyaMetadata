@@ -22,7 +22,7 @@ cargo run --locked --bin heya-metadata -- openapi > openapi.json
 
 ## Container
 
-Pushes to `main` run lightweight checks. Pull requests run nothing. Only a numeric version tag matching the workspace version, such as `0.1.1`, builds the Linux AMD64 container and runs the full Rust and database suites. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
+Pushes to `main` run all checks and the full Rust and database suites. Pull requests run nothing. Only a numeric version tag matching the workspace version, such as `0.1.1`, also builds the Linux AMD64 container. After they pass, GitHub Actions publishes the tested image to `ghcr.io/heyamedia/heya-metadata` under the version, `sha-<full-commit>` and `latest`. Pin a version or digest for deployment.
 
 To retry an existing release without moving its tag, dispatch the Metadata workflow on `main` with `release_tag` set to the existing version. It checks out that exact commit for tests and the image.
 
@@ -82,7 +82,7 @@ Run `make fmt` to format the workspace. Review the diff and stage the changes yo
 Run `git hook run pre-commit` with Git 2.36 or later to check the staged files again.
 
 - Commits check staged files for whitespace errors, private files, leaked credentials and Rust formatting. The hook leaves your staging choices intact.
-- Pushes scan outgoing history and check the exact committed files with rustfmt and RustSec. Version tag pushes also run strict Clippy and Rust tests. The advisory update requires network access.
+- Pushes scan outgoing history and check the exact committed files with rustfmt, RustSec, strict Clippy and the Rust tests. The advisory update requires network access.
 - Run `make secrets`, `make check` and `make audit` manually as needed. Release CI also runs [integration tests](docs/operations.md#verification) and checks the container.
 
 ## Guides
