@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- `POST /v1/reach` counts only checks of a port toward its limit. Before, a few calls from the home of the service made it answer that it did not know its own address.
+
 ## 0.1.28 - 2026-12-26
 
 ### Fixed

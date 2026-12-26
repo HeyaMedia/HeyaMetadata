@@ -133,9 +133,6 @@ async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Rea
             same_address: None,
         }));
     };
-    if !browse::may_reach(address) {
-        return Err(super::too_many_requests());
-    }
     let Some((port, secret)) = wanted else {
         return Ok(Json(Reach {
             address: Some(address),
@@ -143,6 +140,11 @@ async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Rea
             same_address: None,
         }));
     };
+    // Telling an address costs nothing and is not counted. The service asks that
+    // of itself, and shares its address with a server in the same home.
+    if !browse::may_reach(address) {
+        return Err(super::too_many_requests());
+    }
     let _place = PLACES
         .try_acquire()
         .map_err(|_| super::too_many_requests())?;
