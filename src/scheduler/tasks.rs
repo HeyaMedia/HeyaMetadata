@@ -81,6 +81,13 @@ async fn execute(pool: &PgPool, name: &str) -> Result<Option<i64>> {
             crate::catalog::documents::cleanup().await?;
             crate::catalog::people::join(pool).await?;
             crate::db::tidy(pool).await?;
+            // New tags have no genre until then, which can wait for the night.
+            let hours = std::time::UNIX_EPOCH.elapsed()?.as_secs() / 3600;
+            if hours % 24 == 3 {
+                sqlx::query(include_str!("../catalog/word_genres.sql"))
+                    .execute(pool)
+                    .await?;
+            }
             Ok(Some(result.rows_affected() as i64))
         }
         "anidb_titles" => {

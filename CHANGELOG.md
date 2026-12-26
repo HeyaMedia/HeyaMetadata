@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- Descriptions are in the language asked for, else in English, else in the original language. Without one of these there is none. Before, an item could show any language that a provider had.
+- A free tag of MusicBrainz or a word of Last.fm is a genre only when a genre list has it. Genres with less than a tenth of the votes of the first one are left out.
+
 ## 0.1.22 - 2026-12-26
 
 ### Added

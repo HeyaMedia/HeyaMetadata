@@ -44,6 +44,31 @@ pub(super) fn locale(tag: Option<&str>, wanted: &str, original: bool) -> u8 {
     }
 }
 
+/// How well a text suits a reader, best first: in the language asked for, in
+/// English, in one that nobody states, in the original language. Any other is
+/// no use to them.
+fn suits(tag: Option<&str>, text: &str, wanted: &str, original: Option<&str>) -> Option<u8> {
+    // Languages in another script than the Latin one.
+    const OTHER: &[&str] = &[
+        "ar", "be", "bg", "bn", "el", "fa", "he", "hi", "hy", "ja", "ka", "kk", "kn", "ko", "mk",
+        "ml", "mr", "ne", "pa", "ru", "sr", "ta", "te", "th", "uk", "ur", "zh",
+    ];
+    let base = |tag: &str| tag.split('-').next().unwrap_or_default().to_owned();
+    match locale(tag, wanted, false) {
+        4 => {
+            let letters = text.chars().filter(|c| c.is_alphabetic());
+            let (latin, other): (Vec<_>, Vec<_>) = letters.partition(|c| *c < '\u{370}');
+            let read = [Some(wanted), original]
+                .into_iter()
+                .flatten()
+                .any(|tag| OTHER.contains(&&base(tag)[..]));
+            (read || other.len() <= latin.len()).then_some(4)
+        }
+        5 => (tag.map(base) == original.map(base)).then_some(5),
+        rank => Some(rank),
+    }
+}
+
 fn trust(provider: &str) -> usize {
     TRUST
         .iter()
@@ -267,7 +292,8 @@ LEFT JOIN LATERAL (
 ) aired ON true
 LEFT JOIN terms status ON status.id=coalesce(m.status_id,sh.status_id)
 LEFT JOIN terms language
-  ON language.id=coalesce(m.language_id,sh.language_id,r.language_id,b.language_id)
+  ON language.id=coalesce(m.language_id,sh.language_id,psh.language_id,esh.language_id,
+    r.language_id,b.language_id)
 LEFT JOIN terms format ON format.id=sh.format_id
 LEFT JOIN terms etype ON etype.id=e.type_id
 LEFT JOIN terms gender ON gender.id=coalesce(p.gender_id,a.gender_id)
@@ -716,9 +742,19 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
         ),
         part(
             "genres",
-            "SELECT json_build_array(i.item_id,g.type,g.name,i.provider) AS row
-             FROM item_genres i JOIN genres g ON g.id=i.genre_id
-             WHERE i.item_id=ANY($1) ORDER BY i.item_id,i.votes DESC NULLS LAST,i.position,g.name",
+            // Anybody can add a tag, and Last.fm has nothing else. They count when
+            // a list that people look after has that genre, and take its name.
+            // One vote says little of an item where others have many.
+            "SELECT json_build_array(item_id,type,name,provider) AS row FROM (
+               SELECT i.item_id,g.type,o.name,i.provider,i.votes,i.position,
+                 max(i.votes) OVER (PARTITION BY i.item_id,i.provider) AS most
+               FROM item_genres i JOIN genres g ON g.id=i.genre_id
+               LEFT JOIN word_genres w ON w.word_id=g.id AND (g.type='tag' OR i.provider='lastfm')
+               JOIN genres o ON o.id=coalesce(w.genre_id,
+                 CASE WHEN g.type<>'tag' AND i.provider<>'lastfm' THEN g.id END)
+               WHERE i.item_id=ANY($1)
+             ) known WHERE votes IS NULL OR votes*10>=most
+             ORDER BY item_id,votes DESC NULLS LAST,position,name",
         ),
         part(
             "websites",
@@ -1047,18 +1083,24 @@ async fn read(
                     d.provider != "lastfm"
                         || !passed_over && !super::biography::names_several(&d.text)
                 })
-                .min_by_key(|d| {
-                    let rank = locale(d.language.as_deref(), language, false);
+                .filter_map(|d| {
+                    let original = head.original_language.as_deref();
+                    Some((
+                        suits(d.language.as_deref(), &d.text, language, original)?,
+                        d,
+                    ))
+                })
+                .min_by_key(|(rank, d)| {
                     // For a shared name a text found by ID goes before
                     // Last.fm's, found by name.
                     (
-                        rank == 5,
+                        *rank == 5,
                         shared && d.provider == "lastfm",
-                        rank,
+                        *rank,
                         trust(&d.provider),
                     )
                 })
-                .map(|d| d.text.clone())
+                .map(|(_, d)| d.text.clone())
         };
         let overview = text(&["overview", "biography", "note"]);
         let tagline = text(&["tagline"]);
@@ -1142,7 +1184,10 @@ async fn read(
             } else {
                 &mut genre_names
             };
-            if !list.contains(&name) {
+            if !list
+                .iter()
+                .any(|known: &String| known.eq_ignore_ascii_case(&name))
+            {
                 list.push(name);
             }
         }
@@ -1740,4 +1785,28 @@ async fn read(
         );
     }
     Ok(items.iter().filter_map(|id| built.remove(id)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suits;
+
+    #[test]
+    fn a_text_is_shown_only_in_a_language_that_suits() {
+        let rank = |tag, text, original| suits(tag, text, "en-US", original);
+        assert_eq!(rank(Some("en-GB"), "A story", None), Some(1));
+        assert_eq!(rank(Some("da-DK"), "En historie", Some("da")), Some(5));
+        assert_eq!(rank(Some("ar-SA"), "قصة", Some("en")), None);
+        assert_eq!(rank(Some("da-DK"), "En historie", None), None);
+        // Without a stated language the script decides.
+        assert_eq!(rank(None, "A story of 東京", None), Some(4));
+        assert_eq!(rank(None, "東京の物語", None), None);
+        assert_eq!(rank(None, "東京の物語", Some("ja")), Some(4));
+        assert_eq!(suits(None, "東京の物語", "ja-JP", None), Some(4));
+        // English goes before the original language.
+        assert_eq!(
+            suits(Some("en-US"), "A story", "da-DK", Some("ja")),
+            Some(3)
+        );
+    }
 }

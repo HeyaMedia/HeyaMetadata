@@ -48,7 +48,7 @@ Run `heya-metadata client add living-room` once per Heya installation. In **Auth
 
 ## Languages
 
-The default request is English (`en-US`). Read `available_languages` on a catalogue edition, then pass `?language=da-DK`, `fr-CA`, `ja-JP` or another listed locale. A listed `und` offers an untagged original title for local reads only. Title and overview are selected independently. Check `record.evidence.title.language` and `record.evidence.overview.language` for fallback. The selected text can come from an embedded translation on a shared edition. Preserve `record.language` and `revision` together for batch comparison, and keep a separate ETag for each requested locale. GET requests never schedule provider work.
+The default request is English (`en-US`). Read `available_languages` on a catalogue edition, then pass `?language=da-DK`, `fr-CA`, `ja-JP` or another listed locale. A listed `und` offers an untagged original title for local reads only. Title and overview are selected independently. An overview is in the language asked for, else in English, else in the original language of the title. Without one of these it is left out. Preserve `record.language` and `revision` together for batch comparison, and keep a separate ETag for each requested locale. GET requests never schedule provider work.
 
 ## Regional viewing options
 
