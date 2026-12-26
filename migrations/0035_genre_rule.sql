@@ -5,7 +5,7 @@ ALTER TABLE genres ADD COLUMN listed boolean NOT NULL DEFAULT false;
 WITH styles(name) AS (
     VALUES ('abstract'), ('acid'), ('acoustic'), ('chamber music'), ('chanson'), ('choral'), ('fusion'),
            ('future jazz'), ('indie'), ('minimal'), ('novelty'), ('parody'), ('score'),
-           ('soundtrack'), ('theme'), ('tribal'), ('video game music'), ('vocal'), ('world music')
+           ('soundtrack'), ('theme'), ('tribal'), ('video game music'), ('vocal'), ('vocaloid'), ('world music')
 ), known AS (
     UPDATE genres g SET listed = true FROM styles s
     WHERE g.type = 'genre' AND g.note IS NULL AND lower(g.name) = s.name RETURNING s.name
