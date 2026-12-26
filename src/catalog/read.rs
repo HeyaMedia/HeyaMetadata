@@ -703,6 +703,94 @@ WHERE i.id=ANY($1) AND i.kind='artist' AND (
     OR EXISTS (SELECT FROM ratings r WHERE r.item_id=i.id AND r.provider='lastfm')
     OR EXISTS (SELECT FROM item_genres g WHERE g.item_id=i.id AND g.provider='lastfm'))";
 
+/// Anybody can add a tag, and Last.fm has nothing else. They count when a list
+/// that people look after has that genre, and take its name. One vote says
+/// little of an item where others have many.
+const GENRES: &str = "SELECT json_build_array(item_id,type,name,provider) AS row FROM (
+   SELECT i.item_id,g.type,o.name,i.provider,i.votes,i.position,
+     max(i.votes) OVER (PARTITION BY i.item_id,i.provider) AS most
+   FROM item_genres i JOIN genres g ON g.id=i.genre_id
+   LEFT JOIN word_genres w ON w.word_id=g.id AND (g.type='tag' OR i.provider='lastfm')
+   JOIN genres o ON o.id=coalesce(w.genre_id,
+     CASE WHEN g.type<>'tag' AND i.provider<>'lastfm' THEN g.id END)
+   WHERE i.item_id=ANY($1)
+ ) known WHERE votes IS NULL OR votes*10>=most
+ ORDER BY item_id,votes DESC NULLS LAST,position,name";
+
+type Genre = Row<(i32, String, String, String)>;
+type Namesake = Row<(i32, bool, bool)>;
+
+/// Whether others bear the name of an artist, and whether Last.fm's page of it
+/// is then somebody else's.
+fn namesakes(found: Vec<Namesake>) -> HashMap<i32, (bool, bool)> {
+    rows(found)
+        .into_iter()
+        .map(|(id, shared, owns)| (id, (shared, shared && !owns)))
+        .collect()
+}
+
+/// The genres and the keywords of an item, each once.
+fn genre_lists(
+    found: Vec<(i32, String, String, String)>,
+    passed_over: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (mut genres, mut keywords) = (Vec::new(), Vec::new());
+    for (_, genre_type, name, provider) in found {
+        if provider == "lastfm" && passed_over {
+            continue;
+        }
+        let list: &mut Vec<String> = if genre_type == "keyword" {
+            &mut keywords
+        } else {
+            &mut genres
+        };
+        if !list.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            list.push(name);
+        }
+    }
+    (genres, keywords)
+}
+
+/// Only the genres of many items, as their records have them. An unknown ID is
+/// left out.
+pub(crate) async fn genres(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<Vec<heya_metadata_api::ItemGenres>> {
+    #[derive(serde::Deserialize)]
+    struct Found {
+        genres: Vec<Genre>,
+        lastfm: Vec<Namesake>,
+    }
+    let items: Vec<(i32, Uuid)> =
+        sqlx::query_as("SELECT id,uuid FROM items WHERE uuid=ANY($1) ORDER BY id")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    let sql = format!(
+        "SELECT json_build_object({},{})",
+        part("genres", GENRES),
+        part("lastfm", LASTFM)
+    );
+    let sqlx::types::Json(found): sqlx::types::Json<Found> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(items.iter().map(|item| item.0).collect::<Vec<_>>())
+            .fetch_one(pool)
+            .await?;
+    let mut genres = group(rows(found.genres), |r| r.0);
+    let namesakes = namesakes(found.lastfm);
+    Ok(items
+        .into_iter()
+        .map(|(id, uuid)| {
+            let (_, passed_over) = namesakes.get(&id).copied().unwrap_or_default();
+            heya_metadata_api::ItemGenres {
+                id: uuid,
+                genres: genre_lists(genres.remove(&id).unwrap_or_default(), passed_over).0,
+            }
+        })
+        .collect())
+}
+
 /// Everything of an item but its links. One statement and so one trip: the
 /// database can be far away, and a trip takes longer than any of these parts.
 static FACTS: LazyLock<String> = LazyLock::new(|| {
@@ -742,19 +830,7 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
         ),
         part(
             "genres",
-            // Anybody can add a tag, and Last.fm has nothing else. They count when
-            // a list that people look after has that genre, and take its name.
-            // One vote says little of an item where others have many.
-            "SELECT json_build_array(item_id,type,name,provider) AS row FROM (
-               SELECT i.item_id,g.type,o.name,i.provider,i.votes,i.position,
-                 max(i.votes) OVER (PARTITION BY i.item_id,i.provider) AS most
-               FROM item_genres i JOIN genres g ON g.id=i.genre_id
-               LEFT JOIN word_genres w ON w.word_id=g.id AND (g.type='tag' OR i.provider='lastfm')
-               JOIN genres o ON o.id=coalesce(w.genre_id,
-                 CASE WHEN g.type<>'tag' AND i.provider<>'lastfm' THEN g.id END)
-               WHERE i.item_id=ANY($1)
-             ) known WHERE votes IS NULL OR votes*10>=most
-             ORDER BY item_id,votes DESC NULLS LAST,position,name",
+            GENRES,
         ),
         part(
             "websites",
@@ -1001,10 +1077,7 @@ async fn read(
     let mut offers = group(offers, |r| r.item_id);
     let numbers = group(numbers, |r| r.0);
     // Artists whose name others bear: whether Last.fm's page of it is theirs.
-    let namesakes: HashMap<i32, (bool, bool)> = rows(facts.lastfm)
-        .into_iter()
-        .map(|(id, shared, owns)| (id, (shared, shared && !owns)))
-        .collect();
+    let namesakes = namesakes(facts.lastfm);
     let mut edges = group(edges, |e| e.item_id);
     let placements = |episode: i32| -> Vec<Placement> {
         let mut found = BTreeMap::<&str, Placement>::new();
@@ -1173,24 +1246,8 @@ async fn read(
             ids.insert("musicbrainz".into(), head.uuid.to_string());
         }
 
-        let mut genre_names = Vec::new();
-        let mut keywords = Vec::new();
-        for (_, genre_type, name, provider) in genres.remove(&id).unwrap_or_default() {
-            if provider == "lastfm" && passed_over {
-                continue;
-            }
-            let list = if genre_type == "keyword" {
-                &mut keywords
-            } else {
-                &mut genre_names
-            };
-            if !list
-                .iter()
-                .any(|known: &String| known.eq_ignore_ascii_case(&name))
-            {
-                list.push(name);
-            }
-        }
+        let (genre_names, keywords) =
+            genre_lists(genres.remove(&id).unwrap_or_default(), passed_over);
         let sites = websites.remove(&id).unwrap_or_default();
         // MusicBrainz names a shop's artist or album by its address alone.
         if head.musicbrainz {

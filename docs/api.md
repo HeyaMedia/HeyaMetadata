@@ -419,6 +419,12 @@ Follow `relation=season` on the series, then `relation=episode` on the season. F
 
 A Deezer or Apple Music artist can gain a MusicBrainz ID later. Request `section=musicbrainz` or discover the MBID directly. A verified storefront URL can confirm the existing UUID. A conflicting Last.fm MBID parks that source. Two independently published profiles require a [reviewed correction](operations.md#operator-commands).
 
+### Genres of many items
+
+Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/genres` to read only their genres.
+The response is a list with the `id` and the `genres` of each known item. The names and their order are those of the full record.
+The service reads saved data only.
+
 ### Music credits
 
 Send MusicBrainz IDs to `POST /v1/catalog/credits` to read who made each recording.

@@ -166,6 +166,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/catalog/genres",
+            post_with(genres, |op| {
+                auth(op).id("catalogGenres").summary("Read genres")
+                    .description("Send 1 to 500 canonical IDs. Returns the genres of each, as its record has them. Unknown IDs are left out. Reads saved data only and triggers no enrichment.")
+                    .response::<200, Json<Vec<heya_metadata_api::ItemGenres>>>()
+            }),
+        )
+        .api_route(
             "/v1/catalog/credits",
             post_with(credits, |op| {
                 auth(op).id("musicCredits").summary("Read music credits")
@@ -428,6 +436,20 @@ async fn bulk(
             .map_err(ApiError::unavailable)?;
     }
     Ok(Json(page))
+}
+
+async fn genres(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Json(input): Json<heya_metadata_api::GenreIds>,
+) -> Result<Json<Vec<heya_metadata_api::ItemGenres>>, ApiError> {
+    if !(1..=500).contains(&input.ids.len()) {
+        return Err(invalid());
+    }
+    catalog::read::genres(&pool, &input.ids)
+        .await
+        .map_err(ApiError::unavailable)
+        .map(Json)
 }
 
 async fn credits(

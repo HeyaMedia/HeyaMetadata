@@ -170,6 +170,7 @@ fn document(op: &mut Operation) {
                 Some(json!({"seeds":[ID],"exclude":[],"kinds":["anime"],"limit":20}))
             }
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
+            "catalogGenres" => Some(json!({"ids":[ID]})),
             "requestStatusBatch" => Some(json!([RECEIPT])),
             "lookupFingerprint" => Some(json!({
                 "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
@@ -950,6 +951,7 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
         }),
+        "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
         "requestStatusBatch" => {
             json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
         }
@@ -1106,12 +1108,14 @@ mod tests {
                         "FingerprintInput" => validate!(FingerprintInput),
                         "Batch" => validate!(Batch),
                         "CatalogBulk" => validate!(CatalogBulk),
+                        "GenreIds" => validate!(GenreIds),
                         "CatalogBulkPage" => validate!(CatalogBulkPage),
                         "FingerprintLookup" => validate!(FingerprintLookup),
                         "array" if id == "requestStatusBatch" && schema["type"] == "object" => {
                             validate!(std::collections::BTreeMap<uuid::Uuid, Progress>)
                         }
                         "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
+                        "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
                         "Problem" => validate!(Problem),
                         "Decision" => validate!(Decision),
                         "PendingDecision" => validate!(PendingDecision),
