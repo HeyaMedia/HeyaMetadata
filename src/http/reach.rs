@@ -40,7 +40,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             op.id("reach")
                 .tag("Service")
                 .summary("Read your public address and check one port there")
-                .description("Without `port` it only tells the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge, with a `Content-Length` and not in chunks. Make a new secret for each check. At port 443 most servers speak TLS only, so no answer there gives `open: null`. Needs no token. Nothing is stored.")
+                .description("Send `{}` to read only the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge, with a `Content-Length` and not in chunks. Make a new secret for each check. At port 443 most servers speak TLS only, so no answer there gives `open: null`. Needs no token. Nothing is stored.")
                 .response::<200, Json<Reach>>()
                 .response::<400, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -48,17 +48,18 @@ pub fn routes() -> ApiRouter<PgPool> {
     )
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-struct Ask {
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ReachRequest")]
+pub(super) struct Ask {
     /// 80, 443, or from 1024.
     port: Option<u16>,
     /// 32 random bytes as 64 lower-case hex digits. Required with `port`.
     secret: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
-struct Reach {
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(super) struct Reach {
     /// The public address of the caller. Null when the service cannot tell.
     address: Option<IpAddr>,
     /// Whether the caller's own server answered at the port. Null when no port
@@ -116,13 +117,8 @@ fn may_try(port: u16) -> bool {
     matches!(port, 80 | 443 | 1024..)
 }
 
-async fn check(Caller(address): Caller, body: axum::body::Bytes) -> Result<Json<Reach>, ApiError> {
+async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Reach>, ApiError> {
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters");
-    let ask: Ask = if body.is_empty() {
-        Ask::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|_| invalid())?
-    };
     let wanted = match (ask.port, ask.secret) {
         (None, None) => None,
         (Some(port), Some(secret)) if may_try(port) => {
@@ -255,7 +251,12 @@ async fn ask_own_address(v4: bool) -> Option<IpAddr> {
         .timeout(CONNECT)
         .build()
         .ok()?;
-    let answer = client.post(super::public_address("/v1/reach")).send().await;
+    let answer = client
+        .post(super::public_address("/v1/reach"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await;
     let answer = answer.ok()?.error_for_status().ok()?;
     let told: Told = serde_json::from_slice(&answer.bytes().await.ok()?).ok()?;
     told.address.filter(|ip| ip.is_ipv4() == v4)
@@ -388,6 +389,7 @@ mod tests {
         let ask = async |body: String| {
             let request = axum::http::Request::post("/v1/reach")
                 .header("cf-connecting-ip", "8.8.8.8")
+                .header("content-type", "application/json")
                 .body(axum::body::Body::from(body))
                 .unwrap();
             let answer = app.clone().oneshot(request).await.unwrap();
@@ -400,7 +402,7 @@ mod tests {
         let nothing = serde_json::json!({"address":null,"open":null,"same_address":null});
         let secret = "ab".repeat(32);
         let full = format!(r#"{{"port":3070,"secret":"{secret}"}}"#);
-        for body in [String::new(), "{}".into(), full] {
+        for body in ["{}".to_owned(), full] {
             assert_eq!(ask(body).await, (200, nothing.clone()));
         }
         for body in [
@@ -408,6 +410,7 @@ mod tests {
             format!(r#"{{"port":22,"secret":"{secret}"}}"#),
             format!(r#"{{"port":80,"secret":"{secret}","address":"1.2.3.4"}}"#),
             "[".into(),
+            String::new(),
         ] {
             assert_eq!(ask(body).await.0, 400);
         }

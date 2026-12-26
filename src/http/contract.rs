@@ -171,6 +171,7 @@ fn document(op: &mut Operation) {
             }
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
+            "reach" => Some(json!({"port":3070,"secret":"ab".repeat(32)})),
             "requestStatusBatch" => Some(json!([RECEIPT])),
             "lookupFingerprint" => Some(json!({
                 "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
@@ -219,7 +220,8 @@ fn document(op: &mut Operation) {
     let responses = &mut responses.responses;
     // The private extractor wrapper normalizes 422 to 400 and uses the
     // service's JSON problem for media type, length, and timeout errors.
-    let private = !op.security.is_empty();
+    // The check of a port needs no token, and its answer is private as well.
+    let private = !op.security.is_empty() || id == "reach";
     if private {
         responses.shift_remove(&StatusCode::Code(422));
         if let Some(problem) = responses.get(&StatusCode::Code(400)).cloned() {
@@ -386,6 +388,7 @@ fn document(op: &mut Operation) {
             410 => "This identity has been retired.",
             413 => "Body exceeds the request size limit.",
             415 => "Send application/json or a JSON media type.",
+            429 if id == "reach" => "Too many checks. Wait a minute.",
             429 => "Admission queue full. Back off before submitting more work.",
             503 if is_submission(id) => "Service unavailable or requested provider paused.",
             503 => "Service unavailable.",
@@ -830,6 +833,7 @@ fn example(id: &str, status: u16) -> Option<Value> {
             410 => "retired",
             413 => "payload_too_large",
             415 => "expected_json",
+            429 if id == "reach" => "too_many_requests",
             429 => "queue_full",
             503 => "service_unavailable",
             _ => return None,
@@ -952,6 +956,7 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
         }),
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
+        "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false}),
         "requestStatusBatch" => {
             json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
         }
@@ -1117,6 +1122,8 @@ mod tests {
                         }
                         "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
+                        "ReachRequest" => validate!(crate::http::reach::Ask),
+                        "Reach" => validate!(crate::http::reach::Reach),
                         "Problem" => validate!(Problem),
                         "Decision" => validate!(Decision),
                         "PendingDecision" => validate!(PendingDecision),
