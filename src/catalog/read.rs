@@ -2,7 +2,7 @@
 //! The number of statements does not depend on the number of items.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -705,8 +705,14 @@ WHERE i.id=ANY($1) AND i.kind='artist' AND (
 
 /// Anybody can add a tag, and Last.fm has nothing else. They count when a list
 /// that people look after has that genre, and take its name. One vote says
-/// little of an item where others have many.
-const GENRES: &str = "SELECT json_build_array(item_id,type,name,provider) AS row FROM (
+/// little of an item where others have many. TMDB joins genres of series, such
+/// as 'Sci-Fi & Fantasy', and the parts come with the names used here.
+const GENRES: &str = "SELECT json_build_array(item_id,type,name,provider,
+   CASE WHEN provider='tmdb' AND type='genre' AND name LIKE '% & %' THEN (
+     SELECT json_agg(coalesce(c.name,p.part) ORDER BY p.n)
+     FROM unnest(string_to_array(known.name,' & ')) WITH ORDINALITY p(part,n)
+     LEFT JOIN genre_names a ON a.type='genre' AND a.name=p.part
+     LEFT JOIN genres c ON c.id=a.genre_id) END) AS row FROM (
    SELECT i.item_id,g.type,o.name,i.provider,i.votes,i.position,
      max(i.votes) OVER (PARTITION BY i.item_id,i.provider) AS most
    FROM item_genres i JOIN genres g ON g.id=i.genre_id
@@ -717,7 +723,9 @@ const GENRES: &str = "SELECT json_build_array(item_id,type,name,provider) AS row
  ) known WHERE votes IS NULL OR votes*10>=most
  ORDER BY item_id,votes DESC NULLS LAST,position,name";
 
-type Genre = Row<(i32, String, String, String)>;
+type Genre = Row<GenreRow>;
+/// The item, the type, the name, the provider and the parts of a joined name.
+type GenreRow = (i32, String, String, String, Option<Vec<String>>);
 type Namesake = Row<(i32, bool, bool)>;
 
 /// Whether others bear the name of an artist, and whether Last.fm's page of it
@@ -729,13 +737,34 @@ fn namesakes(found: Vec<Namesake>) -> HashMap<i32, (bool, bool)> {
         .collect()
 }
 
-/// The genres and the keywords of an item, each once.
-fn genre_lists(
-    found: Vec<(i32, String, String, String)>,
-    passed_over: bool,
-) -> (Vec<String>, Vec<String>) {
+/// The genres and the keywords of an item, each once. A joined genre goes when
+/// another source has one of its parts, and otherwise gives way to its parts.
+fn genre_lists(found: Vec<GenreRow>, passed_over: bool) -> (Vec<String>, Vec<String>) {
     let (mut genres, mut keywords) = (Vec::new(), Vec::new());
-    for (_, genre_type, name, provider) in found {
+    let single: HashSet<String> = found
+        .iter()
+        .filter(|row| row.1 != "keyword" && row.4.is_none() && !(passed_over && row.3 == "lastfm"))
+        .map(|row| row.2.to_lowercase())
+        .collect();
+    let names = found
+        .into_iter()
+        .flat_map(|(_, kind, name, provider, parts)| {
+            let names = match parts {
+                None => vec![name],
+                Some(parts)
+                    if parts
+                        .iter()
+                        .any(|part| single.contains(&part.to_lowercase())) =>
+                {
+                    Vec::new()
+                }
+                Some(parts) => parts,
+            };
+            names
+                .into_iter()
+                .map(move |name| (kind.clone(), name, provider.clone()))
+        });
+    for (genre_type, name, provider) in names {
         if provider == "lastfm" && passed_over {
             continue;
         }
@@ -891,7 +920,7 @@ struct Facts {
     texts: Vec<Text>,
     scores: Vec<Score>,
     pictures: Vec<Picture>,
-    genres: Vec<Row<(i32, String, String, String)>>,
+    genres: Vec<Genre>,
     websites: Vec<Row<(i32, String, String, String)>>,
     videos: Vec<Row<(i32, String, String, String, Option<String>, String)>>,
     releases: Vec<Row<(i32, String, Option<String>, Option<String>, Option<String>)>>,
@@ -1846,7 +1875,26 @@ async fn read(
 
 #[cfg(test)]
 mod tests {
-    use super::suits;
+    use super::{genre_lists, suits};
+
+    #[test]
+    fn a_joined_genre_gives_way_to_its_parts() {
+        let row = |name: &str, parts: &[&str]| {
+            let parts = parts.iter().map(|part| part.to_string()).collect();
+            let joined = name.contains(" & ").then_some(parts);
+            (1, "genre".into(), name.into(), "tmdb".into(), joined)
+        };
+        let joined = || row("Sci-Fi & Fantasy", &["Science Fiction", "Fantasy"]);
+        let list = |rows| genre_lists(rows, false).0;
+        assert_eq!(
+            list(vec![row("Drama", &[]), joined()]),
+            ["Drama", "Science Fiction", "Fantasy"]
+        );
+        assert_eq!(
+            list(vec![joined(), row("science fiction", &[])]),
+            ["science fiction"]
+        );
+    }
 
     #[test]
     fn a_text_is_shown_only_in_a_language_that_suits() {
