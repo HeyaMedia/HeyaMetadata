@@ -1,6 +1,11 @@
 //! The MusicBrainz API from our own copy: the requests that a client sends, on
 //! a port of its own.
-use serde_json::Value;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU16, Ordering},
+};
+
+use serde_json::{Value, json};
 
 use super::support::{Postgres, Service};
 
@@ -467,5 +472,192 @@ async fn the_public_musicbrainz_api_can_be_cached_and_has_limits() {
     assert_eq!(kept.code, 304);
     let [(name, address)] = from(8);
     assert_eq!(ask(search, &[(name, &address)]).await.code, 200);
+    running.stop().await;
+}
+
+/// Stands in for Cloudflare: it keeps what it is asked to flush, and answers
+/// with the status that it is told.
+struct Edge {
+    address: String,
+    asked: Arc<Mutex<Vec<Value>>>,
+    status: Arc<AtomicU16>,
+}
+
+impl Edge {
+    async fn start() -> Self {
+        let asked = Arc::<Mutex<Vec<Value>>>::default();
+        let status = Arc::new(AtomicU16::new(200));
+        let (book, code) = (asked.clone(), status.clone());
+        let app = axum::Router::new().route(
+            "/zones/zone/purge_cache",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: String| async move {
+                    assert_eq!(headers["authorization"], "Bearer flush-secret");
+                    let code = code.load(Ordering::Relaxed);
+                    if code == 200 {
+                        book.lock()
+                            .unwrap()
+                            .push(serde_json::from_str(&body).unwrap());
+                    }
+                    (
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        json!({"success": code == 200, "errors": []}).to_string(),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            address,
+            asked,
+            status,
+        }
+    }
+
+    /// Everything named under `what` since the last call.
+    fn named(&self, what: &str) -> Vec<String> {
+        let mut named: Vec<String> = Vec::new();
+        self.asked.lock().unwrap().retain(|body| {
+            let list = body[what].as_array();
+            let list = list.into_iter().flatten();
+            let before = named.len();
+            named.extend(list.map(|one| one.as_str().unwrap().to_owned()));
+            named.len() == before
+        });
+        named.sort();
+        named
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_answer_stays_at_the_edge_until_a_record_in_it_changes() {
+    let edge = Edge::start().await;
+    let pg = Postgres::start("256m").await;
+    let db = pg.database("metadata").await;
+    let mut service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(TREE).await;
+    for (name, value) in [
+        ("HEYA_METADATA_MUSICBRAINZ_PUBLIC", "true"),
+        ("HEYA_METADATA_WORKER", "true"),
+        ("HEYA_METADATA_CLOUDFLARE_ZONE", "zone"),
+        ("HEYA_METADATA_CLOUDFLARE_PURGE_TOKEN", "flush-secret"),
+        ("HEYA_METADATA_CLOUDFLARE_API", edge.address.as_str()),
+        ("HEYA_METADATA_PUBLIC_URL", "https://metadata.test"),
+    ] {
+        service.settings.insert(name, value.into());
+    }
+    let running = service.start("serve").await;
+    let api = running.api();
+    let held = async |path: &str| {
+        let answer = api.get(path, 200).await;
+        answer.headers["cdn-cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("max-age=31536000")
+    };
+    // A version that is new here flushes everything, once.
+    super::support::eventually("the flush for a new version", async || {
+        let mut asked = edge.asked.lock().unwrap();
+        let all = json!({"purge_everything": true});
+        let before = asked.len();
+        asked.retain(|body| *body != all);
+        (asked.len() + 1 == before).then_some(())
+    })
+    .await;
+    let artist = format!("/ws/2/artist/{}", id(1));
+    let release = format!("/ws/2/release/{}?inc=recordings+artist-credits", id(20));
+    super::support::eventually("a flush at work", async || {
+        held(&artist).await.then_some(())
+    })
+    .await;
+    assert!(held(&release).await);
+    // A new record can belong into a search, so that one holds for a short time.
+    assert!(!held("/ws/2/artist?query=ada").await);
+    let page = api.get(&format!("/catalog/{}", id(1)), 200).await;
+    let tag = page.headers["cache-tag"].to_str().unwrap().to_owned();
+    assert!(
+        page.headers["cdn-cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("max-age=604800"),
+        "a page"
+    );
+    let own = |path: &str| format!("https://metadata.test{path}");
+
+    // The change of a release is one of its artist too, but not of others.
+    let change = format!("INSERT INTO edge_changes(item_uuid) VALUES ('{}')", id(20));
+    db.sql(&change).await;
+    let files = super::support::eventually("the flush", async || {
+        let files = edge.named("files");
+        (!files.is_empty()).then_some(files)
+    })
+    .await;
+    assert!(files.contains(&own(&release)), "{files:?}");
+    // Requests that name tags leave 30 seconds apart, and the flush for the new
+    // version counts as one.
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    let tags = super::support::eventually("the flush by tag", async || {
+        let tags = edge.named("tags");
+        (!tags.is_empty()).then_some(tags)
+    })
+    .await;
+    assert!(tags.contains(&tag), "{tags:?}");
+    assert!(!files.iter().any(|file| file.contains("query=")));
+
+    // An answer from before the change can still arrive there after the flush,
+    // so what was given out lately is flushed a second time.
+    assert_eq!(db.sql("SELECT count(*) FROM edge_changes").await, "1");
+    db.sql("UPDATE edge_changes SET passed_at=passed_at-interval '3 minutes'")
+        .await;
+    let files = super::support::eventually("the second flush", async || {
+        let files = edge.named("files");
+        (!files.is_empty()).then_some(files)
+    })
+    .await;
+    assert!(files.contains(&own(&release)), "{files:?}");
+    super::support::eventually("the end of the change", async || {
+        (db.sql("SELECT count(*) FROM edge_changes").await == "0").then_some(())
+    })
+    .await;
+
+    // A change of the catalogue comes from its own list.
+    held(&artist).await;
+    db.sql(&format!(
+        "WITH n AS (UPDATE service SET last_change=last_change+1 RETURNING last_change)
+         INSERT INTO changes(id,item_uuid,action) SELECT last_change,'{}','changed' FROM n",
+        id(1)
+    ))
+    .await;
+    super::support::eventually("the flush of the artist", async || {
+        edge.named("files").contains(&own(&artist)).then_some(())
+    })
+    .await;
+
+    // When Cloudflare refuses for long, answers hold for a short time again,
+    // and what waits is not forgotten.
+    edge.status.store(500, Ordering::Relaxed);
+    db.sql(&change).await;
+    super::support::eventually("a refusal", async || {
+        running
+            .log()
+            .contains("could not flush the edge")
+            .then_some(())
+    })
+    .await;
+    assert!(!running.log().contains("flush-secret"));
+    db.sql(
+        "UPDATE edge_answers SET flush_at=now()-interval '11 minutes' WHERE flush_at IS NOT NULL",
+    )
+    .await;
+    super::support::eventually("short times", async || (!held(&artist).await).then_some(())).await;
+    assert_ne!(
+        db.sql("SELECT count(*) FROM edge_answers WHERE flush_at IS NOT NULL")
+            .await,
+        "0"
+    );
     running.stop().await;
 }

@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- Finished answers can stay at Cloudflare until a record in them changes. The service then flushes them itself. Set `HEYA_METADATA_CLOUDFLARE_ZONE` and `HEYA_METADATA_CLOUDFLARE_PURGE_TOKEN`.
+
 ## 0.1.21 - 2026-12-26
 
 ### Added

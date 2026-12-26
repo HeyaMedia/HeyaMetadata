@@ -521,6 +521,18 @@ async fn actions(req: Request, next: Next) -> Result<Response, StatusCode> {
 /// the proxy, and revalidated by their tag. Previews, pages for the operator
 /// and action states change at any moment, so none of them is stored.
 async fn page_headers(req: Request, next: Next) -> Response {
+    // The page of one record. Lists change with records that are not in them.
+    let record = req
+        .uri()
+        .path()
+        .strip_prefix("/catalog/")
+        .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+        .then(|| {
+            req.uri()
+                .path_and_query()
+                .map(|at| super::ui::public(at.as_str()))
+        })
+        .flatten();
     let get = req.method() == axum::http::Method::GET;
     let tag = req.headers().get(header::IF_NONE_MATCH).cloned();
     let (mut res, hidden, changing) = PAGE_POLICY
@@ -553,6 +565,22 @@ async fn page_headers(req: Request, next: Next) -> Response {
             "W/\"{}\"",
             hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..12])
         );
+        // A look at a page also brings its record up to date, so even one that
+        // nothing changed is asked for again after a week.
+        if let Some(address) = record
+            && crate::edge::note(&address, &body, true).await
+        {
+            parts.headers.insert(
+                "cdn-cache-control",
+                header::HeaderValue::from_static(
+                    "public, max-age=604800, stale-while-revalidate=86400, stale-if-error=604800",
+                ),
+            );
+            let tag = crate::edge::tag(&address);
+            parts
+                .headers
+                .insert("cache-tag", header::HeaderValue::from_str(&tag).unwrap());
+        }
         let fresh = tag.as_ref().is_some_and(|t| {
             t.to_str().is_ok_and(|t| {
                 t.split(',')

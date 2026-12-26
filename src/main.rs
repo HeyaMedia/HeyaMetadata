@@ -3,6 +3,7 @@ mod catalog;
 mod cli;
 mod clients;
 mod db;
+mod edge;
 mod http;
 mod items;
 mod jobs;

@@ -42,6 +42,8 @@ The service keeps everything in one PostgreSQL 18 database. All tables are in th
 | `HEYA_METADATA_LISTEN` | `127.0.0.1:3071` | HTTP listener |
 | `HEYA_METADATA_MUSICBRAINZ_LISTEN` | Off | Separate listener for the [MusicBrainz API](musicbrainz.md#answer-the-musicbrainz-api). Trusted network only |
 | `HEYA_METADATA_MUSICBRAINZ_PUBLIC` | `false` | Answer the [MusicBrainz API](musicbrainz.md#answer-the-musicbrainz-api) at the ordinary address too, for everybody, with an allowance for each visitor |
+| `HEYA_METADATA_CLOUDFLARE_ZONE` | None | Zone ID of the public address at Cloudflare, to [flush changed answers](#hold-answers-at-cloudflare) |
+| `HEYA_METADATA_CLOUDFLARE_PURGE_TOKEN` | None | Secret. API token that may purge the cache of that zone and nothing else |
 | `HEYA_METADATA_PUBLIC_URL` | None | Base address of the public site |
 | `HEYA_METADATA_CRON` | `false` | Run the scheduler in `serve` or `worker` |
 | `HEYA_METADATA_WORKER` | `false` | Run a worker in `serve` |
@@ -251,3 +253,17 @@ Run the checks from the repository root. Run `make build` before invoking a Pyth
 | `make idle` | Measure 30 minutes of idle activity in a disposable database. Set `HEYA_IDLE_SECONDS=180 HEYA_IDLE_INTERVAL=60` for a shorter run. |
 
 The Rust [edition test](../src/catalog/discography/tests.rs) uses [public release metadata](../tests/validation/editions.json.gz) extracted from the legacy cache by [deterministic sampling](../tests/validation/sample.py). It hides album IDs and compares joined edition pairs with their original MusicBrainz groups. Run `cargo test --locked -p heya-metadata legacy_edition_validation -- --nocapture` to inspect the result.
+
+## Hold answers at Cloudflare
+
+Without a flush, Cloudflare holds a finished answer for up to an hour. Set both `HEYA_METADATA_CLOUDFLARE_` settings to hold answers until a record in them changes:
+
+- Lookups and browses of the MusicBrainz API: a year.
+- Pages of one record: a week. A visit also brings a record up to date, so its page has to be asked for now and then.
+- Searches, ISRC lookups, lists and errors keep their short times.
+
+The worker flushes changed answers within seconds, and once more two minutes later. It names addresses, up to 100 in a request. Pages are named by tag, with at most two requests a minute, because all free zones of an account share a small allowance for tags. A new version of the service flushes the whole zone once, so use this only for a zone that serves nothing else.
+
+When the flush has not worked for ten minutes, new answers go back to the short times. The log then says `could not flush the edge` and why. After a success it says `Flushed the edge` and how many answers are `left`.
+
+The cache rule of the zone has to take its time from the origin. The tables `edge_answers`, `edge_changes` and `edge_state` hold only public addresses and record IDs.

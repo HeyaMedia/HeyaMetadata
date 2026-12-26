@@ -54,6 +54,7 @@ pub(crate) async fn run(
         let mut tasks = JoinSet::<Result<()>>::new();
         if worker {
             tasks.spawn(crate::jobs::work(pool.clone(), turn.clone()));
+            tasks.spawn(crate::edge::work(pool.clone(), turn.clone()));
         }
         if cron {
             tasks.spawn(crate::scheduler::run(pool.clone(), turn.clone()));

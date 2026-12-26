@@ -1722,6 +1722,7 @@ async fn latest_releases(conn: &mut PgConnection, artists: &[i32]) -> Result<()>
 
 /// Tell media servers about the changed items that one of them can know.
 async fn notify(tx: &mut Transaction<'_, Postgres>, ids: &[i32]) -> Result<()> {
+    crate::edge::changed(tx, ids).await?;
     let known: Vec<i32> = sqlx::query_scalar(
         "SELECT c.id FROM unnest($1::int[]) c(id)
          WHERE EXISTS (SELECT 1 FROM sources s WHERE s.item_id=c.id)

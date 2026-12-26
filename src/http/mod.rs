@@ -164,6 +164,11 @@ fn description(spec: &OpenApi) -> anyhow::Result<axum::routing::MethodRouter> {
 
 const DOCS: &str = "public, max-age=3600, stale-while-revalidate=86400";
 
+/// The address at which everybody reaches a path.
+pub(crate) fn public_address(path: &str) -> String {
+    ui::public(path)
+}
+
 /// Whether the caller already has the answer with this weak tag.
 pub(crate) fn matches_tag(headers: &axum::http::HeaderMap, tag: &str) -> bool {
     let bare = tag.trim_start_matches("W/");
@@ -179,6 +184,7 @@ pub(crate) fn matches_tag(headers: &axum::http::HeaderMap, tag: &str) -> bool {
 /// The website and the API. `musicbrainz` is the read-only pool of the public
 /// MusicBrainz API, when that is answered here too.
 pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Router> {
+    crate::edge::note_in(&pool);
     let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(

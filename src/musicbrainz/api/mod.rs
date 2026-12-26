@@ -10,7 +10,7 @@ use super::pg::Mirror;
 use axum::{
     Json, Router,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, request::Parts},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -49,6 +49,11 @@ const fn keep(client: &'static str, edge: &'static str) -> Keep {
 const WHOLE: Keep = keep(
     "public, max-age=300, stale-while-revalidate=86400",
     "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=86400",
+);
+/// The same while what changes is flushed at the edge.
+const HELD: Keep = keep(
+    "public, max-age=300, stale-while-revalidate=86400",
+    "public, max-age=31536000, stale-while-revalidate=86400, stale-if-error=604800",
 );
 /// A search that was cut short can find more the next time, and the next
 /// packet can bring what is missing.
@@ -362,10 +367,11 @@ impl Api {
         kind: &str,
         id: Option<&str>,
         asked: &Asked,
+        uri: &Uri,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
     ) -> Response {
-        let mut answer = match self.answer(kind, id, asked, headers, peer).await {
+        let mut answer = match self.answer(kind, id, asked, uri, headers, peer).await {
             Ok(answer) => answer,
             Err(failure) => failure.into_response(),
         };
@@ -382,6 +388,7 @@ impl Api {
         kind: &str,
         id: Option<&str>,
         asked: &Asked,
+        uri: &Uri,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
     ) -> Result<Response, Failure> {
@@ -422,11 +429,22 @@ impl Api {
             return Err(Failure::busy());
         };
         let (body, cut) = read(&mirror, kind, id, asked).await?;
-        Ok(if cut {
-            (SHORT, Json(body)).into_response()
-        } else {
-            (kept, Json(body)).into_response()
-        })
+        if cut {
+            return Ok((SHORT, Json(body)).into_response());
+        }
+        let body = body.to_string();
+        // Another record can come to belong into a search, or have the ISRC.
+        let tied = self.visitors.is_some() && kind != "isrc" && !asked.contains_key("query");
+        let address = uri
+            .path_and_query()
+            .map(|at| crate::http::public_address(at.as_str()));
+        let held = match address.filter(|_| tied) {
+            Some(address) => crate::edge::note(&address, body.as_bytes(), false).await,
+            None => false,
+        };
+        let kept = (kept.0, if held { HELD } else { WHOLE });
+        let json = [(header::CONTENT_TYPE, "application/json")];
+        Ok((kept, json, body).into_response())
     }
 }
 
@@ -466,20 +484,23 @@ async fn list(
     State(api): State<Api>,
     Path(kind): Path<String>,
     Query(asked): Query<Asked>,
+    uri: Uri,
     Peer(peer): Peer,
     headers: HeaderMap,
 ) -> Response {
-    api.respond(&kind, None, &asked, &headers, peer).await
+    api.respond(&kind, None, &asked, &uri, &headers, peer).await
 }
 
 async fn one(
     State(api): State<Api>,
     Path((kind, id)): Path<(String, String)>,
     Query(asked): Query<Asked>,
+    uri: Uri,
     Peer(peer): Peer,
     headers: HeaderMap,
 ) -> Response {
-    api.respond(&kind, Some(&id), &asked, &headers, peer).await
+    api.respond(&kind, Some(&id), &asked, &uri, &headers, peer)
+        .await
 }
 
 fn routes(pool: PgPool, visitors: Option<Arc<Mutex<HashMap<String, u32>>>>) -> Router {
