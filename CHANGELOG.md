@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.16 - 2026-12-26
+
 ### Added
 
 - MusicBrainz as searchable fields in our own copy, with hourly updates.
