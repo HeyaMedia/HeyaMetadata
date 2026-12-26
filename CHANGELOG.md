@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.23 - 2026-12-26
+
 ### Changed
 
 - Descriptions are in the language asked for, else in English, else in the original language. Without one of these there is none. Before, an item could show any language that a provider had.
