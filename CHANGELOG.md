@@ -5,7 +5,9 @@ A release moves them under its version.
 
 ## Unreleased
 
-## 0.1.25 - 2026-12-26
+## 0.1.26 - 2026-12-26
+
+Version 0.1.25 was not published.
 
 ### Added
 

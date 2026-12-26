@@ -1075,7 +1075,8 @@ mod tests {
                 let id = op["operationId"].as_str().unwrap();
                 assert!(operation_ids.insert(id), "{id}");
                 // A document's address is public, so that it can be cached anywhere.
-                if path.starts_with("/v1/documents/") {
+                // The check of a port tells only what the caller may know.
+                if path.starts_with("/v1/documents/") || path == "/v1/reach" {
                     assert!(op["security"].is_null(), "{id}");
                 } else if path.starts_with("/v1/") {
                     assert_eq!(
