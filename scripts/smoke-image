@@ -38,7 +38,7 @@ fi
 curl -fsS -H 'Host: heya.media' "http://$port/" | grep 'Browse the catalogue' >/dev/null
 docker run --rm "${run[@]}" "$image" queue-ping
 for _ in {1..30}; do
-    if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM river_job WHERE kind='probe'" | grep -x completed >/dev/null; then
+    if docker exec "$pg" psql -U postgres -Atc "SELECT state FROM heya.river_job WHERE kind='probe'" | grep -x completed >/dev/null; then
         echo "Container passed migrations, HTTP readiness and queue processing."
         exit 0
     fi
