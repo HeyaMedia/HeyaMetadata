@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.39 (2026-12-27)
+
 ### Added
 
 - `POST /v1/catalog/names` also knows artists. A Japanese or Korean artist gets the names in Latin letters that releases and MusicBrainz use.
