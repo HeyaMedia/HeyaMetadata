@@ -34,7 +34,7 @@ fn main() {
             let keyring = std::env::var_os("HEYA_METADATA_MUSICBRAINZ_KEYRING").unwrap();
             assert_eq!(std::fs::read(keyring).unwrap(), b"fixture");
         }
-        assert!(std::env::var("HEYA_METADATA_DATABASE_URL").unwrap().contains("fixture%40pg@"));
+        assert!(std::env::var("HEYA_METADATA_DATABASE_URL").unwrap().contains("fixture%40pg@database.example:"));
         assert!(std::env::var("HEYA_METADATA_TEST_OVERRIDE").is_err());
     } else {
         assert_eq!(std::env::var("HEYA_METADATA_DATABASE_URL").unwrap(), "fixture-database");
@@ -185,18 +185,28 @@ fn exercise(service: &str, mode: &str, worker: bool) {
     let output = File::create(&log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_heya-dev"));
     command.env_clear();
-    for key in [
-        "HOME",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-        "TMPDIR",
-    ] {
+    for key in ["RUSTUP_TOOLCHAIN", "TMPDIR"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
+    // A home of its own names the shared service. The tools stay in the real one.
+    let real = std::env::home_dir().unwrap();
+    for (key, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        command.env(
+            key,
+            std::env::var_os(key).unwrap_or_else(|| real.join(folder).into()),
+        );
+    }
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".config/heya-dev")).unwrap();
+    fs::write(
+        home.join(".config/heya-dev/metadata.env"),
+        "KUBE_CONTEXT=fixture\nDATABASE_HOST=database.example\n",
+    )
+    .unwrap();
     command
+        .env("HOME", home)
         .env("PATH", path)
         .env("CARGO_TARGET_DIR", &target)
         .env("CARGO_NET_OFFLINE", "true")
