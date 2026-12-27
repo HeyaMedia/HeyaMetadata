@@ -111,7 +111,7 @@ pub(super) async fn landing(
     let providers = providers.map_err(ApiError::unavailable)?;
     let sum = |kinds: &[&str]| -> i64 { kinds.iter().filter_map(|k| counts.get(*k)).sum() };
     let mut out = format!(
-        r#"<section class="home-hero"><div class="home-copy"><p class="eyebrow">Free and open source</p><h1>Your films, music and books. <span>At home.</span></h1><p>Heya is a media server for your own collection. It runs on a computer in your home and plays your films, series, music and books in one app.</p><div class="home-actions"><a class="action" href="/download#server">{}Run it in five minutes</a><a class="ghost" href="/download">{}Get the app</a></div><p class="home-note">For macOS, Windows, Linux and the browser.</p></div><img class="home-shot" src="{}" width="2000" height="1250" alt="The start page of Heya, with films, series and albums to continue" fetchpriority="high"></section>"#,
+        r#"<section class="home-hero"><div class="home-copy"><h1>Your films, music and books. <span>At home.</span></h1><p>Heya is a media server for your own collection. It runs on a computer in your home and plays your films, series, music and books in one app.</p><div class="home-actions"><a class="action" href="/download#server">{}Run it in five minutes</a><a class="ghost" href="/download">{}Get the app</a></div><p class="home-note">For macOS, Windows, Linux and the browser.</p></div><img class="home-shot" src="{}" width="2000" height="1250" alt="The start page of Heya, with films, series and albums to continue" fetchpriority="high"></section>"#,
         icon("box"),
         icon("download"),
         shot("home.webp"),
