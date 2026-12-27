@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.30 - 2026-12-27
+
 ### Added
 
 - `POST /v1/catalog/album-series` gives the series that albums are part of, such as all volumes of a compilation, from the MusicBrainz copy. Charts and prize lists are left out.
