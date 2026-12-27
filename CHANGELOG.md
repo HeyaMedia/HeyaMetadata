@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- A series that a wrong match marked as anime loses the mark when it is read again. It stays where AniDB or AniList has an entry, or where the series is Japanese, Chinese or Korean.
+
 ## 0.1.39 (2026-12-27)
 
 ### Added

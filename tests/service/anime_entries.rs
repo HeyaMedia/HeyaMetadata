@@ -619,3 +619,34 @@ async fn an_episode_without_a_place_takes_that_of_its_twin() {
         "SELECT count(*) FROM item_merges m JOIN items i ON i.uuid=m.new_uuid WHERE i.id=20";
     assert_eq!(db.sql(merged).await.trim(), "1");
 }
+
+/// A wrong match can mark a series as anime. Its own language tells, unless
+/// AniDB or AniList has an entry for it.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_series_of_another_country_is_no_anime() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE
+             VALUES(1,'show','A Show'),(2,'season','Season 1');
+         INSERT INTO shows(item_id,anime) VALUES(1,true)
+             ON CONFLICT(item_id) DO UPDATE SET anime=true;
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1);
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES(1,'show','tmdb','9')",
+    )
+    .await;
+    let read = async |language: &str| {
+        let show = json!({"id": 9, "name": "A Show", "original_language": language});
+        answer(&db, "tmdb", "9", &show.to_string()).await;
+        service.cli(&["reparse", "--provider", "tmdb"]).await;
+        db.sql("SELECT anime FROM shows WHERE item_id=1").await
+    };
+    assert_eq!(read("ja").await, "t");
+    assert_eq!(read("en").await, "f");
+    db.sql("INSERT INTO external_ids(item_id,kind,provider,value) VALUES(2,'season','anidb','10')")
+        .await;
+    assert_eq!(read("en").await, "t");
+}

@@ -942,9 +942,18 @@ async fn details(tx: &mut Tx<'_>, item: &Subject<'_>, facts: &Facts) -> Result<u
                 .await?
                 .rows_affected();
             changed += sqlx::query(
-                "UPDATE shows SET anime=anime OR $2,in_production=coalesce($3,in_production)
-                 WHERE item_id=$1 AND (anime,in_production)
-                   IS DISTINCT FROM (anime OR $2,coalesce($3,in_production))",
+                // A wrong match can have marked it. Without an entry of its own at
+                // AniDB or AniList, what is made in another language is no anime.
+                "UPDATE shows s SET anime=n.anime,in_production=n.in_production
+                 FROM (SELECT o.item_id,coalesce($3,o.in_production) AS in_production,
+                     (o.anime OR $2) AND (l.code IS NULL OR l.code IN ('ja','zh','cn','ko')
+                       OR EXISTS(SELECT FROM external_ids x WHERE x.provider IN ('anidb','anilist')
+                         AND x.item_id IN (SELECT o.item_id
+                           UNION ALL SELECT p.item_id FROM seasons p WHERE p.show_id=o.item_id)))
+                       AS anime
+                   FROM shows o LEFT JOIN terms l ON l.id=o.language_id WHERE o.item_id=$1) n
+                 WHERE s.item_id=n.item_id
+                   AND (s.anime,s.in_production) IS DISTINCT FROM (n.anime,n.in_production)",
             )
             .bind(item.id)
             .bind(matches!(detail, Detail::Anime(_)))
