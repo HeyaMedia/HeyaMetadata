@@ -101,3 +101,35 @@ async fn a_worker_that_is_still_ending_keeps_its_lock() {
     );
     worker.stop().await;
 }
+
+/// The next version changes the database first and takes over then. The old one
+/// answers until that moment, unless a change broke off or is not its own.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_version_goes_on_with_a_newer_database() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let server = service.start("serve").await;
+    let api = server.api();
+    api.get("/health/ready", 200).await;
+    db.sql(
+        "INSERT INTO heya._sqlx_migrations(version,description,success,checksum,execution_time)
+         VALUES(9999,'from tomorrow',true,'\\x00',0)",
+    )
+    .await;
+    api.get("/health/ready", 200).await;
+    service.cli(&["migrate"]).await;
+    let turn = "UPDATE heya._sqlx_migrations SET success=NOT success WHERE version=9999";
+    db.sql(turn).await;
+    api.get("/health/ready", 503).await;
+    db.sql(turn).await;
+    db.sql(
+        "UPDATE heya._sqlx_migrations SET checksum='\\x00'
+         WHERE version=(SELECT max(version) FROM heya._sqlx_migrations WHERE version<9999)",
+    )
+    .await;
+    api.get("/health/ready", 503).await;
+    server.stop().await;
+}

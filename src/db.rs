@@ -1,4 +1,4 @@
-use std::{env, time::Duration};
+use std::{collections::HashMap, env, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
@@ -8,7 +8,13 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
+/// The next version migrates the database while this one still answers, so this
+/// one goes on, and can start again, with migrations that it does not know.
+static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
+    let mut known = sqlx::migrate!("./migrations");
+    known.set_ignore_missing(true);
+    known
+});
 
 /// The schema with every table of the service. Nothing else is on the path.
 const SCHEMA: &str = "heya";
@@ -134,13 +140,15 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
     // In this order, so that another service's database is named first.
     ensure!(owner? == crate::NAME, "wrong service database");
     let installed = installed?;
+    let applied: HashMap<i64, &[u8]> = installed
+        .iter()
+        .map(|(id, hash, _)| (*id, hash.as_slice()))
+        .collect();
     ensure!(
-        MIGRATIONS
-            .iter()
-            .map(|m| (m.version, m.checksum.as_ref(), true))
-            .eq(installed
+        installed.iter().all(|(_, _, ok)| *ok)
+            && MIGRATIONS
                 .iter()
-                .map(|(id, hash, ok)| (*id, hash.as_slice(), *ok))),
+                .all(|m| applied.get(&m.version) == Some(&m.checksum.as_ref())),
         "database migrations differ from this binary"
     );
     let river = river?;
