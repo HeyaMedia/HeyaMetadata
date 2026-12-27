@@ -443,7 +443,7 @@ async fn single(
     if !catalog::may_read(pool, reader, ask.id).await? {
         return Ok(answer(404, Some("not_cached"), None));
     }
-    let detail = access::detail(pool, reader.actor, ask.id, lang)
+    let detail = access::detail(pool, reader.actor, ask.id, lang, false)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(match detail {

@@ -74,7 +74,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/catalog/{id}",
             get_with(detail, |op| {
                 open(op).id("catalogDetail").summary("Read a record")
-                    .description("Use a Heya ID or the MusicBrainz ID of an imported music record. A detail read schedules missing sections for every configured provider with a verified ID. A linked item can return 202 during its first lookup. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
+                    .description("Use a Heya ID or the MusicBrainz ID of an imported music record. A detail read schedules missing sections for every configured provider with a verified ID. A linked item can return 202 during its first lookup. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. view=head answers sooner: it has no counts, watch offers, homepage, releases, broadcast, network or season order, and only the first picture of each category. Read the rest without it. A merged record redirects to its current UUID.")
                     .response::<200, Json<Edition>>()
                     .response::<202, Json<shared::PendingDecision>>()
                     .response::<304, ()>()
@@ -231,6 +231,18 @@ struct CatalogLanguage {
     language: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
+struct RecordOptions {
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Use und for a saved untagged original.
+    language: Option<String>,
+    /// Leave it out for the whole record. head answers sooner, with what the top of a page shows.
+    view: Option<RecordView>,
+}
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum RecordView {
+    Head,
+}
+#[derive(Deserialize, JsonSchema)]
 struct EnsureOptions {
     /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
     language: Option<String>,
@@ -382,15 +394,17 @@ async fn detail(
     reader: Reader,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
-    Query(opts): Query<CatalogLanguage>,
+    Query(opts): Query<RecordOptions>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let lang = opts.lang()?;
+    let lang = lookup::read_locale(opts.language.as_deref()).ok_or_else(invalid)?;
+    let top = matches!(opts.view, Some(RecordView::Head));
+    let view = if top { "&view=head" } else { "" };
     use catalog::access::Detail;
     if !may_read(&pool, &reader, p.id).await? {
         return Err(absent());
     }
-    let found = catalog::access::detail(&pool, reader.actor, p.id, lang)
+    let found = catalog::access::detail(&pool, reader.actor, p.id, lang, top)
         .await
         .map_err(ApiError::unavailable)?;
     let item = match found {
@@ -400,7 +414,7 @@ async fn detail(
                 StatusCode::PERMANENT_REDIRECT,
                 [(
                     header::LOCATION,
-                    format!("/v1/catalog/{id}?language={lang}"),
+                    format!("/v1/catalog/{id}?language={lang}{view}"),
                 )],
             )
                 .into_response());
@@ -430,7 +444,10 @@ async fn detail(
     .map_err(ApiError::unavailable)?;
     // Two requests can share the same source revision while selecting
     // different embedded translations.
-    let tag = catalog::bulk::tag(&item, lang);
+    let mut tag = catalog::bulk::tag(&item, lang);
+    if top {
+        tag.insert_str(tag.len() - 1, "-head");
+    }
     shared::conditional(headers, tag, item, fresh)
 }
 /// Whether a read may go on. That of a record which is only a name so far asks

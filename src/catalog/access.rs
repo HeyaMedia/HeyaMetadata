@@ -19,7 +19,13 @@ pub enum Detail {
 
 /// API and CLI detail reads can start one verified linked lookup. A browser
 /// uses the same reference on its protected POST after showing a preview.
-pub async fn detail(pool: &PgPool, actor: Uuid, requested: Uuid, lang: &str) -> Result<Detail> {
+pub async fn detail(
+    pool: &PgPool,
+    actor: Uuid,
+    requested: Uuid,
+    lang: &str,
+    top: bool,
+) -> Result<Detail> {
     let item = lookup::find(pool, requested).await?;
     let Some(item) = item.filter(|item| item.uuid == requested) else {
         let gone: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -49,7 +55,12 @@ pub async fn detail(pool: &PgPool, actor: Uuid, requested: Uuid, lang: &str) -> 
             return Ok(Detail::Lookup(decision));
         }
     }
-    Ok(match read::records(pool, &[item.id], lang).await?.pop() {
+    let found = if top {
+        read::top(pool, item.id, lang).await?
+    } else {
+        read::records(pool, &[item.id], lang).await?.pop()
+    };
+    Ok(match found {
         Some(found) => Detail::Saved(Box::new(Edition {
             revision: found.revision,
             available_languages: found.languages,

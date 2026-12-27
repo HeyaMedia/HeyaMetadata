@@ -320,7 +320,7 @@ impl Catalog {
             }
             Action::Get { id } => {
                 use super::access::Detail;
-                match super::access::detail(pool, Uuid::nil(), id, lang).await? {
+                match super::access::detail(pool, Uuid::nil(), id, lang, false).await? {
                     Detail::Saved(item) => json(&*item),
                     Detail::Lookup(decision) => json(&decision),
                     Detail::Retired(Some(next)) => anyhow::bail!("record moved to {next}"),

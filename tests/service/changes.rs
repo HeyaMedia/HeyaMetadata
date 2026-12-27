@@ -121,6 +121,26 @@ async fn changes_documents_merges_and_retirements() {
         .await;
     assert_eq!(danish["record"]["title"], "Dansk titel", "{danish}");
 
+    // The head shows the same, without what takes longer to read.
+    let path = format!("/v1/catalog/{first}?language=da-DK&view=head");
+    let top = api.authenticated(&token, &path, 200).await;
+    assert_eq!(top["revision"], danish["revision"]);
+    for key in ["id", "title", "overview", "date", "genres", "ratings"] {
+        assert_eq!(top["record"][key], danish["record"][key], "{key}: {top}");
+    }
+    assert_eq!(top["record"]["counts"], json!({}), "{top}");
+    let kinds: Vec<&Value> = top["record"]["artwork"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|picture| &picture["category"])
+        .collect();
+    let mut once = kinds.clone();
+    once.dedup();
+    assert_eq!(kinds, once, "{top}");
+    api.authenticated(&token, &format!("/v1/catalog/{first}?view=other"), 400)
+        .await;
+
     // Read the whole feed one event at a time, as after a long absence.
     let mut page = changes(&api, &token, "?limit=1").await;
     let stream = page["stream_id"].as_str().unwrap().to_owned();

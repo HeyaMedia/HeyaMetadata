@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/catalog/{id}?view=head` answers with only what the top of a page shows: names, text, genres, ratings, IDs and one picture of each kind. It reads much less from the disk, so a title that nobody opened lately appears sooner.
+
 ### Fixed
 
 - A list at `/v1/charts` that is still being filled is no longer kept by caches. It could look empty for minutes after it was full.

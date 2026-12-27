@@ -216,6 +216,31 @@ struct Head {
     listed: bool,
 }
 
+/// The last and the next episode of a show. It reads every episode.
+const AIRED: &str = "
+-- Worked out on every read: a stored copy is out of date the day after.
+LEFT JOIN LATERAL (
+  SELECT (array_agg(one ORDER BY day DESC,season DESC,number DESC)
+            FILTER (WHERE day<=current_date))[1] AS previous_episode,
+         (array_agg(one ORDER BY day,season,number)
+            FILTER (WHERE day>current_date))[1] AS next_episode
+  FROM (
+    SELECT known.day,s.number AS season,e.number,json_build_object(
+      'season',s.number,'number',e.number,'title',x.title,'date',x.date,
+      -- The show's hour in its own time zone, on the day of the episode.
+      'airstamp',coalesce(e.airs_at,
+        CASE WHEN sh.air_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          THEN (known.day+sh.air_time::time) AT TIME ZONE sh.timezone END)) AS one
+    FROM seasons s JOIN episodes e ON e.season_id=s.item_id JOIN items x ON x.id=e.item_id
+    -- A date may name no day, such as one with a month of zero.
+    CROSS JOIN LATERAL (SELECT CASE WHEN length(x.date)=10
+      AND pg_input_is_valid(x.date,'date') THEN x.date::date END AS day) known
+    WHERE s.show_id=sh.item_id AND s.number>0 AND known.day IS NOT NULL
+  ) listed
+) aired ON true";
+const NOT_AIRED: &str = "
+LEFT JOIN LATERAL (SELECT NULL::json AS previous_episode,NULL::json AS next_episode) aired ON true";
+
 const HEADS: &str = concat!(
     "
 SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.date,i.popularity,
@@ -270,26 +295,7 @@ LEFT JOIN releases r ON r.item_id=i.id
 LEFT JOIN songs so ON so.item_id=i.id
 LEFT JOIN works w ON w.item_id=i.id
 LEFT JOIN books b ON b.item_id=i.id
--- Worked out on every read: a stored copy is out of date the day after.
-LEFT JOIN LATERAL (
-  SELECT (array_agg(one ORDER BY day DESC,season DESC,number DESC)
-            FILTER (WHERE day<=current_date))[1] AS previous_episode,
-         (array_agg(one ORDER BY day,season,number)
-            FILTER (WHERE day>current_date))[1] AS next_episode
-  FROM (
-    SELECT known.day,s.number AS season,e.number,json_build_object(
-      'season',s.number,'number',e.number,'title',x.title,'date',x.date,
-      -- The show's hour in its own time zone, on the day of the episode.
-      'airstamp',coalesce(e.airs_at,
-        CASE WHEN sh.air_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
-          THEN (known.day+sh.air_time::time) AT TIME ZONE sh.timezone END)) AS one
-    FROM seasons s JOIN episodes e ON e.season_id=s.item_id JOIN items x ON x.id=e.item_id
-    -- A date may name no day, such as one with a month of zero.
-    CROSS JOIN LATERAL (SELECT CASE WHEN length(x.date)=10
-      AND pg_input_is_valid(x.date,'date') THEN x.date::date END AS day) known
-    WHERE s.show_id=sh.item_id AND s.number>0 AND known.day IS NOT NULL
-  ) listed
-) aired ON true
+{aired}
 LEFT JOIN terms status ON status.id=coalesce(m.status_id,sh.status_id)
 LEFT JOIN terms language
   ON language.id=coalesce(m.language_id,sh.language_id,psh.language_id,esh.language_id,
@@ -820,11 +826,10 @@ pub(crate) async fn genres(
         .collect())
 }
 
-/// Everything of an item but its links. One statement and so one trip: the
-/// database can be far away, and a trip takes longer than any of these parts.
-static FACTS: LazyLock<String> = LazyLock::new(|| {
-    let parts = [
-        part("heads", HEADS),
+/// What the top of a page shows of an item.
+fn head_parts(aired: &str) -> Vec<String> {
+    vec![
+        part("heads", &HEADS.replace("{aired}", aired)),
         part(
             "external",
             "SELECT json_build_array(item_id,provider,value) AS row FROM external_ids
@@ -861,6 +866,14 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
             "genres",
             GENRES,
         ),
+    ]
+}
+
+/// Everything of an item but its links. One statement and so one trip: the
+/// database can be far away, and a trip takes longer than any of these parts.
+static FACTS: LazyLock<String> = LazyLock::new(|| {
+    let mut parts = head_parts(AIRED);
+    parts.extend([
         part(
             "websites",
             "SELECT json_build_array(item_id,type,url,provider) AS row FROM websites
@@ -902,8 +915,17 @@ static FACTS: LazyLock<String> = LazyLock::new(|| {
                  WHERE m.item_id=ANY($1) AND m.number<0))
              ORDER BY n.episode_id,n.ordering,n.season,n.number",
         ),
-    ];
+    ]);
     format!("SELECT json_build_object({})", parts.join(","))
+});
+
+/// Only the top. A record that nobody opened lies on the disk, and each block
+/// that is not read saves time.
+static TOP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT json_build_object({})",
+        head_parts(NOT_AIRED).join(",")
+    )
 });
 
 /// A row of a part that has no names for its columns.
@@ -921,10 +943,15 @@ struct Facts {
     scores: Vec<Score>,
     pictures: Vec<Picture>,
     genres: Vec<Genre>,
+    #[serde(default)]
     websites: Vec<Row<(i32, String, String, String)>>,
+    #[serde(default)]
     videos: Vec<Row<(i32, String, String, String, Option<String>, String)>>,
+    #[serde(default)]
     releases: Vec<Row<(i32, String, Option<String>, Option<String>, Option<String>)>>,
+    #[serde(default)]
     offers: Vec<Offer>,
+    #[serde(default)]
     numbers: Vec<Row<(i32, String, i32, String, String)>>,
     lastfm: Vec<Row<(i32, bool, bool)>>,
 }
@@ -985,6 +1012,9 @@ pub(crate) async fn recent(
 }
 
 async fn targets(pool: &PgPool, ids: &[i32], language: &str) -> Result<HashMap<i32, Target>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     Ok(sqlx::query_as::<_, Target>(TARGETS)
         .bind(ids)
         .bind(language)
@@ -1009,7 +1039,21 @@ pub(super) async fn faces(pool: &PgPool, ids: &[i32], language: &str) -> Result<
 /// The records of these items in one language, in the order asked. Unknown
 /// items are left out.
 pub(crate) async fn records(pool: &PgPool, items: &[i32], language: &str) -> Result<Vec<Stored>> {
-    read(pool, items, language, None).await
+    read(pool, items, language, None, Depth::Whole).await
+}
+
+/// How much of a record is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Depth {
+    Whole,
+    /// Without links and what is worked out from them, and with the first
+    /// picture of each kind.
+    Top,
+}
+
+/// The top of a record: what a page shows first.
+pub(super) async fn top(pool: &PgPool, item: i32, language: &str) -> Result<Option<Stored>> {
+    Ok(read(pool, &[item], language, None, Depth::Top).await?.pop())
 }
 
 /// The same, with what the links in them show of the items they point to.
@@ -1019,7 +1063,7 @@ pub(super) async fn records_and_faces(
     language: &str,
 ) -> Result<(Vec<Stored>, Faces)> {
     let mut faces = Faces::new();
-    let records = read(pool, items, language, Some(&mut faces)).await?;
+    let records = read(pool, items, language, Some(&mut faces), Depth::Whole).await?;
     Ok((records, faces))
 }
 
@@ -1028,18 +1072,29 @@ async fn read(
     items: &[i32],
     language: &str,
     faces: Option<&mut Faces>,
+    depth: Depth,
 ) -> Result<Vec<Stored>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let facts = sqlx::query_scalar::<_, Json<Facts>>(AssertSqlSafe(FACTS.as_str()))
+    let statement = match depth {
+        Depth::Whole => FACTS.as_str(),
+        Depth::Top => TOP.as_str(),
+    };
+    let facts = sqlx::query_scalar::<_, Json<Facts>>(AssertSqlSafe(statement))
         .bind(items)
         .fetch_one(pool);
-    let edges = sqlx::query_as::<_, Edge>(EDGES)
-        .bind(items)
-        .bind(LISTED)
-        .bind(&super::music::SPECIAL_PURPOSE[..])
-        .fetch_all(pool);
+    let edges = async {
+        if depth == Depth::Top {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, Edge>(EDGES)
+            .bind(items)
+            .bind(LISTED)
+            .bind(&super::music::SPECIAL_PURPOSE[..])
+            .fetch_all(pool)
+            .await
+    };
     let (Json(facts), edges) = tokio::try_join!(facts, edges)?;
     let Facts {
         heads,
@@ -1263,6 +1318,10 @@ async fn read(
                 ),
             )
         });
+
+        if depth == Depth::Top {
+            artwork.dedup_by(|next, kept| next.1.category == kept.1.category);
+        }
 
         let mut ids = claims(
             external
