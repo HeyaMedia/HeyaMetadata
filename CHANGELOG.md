@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.33 (2026-12-27)
+
 ### Added
 
 - The front page shows what Heya is, with pictures, how to run it, and what does not work yet.
