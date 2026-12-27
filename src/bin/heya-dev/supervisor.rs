@@ -146,6 +146,11 @@ async fn ready(launch: &Launch, binary: &Path) -> bool {
 async fn migrate(launch: &Launch, binary: &Path) -> Result<()> {
     println!("[dev] Applying pending migrations of {}", launch.name);
     let mut command = launch.command(binary);
+    if launch.committed()
+        && let Some(last) = launch.last_migration()
+    {
+        command.env("HEYA_DEVELOPMENT_MIGRATIONS", last.to_string());
+    }
     let done = ManagedChild::spawn(command.arg("migrate"))
         .context("start migrations")?
         .wait()
@@ -208,7 +213,9 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
     let mut seen = None;
     let mut readiness = None;
     // Only the start applies migrations. One that is still being written must
-    // not reach the database with the next save.
+    // not reach the database with the next save. A copy of commits has none of
+    // those, so there a later one is applied too when no server runs that it
+    // could disturb.
     let mut fresh = true;
     loop {
         let current = snapshot(launch)?;
@@ -221,7 +228,8 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
         if let Some((check_at, first_check)) = readiness
             && Instant::now() >= check_at
         {
-            if std::mem::take(&mut fresh)
+            let stopped = first_check && launch.committed() && app.is_none();
+            if (std::mem::take(&mut fresh) || stopped)
                 && !ready(launch, binary).await
                 && let Err(error) = migrate(launch, binary).await
             {
@@ -239,8 +247,13 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
             } else {
                 if first_check {
                     println!(
-                        "[dev] The database is not ready for this build of {}. The previous one keeps running. Restart this command to apply new migrations.",
-                        launch.name
+                        "[dev] The database is not ready for this build of {}. {} Restart this command to apply new migrations.",
+                        launch.name,
+                        if app.is_some() {
+                            "The previous one keeps running."
+                        } else {
+                            "No server runs."
+                        }
                     );
                 }
                 readiness = Some((Instant::now() + Duration::from_secs(5), false));

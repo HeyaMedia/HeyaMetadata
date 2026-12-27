@@ -221,6 +221,25 @@ impl Launch {
             .join(self.name))
     }
 
+    /// Whether the workspace is a copy of commits, as `scripts/production` of the
+    /// server makes it. No migration in it is still being written.
+    pub fn committed(&self) -> bool {
+        self.app_env
+            .get(std::ffi::OsStr::new("HEYA_DEVELOPMENT_COMMITTED"))
+            .is_some_and(|value| value == "true")
+    }
+
+    /// The number of the last migration in the workspace.
+    pub fn last_migration(&self) -> Option<i64> {
+        std::fs::read_dir(self.packages.first()?.join("migrations"))
+            .ok()?
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                name.strip_suffix(".sql")?.split_once('_')?.0.parse().ok()
+            })
+            .max()
+    }
+
     pub fn command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         command
