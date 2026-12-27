@@ -1,6 +1,8 @@
 # Providers and rate limits
 
-[Setup](../README.md) · [Request spacing](#request-spacing) · [Quotas and recovery](#quotas-and-recovery)
+This reference lists the sources of the catalog, the keys that they need, and how the service keeps their limits.
+
+[Setup](../README.md#get-it-running) · [Worker configuration](#worker-configuration) · [Request spacing](#request-spacing) · [Quotas and recovery](#quotas-and-recovery)
 
 ## Worker configuration
 
@@ -13,9 +15,9 @@ Supply secrets to workers through the deployment secret manager. Never place tok
 | [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API), [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive/API) | One MusicBrainz start per 1.1 seconds across replicas. Artwork reads JSON indexes only. Archive transfers consume separate attempts. |
 | Optional stores | `HEYA_METADATA_ENABLED=apple,deezer,wikidata,openopus,kitsu,anilist` enables the listed adapters. Discogs uses `HEYA_METADATA_DISCOGS_TOKEN` and Last.fm uses `HEYA_METADATA_LASTFM_KEY`. |
 | [TIDAL](https://developer.tidal.com/documentation/api-sdk/api-sdk-authorization), [Spotify](https://developer.spotify.com/documentation/web-api/tutorials/client-credentials-flow) | Set `HEYA_METADATA_TIDAL_CLIENT_ID` and `HEYA_METADATA_TIDAL_CLIENT_SECRET`, or the corresponding `HEYA_METADATA_SPOTIFY_CLIENT_ID` and `HEYA_METADATA_SPOTIFY_CLIENT_SECRET`. Artist and album data use direct MusicBrainz URL relations. With both Spotify settings absent, the worker verifies known artist, album and track links through [Spotify oEmbed](https://developer.spotify.com/documentation/embeds/reference/oembed) and adds the title as a search alias. A partial credential pair disables automatic Spotify jobs. The worker never switches modes after a provider error. It keeps audio previews, embedded HTML and Spotify artwork out of catalog records. |
-| Anime detail | `HEYA_METADATA_ANIDB_CLIENT` is the registered lowercase client name for AniDB HTTP API version 1. Its endpoint uses plain HTTP and receives only the client name, version and anime ID. Every AniDB request sends the user agent `heya-media/1.0 anidb-titles-sync`, which our allowance is tied to. MyAnimeList uses `HEYA_METADATA_MAL_CLIENT_ID`. Kitsu and AniList need their individual opt-ins. |
+| Anime detail | `HEYA_METADATA_ANIDB_CLIENT` is the registered lowercase client name for AniDB HTTP API version 1. Its endpoint uses plain HTTP and receives only the client name, version and anime ID. Every AniDB request sends the user agent `heya-media/1.0 anidb-titles-sync`. MyAnimeList uses `HEYA_METADATA_MAL_CLIENT_ID`. Kitsu and AniList need their individual opt-ins. |
 | [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and `HEYA_METADATA_ACOUSTID_USER_KEY`. See [AcoustID keys](#acoustid-keys). |
-| Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalogue ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
+| Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalog ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
 | Playback | `HEYA_METADATA_YOUTUBE_API_KEY` enables video search. Include `deezer` in `HEYA_METADATA_ENABLED` for short previews. |
 
 TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the kept TVDB series answer for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
@@ -43,7 +45,7 @@ TVDB, TIDAL and Spotify login requests each count as one charged call. Generated
 
 After a play request, the [worker](../src/movies/video.rs) checks up to eight YouTube matches for artist, title, version, duration, channel and availability. It reuses matches for 14 days and misses for one day. An [embed refusal](https://developers.google.com/youtube/iframe_api_reference#onError) is still possible. The browser streams directly from YouTube or Deezer.
 
-Deezer preview addresses are signed and expire. Heya keeps Deezer's album answer and uses its addresses for five minutes. Playback does not publish a catalogue revision.
+Deezer preview addresses are signed and expire. Heya keeps Deezer's album answer and uses its addresses for five minutes. Playback does not publish a catalog revision.
 
 ## Recording text lookups and store fallback
 
@@ -76,13 +78,15 @@ An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops
 
 Store entries with the same ISRC are one song. Entries with the same artist, title, version and duration are also one song. Exactly one song can bind. A request without a duration or artist only returns candidates.
 
-A store release becomes a MusicBrainz release when an ID, a web address or an ISRC proves it, unless its songs speak against it: another number of songs, or more than half of the lengths (for a single, its length) more than a tenth apart, and at least 3 seconds. The number is the store's own: a list that stops early says nothing about it. The store's edition and date stay where MusicBrainz names none.
+A store release becomes a MusicBrainz release when an ID, a web address or an ISRC proves it, unless its songs speak against it. They do when the number of songs differs. They also do when more than half of the lengths differ by more than a tenth and at least 3 seconds. For a single, its one length decides. A list of songs that stops early does not count as another number. The store's edition and date stay where MusicBrainz names none.
 
 `part-releases` takes a store release out of a MusicBrainz release it should not have joined, from its kept answer. `shop-dates` notes the store's date on releases that have none. Both write what stood before to a file.
 
 A MusicBrainz recording found by ISRC must meet the same rules. Several agreeing recordings become candidates. If MusicBrainz returns recordings and none agree, a person must choose among them. An unknown ISRC leaves the Deezer song.
 
-A Deezer number (`hints.clue`) or an ISRC (`hints.isrc`) from the files is stronger than a name. The record it leads to is the answer when title and version agree and the length is within 3 seconds, whoever is credited. `(Original Mix)` and `(prod. …)` do not count as part of the title here. MusicBrainz is still searched by name first. An ISRC is looked up in MusicBrainz, then at Deezer. If several recordings with that ISRC fit, a person chooses. If the files hold both and the Deezer record has another ISRC, the artist must agree too. A number that does not fit changes nothing.
+A Deezer number (`hints.clue`) or an ISRC (`hints.isrc`) from the files is stronger than a name. The record that it leads to is the answer when title and version agree and the length is within 3 seconds, whoever is credited. `(Original Mix)` and `(prod. …)` do not count as part of the title here.
+
+MusicBrainz is still searched by name first. An ISRC is looked up in MusicBrainz, then at Deezer. If several recordings with that ISRC fit, a person chooses. If the files hold both and the Deezer record has another ISRC, the artist must agree too. A number that does not fit changes nothing.
 
 Searches send the artist and title under the client name `MetadataClient/1.0`. They use the normal gates and budgets. Apple searches use the US store.
 
@@ -94,7 +98,9 @@ Searches send the artist and title under the client name `MetadataClient/1.0`. T
 
 All workers sharing PostgreSQL share [start times](../src/movies/worker.rs) and [budgets](../src/budget.rs). Account for other applications, databases, IP addresses and credentials drawing on the same upstream allowance. A cache hit costs no HTTP call.
 
-Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. A worker runs at most 16 requests at once. Each provider allows one request at a time, and TMDB two. Each request has at most three attempts. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
+Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. A worker runs at most 16 requests at once. Each provider allows one request at a time, except TMDB with two and Deezer with four.
+
+Each request has at most three attempts. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
 
 A failed request can be asked again after 15 minutes. An unusable answer can be asked for again after a day, and AniDB after a day for any failure. The `source fetch failed` warning names the provider, the kind, the error code and why an answer was unusable.
 
@@ -104,11 +110,26 @@ A detail read or successful publication queues missing sections for every config
 
 Successful lookups and confirmed misses normally stay fresh for 24 hours. Searches stay fresh for 7 days, and AcoustID answers for 90 days. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 60 seconds.
 
-Shared provider budgets reserve one start before work begins, including retries. AniDB defaults to 150 per rolling 24 hours, OMDb to 1,000, YouTube to 90 searches per rolling 24 hours, and Last.fm to 50,000 per UTC calendar month. Inspect `/stats` or `make meta ARGS='stats --json'`. For example, `make meta ARGS='budget omdb 800'` sets a smaller local allowance without resetting usage. For a paid key with a 500,000 request allowance, run `make meta ARGS='budget omdb 500000'` once per database. Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. A spent allowance stops new calls. Queued requests wait until capacity returns.
+Shared provider budgets reserve one start before work begins, including retries.
+
+| Provider | Default allowance | Period |
+| --- | ---: | --- |
+| AniDB | 150 | Rolling 24 hours |
+| OMDb | 1,000 | Rolling 24 hours |
+| YouTube searches | 90 | Rolling 24 hours |
+| Last.fm | 50,000 | Calendar month in UTC |
+
+`/stats` and `heya-metadata stats --json` show the usage. `heya-metadata budget omdb 800` sets another allowance. Set it once for each database, for example for a paid key.
+
+Changing the allowance preserves recent usage and the shared request interval. Allow headroom for other applications and traffic before migration. A spent allowance stops new calls. Queued requests wait until capacity returns.
 
 Inspect `interval_ms`, `slots`, `cooldown_seconds`, `quota_period`, `quota_used`, `quota_limit`, `quota_remaining` and `next_credit_seconds` in `/stats`. The next credit can expire before usage falls below a newly lowered limit. Reservations survive worker crashes.
 
-[The HTTP adapter](../src/movies/provider.rs) accepts Retry-After seconds or an HTTP date, with a fallback of 60 seconds and a maximum of 2,147,483,647 seconds. HTTP 429 extends the provider cooldown. So does a 503 with Retry-After, or any 503 from MusicBrainz, Cover Art Archive or LRCLIB. The 503 delay is at least 15, 120 and 300 seconds on consecutive attempts. Generic transient failures only delay that resource by 15 then 120 seconds. Rejected credentials pause the provider until an operator resumes it, with a warning in the log. A provider without a key is never paused by a 401 or 403. One such answer only concerns its request, which is sent again twice, 5 minutes apart. After three different requests in a row the provider rests for 5 minutes, then twice as long each time, up to 6 hours. The requests keep their place.
+[The HTTP adapter](../src/movies/provider.rs) accepts Retry-After seconds or an HTTP date, with a fallback of 60 seconds and a maximum of 2,147,483,647 seconds.
+
+HTTP 429 extends the provider cooldown. So does a 503 with Retry-After, or any 503 from MusicBrainz, Cover Art Archive or LRCLIB. The 503 delay is at least 15, 120 and 300 seconds on consecutive attempts. Generic transient failures only delay that resource by 15 then 120 seconds. Rejected credentials pause the provider until an operator resumes it, with a warning in the log.
+
+A provider without a key is never paused by a 401 or 403. One such answer only concerns its request, which is sent again twice, 5 minutes apart. After three different requests in a row the provider rests for 5 minutes, then twice as long each time, up to 6 hours. The requests keep their place.
 
 [Response classification](../src/movies/provider/normalize.rs) also handles Last.fm code 29, Deezer code 4, OMDb quota exhaustion and AniDB XML errors. A confirmed AniDB ban, and OMDb's `Request limit reached!`, close the gate as described under [bans and daily limits](#bans-and-daily-limits). The [title downloader](../src/catalog/anime/titles.rs) checks the gate and reserves one daily attempt before transfer. Successful Discogs and AniList responses with zero remaining can both publish data and close their gate. Spotify's explicit QUOTA_EXCEEDED response parks the affected request.
 
@@ -148,7 +169,9 @@ Operators must supply new and revised editions. No provider token or recurring f
 
 ## Request spacing
 
-The table gives the [default minimum interval](../migrations/0001_tables.sql) between worker starts. TMDB has two concurrent slots. Other providers have one. The provider notes reflect the December 2026 review. Check your account and response headers before changing a limit. **Reported** figures come from secondary sources. **Unknown** means no reliable numeric allowance was found for that endpoint.
+The table gives the default minimum interval between worker starts. TMDB has two concurrent slots and Deezer has four. Other providers have one.
+
+The provider notes reflect the December 2026 review. Check your account and response headers before changing a limit. **Reported** figures come from secondary sources. **Unknown** means no reliable numeric allowance was found for that endpoint.
 
 ### Anime and episode mapping
 
@@ -175,15 +198,16 @@ The table gives the [default minimum interval](../migrations/0001_tables.sql) be
 
 TVDB names the episodes of a series in its original language. When a read in
 another language meets an episode that only TVDB describes, the service requests
-`series/{id}/episodes/default/{language}`, one request for each page of 500. Each
-page is its own saved source under the TVDB limits. The names and overviews
+`series/{id}/episodes/default/{language}`, one request for each page of 500.
+
+Each page is its own saved source under the TVDB limits. The names and overviews
 become a language variant of the same episode record. An episode without a
 translation keeps the original text. A saved page is requested again after it
 expires. TMDB-backed records are not changed.
 
 TMDB episode records can name a TVDB episode ID that users entered by hand. The
-service does not claim the ID when the series' saved TVDB episode with that ID
-differs in both title and air date by more than a day. Projecting such a record
+service compares it with the saved TVDB episode of that ID. It does not claim the
+ID when the title differs and the air dates are more than a day apart. Projecting such a record
 removes an ID claimed earlier, unless a TVDB source describes the record.
 
 ### Music and storefronts
@@ -194,7 +218,7 @@ removes an ID claimed earlier, unless a TVDB source describes the record.
 | Cover Art Archive (`coverart`) | 1.1 s | The [CAA API](https://musicbrainz.org/doc/Cover_Art_Archive/API#Rate_limiting_rules) states no active rate rules at the CAA origin but lists 503 as a possible refusal. Downstream [Internet Archive](https://archive.org/developers/) limits are unknown. Heya charges each continuation separately. |
 | AcoustID (`acoustid`) | 1.1 s | [Public service](https://acoustid.org/webservice#rate-limiting) **3/s per user** for noncommercial access, with extra service-wide load protection. HTTP 429 or error 14 calls for increasing backoff. Heya supports a single authorized user scope. A user key is also required from 1 January 2027 UTC. [Commercial plans](https://acoustid.biz/) have separate allowances. |
 | Apple iTunes Search and Lookup (`apple`) | 3.2 s | [iTunes Search API](https://performance-partners.apple.com/search-api) publishes **about 20/min**, subject to change. Apply this conservatively to [Lookup](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/LookupExamples.html). No separate Lookup allowance or scope was verified. Heya allows 18.75/min on average. |
-| Deezer (`deezer`) | 1.1 s | **Reported** historical [50 requests/5 s per IP](https://stackoverflow.com/questions/28264392/does-the-deezer-api-request-quota-applies-by-url-or-oauth-token/28278457). The [official reference](https://developers.deezer.com/api) requires login. Check [quota error 4](https://github.com/miraclx/freyr-js/issues/32) in the JSON body. Current numeric allowance unconfirmed. |
+| Deezer (`deezer`) | 0.25 s | **Reported** historical [50 requests/5 s per IP](https://stackoverflow.com/questions/28264392/does-the-deezer-api-request-quota-applies-by-url-or-oauth-token/28278457). The [official reference](https://developers.deezer.com/api) requires login. Check [quota error 4](https://github.com/miraclx/freyr-js/issues/32) in the JSON body. Current numeric allowance unconfirmed. |
 | Discogs (`discogs`) | 1.4 s | **Reported** [60/min authenticated and 25/min anonymous](https://apis.io/apis/discogs/discogs-database-api/), historically [per source IP](https://stackoverflow.com/questions/56686348/my-browser-based-js-api-client-works-but-seems-very-slow-to-process-requests-w). Check the [official guide](https://www.discogs.com/developers/#page:home,header:home-rate-limiting) for changes. Heya requires a token, averaging up to 42.86/min. Prefer actual [budget headers](https://pypi.org/project/discogs-sdk/0.6.0/) `X-Discogs-Ratelimit`, `-Used` and `-Remaining`. |
 | Last.fm (`lastfm`) | 1.1 s | [Terms §4.4](https://www.last.fm/api/tos#4.4) limit the operator to **600 requests in any rolling 5 min** (2/s average) **and 50,000 per calendar month**, aggregated across controlled accounts, keys and apps unless separately agreed in writing. [Error 29](https://www.last.fm/api/errorcodes) also signals short-term IP throttling. |
 | Spotify (`spotify`) | 1.2 s | **Unknown numeric thresholds.** [Personal](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) quotas span a developer account's apps and endpoint groups. Both short-term throttling and quota exhaustion can return 429. For `error.reason=QUOTA_EXCEEDED`, suspend affected calls and avoid automatic retries. [Business](https://developer.spotify.com/business/documentation/web-api/concepts/rate-limits-business) also has endpoint-specific limits. Honor `Retry-After`. The current guides give no universal fixed window. |
@@ -204,7 +228,7 @@ removes an ID claimed earlier, unless a TVDB source describes the record.
 
 ### Optional recommendation sources
 
-ListenBrainz, Apple Music catalogue views and Trakt start at 1,100 ms with one request at a time. These are local pacing choices. Last.fm similarity uses the existing Last.fm allowance. TMDB similar titles and AniList recommendations are included in the detail request. Pauses and cooldowns apply to new requests. Reading recommendations and opening graphs never fetch upstream data.
+ListenBrainz, Apple Music catalog views and Trakt start at 1,100 ms with one request at a time. These are local pacing choices. Last.fm similarity uses the existing Last.fm allowance. TMDB similar titles and AniList recommendations are included in the detail request. Pauses and cooldowns apply to new requests. Reading recommendations and opening graphs never fetch upstream data.
 
 ## Provider slots and publication
 

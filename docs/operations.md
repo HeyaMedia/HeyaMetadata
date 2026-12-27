@@ -1,8 +1,9 @@
-# Running Heya Metadata
+# Run the service
 
-[Local setup](../README.md) · [Provider settings](providers.md) · [MusicBrainz](musicbrainz.md) · [Verification](#verification)
+This guide covers the operation of your own Heya Metadata service: roles, settings, schedules, backups and commands.
+The [README](../README.md#get-it-running) starts one on your computer. [Providers](providers.md) covers the keys, and [MusicBrainz](musicbrainz.md) covers the mirror.
 
-[Service roles](#service-roles) · [Database](#database) · [Settings](#settings) · [Schedules](#schedules) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings)
+[Service roles](#service-roles) · [Database](#database) · [Settings](#settings) · [Container](#container) · [Schedules](#schedules) · [Backup and restore](#backup-and-restore) · [Image cache](#image-cache) · [Operator commands](#operator-commands) · [Anime mappings](#anime-mappings) · [Cloudflare](#hold-answers-at-cloudflare)
 
 ## Service roles
 
@@ -20,9 +21,11 @@ heya-metadata worker
 
 Other combinations include `serve --cron` with a separate worker and `worker --cron` with a separate HTTP server. `HEYA_METADATA_CRON=true` enables cron inside either role. `HEYA_METADATA_WORKER=true` adds a worker to HTTP. Only processes running a worker need provider credentials. SIGINT or SIGTERM stops dispatch, drains requests and gives the worker 15 seconds to finish before cancelling remaining work.
 
-For local development, `make dev` runs the watched loopback catalogue with cron enabled. Start `make worker` separately. Set `HEYA_METADATA_CRON=false` on the watched process to split it out with `make cron`. Use `make all-in-one` to run all roles together without a watcher. These Make targets always point to local Compose.
+Run the binary or the [container](#container) for a deployment. The Make targets always use the development database.
+The default listener is `127.0.0.1:3071`. Set `HEYA_METADATA_LISTEN` to change it, and `HEYA_METADATA_PUBLIC_URL` to set the base of shared links.
 
-For deployment, run the binary directly. The workspace Make targets select the development database. The default listener is `127.0.0.1:3071`. Set `HEYA_METADATA_LISTEN` to override it and `HEYA_METADATA_PUBLIC_URL` to set the base for shared links. Terminate TLS at the network boundary and keep health, stats and docs on a trusted network. Only the operator can review editions and read the evidence tabs. The operator sends requests from the server itself to a loopback address, without proxy forwarding headers.
+The service speaks HTTP only. Put a proxy with TLS in front of it, and keep health, stats and docs on a trusted network.
+Only the operator can review editions and read the evidence tabs. The operator sends requests from the server itself to a loopback address, without proxy forwarding headers.
 
 Use `/health/live` for HTTP, `/health/ready` for database and migration checks, and `/stats` for provider and queue activity. Use `--log-json` for structured logs and `RUST_LOG` for filtering.
 
@@ -67,11 +70,16 @@ docker run --rm --env-file "$HEYA_ENV_FILE" -p 127.0.0.1:3071:3071 "$image" serv
 
 Pass `worker` or `cron` in place of `serve` for separate processes, or use `serve --worker --cron` to run them together. Configure [provider credentials](providers.md) on workers.
 
-`serve` also serves the catalogue website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare. Visitors can play, preview and load details. These actions accept the requested host's origin and the origin of `HEYA_METADATA_PUBLIC_URL`. Each visitor has a per-minute allowance, and crawlers cannot start them. An address without a token may have 3,000 new documents made a minute; set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that. Forwarding headers count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`; `cf-connecting-ip` counts only when that address is Cloudflare's. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges. All `/v1` routes still require an installation token.
+### Public website
+
+`serve` also serves the catalog website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare.
+
+- **Visitors** can play, preview and load details. Each visitor has an allowance for each minute, and crawlers cannot start these actions. The actions accept the origin of the requested host and that of `HEYA_METADATA_PUBLIC_URL`.
+- **Documents:** An address without a token may have 3,000 new documents made a minute. Set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that.
+- **Forwarding headers** count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`. `cf-connecting-ip` counts only when that address belongs to Cloudflare. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges.
+- **API:** The `/v1` routes need an installation token, except [documents](api.md#many-questions-at-once-whole-documents) and the [reach check](api.md#check-an-address-from-outside).
 
 Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
-
-For a native development build, run `docker build -t heya-metadata:local .` and `scripts/smoke-image heya-metadata:local`. The smoke test creates a disposable database, verifies the embedded OpenAPI document, applies migrations and checks readiness and queue processing.
 
 ## Schedules
 
@@ -85,7 +93,11 @@ heya-metadata cron pause refresh
 heya-metadata cron resume refresh
 ```
 
-Schedules use five UTC cron fields. `set` enables the schedule from its next slot. `pause` leaves queued jobs intact. `run` queues a manual run even if paused and preserves the next slot. `once` checks all due slots then exits. A standalone scheduler never performs provider work. At least one River worker must be running to execute tasks.
+Schedules use five UTC cron fields.
+
+`set` enables the schedule from its next slot. `pause` leaves queued jobs intact. `run` queues a manual run even if paused and preserves the next slot. `once` checks all due slots, then exits.
+
+A standalone scheduler never does provider work. At least one worker must run to execute the tasks.
 
 | Task | Default UTC schedule | Initial state | Work |
 | --- | --- | --- | --- |
@@ -97,15 +109,40 @@ Schedules use five UTC cron fields. `set` enables the schedule from its next slo
 | `anime_collections` | `50 * * * *` | Enabled | Read new [AniList relations](api.md#viewing-orders) and bring the anime collections up to date |
 | `musicbrainz_sync` | `25 * * * *` | Paused | Import the hourly packets that the feed has |
 | `musicbrainz_snapshot` | `40 2 * * 0` | Paused | Reconcile the loaded mirror with a full export on Sunday. Can download many GB |
-| `artist_join` | `*/2 * * * *` | Enabled | Join the store artists that `~/.cache/heya/import/artist-merge-before/pairs.tsv` lists to their MusicBrainz records, 20 a run. A join cannot be undone by the service: the rows go to a file beside the list, with `restore.sql`. Without the list it does nothing. With a file `on` in `~/.cache/heya/import/shop-artists` it also joins new shop artists as `join-shop-artists` would, 20 a run at most |
+| `artist_join` | `*/2 * * * *` | Enabled | Join store artists to their MusicBrainz records. Does nothing until you [set it up](#join-store-artists) |
 
-To enable stale refresh, configure `HEYA_METADATA_REFRESH_PROVIDERS=tmdb,musicbrainz` on workers with those providers available, then run `cron resume refresh`. The selection covers saved records that hold the provider's ID and whose last answer is old. Recent or upcoming releases qualify as soon as the 24-hour cache expires. Artists, TV and anime qualify after seven days. Other covered titles qualify after 30 days. Provider pauses, quotas and admission limits still apply. Failed requests, episodes, previews and searches are excluded. Shows in production have a share of their own: the running season and the announced ones qualify at TMDB after 24 hours, and after six hours from a day before an episode airs until two days after it. Their show records at TMDB, TVDB and AniList qualify after 24 hours, at AniDB after three days. A changed season names its show in the change feed. The affected count measures admissions. Check provider outcomes separately.
+To enable stale refresh, configure `HEYA_METADATA_REFRESH_PROVIDERS=tmdb,musicbrainz` on workers with those providers available, then run `cron resume refresh`.
+Provider pauses, quotas and admission limits still apply. The affected count measures admissions, so check the results of the providers separately.
+
+The selection covers saved records that hold the provider's ID and whose last answer is old. Failed requests, episodes, previews and searches are excluded.
+
+| Record | Qualifies after |
+| --- | --- |
+| Recent or upcoming release | 24 hours |
+| Artist, TV or anime | 7 days |
+| Other covered title | 30 days |
+| Running or announced season of a show in production, at TMDB | 24 hours. 6 hours from a day before an episode airs until two days after it |
+| Show in production, at TMDB, TVDB and AniList | 24 hours |
+| Show in production, at AniDB | 3 days |
+
+Shows in production have a share of their own. A changed season names its show in the change feed.
 
 Bootstrap a [MusicBrainz mirror](musicbrainz.md) manually before enabling its jobs. Supply the keyring and feed access token to the worker. Use `HEYA_METADATA_FEED_DIR` and `HEYA_METADATA_SNAPSHOT_DIR` for pre-downloaded directories. Choose one scheduling mechanism for the feed. Stop the standalone `sync --follow` process before scheduling `musicbrainz_sync`.
 
-Every ten seconds the scheduler locks due tasks, inserts jobs and advances the next slot in one transaction. Replicas skip locked rows. Missed slots coalesce into one run. An outstanding run suppresses another dispatch of that task. River gives maintenance its own worker slot per worker process and a single attempt per slot. The next scheduled slot or an explicit manual run can try again. Operational worker checks for deferred lookups and expired leases continue independently, even without cron.
+Every ten seconds the scheduler locks due tasks, inserts jobs and advances the next slot in one transaction. Replicas skip locked rows. Missed slots become one run. An outstanding run suppresses another dispatch of that task.
+
+River gives maintenance its own worker slot per worker process and a single attempt per slot. The next scheduled slot or an explicit manual run can try again. Operational worker checks for deferred lookups and expired leases continue independently, even without cron.
 
 The status page and `/stats` show the next slot, last dispatch, latest outcome and affected count where applicable. `cron history` shows the latest 50 runs. A next slot describes configuration. An overdue slot can indicate the producer is down. Check River workers if runs remain available.
+
+### Join store artists
+
+The `artist_join` task joins at most 20 artists in each run. It has two sources, and both are off without their file:
+
+- `~/.cache/heya/import/artist-merge-before/pairs.tsv` lists pairs of UUIDs, one pair on each line.
+- An empty file `~/.cache/heya/import/shop-artists/on` lets the task join new store artists as `join-shop-artists` does.
+
+The service cannot undo a join. It writes the former rows and a `restore.sql` beside the list first.
 
 ### Retention
 
@@ -120,7 +157,7 @@ The `cleanup` task and the worker apply these limits.
 
 ## Backup and restore
 
-This procedure copies the database and restores it. The database holds the catalogue, the MusicBrainz mirror, queues, schedules and client tokens.
+This procedure copies the database and restores it. The database holds the catalog, the MusicBrainz mirror, queues, schedules and client tokens.
 
 ### Prerequisites
 
@@ -151,11 +188,11 @@ If the restore fails, keep the source database. Drop the incomplete target, crea
 
 ## Image cache
 
-The catalogue serves same-origin WebP previews under `/images/v1/{digest}.webp`. It chooses [provider sizes](../src/http/browse/images.rs) where available and downscales larger AniList posters. Identical concurrent requests share one conversion.
+The catalog serves same-origin WebP previews under `/images/v1/{digest}.webp`. It chooses [provider sizes](../src/http/browse/images.rs) where available and downscales larger AniList posters. Identical concurrent requests share one conversion.
 
 - Browsers cache each ETag for seven days with `private, max-age=604800, immutable`. A conditional request can return 304.
 - The [disk cache](../src/http/browse/cache/disk.rs) caps WebP payloads at 5 GB, evicts the least recently used files and expires previews after 30 days. Each server locks its own directory.
-- Previews live in `previews-v1` under `HEYA_METADATA_DATA_DIR`, `.data` in the working directory by default. The standalone Make targets use this checkout's `.data` and the V3 targets use `.data/metadata` in the combined checkout. With a provider fixture, previews are off unless `HEYA_METADATA_DATA_DIR` is set.
+- Previews live in `previews-v1` under `HEYA_METADATA_DATA_DIR`, `.data` in the working directory by default. The Make targets use `.data` in the checkout. With a provider fixture, previews are off unless `HEYA_METADATA_DATA_DIR` is set.
 - Up to five conversions run at once. Downloads time out after eight seconds and are limited to 8 MiB. Failures suppress retries for five minutes. Check `image_cache` in `/stats` for size, hits, misses and failures.
 
 ## Operator commands
@@ -174,7 +211,9 @@ heya-metadata catalog failures
 - **Recovery** — Use `provider pause --source omdb` or `provider resume --source omdb`. Restart workers after correcting credentials. Retry an existing record with `catalog retry ID --section ratings`, an initial lookup with `catalog retry-source '<discovery JSON>'`, or permit a failed search to be sent again with `catalog allow-resubmit SOURCE`. `catalog failures` shows the `source` number.
 - **Corrections** — `catalog correct merge ID --target SURVIVOR` moves everything of one record to another of the same kind. `catalog correct retire ID` removes a record. Clients learn of both from the change feed. Neither can be undone, so [back up](#backup-and-restore) first.
 - **Parsing again** — `reparse` reads the kept provider answers and saves them again. It contacts no provider. Limit it with `--provider NAME` and `--limit N`.
-- **Episode orders** — `catalog import ID orders FILE` takes a [reviewed order extract](../tests/fixtures/oneals.json). Anime also accepts `anime_lists` [rows](../tests/fixtures/cours.json) or `anidb` XML. Review the ID and scope first. These are privileged local operations. Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for their types and titles, and `relation=related_anime` for explicit edges. MAL, AniList and Kitsu remain cour-specific references.
+- **Episode orders** — `catalog import ID orders FILE` takes a [reviewed order extract](../tests/fixtures/oneals.json). Anime also accepts `anime_lists` [rows](../tests/fixtures/cours.json) or `anidb` XML. Review the ID and scope first.
+
+Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for their types and titles, and `relation=related_anime` for explicit edges. MAL, AniList and Kitsu remain cour-specific references.
 
 ### Other commands
 
@@ -189,9 +228,11 @@ heya-metadata catalog failures
 | `sql FILE` | Run a file of SQL steps. Each step starts with `-- step: name` and commits by itself |
 | `openapi` | Print the API contract without a database |
 
+The repair commands `release-types`, `announce-release-types`, `queue-artist-lists`, `shop-pages`, `move-albums`, `part-releases`, `join-shop-artists`, `shop-dates`, `picture-votes` and `explicit-marks` correct older records or queue missing lists. `heya-metadata <command> --help` describes each one.
+
 ### Seeds and coverage
 
-Start the worker before running `heya-metadata catalog enrich`. It checks every published record for missing provider sections and reports how many records it checked and how many requests it queued. Pass a Heya UUID to check just one record. You can run this command again after adding provider credentials. It skips unvisited MusicBrainz entries, references without a saved record, and previously attempted sources. Use `catalog retry` for a failed section after fixing the cause.
+Start the worker before running `heya-metadata catalog enrich`. It checks every published record for missing provider sections and reports how many records it checked and how many requests it queued. Pass a Heya UUID to check one record. You can run this command again after adding provider credentials. It skips unvisited MusicBrainz entries, references without a saved record, and previously attempted sources. Use `catalog retry` for a failed section after fixing the cause.
 
 `make seed` uses [showcase.json](../seeds/showcase.json). For a smaller live import, use `make meta ARGS='catalog seed path/to/file.json'` with a configured worker. The seed command feeds the queue in batches and waits up to 15 minutes. Reruns reuse saved identities and fresh sections. Check `catalog failures` for parked items.
 
@@ -215,7 +256,12 @@ Review `plan.json` before running `make meta ARGS='catalog seed plan.json'`. It 
 
 ### Review editions
 
-On an artist page expand **Review editions**, search by release or provider, select the editions, enter a reason and choose **Group selected**, **Separate** or **Use automatic matching**. The local browser records the actor as `local-catalog`. Use the CLI for an individually named reviewer. Only the operator can use this control, and it requires a same-origin request. Anyone with a shell on the server can review the catalogue.
+1. Expand **Review editions** on the page of an artist.
+2. Search by release or provider, and select the editions.
+3. Enter a reason.
+4. Choose **Group selected**, **Separate** or **Use automatic matching**.
+
+The local browser records the actor as `local-catalog`. Use the CLI for an individually named reviewer. Only the operator can use this control, and it requires a same-origin request. Anyone with a shell on the server can review the catalog.
 
 Operators can inspect the UUIDs and correct one artist's grouping with the metadata CLI. Set `ARTIST` to the artist UUID and `A` and `B` to the release or release-group UUIDs returned in `versions`.
 
@@ -226,11 +272,17 @@ heya-metadata catalog grouping join "$ARTIST" "$A" "$B" --actor "$USER" --reason
 heya-metadata catalog grouping reset "$ARTIST" "$A" "$B" --actor "$USER" --reason 'Restore automatic grouping'
 ```
 
-Each command validates the entire selection. A join pins exactly the specified versions together. A separation pins each selected version on its own. Reset restores automatic matching for the specified IDs. The most recent decision per artist and member applies. The decisions stay in PostgreSQL. IDs, provider data and the change stream are untouched. Refresh the discography to see a review, even if the artist record's revision did not change.
+Each command validates the entire selection. A join pins exactly the specified versions together. A separation pins each selected version on its own. Reset restores automatic matching for the specified IDs.
+
+The most recent decision per artist and member applies. The decisions stay in PostgreSQL. IDs, provider data and the change stream are untouched. Refresh the discography to see a review, even if the artist record's revision did not change.
 
 ## Anime mappings
 
-Set `ANIME_ID` to the Heya UUID of an anime with a TVDB series ID. `catalog anime-lists` makes **one** explicit download of the [Fribb mapping file](https://github.com/Fribb/anime-lists) for up to 64 selected series. The CLI caps the download at 12 MiB. It refreshes a shared index of unambiguous AniList and MyAnimeList IDs mapped to TMDB shows and films, then rebuilds the selected series with matching facts. For a series without an imported mapping, the worker can load the same file on demand. It shares a successful download across series for 24 hours in memory. The worker saves only the rows for the requested TVDB ID and uses unique cour mappings to request provider details. To refresh offline, pass `--file /path/to/anime-list-mini.json` with the complete file. For a single series extract, use `catalog import "$ANIME_ID" anime_lists extract.json` to leave the shared index untouched.
+Set `ANIME_ID` to the Heya UUID of an anime with a TVDB series ID. `catalog anime-lists` makes **one** explicit download of the [Fribb mapping file](https://github.com/Fribb/anime-lists) for up to 64 selected series. The download may have at most 12 MiB. It refreshes a shared index of unambiguous AniList and MyAnimeList IDs mapped to TMDB shows and films, then rebuilds the selected series with matching facts.
+
+For a series without an imported mapping, the worker can load the same file on demand. It shares a successful download across series for 24 hours in memory. The worker saves only the rows for the requested TVDB ID and uses unique cour mappings to request provider details.
+
+To refresh offline, pass `--file /path/to/anime-list-mini.json` with the complete file. For a single series extract, use `catalog import "$ANIME_ID" anime_lists extract.json` to leave the shared index untouched.
 
 ```sh
 heya-metadata catalog anime-lists "$ANIME_ID"
@@ -239,20 +291,17 @@ heya-metadata catalog links "$ANIME_ID" --relation cour
 
 With a matching ID in that output, request individual sections using `catalog ensure` or `POST /v1/catalog/{id}/ensure?section=...`. For 86 EIGHTY-SIX, examples include `anidb:15441`, `anidb:16172`, `kitsu:43066`, `anilist:116589` and `mal:41457`. Unmapped or ambiguous identifiers are rejected before admission. Inspect `franchise`, `entry_title`, `episode` and `placement` relationships. Different entries can have distinct titles, dates, roles and numbering.
 
-Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The shared database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`. Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. A title adds a series UUID only when that series has a TMDB or TVDB ID. Browsing and searching never download the dump.
+Run `make meta ARGS='catalog sync-anime-titles'` once or enable `heya-metadata cron resume anidb_titles` for daily refreshes. The database reserves an attempt for 24 hours before the request. A failed transfer leaves the prior index intact. A trusted local XML or XML.gz file can be imported with `--file PATH`.
+
+Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦` to look up aliases. A title adds a series UUID only when that series has a TMDB or TVDB ID. Browsing and searching never download the dump.
 
 ## Verification
 
-Run the checks from the repository root. Run `make build` before invoking a Python test directly. The database suites use disposable containers and synthetic providers.
+1. Open `/health/ready`. It answers with success when the database and its migrations are ready.
+2. Run `heya-metadata queue-ping`, then look at `/stats`. A running worker completes the test job.
+3. Open `/status` for the state of the providers.
 
-| Command | What it exercises |
-| --- | --- |
-| `cargo test --locked --test dev` | Reloads, build failures, shutdown, ignored assets and build environment isolation in temporary projects |
-| `make check` | Formatting, strict Clippy, Rust tests, API examples and client protocol checks |
-| `make acceptance` | Lookups, the store fallback, the change feed and documents, merges, limits, a paused provider, the scheduler and the MusicBrainz import |
-| `make idle` | Measure 30 minutes of idle activity in a disposable database. Set `HEYA_IDLE_SECONDS=180 HEYA_IDLE_INTERVAL=60` for a shorter run. |
-
-The Rust [edition test](../src/catalog/discography/tests.rs) uses [public release metadata](../tests/validation/editions.json.gz) extracted from the legacy cache by [deterministic sampling](../tests/validation/sample.py). It hides album IDs and compares joined edition pairs with their original MusicBrainz groups. Run `cargo test --locked -p heya-metadata legacy_edition_validation -- --nocapture` to inspect the result.
+[Develop the service](develop.md#test) lists the tests of the code.
 
 ## Hold answers at Cloudflare
 

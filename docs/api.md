@@ -1,10 +1,16 @@
-# API and catalogue
+# API reference
 
-[Setup](../README.md) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/service/lookups.rs)
+This reference describes the HTTP API of Heya Metadata and the website that comes with it.
 
-[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Catalogue website](#catalogue-website)
+[Setup](../README.md#get-it-running) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/service/lookups.rs)
 
-Use `Authorization: Bearer <installation-token>` for every `/v1` request. Each deployment shares a catalogue and change feed across its installations. Request outcomes and candidate tokens are private. Use separate deployments for different data access rights.
+[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Reach check](#check-an-address-from-outside) · [Catalog website](#catalog-website)
+
+The links to `127.0.0.1` open the pages of a service on your computer.
+
+Use `Authorization: Bearer <installation-token>` for the `/v1` routes. Only `/v1/documents` and `/v1/reach` need no token. The operator of the service [issues the tokens](../README.md#connect-a-heya-server).
+
+Each deployment shares a catalog and change feed across its installations. Request outcomes and candidate tokens are private. Use separate deployments for different data access rights.
 
 The API uses aide to generate OpenAPI from the routes and shared Rust types. Run `heya-metadata openapi` for an offline copy. The [Rust client](../crates/client/README.md) shares the API types with the server.
 
@@ -114,7 +120,7 @@ Keep local artwork, chapter IDs and progress independent of catalog revisions.
 
 - `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. Changing the body under that key returns `409 idempotency_conflict`. Keys, outcomes and private events are retained for 30 days after completion.
 - `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
-- A name such as `{"kind":"person","query":"Alex"}` checks saved records first. Without one that agrees on name, year, artist and length, the search continues at TMDB or MusicBrainz. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). Results are kept, so a later search finds them without a provider. Older callers can still send `upstream`. It has no effect. A name alone never establishes identity.
+- A name such as `{"kind":"person","query":"Alex"}` checks saved records first. A name alone never establishes identity. Without one that agrees on name, year, artist and length, the search continues at TMDB or MusicBrainz. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). Results are kept, so a later search finds them without a provider. The field `upstream` of older callers has no effect.
 - To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a hit's `id` or `candidate` for an installation-private provider token. An `id` without a saved record fetches it first. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
 - One verified source can satisfy the lookup. Heya schedules all missing sections supported by the configured providers and verified IDs. You can also name any distinct sections for this kind. Explicit requests wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
 - Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
@@ -180,7 +186,9 @@ heya metadata cached artist-42
 heya worker
 ```
 
-The CLI accepts parsed evidence at the scan boundary. `enqueue`, `cached` and `select` work offline. Run `metadata select ITEM CHOICE_UUID` to queue a confirmation from the saved candidate list. A rescan with identical evidence preserves that decision. `enqueue --retry` starts a fresh intent. Parked provider failures still require an operator retry. The worker enables continuous sync only with a token. The separate metadata worker owns provider credentials.
+The CLI accepts parsed evidence at the scan boundary. `enqueue`, `cached` and `select` work offline.
+
+Run `metadata select ITEM CHOICE_UUID` to queue a confirmation from the saved candidate list. A rescan with identical evidence preserves that decision. `enqueue --retry` starts a fresh intent. Parked provider failures still require an operator retry. The worker enables continuous sync only with a token. The separate metadata worker owns provider credentials.
 
 ## Discovery and enrichment
 
@@ -199,13 +207,17 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 | `release_group`, `release` | MusicBrainz group or edition UUID | `artwork`, `apple`, `deezer`, `discogs`, `tidal`, `spotify` with appropriate linked IDs |
 | `recording`, `work` | MusicBrainz recording or composition UUID, or `{"openopus":"16406"}` for a work | `spotify` and `deezer` for recordings |
 
-The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition. Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
+The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition.
 
-- `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Without an exact title, the first page also asks the providers and waits up to three seconds. `X-Heya-Search` is `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss. Use `limit` up to 100 and `offset` up to 10,000.
+Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
+
+- `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000. Without an exact title, the first page also asks the providers and waits up to three seconds.
+- `X-Heya-Search` tells how a search ended: `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss.
 - Search includes imported MusicBrainz records. Open a result with the returned `id`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
-- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. Explicitly connecting AcoustID sends the fingerprint to that service. The worker only proposes recordings, even on an exact score. The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
+- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. A configured AcoustID receives the fingerprint. The worker only proposes recordings, even on an exact score.
+- The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
 
 ### Recording text lookups and store songs
 
@@ -217,17 +229,29 @@ A hint that the service does not know is ignored, so a newer server can ask an o
 
 One agreeing song resolves without selection. `POST /v1/discoveries` returns `resolved` and `POST /v1/lookups` returns `ready`. A store-only record has a `deezer` or `apple` ID in `record.ids` and no `musicbrainz` ID. Each step is a separate provider request, so repeat a discovery while it returns `pending`.
 
-`hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number. A clue for an album also needs `hints.track_seconds`, the length of each song. MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. An album counts only when title, artist, number of songs and song lengths agree. A song needs its title and a length within 3 seconds, but not the artist. The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
+#### Deezer number
 
-For a song, `hints.isrc` carries the ISRC that its files name: 12 letters and digits. It is checked like a number and asked only without a clue. With a clue it is compared with the ISRC of that record. See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
+`hints.clue` carries a Deezer number that the files named, such as one written in the form of a MusicBrainz ID. It is a clue and never an identity, so it does not go in `ids`. Send `deezer` with the album or track number. A clue for an album also needs `hints.track_seconds`, the length of each song.
 
-A number also chooses between several recordings of one song that MusicBrainz cannot tell apart, such as the explicit and the clean one. The service asks Deezer for the number and keeps the one recording with its ISRC. When the ISRC fits none or several, the answer offers the same recordings as without the number.
+MusicBrainz is still searched by name first. Where a store would be searched next, the service asks Deezer for that number instead. An album counts only when title, artist, number of songs and song lengths agree. A song needs its title and a length within 3 seconds, but not the artist.
+
+The service then looks for the MusicBrainz release by barcode, or the recording by ISRC, and checks it the same way. A number that is gone or does not fit changes nothing: the search goes on as without it.
+
+#### ISRC of a song
+
+`hints.isrc` carries the ISRC that its files name: 12 letters and digits. It is checked like a number and asked only without a clue. With a clue it is compared with the ISRC of that record. See the [agreement rules](providers.md#recording-text-lookups-and-store-fallback).
+
+A Deezer number also chooses between several recordings of one song that MusicBrainz cannot tell apart, such as the explicit and the clean one. The service asks Deezer for the number and keeps the one recording with its ISRC. When the ISRC fits none or several, the answer offers the same recordings as without the number.
+
+#### Barcode and song lengths of an album
 
 Some albums are entered twice. Two release groups with the same artist, title and date that share a barcode or a list of songs are offered once.
 
-For an album, send `hints.barcode` when its files name one: 8 to 14 digits. A MusicBrainz release with that code answers the lookup when its artist and its own title agree too, even where its release group has another title. When several releases of one group agree, the group answers. A code without an agreeing artist and title is ignored. Without a barcode, a release whose title is exactly yours leads to its group, when the group has another title, one of its releases has your year and no other group has such a release.
+For an album, send `hints.barcode` when its files name one: 8 to 14 digits. A MusicBrainz release with that code answers the lookup when its artist and its own title agree too. Its release group may have another title. When several releases of one group agree, the group answers. A code without an agreeing artist and title is ignored.
 
-For an album, send `hints.track_seconds` with up to 200 song lengths. An album that a store search finds then binds only when every one of your songs has one there that is at most a tenth longer or shorter. Otherwise it returns `needs_selection` with that album. A song search allows the same tenth.
+Without a barcode, a release with exactly your title can lead to its group although the group has another title. One of the releases of the group must then have your year, and no other group may have such a release.
+
+For an album, send `hints.track_seconds` with up to 200 song lengths. An album from a store search then binds only when each of your songs has a counterpart there. The lengths may differ by at most a tenth. Otherwise it returns `needs_selection` with that album. A song search allows the same tenth.
 
 A release group among the candidates of a lookup has `songs_min` and `songs_max`: the fewest and the most songs of its official editions, or of all its editions when none is official. An edition with a disc of unknown length does not count.
 
@@ -306,6 +330,7 @@ Use the MusicBrainz directory or the API's `kind` filter for albums, recordings 
 Artist detail, sources, links, connections and discography accept either a MusicBrainz artist identifier or a Heya identifier.
 `GET /v1/catalog/{id}` also accepts imported MusicBrainz identifiers for release groups, releases, recordings and works.
 For every media kind, the first read returns the available metadata and schedules missing provider details. Each verified ID can unlock further providers for the same record.
+
 Save the returned `record.id` for change events and batch checks.
 The browser, API and catalog CLI share one record and one provider request.
 Search, image requests and status checks stay passive.
@@ -316,11 +341,29 @@ A season, episode, album or track can start as a reference on another record.
 Heya verifies that the parent still links to the requested ID before it loads the child.
 The browser shows a preview and requests the child when you open it.
 The API returns `202` and a private receipt while the worker fetches details.
+
 The command `heya-metadata catalog get ID` returns the pending request ID or the saved record.
 Repeat the command after the worker finishes.
 If admission is full, the API returns `429`. A paused provider returns `503`.
 
-Each installation has two limits. The queue limit counts the provider requests that its open lookups wait for: 100. Lookups that only wait for a slow provider, one that starts less than a request every two seconds, take no place until 1,000 of them wait. Lookups answered from stored data or from a request already waiting need no place. Follow-up work that its lookups and reads cause, such as optional sections, has its own share of 40 and takes no lookup places. All installations together may have 500 provider requests outstanding. The request limit is 24 requests in progress at once. One installation may start 1,200 requests a minute. `GET /v1/limits` reports the first two with what is open. Every lookup answer repeats them in `Heya-Queue-Open`, `Heya-Queue-Limit`, `Heya-Request-Limit` and `Heya-Requests-Remaining`. A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`. With the queue full, send a lookup with `Heya-Queue: none`. It is answered from what the service holds or already asks for, or gets `204` and records nothing. The Rust client paces itself by these values.
+### Limits
+
+| Limit of one installation | Value |
+| --- | ---: |
+| Provider requests that its open lookups wait for (queue limit) | 100 |
+| Requests in progress at once (request limit) | 64 |
+| Requests that it starts in a minute | 12,000 |
+
+All installations together may have 500 provider requests outstanding.
+
+A lookup needs no place in the queue when stored data or a waiting request answers it.
+Some providers start less than one request every two seconds. Lookups that wait only for them take no place until 1,000 of them wait.
+Follow-up work, such as optional sections, has its own share of 40.
+
+`GET /v1/limits` reports the queue limit and the request limit with what is open. Every lookup answer repeats them in `Heya-Queue-Open`, `Heya-Queue-Limit`, `Heya-Request-Limit` and `Heya-Requests-Remaining`.
+A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`.
+
+With the queue full, send a lookup with `Heya-Queue: none`. The service then answers from what it holds or already asks for, or gives `204` and records nothing. The Rust client paces itself by these values.
 
 `GET /v1/providers/stopped` lists the providers that the service does not ask at the moment, with `reason`, `since` and `until`. The list is empty while everything runs. Items that need such a provider wait and go on by themselves.
 A parked failure returns `409` and requires an operator retry.
@@ -334,20 +377,21 @@ Previous misses and failed requests follow the refresh and retry rules.
 - `GET /v1/catalog/{id}` returns `revision`, `available_languages` and `record`. The latter contains typed `detail`, evidence, counts and the edition language. An explicit `POST /v1/catalog/{id}/ensure?language=da-DK` requests Danish detail from a provider that supports it. Use the ETag with `If-None-Match` for 304. Reading a linked item that is not saved yet starts its lookup and returns 202 with the request to poll.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` shows each source with its state, error, attempts, freshness and the hash of its answer. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
 - `POST /v1/requests/batch` checks 1–32 provider receipts in a single read. Send a JSON array of request UUIDs. The response maps each known UUID to the same status as `GET /v1/requests/{request_id}`. Expired IDs and receipts belonging to another installation are omitted. Checking status never starts a fetch.
-- `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work. These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
+- `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work.
+- These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
 - `GET /v1/catalog/{id}/links` accepts `relation`, `offset`, `limit` up to 100, `order`, `season`, `number` and `language`. Follow `next` while the page revision stays constant. A referenced ID can be a stub. Pass its provider reference to discovery to load detail explicitly. A filtered order can return multiple placements.
 
-The source-specific movie routes `/v1/movies/tmdb/{id}` and `/v1/movies/tmdb/{id}/ensure` have their own revisions. Use the catalogue revision for synchronization.
+The source-specific movie routes `/v1/movies/tmdb/{id}` and `/v1/movies/tmdb/{id}/ensure` have their own revisions. Use the catalog revision for synchronization.
 
 ## Viewing orders
 
-`GET /v1/viewing-orders` returns every franchise collection that has viewing orders, such as release order and story order, in one answer. Each collection has a catalogue ID that the change feed names. The first order is the default.
+`GET /v1/viewing-orders` returns every franchise collection that has viewing orders, such as release order and story order, in one answer. Each collection has a catalog ID that the change feed names. The first order is the default.
 
-An order lists movies, series and seasons with their catalogue IDs. A season is titled with its series, such as `Arrow: Season 3`. `first_episode` and `last_episode` limit a season to a part of it; without `last_episode` the part runs to the end. An order leaves out titles that have not been read yet.
+An order lists movies, series and seasons with their catalog IDs. A season is titled with its series, such as `Arrow: Season 3`. `first_episode` and `last_episode` limit a season to a part of it; without `last_episode` the part runs to the end. An order leaves out titles that have not been read yet.
 
 The answer has an `ETag`. Send it in `If-None-Match` to get `304` while nothing changed. The request never enqueues lookups.
 
-A scheduled task keeps the orders. It reads the [packs](../viewing-orders/README.md) once a day, and it asks for titles that the catalogue does not have yet.
+A scheduled task keeps the orders. It reads the [packs](../viewing-orders/README.md) once a day, and it asks for titles that the catalog does not have yet.
 
 ### Anime collections
 
@@ -364,7 +408,7 @@ The `anime_collections` task logs each title it leaves out and why.
 
 ## Languages
 
-The catalogue defaults to English. Choose **Language** in Details or pass `?language=ja-JP`. Each record lists `available_languages`. Changing languages reads saved text. Request provider enrichment with `ensure` when needed.
+The catalog defaults to English. Choose **Language** in Details or pass `?language=ja-JP`. Each record lists `available_languages`. Changing languages reads saved text. Request provider enrichment with `ensure` when needed.
 
 Titles and descriptions fall back independently through exact, compatible and saved languages. Check `record.evidence.title` and `record.evidence.overview` to see which text won. `und` can expose an untagged original title. Use a separate ETag per requested locale. Store the returned `record.language` with `revision` for batch comparisons. Translation changes can affect several locales at once.
 
@@ -384,11 +428,27 @@ Use [the artist explorer](http://127.0.0.1:3071/music/connections) or read the s
 
 The first two endpoints accept `limit` from 1 to 100 and default to 25. Suggestions exclude seeds and explicit exclusions. They group by Heya UUID or by exact typed provider ID and rank by distinct seeds, providers and reciprocal rank. `saved` signals a published record. `because` preserves each provider's target, rank and score.
 
-Several anime seasons can recommend the same title. The catalogue combines repeated IDs and verified [Anime Lists matches](operations.md#anime-mappings) before counting or paging. `recommendation_sources` retains the best rank per provider and breaks ties by higher score. Ambiguous IDs stay separate even if names match.
+Several anime seasons can recommend the same title. The catalog combines repeated IDs and verified [Anime Lists matches](operations.md#anime-mappings) before counting or paging. `recommendation_sources` retains the best rank per provider and breaks ties by higher score. Ambiguous IDs stay separate even if names match.
 
 Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), `apple_similar` and `trakt`. The worker checks all applicable sources under the [shared provider budgets](providers.md). Suggested targets are never fetched recursively.
 
 Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and networks. Use `/v1/genres` and `/v1/genres/titles?genre=Drama` for screen titles. Pass `group=music` to both genre routes for artists and album groups. Page with `limit` and use the returned `next` as `offset`.
+
+## Check an address from outside
+
+`POST /v1/reach` tells a media server its public address and checks one port there. It needs no token, connects only to the address that asks, and stores nothing.
+
+| Request | Result |
+| --- | --- |
+| `{}` | `address`, the public address of the caller |
+| `port` and `secret` | `open` says whether the caller's own server answered at that port |
+| Also `name` | `leads_here` says whether the domain has the address of the caller. `secure` says whether the server answers there over HTTPS with a valid certificate |
+
+`secret` holds 32 random bytes as 64 lowercase hexadecimal digits. Make a new one for each check.
+The service must see the address of the caller through Cloudflare. Otherwise `address` is `null`.
+
+`open`, `leads_here` and `secure` are `null` when the service cannot tell. `same_address` says that the service and the caller share one public address, so the check proves less.
+The [interactive API](http://127.0.0.1:3071/docs) describes what the server must answer.
 
 ## TV and anime
 
@@ -396,7 +456,7 @@ Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and netw
 
 TMDB supplies watch providers on movie, series and native season lookups. Use `section=watch` to fill gaps. Read `record.watch.regions.DK.offers`, resolve provider IDs in `record.watch.providers` and display `record.watch.attribution` with the offers. Categories are `stream`, `free`, `ads`, `rent` and `buy`. Use `title_url` when supplied, otherwise the regional TMDB `url`.
 
-Episodes inherit their native season's offers even when TheXEM changes the visible season. Fall back to the parent series only when the season lacks `watch`. An empty `regions` means the provider reported no offers. The catalogue chooses a market from browser preferences, accepts `?region=DK` and falls back to US offers.
+Episodes inherit their native season's offers even when TheXEM changes the visible season. Fall back to the parent series only when the season lacks `watch`. An empty `regions` means the provider reported no offers. The catalog chooses a market from browser preferences, accepts `?region=DK` and falls back to US offers.
 
 For premiere dates and broadcast schedules, request `section=tvmaze`. A TVmaze ID costs one call. A TVDB or IMDb lookup costs one more. Show `record.detail.data.broadcast` with its `source_url` and credit [TVmaze](https://www.tvmaze.com/api#licensing) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
@@ -475,7 +535,12 @@ An artist profile can include only the first 25 groups. Use `section=release_gro
 
 ### Artist names
 
-An artist record has `aliases` and `names`. `aliases` holds every other name and spelling, for search. This includes MusicBrainz search hints, which are misspellings and other things that people type. `names` leaves search hints out, except one that a credit or a legal name also gives. Use `names` to decide whether two names mean one artist. A record without `names` says nothing about that. Saved records get the list at their next refresh.
+An artist record has two lists:
+
+- `aliases` holds every other name and spelling, for search. This includes MusicBrainz search hints, which are misspellings and other things that people type.
+- `names` leaves search hints out, except one that a credit or a legal name also gives. Use it to decide whether two names mean one artist.
+
+A record without `names` says nothing about that. Saved records get the list at their next refresh.
 
 ### Discographies and tracks
 
@@ -483,7 +548,7 @@ An artist record has `aliases` and `names`. `aliases` holds every other name and
 
 Grouping uses verified links, multilingual titles, type, dates and track order. Distinct MusicBrainz groups, different concerts and ambiguous candidates stay separate. Inspect `grouped_by` or [review editions](operations.md#review-editions) when a heuristic is wrong. Scores indicate the weakest grouping rule, ranging from 65 for a cross-script date match to 100 for explicit identity or operator review. The design draws on [SoulSync's grouping approach](https://github.com/Nezreka/SoulSync/blob/6bc624870204b8fcba9a599e4aadfbe8e81eff3f/core/edition_grouping.py).
 
-The [album track list](../src/catalog/tracklist.rs) preserves disc order and repeated positions. **Details → Track titles** defaults to MusicBrainz, Deezer, then Apple Music per row. Provider logos identify matched tracks. Conflicting ISRCs block matches. Cross-script matches require equal lengths of at least three tracks, aligned positions and agreement within 2.5 seconds for the pair and at least 80% of the list.
+The [album track list](../src/catalog/tracklist.rs) preserves disc order and repeated positions. **Details → Track titles** defaults to MusicBrainz, Deezer, then Apple Music per row. Provider logos identify matched tracks. Conflicting ISRCs block matches. Matches across scripts need lists of the same length, with at least three tracks and aligned positions. The pair and at least 80% of the list must agree within 2.5 seconds.
 
 `GET /v1/catalog/{recording_id}/recordings` compares up to 1,000 saved recordings by artist, duration and ISRC or normalized title. It returns up to 20 suggestions. Display grouping and recording suggestions leave identities intact.
 
@@ -497,11 +562,11 @@ An unattended media server asks for the editions of up to 50 albums in `editions
 
 `POST /v1/catalog/{id}/editions/search` searches Deezer for the album's title and first artist, reads up to three of the albums found, and says `pending`, `done` or `unavailable`. It uses the normal provider queue, and a saved answer is not asked again.
 
-A media server should ask only when the songs of the record it matched do not all fit its files, or when a match is a release group and no edition is known.
+A media server should ask only in two cases: the songs of its matched record do not all fit its files, or no edition of a release group is known.
 
-## Catalogue website
+## Catalog website
 
-`serve` also serves the catalogue website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
+`serve` also serves the catalog website. Opening an item that is not saved yet loads it for every visitor through a same-origin POST. The worker verifies the saved relationship before fetching. An album without tracks can request a linked edition. Browsing never crawls a discography or a whole season.
 
 ### Provider progress
 
@@ -527,4 +592,4 @@ Fanart votes appear as `likes` when available. `image_source` identifies a diffe
 
 **Play album** preserves track order. **Play artist** builds a queue from saved albums and top tracks, collapsing repeated recording IDs. The browser resolves the current track and up to three upcoming matches. It embeds only the current video, tries a Deezer preview when needed and skips unavailable tracks. Artist pages reuse fresh matches. Trailers use saved video IDs.
 
-Local requests use same-origin POST with `X-Heya-Local` set to `queue`, `youtube` or `preview` respectively at `/catalog/{id}/queue`, `/catalog/{parent}/youtube/{id}` and `/catalog/{parent}/preview/{id}`. Poll pending matches with GET on the same path. Media streams directly from the provider. Playback leaves catalogue revisions unchanged. See [worker configuration](providers.md#playback).
+Local requests use same-origin POST with `X-Heya-Local` set to `queue`, `youtube` or `preview` respectively at `/catalog/{id}/queue`, `/catalog/{parent}/youtube/{id}` and `/catalog/{parent}/preview/{id}`. Poll pending matches with GET on the same path. Media streams directly from the provider. Playback leaves catalog revisions unchanged. See [worker configuration](providers.md#playback).
