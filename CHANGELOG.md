@@ -22,6 +22,7 @@ A release moves them under its version.
 
 - The front page and the lists said "0" for movies, because these were too rare beside millions of songs to be in the statistics of the database. They are counted now.
 - `GET /v1/genres` answers at once. It could take more than half a minute. So does `GET /v1/genres/titles` for a common music genre, which lists only its albums, the newest first.
+- AcoustID answers again with the key of the application alone. It had been off since 23 December.
 
 ## 0.1.32 (2026-12-27)
 
