@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.36 (2026-12-27)
+
 ### Changed
 
 - The search for albums understands an artist and a title together, in either order, such as "Autobahn Kraftwerk".
