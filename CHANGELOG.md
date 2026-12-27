@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.29 - 2026-12-27
+
 ### Added
 
 - `POST /v1/reach` takes a `name` too. It tells whether that domain leads to the caller, and whether the server answers there over HTTPS with a valid certificate.
