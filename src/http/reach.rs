@@ -275,7 +275,10 @@ fn domain(name: &str) -> Option<String> {
 /// Whether the name has this address. It only compares and never connects to
 /// what it finds.
 async fn leads_to(name: &str, address: IpAddr) -> bool {
-    match timeout(CONNECT, tokio::net::lookup_host((name, 443))).await {
+    // With the dot at the end, the resolver does not try the names of its own
+    // network first.
+    let name = format!("{name}.");
+    match timeout(CONNECT, tokio::net::lookup_host((name.as_str(), 443))).await {
         Ok(Ok(mut found)) => found.any(|at| at.ip().to_canonical() == address),
         _ => false,
     }
