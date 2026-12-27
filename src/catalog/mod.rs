@@ -34,6 +34,7 @@ pub(crate) mod move_albums;
 pub mod music;
 pub mod optional;
 mod orders;
+pub(crate) mod other_names;
 pub(crate) mod pages;
 pub(crate) mod part;
 pub(crate) mod people;

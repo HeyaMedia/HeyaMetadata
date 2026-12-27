@@ -170,6 +170,7 @@ fn document(op: &mut Operation) {
                 Some(json!({"seeds":[ID],"exclude":[],"kinds":["anime"],"limit":20}))
             }
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
+            "catalogNames" => Some(json!({"ids":[ID]})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
             "reach" => Some(json!({"port":3070,"secret":"ab".repeat(32)})),
             "requestStatusBatch" => Some(json!([RECEIPT])),
@@ -955,6 +956,9 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
         }),
+        "catalogNames" => {
+            json!([{"id":ID,"names":[{"name":"Heavy Rotation","language":"ja","source":"release"}]}])
+        }
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
         "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false}),
         "requestStatusBatch" => {
@@ -1114,6 +1118,7 @@ mod tests {
                         "FingerprintInput" => validate!(FingerprintInput),
                         "Batch" => validate!(Batch),
                         "CatalogBulk" => validate!(CatalogBulk),
+                        "NameIds" => validate!(NameIds),
                         "GenreIds" => validate!(GenreIds),
                         "CatalogBulkPage" => validate!(CatalogBulkPage),
                         "FingerprintLookup" => validate!(FingerprintLookup),
@@ -1121,6 +1126,7 @@ mod tests {
                             validate!(std::collections::BTreeMap<uuid::Uuid, Progress>)
                         }
                         "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
+                        "array" if id == "catalogNames" => validate!(Vec<ItemNames>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
                         "ReachRequest" => validate!(crate::http::reach::Ask),
                         "Reach" => validate!(crate::http::reach::Reach),

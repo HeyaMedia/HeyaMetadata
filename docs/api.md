@@ -419,6 +419,20 @@ Follow `relation=season` on the series, then `relation=episode` on the season. F
 
 A Deezer or Apple Music artist can gain a MusicBrainz ID later. Request `section=musicbrainz` or discover the MBID directly. A verified storefront URL can confirm the existing UUID. A conflicting Last.fm MBID parks that source. Two independently published profiles require a [reviewed correction](operations.md#operator-commands).
 
+### Names in other scripts
+
+Send 1 to 500 IDs of songs and albums as `ids` to `POST /v1/catalog/names` to read their names in another script than the title.
+A Japanese song has its English and romaji names there, and a song with a Latin title has its Japanese one.
+The response is a list with the `id` and the `names` of each known song or album, the best known first.
+
+| Field | Content |
+| --- | --- |
+| `name` | The name as the source writes it |
+| `language` | The language that the source states, if any. `ja` in Latin letters is romaji, or an English name on a Japanese release |
+| `source` | `release`, `alias`, `store` or `hint`. A `hint` can be misspelled. Use it for search only |
+
+The service reads saved data only.
+
 ### Genres of many items
 
 Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/genres` to read only their genres.

@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `POST /v1/catalog/names` gives the names of up to 500 songs and albums in another script than their title, such as the English and romaji names of Japanese and Korean music. They come from the releases, aliases, works and shops that the service already has.
+
 ### Fixed
 
 - `POST /v1/reach` counts only checks of a port toward its limit. Before, a few calls from the home of the service made it answer that it did not know its own address.
