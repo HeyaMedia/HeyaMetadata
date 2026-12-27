@@ -53,10 +53,12 @@ async fn numbers_from_the_files_lead_to_a_song() {
              SELECT id,kind,'musicbrainz',uuid::text FROM items;
          INSERT INTO musicbrainz_records(item_id,sequence) SELECT id,1 FROM items;
          INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
-         INSERT INTO artist_credits(id) VALUES (1000000),(1000001);
+         INSERT INTO artist_credits(id) VALUES (1000000),(1000001),(1000002);
          INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
              SELECT CASE uuid WHEN '{ARTIST}' THEN 1000000 ELSE 1000001 END,id,0,title
              FROM items WHERE kind='artist';
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             SELECT 1000002,id,0,'ストア' FROM items WHERE uuid='{ARTIST}';
          INSERT INTO songs(item_id,artist_credit_id,length_ms,isrcs)
              SELECT id,CASE uuid WHEN '{TWIN_BY_OTHER}' THEN 1000001 ELSE 1000000 END,200000,
                  ARRAY[CASE title WHEN 'Beta' THEN 'XXAAA2400002' ELSE 'XXAAA2400004' END]
@@ -66,6 +68,14 @@ async fn numbers_from_the_files_lead_to_a_song() {
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     let api = running.api();
+    // An artist has the names in another script that releases use.
+    let ask = json!({"ids": [ARTIST]});
+    let names = api.post(&token, "/v1/catalog/names", &ask, 200).await;
+    assert_eq!(
+        names[0]["names"],
+        json!([{"name": "ストア", "source": "release"}]),
+        "{names}"
+    );
     let lookup = async |title: &str, seconds: i64, numbers: Value| {
         let mut hints = json!({"artist":"Various Artists","duration_ms":seconds * 1000});
         for (key, value) in numbers.as_object().unwrap() {

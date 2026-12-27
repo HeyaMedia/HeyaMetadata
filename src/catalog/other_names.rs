@@ -1,5 +1,5 @@
-//! The names of songs and albums in another script than their title: the English
-//! and romaji names of Japanese music, and the other way round.
+//! The names of songs, albums and artists in another script than their title: the
+//! English and romaji names of Japanese music, and the other way round.
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -15,7 +15,7 @@ const MOST: usize = 30;
 const NAMES: &str = "WITH asked AS MATERIALIZED (
   SELECT i.id,i.kind,CASE i.kind WHEN 'album' THEN i.id WHEN 'release' THEN r.album_id END AS album
   FROM items i LEFT JOIN releases r ON r.item_id=i.id AND i.kind='release'
-  WHERE i.id=ANY($1) AND i.kind IN ('song','album','release')
+  WHERE i.id=ANY($1) AND i.kind IN ('song','album','release','artist')
 ), known AS (
   SELECT a.id,t.title,r.language_id,'release' AS source FROM asked a
     JOIN tracks t ON t.song_id=a.id JOIN releases r ON r.item_id=t.release_id
@@ -30,6 +30,13 @@ const NAMES: &str = "WITH asked AS MATERIALIZED (
   UNION ALL
   SELECT a.id,t.title,t.language_id,CASE t.type WHEN 'search hint' THEN 'hint' WHEN 'main' THEN 'store' ELSE 'alias' END
     FROM asked a JOIN titles t ON t.item_id IN (a.id,a.album)
+  UNION ALL
+  -- As the releases name an artist, and the name to sort by, which is often Latin.
+  SELECT a.id,n.name,NULL,'release' FROM asked a
+    JOIN artist_credit_names n ON n.artist_id=a.id WHERE a.kind='artist'
+  UNION ALL
+  SELECT a.id,i.sort_title,NULL,'hint' FROM asked a JOIN items i ON i.id=a.id
+    WHERE a.kind='artist' AND i.sort_title IS NOT NULL
 )
 SELECT json_build_array(k.id,k.title,l.code,k.source,count(*)) AS row
 FROM known k LEFT JOIN terms l ON l.id=k.language_id
@@ -40,7 +47,7 @@ type Known = (i32, String, Option<String>, NameSource, i64);
 pub(crate) async fn read(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ItemNames>> {
     let items: Vec<(i32, Uuid, String)> = sqlx::query_as(
         "SELECT id,uuid,title FROM items WHERE uuid=ANY($1)
-         AND kind IN ('song','album','release') ORDER BY id",
+         AND kind IN ('song','album','release','artist') ORDER BY id",
     )
     .bind(ids)
     .fetch_all(pool)

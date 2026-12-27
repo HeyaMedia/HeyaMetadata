@@ -470,7 +470,7 @@ A Deezer or Apple Music artist can gain a MusicBrainz ID later. Request `section
 
 ### Names in other scripts
 
-Send 1 to 500 IDs of songs and albums as `ids` to `POST /v1/catalog/names` to read their names in another script than the title.
+Send 1 to 500 IDs of songs, albums and artists as `ids` to `POST /v1/catalog/names` to read their names in another script than the title.
 A Japanese song has its English and romaji names there, and a song with a Latin title has its Japanese one.
 The response is a list with the `id` and the `names` of each known song or album, the best known first.
 

@@ -160,7 +160,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             "/v1/catalog/names",
             post_with(other_names, |op| {
                 open(op).id("catalogNames").summary("Read names in other scripts")
-                    .description("Send 1 to 500 canonical IDs of songs and albums. Returns the names of each in another script than its title, such as the English and romaji names of a Japanese song. Unknown IDs and other kinds are left out. Reads saved data only and triggers no enrichment.")
+                    .description("Send 1 to 500 canonical IDs of songs, albums and artists. Returns the names of each in another script than its title, such as the English and romaji names of a Japanese song. Unknown IDs and other kinds are left out. Reads saved data only and triggers no enrichment.")
                     .response::<200, Json<Vec<heya_metadata_api::ItemNames>>>()
             }),
         )
