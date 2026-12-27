@@ -2,6 +2,7 @@
 pub mod access;
 mod agreed;
 mod aired;
+pub(crate) mod album_series;
 pub mod anime;
 pub mod anime_sources;
 pub(crate) mod artist_join;

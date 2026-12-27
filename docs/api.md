@@ -439,6 +439,15 @@ Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/genres` to read only their 
 The response is a list with the `id` and the `genres` of each known item. The names and their order are those of the full record.
 The service reads saved data only.
 
+### Series of albums
+
+Send 1 to 500 MusicBrainz IDs of release groups and releases as `albums` to `POST /v1/catalog/album-series`.
+The response is a list of the series that they are part of. Each has an `id`, a `title` and all its `albums` in order.
+An album has an `id`, a `title`, a `year` and the `number` in the series. `release` is true when the ID is that of a release.
+Special editions mostly have no `number`.
+
+A chart or the nominees of a prize are series at MusicBrainz too. The service leaves them out: in a series, at least half of the albums begin with its name.
+
 ### Music credits
 
 Send MusicBrainz IDs to `POST /v1/catalog/credits` to read who made each recording.

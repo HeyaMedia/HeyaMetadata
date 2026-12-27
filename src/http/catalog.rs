@@ -174,6 +174,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/catalog/album-series",
+            post_with(album_series, |op| {
+                auth(op).id("albumSeries").summary("Read the series of albums")
+                    .description("Send 1 to 500 MusicBrainz IDs of release groups and releases. Returns each series that one of them is part of, with all its albums in order. Lists of albums by others, such as charts and prizes, are left out. Reads the local MusicBrainz copy only.")
+                    .response::<200, Json<Vec<heya_metadata_api::AlbumSeries>>>()
+            }),
+        )
+        .api_route(
             "/v1/catalog/genres",
             post_with(genres, |op| {
                 auth(op).id("catalogGenres").summary("Read genres")
@@ -444,6 +452,20 @@ async fn bulk(
             .map_err(ApiError::unavailable)?;
     }
     Ok(Json(page))
+}
+
+async fn album_series(
+    _: Actor,
+    State(pool): State<PgPool>,
+    Json(input): Json<heya_metadata_api::SeriesRequest>,
+) -> Result<Json<Vec<heya_metadata_api::AlbumSeries>>, ApiError> {
+    if input.albums.is_empty() || input.albums.len() > 500 {
+        return Err(invalid());
+    }
+    catalog::album_series::read(&pool, &input.albums)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn other_names(

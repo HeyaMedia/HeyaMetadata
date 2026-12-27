@@ -171,6 +171,7 @@ fn document(op: &mut Operation) {
             }
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
             "catalogNames" => Some(json!({"ids":[ID]})),
+            "albumSeries" => Some(json!({"albums":[ID]})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
             "reach" => {
                 Some(json!({"port":3070,"secret":"ab".repeat(32),"name":"heya.example.com"}))
@@ -958,6 +959,8 @@ fn example(id: &str, status: u16) -> Option<Value> {
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
             "pending":{},"busy":[],"unavailable":[],"deferred":[]
         }),
+        "albumSeries" => json!([{"id":ID,"title":"Night Trains","albums":[
+            {"id":RELEASE,"release":false,"title":"Night Trains, Vol. 1","year":1997,"number":"1"}]}]),
         "catalogNames" => {
             json!([{"id":ID,"names":[{"name":"Heavy Rotation","language":"ja","source":"release"}]}])
         }
@@ -1130,6 +1133,7 @@ mod tests {
                         }
                         "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
                         "array" if id == "catalogNames" => validate!(Vec<ItemNames>),
+                        "array" if id == "albumSeries" => validate!(Vec<AlbumSeries>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
                         "ReachRequest" => validate!(crate::http::reach::Ask),
                         "Reach" => validate!(crate::http::reach::Reach),
@@ -1150,6 +1154,7 @@ mod tests {
                         "Exchange" => validate!(Exchange),
                         "ExchangePage" => validate!(ExchangePage),
                         "CreditRequest" => validate!(CreditRequest),
+                        "SeriesRequest" => validate!(SeriesRequest),
                         "CreditPage" => validate!(CreditPage),
                         "BarcodeReleases" => validate!(BarcodeReleases),
                         "RecordingVersions" => validate!(RecordingVersions),

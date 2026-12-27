@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "service/album_series.rs"]
+mod album_series;
 #[path = "service/anime_entries.rs"]
 mod anime_entries;
 #[path = "service/artist_join.rs"]
