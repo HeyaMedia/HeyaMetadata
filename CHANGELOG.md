@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.31 (2026-12-27)
+
 ### Added
 
 - Everybody can read the catalog without a token: records, search, lists, genres, studios, suggestions and changes. Before, only documents and the MusicBrainz API were open.
