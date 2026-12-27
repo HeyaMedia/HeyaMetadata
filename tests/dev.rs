@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 const APP: &str = r#"
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["migrate"] {
+        std::fs::remove_file("migration-pending").unwrap();
+        return;
+    }
     if args.join(" ") == "stats --json" {
         std::process::exit(i32::from(std::path::Path::new("migration-pending").exists()));
     }
@@ -24,8 +28,8 @@ fn main() {
     assert_eq!(std::path::PathBuf::from(std::env::var_os("HEYA_DATA_DIR").unwrap()), root.join(".data"));
     assert_eq!(std::path::PathBuf::from(std::env::var_os("HEYA_METADATA_DATA_DIR").unwrap()), root.join(metadata_data));
     assert_eq!(settings, "fixture");
-    if mode == "live" || mode == "once" {
-        let jobs = mode == "live";
+    if matches!(&*mode, "live" | "once" | "work") {
+        let jobs = mode == "work";
         assert_eq!(std::env::var("HEYA_METADATA_CRON").unwrap(), jobs.to_string());
         assert_eq!(std::env::var("HEYA_METADATA_WORKER").unwrap(), jobs.to_string());
         assert_eq!(std::env::var_os("HEYA_METADATA_TMDB_TOKEN").is_some(), jobs);
@@ -40,7 +44,7 @@ fn main() {
         assert_eq!(std::env::var("HEYA_METADATA_DATABASE_URL").unwrap(), "fixture-database");
     }
     assert_eq!(std::env::var("HEYA_METADATA_DEV_ASSETS").as_deref().ok(),
-        (role == "serve" && matches!(&*mode, "standalone" | "live")).then_some("1"));
+        (role == "serve" && matches!(&*mode, "standalone" | "live" | "work")).then_some("1"));
     std::fs::write("started", std::process::id().to_string()).unwrap();
     if mode != "once" {
         loop { std::thread::park(); }
@@ -233,12 +237,31 @@ fn exercise(service: &str, mode: &str, worker: bool) {
     if worker {
         command.arg("--worker");
     }
+    if mode == "work" {
+        command.arg("--work");
+    }
+    // Only who may work the shared database brings it up to date at the start.
+    let pending = root.join("migration-pending");
+    if matches!(mode, "live" | "work") {
+        fs::write(&pending, "").unwrap();
+    }
     let mut launcher = Launcher {
         child: command.spawn().unwrap(),
         marker: root.join("started"),
         log,
     };
+    if mode == "live" {
+        launcher.wait("the note about a release", || {
+            launcher
+                .log()
+                .contains("A release applies new migrations")
+                .then_some(())
+        });
+        assert!(pending.exists() && launcher.pid().is_none());
+        fs::remove_file(&pending).unwrap();
+    }
     let first = launcher.wait("first launch", || launcher.pid());
+    assert!(!pending.exists());
     if mode == "once" {
         assert!(
             launcher.child.wait().unwrap().success(),
@@ -272,7 +295,6 @@ fn exercise(service: &str, mode: &str, worker: bool) {
     assert!(alive(last));
 
     if service == "metadata" && !worker {
-        let pending = root.join("migration-pending");
         fs::write(&pending, "").unwrap();
         fs::create_dir(base.join("migrations")).unwrap();
         fs::write(base.join("migrations/0002_example.sql"), "SELECT 1;").unwrap();
@@ -325,6 +347,10 @@ fn workspace_backend_worker() {
 #[test]
 fn workspace_metadata_http() {
     exercise("metadata", "live", false);
+}
+#[test]
+fn workspace_metadata_that_works() {
+    exercise("metadata", "work", false);
 }
 #[test]
 fn workspace_metadata_worker() {

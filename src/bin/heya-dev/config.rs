@@ -32,6 +32,10 @@ pub struct Args {
     /// Run the queue worker instead of HTTP.
     #[arg(long)]
     worker: bool,
+    /// Work and migrate the shared database too. The running service does this
+    /// otherwise, and stops answering when the database is ahead of it.
+    #[arg(long, requires = "workspace", conflicts_with = "worker")]
+    work: bool,
     /// Use the combined Heya workspace rooted at this directory.
     #[arg(long)]
     workspace: Option<PathBuf>,
@@ -59,6 +63,8 @@ pub struct Launch {
     app_env: Environment,
     build_env: Environment,
     worker: bool,
+    /// Whether the start brings the database up to date.
+    pub migrates: bool,
     arguments: Vec<String>,
     pub fixed: Option<PathBuf>,
 }
@@ -73,6 +79,10 @@ impl Launch {
         ensure!(
             args.service != Service::MetadataOnce || !args.worker,
             "metadata-once only serves HTTP"
+        );
+        ensure!(
+            !args.work || args.service == Service::Metadata,
+            "--work is for the metadata service"
         );
         ensure!(
             args.binary.is_none()
@@ -117,6 +127,7 @@ impl Launch {
                 }
             });
 
+        let shared = combined && args.service != Service::Backend && !args.worker;
         let (manifest_root, packages, name) = if args.service == Service::Backend {
             local_backend(&mut app_env)?;
             let backend = root.join("backend");
@@ -127,8 +138,9 @@ impl Launch {
                 "heya",
             )
         } else {
-            if combined && !args.worker {
-                live_metadata(&mut app_env, args.service != Service::MetadataOnce).await?;
+            if shared {
+                let jobs = args.work || args.service == Service::MetadataRun;
+                live_metadata(&mut app_env, jobs).await?;
                 // A dump that is already here does not need another download.
                 let dump = data.join("metadata/musicbrainz/dump");
                 if dump.is_dir() {
@@ -158,6 +170,7 @@ impl Launch {
             app_env,
             build_env,
             worker: args.worker,
+            migrates: !shared || args.work,
             arguments: args.command,
             fixed: args.binary,
         })

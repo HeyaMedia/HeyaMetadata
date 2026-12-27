@@ -229,7 +229,8 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
             && Instant::now() >= check_at
         {
             let stopped = first_check && launch.committed() && app.is_none();
-            if (std::mem::take(&mut fresh) || stopped)
+            if launch.migrates
+                && (std::mem::take(&mut fresh) || stopped)
                 && !ready(launch, binary).await
                 && let Err(error) = migrate(launch, binary).await
             {
@@ -247,12 +248,17 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
             } else {
                 if first_check {
                     println!(
-                        "[dev] The database is not ready for this build of {}. {} Restart this command to apply new migrations.",
+                        "[dev] The database is not ready for this build of {}. {} {}",
                         launch.name,
                         if app.is_some() {
                             "The previous one keeps running."
                         } else {
                             "No server runs."
+                        },
+                        if launch.migrates {
+                            "Restart this command to apply new migrations."
+                        } else {
+                            "A release applies new migrations to the shared database."
                         }
                     );
                 }
