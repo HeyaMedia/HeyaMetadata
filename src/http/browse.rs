@@ -606,6 +606,8 @@ async fn page_headers(req: Request, next: Next) -> Response {
                 .map(|at| super::ui::public(at.as_str()))
         })
         .flatten();
+    // A new release shows soon, also where nobody has looked for hours.
+    let releases = matches!(req.uri().path(), "/download" | "/changelog");
     let get = req.method() == axum::http::Method::GET;
     let tag = req.headers().get(header::IF_NONE_MATCH).cloned();
     let (mut res, hidden, changing) = PAGE_POLICY
@@ -662,7 +664,11 @@ async fn page_headers(req: Request, next: Next) -> Response {
         });
         parts.headers.insert(
             header::CACHE_CONTROL,
-            header::HeaderValue::from_static("public, max-age=300, stale-while-revalidate=86400"),
+            header::HeaderValue::from_static(if releases {
+                "public, max-age=300, stale-while-revalidate=60"
+            } else {
+                "public, max-age=300, stale-while-revalidate=86400"
+            }),
         );
         // Watch offers follow the visitor's region.
         parts.headers.insert(
