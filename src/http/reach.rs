@@ -40,7 +40,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             op.id("reach")
                 .tag("Service")
                 .summary("Read your public address and check one port there")
-                .description("Send `{}` to read only the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge, with a `Content-Length` and not in chunks. Make a new secret for each check. At port 443 most servers speak TLS only, so no answer there gives `open: null`. Needs no token. Nothing is stored.")
+                .description("Send `{}` to read only the address. With `port` and `secret` it connects to that port of the address that asks, and nowhere else, and sends `GET /v1/server/reach?challenge=<64 hex digits>` over plain HTTP. The server there must answer 200 with the hex SHA-256 of `heya-reach-v1`, the 32 bytes of the secret and the 32 bytes of the challenge, with a `Content-Length` and not in chunks. Make a new secret for each check. At port 443 most servers speak TLS only, so no answer there gives `open: null`. With `name` it also looks that name up, and asks the same question over HTTPS at your address with that name, where the certificate has to be valid. Needs no token. Nothing is stored.")
                 .response::<200, Json<Reach>>()
                 .response::<400, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -56,6 +56,8 @@ pub(super) struct Ask {
     port: Option<u16>,
     /// 32 random bytes as 64 lower-case hex digits. Required with `port`.
     secret: Option<String>,
+    /// A domain that should lead to the caller. Only with `port`.
+    name: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -70,6 +72,25 @@ pub(super) struct Reach {
     /// from elsewhere. No answer shows nothing. Null when no port was asked for,
     /// or when the service does not know its own address.
     same_address: Option<bool>,
+    /// Whether the name has the address of the caller. Null without a name.
+    leads_here: Option<bool>,
+    /// Whether the caller's own server answered over HTTPS with a valid
+    /// certificate for the name. Null without a name, or when no answer came at
+    /// all and the service has the same public address.
+    secure: Option<bool>,
+}
+
+impl Reach {
+    /// Only the address, or not even that.
+    fn address(address: Option<IpAddr>) -> Self {
+        Self {
+            address,
+            open: None,
+            same_address: None,
+            leads_here: None,
+            secure: None,
+        }
+    }
 }
 
 /// The public address of the caller, when Cloudflare vouches for it.
@@ -126,19 +147,16 @@ async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Rea
         }
         _ => return Err(invalid()),
     };
+    let name = match ask.name {
+        None => None,
+        Some(name) if wanted.is_some() => Some(domain(&name).ok_or_else(invalid)?),
+        Some(_) => return Err(invalid()),
+    };
     let Some(address) = address else {
-        return Ok(Json(Reach {
-            address: None,
-            open: None,
-            same_address: None,
-        }));
+        return Ok(Json(Reach::address(None)));
     };
     let Some((port, secret)) = wanted else {
-        return Ok(Json(Reach {
-            address: Some(address),
-            open: None,
-            same_address: None,
-        }));
+        return Ok(Json(Reach::address(Some(address))));
     };
     // Telling an address costs nothing and is not counted. The service asks that
     // of itself, and shares its address with a server in the same home.
@@ -149,7 +167,23 @@ async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Rea
         .try_acquire()
         .map_err(|_| super::too_many_requests())?;
     let end = tokio::time::Instant::now() + WAIT;
-    let open = knock(SocketAddr::new(address, port), &secret).await;
+    let to = SocketAddr::new(address, port);
+    let (plain, secure, leads_here) = tokio::join!(
+        knock(to, &secret),
+        async {
+            match &name {
+                Some(name) => Some(knock_with_tls(to, name, &secret).await),
+                None => None,
+            }
+        },
+        async {
+            match &name {
+                Some(name) => Some(leads_to(name, address).await),
+                None => None,
+            }
+        }
+    );
+    let open = plain || secure == Some(true);
     if !open {
         // Every "no" takes the same time. It must not tell whether a port of a
         // neighbour behind the same address is closed, filtered or in use.
@@ -158,7 +192,12 @@ async fn check(Caller(address): Caller, Json(ask): Json<Ask>) -> Result<Json<Rea
     let same_address = own_address(address.is_ipv4())
         .await
         .map(|own| same_home(own, address));
-    Ok(Json(result(address, port, open, same_address)))
+    let sure = open || same_address == Some(false);
+    Ok(Json(Reach {
+        leads_here,
+        secure: secure.filter(|_| sure),
+        ..result(address, port, open, same_address)
+    }))
 }
 
 /// A "no" counts only from another home, and where plain HTTP can be expected.
@@ -168,6 +207,7 @@ fn result(address: IpAddr, port: u16, open: bool, same_address: Option<bool>) ->
         address: Some(address),
         open: sure.then_some(open),
         same_address,
+        ..Reach::address(None)
     }
 }
 
@@ -215,6 +255,61 @@ async fn knock(to: SocketAddr, secret: &[u8; 32]) -> bool {
                 && head.starts_with("HTTP/1.1 200 ")
                 && body.trim() == proof(secret, &challenge),
         )
+    };
+    matches!(timeout(WAIT, talk).await, Ok(Some(true)))
+}
+
+/// The name when it can be a domain on the internet, in lower case.
+fn domain(name: &str) -> Option<String> {
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let (_, last) = name.rsplit_once('.')?;
+    (name.len() <= 253 && name.split('.').all(label) && last.parse::<u32>().is_err())
+        .then(|| name.to_ascii_lowercase())
+}
+
+/// Whether the name has this address. It only compares and never connects to
+/// what it finds.
+async fn leads_to(name: &str, address: IpAddr) -> bool {
+    match timeout(CONNECT, tokio::net::lookup_host((name, 443))).await {
+        Ok(Ok(mut found)) => found.any(|at| at.ip().to_canonical() == address),
+        _ => false,
+    }
+}
+
+/// The same question over HTTPS. It connects to `to`, whatever the name says.
+async fn knock_with_tls(to: SocketAddr, name: &str, secret: &[u8; 32]) -> bool {
+    let mut challenge = [0; 32];
+    challenge[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    challenge[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let talk = async {
+        let mut answer = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(name, to)
+            .build()
+            .ok()?
+            .get(format!("https://{name}:{}/v1/server/reach", to.port()))
+            .query(&[("challenge", hex::encode(challenge))])
+            .send()
+            .await
+            .ok()?;
+        if answer.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(part) = answer.chunk().await.ok()? {
+            body.extend_from_slice(&part);
+            if body.len() > 1024 {
+                return None;
+            }
+        }
+        Some(std::str::from_utf8(&body).ok()?.trim() == proof(secret, &challenge))
     };
     matches!(timeout(WAIT, talk).await, Ok(Some(true)))
 }
@@ -361,6 +456,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_a_domain_on_the_internet() {
+        assert_eq!(
+            domain("Heya.Example.com").as_deref(),
+            Some("heya.example.com")
+        );
+        for wrong in [
+            "", "heya", "8.8.8.8", "a..com", "-a.com", "a.com:1", "a.com/x", "a@b.com",
+        ] {
+            assert_eq!(domain(wrong), None, "{wrong}");
+        }
+    }
+
+    /// A server without a certificate is open, and not secure.
+    #[tokio::test]
+    async fn plain_http_is_not_taken_for_a_certificate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        });
+        assert!(!knock_with_tls(at, "heya.example.com", &SECRET).await);
+    }
+
+    #[test]
     fn a_no_counts_only_when_it_is_sure() {
         let ip = "8.8.8.8".parse().unwrap();
         for same in [Some(true), Some(false), None] {
@@ -401,7 +522,8 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
             (status, body)
         };
-        let nothing = serde_json::json!({"address":null,"open":null,"same_address":null});
+        let nothing = serde_json::json!({"address":null,"open":null,"same_address":null,
+            "leads_here":null,"secure":null});
         let secret = "ab".repeat(32);
         let full = format!(r#"{{"port":3070,"secret":"{secret}"}}"#);
         for body in ["{}".to_owned(), full] {
@@ -409,6 +531,8 @@ mod tests {
         }
         for body in [
             r#"{"port":3070}"#.to_owned(),
+            r#"{"name":"heya.example.com"}"#.to_owned(),
+            format!(r#"{{"port":80,"secret":"{secret}","name":"10.0.0.1"}}"#),
             format!(r#"{{"port":22,"secret":"{secret}"}}"#),
             format!(r#"{{"port":80,"secret":"{secret}","address":"1.2.3.4"}}"#),
             "[".into(),

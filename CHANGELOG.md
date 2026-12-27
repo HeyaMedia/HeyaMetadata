@@ -7,6 +7,7 @@ A release moves them under its version.
 
 ### Added
 
+- `POST /v1/reach` takes a `name` too. It tells whether that domain leads to the caller, and whether the server answers there over HTTPS with a valid certificate.
 - `POST /v1/catalog/names` gives the names of up to 500 songs and albums in another script than their title, such as the English and romaji names of Japanese and Korean music. They come from the releases, aliases, works and shops that the service already has.
 
 ### Fixed

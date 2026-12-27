@@ -172,7 +172,9 @@ fn document(op: &mut Operation) {
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
             "catalogNames" => Some(json!({"ids":[ID]})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
-            "reach" => Some(json!({"port":3070,"secret":"ab".repeat(32)})),
+            "reach" => {
+                Some(json!({"port":3070,"secret":"ab".repeat(32),"name":"heya.example.com"}))
+            }
             "requestStatusBatch" => Some(json!([RECEIPT])),
             "lookupFingerprint" => Some(json!({
                 "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
@@ -960,7 +962,8 @@ fn example(id: &str, status: u16) -> Option<Value> {
             json!([{"id":ID,"names":[{"name":"Heavy Rotation","language":"ja","source":"release"}]}])
         }
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
-        "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false}),
+        "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false,
+            "leads_here":true,"secure":true}),
         "requestStatusBatch" => {
             json!({(RECEIPT):{"state":"ready","attempts":1,"revision":1,"entity_id":ID}})
         }
