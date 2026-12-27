@@ -132,7 +132,7 @@ fn queue_card(p: &Provider) -> String {
         format!("1 slot · {gap:.1} s apart")
     };
     if p.provider == "acoustid" {
-        pace.push_str(" · needs application and user keys");
+        pace.push_str(" · each server connects its own user key");
     }
     let mut out = format!(
         r#"<article class="queue-card" data-provider="{0}" data-state="{key}">{1}<div class="q-name"><b>{2}</b><small>{pace}</small></div><span class="pill" data-field="state">{label}</span><dl class="q-counts"><div><dt>Pending</dt><dd data-field="pending">{3}</dd></div><div><dt>Deferred</dt><dd data-field="deferred">{4}</dd></div><div><dt>Failed</dt><dd data-field="failed">{5}</dd></div></dl>"#,

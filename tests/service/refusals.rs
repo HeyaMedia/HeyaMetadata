@@ -141,3 +141,25 @@ async fn a_provider_without_a_key_rests_only_when_it_refuses_everything() {
     worker.stop().await;
     server.stop().await;
 }
+
+/// AcoustID asks for the key of the person with each lookup. The service itself
+/// needs only the key of the application, and opens again by itself.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn acoustid_is_ready_with_the_key_of_the_application() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let mut service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let closed = "SELECT coalesce(blocked_until::text,'open') FROM providers
+                  WHERE provider='acoustid'";
+    let worker = service.start("worker").await;
+    assert_eq!(db.sql(closed).await.trim(), "infinity");
+    worker.stop().await;
+    service
+        .settings
+        .insert("HEYA_METADATA_ACOUSTID_APP_KEY", "made-up".into());
+    let worker = service.start("worker").await;
+    assert_eq!(db.sql(closed).await.trim(), "open");
+    worker.stop().await;
+}

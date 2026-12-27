@@ -130,10 +130,8 @@ impl Provider {
             ("mal", self.mal_client.is_some()),
             ("discogs", self.discogs.is_some()),
             ("lastfm", self.lastfm.is_some()),
-            (
-                "acoustid",
-                self.acoustid.is_some() && self.acoustid_user.is_some(),
-            ),
+            // The user key comes with a lookup, from the person who asks.
+            ("acoustid", self.acoustid.is_some()),
             ("youtube", self.youtube.is_some()),
             (
                 "spotify",
