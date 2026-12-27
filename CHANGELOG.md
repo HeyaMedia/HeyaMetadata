@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.35 (2026-12-27)
+
+### Changed
+
+- A version goes on answering when the next one has already changed the database. An update needs no pause any more.
+
 ## 0.1.34 (2026-12-27)
 
 ### Removed
