@@ -299,7 +299,6 @@ pub fn mark(provider: &str) -> String {
         );
     }
     let initials = match provider {
-        "acoustid" => "AC".to_owned(),
         "anidb" => "aDB".to_owned(),
         "anime_lists" => "AL".to_owned(),
         "coverart" => "CA".to_owned(),
@@ -327,7 +326,6 @@ pub fn role(provider: &str) -> &'static str {
         "musicbrainz" | "discogs" => "Music catalogue",
         "apple" | "deezer" | "spotify" | "tidal" => "Music store",
         "lastfm" => "Listening data",
-        "acoustid" => "Audio fingerprints",
         "coverart" => "Album covers",
         "fanart" => "Artwork",
         "openopus" => "Classical works",
@@ -337,7 +335,6 @@ pub fn role(provider: &str) -> &'static str {
 }
 pub fn provider(name: &str) -> &str {
     match name {
-        "acoustid" => "AcoustID",
         "anidb" => "AniDB",
         "anilist" => "AniList",
         "anime_lists" => "Anime Lists",

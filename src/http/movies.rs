@@ -3,12 +3,11 @@ use aide::axum::{
     routing::{get_with, post_with},
 };
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -121,12 +120,11 @@ async fn get_movie(
 async fn ensure_movie(
     Actor(caller): Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Path(path): Path<MoviePath>,
     Query(query): Query<MovieOptions>,
 ) -> Result<Response, ApiError> {
     let key = query.key(path)?;
-    let result = movies::ensure(&pool, &jobs, caller, &key, false)
+    let result = movies::ensure(&pool, caller, &key, false)
         .await
         .map_err(ApiError::unavailable)?;
     match result {

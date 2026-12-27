@@ -89,7 +89,7 @@ fn document(path: &str, op: &mut Operation) {
         "discover" | "catalogLinks" | "catalogSimilar" | "libraryRecommendations" => {
             op.tags.extend(["TV", "Anime", "Music"].map(String::from))
         }
-        "artistDiscography" | "matchFingerprint" => op.tags = vec!["Music".into()],
+        "artistDiscography" => op.tags = vec!["Music".into()],
         _ => {}
     }
     if let Some(media) = op
@@ -156,15 +156,6 @@ fn document(path: &str, op: &mut Operation) {
                 None
             }
             "resolveCandidate" => Some(json!({"candidate":CANDIDATE})),
-            "matchFingerprint" => {
-                named(
-                    media,
-                    "format",
-                    "Replace the placeholder with a locally computed fingerprint",
-                    json!({"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}),
-                );
-                None
-            }
             "libraryRecommendations" => {
                 Some(json!({"seeds":[ID],"exclude":[],"kinds":["anime"],"limit":20}))
             }
@@ -176,9 +167,6 @@ fn document(path: &str, op: &mut Operation) {
                 Some(json!({"port":3070,"secret":"ab".repeat(32),"name":"heya.example.com"}))
             }
             "requestStatusBatch" => Some(json!([RECEIPT])),
-            "lookupFingerprint" => Some(json!({
-                "key":LOOKUP_KEY,"input":{"duration":217,"fingerprint":"AQABAA_ExampleOnly00"}
-            })),
             "catalogBatch" => Some(
                 json!({"language":"en-US","items":[{"id":ID,"language":"en-US","revision":1}]}),
             ),
@@ -247,7 +235,6 @@ fn document(path: &str, op: &mut Operation) {
                 | "catalogChanges"
                 | "lookupCompletions"
                 | "clientLimits"
-                | "matchFingerprint"
         ) {
             responses.shift_remove(&StatusCode::Code(404));
         }
@@ -341,8 +328,7 @@ fn document(path: &str, op: &mut Operation) {
             ),
             _ => {}
         }
-        if matches!(id, "submitLookup" | "lookupFingerprint") && matches!(n, 200 | 202 | 204 | 429)
-        {
+        if id == "submitLookup" && matches!(n, 200 | 202 | 204 | 429) {
             for (name, description, value) in [
                 ("Heya-Queue-Open", "Requests waiting on providers.", 12),
                 (
@@ -445,8 +431,6 @@ fn is_submission(id: &str) -> bool {
             | "resolveCandidate"
             | "catalogDetail"
             | "catalogEnsure"
-            | "matchFingerprint"
-            | "lookupFingerprint"
             | "ensureMovie"
             | "submitLookup"
     )
@@ -652,18 +636,6 @@ fn provider_hit(kind: &str, title: &str) -> Value {
     wire::<Hit>(json!({"candidate":CANDIDATE,"kind":kind,"title":title}))
 }
 
-fn fingerprint_hit() -> Value {
-    wire::<Hit>(json!({
-        "candidate":CANDIDATE, "kind":"recording", "title":"Example Artist — Example recording",
-        "musicbrainz":ID,
-        "recording":{
-            "score":0.97, "duration_ms":217000, "title":"Example recording",
-            "artists":["Example Artist"],
-            "release_groups":[{"id":RELEASE,"title":"Example album","primary_type":"Album","secondary_types":[]}]
-        }
-    }))
-}
-
 fn store_hit() -> Value {
     wire::<Hit>(json!({
         "candidate":CANDIDATE, "kind":"recording", "title":"Example Artist — Example recording",
@@ -681,15 +653,13 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                 named(media, item.kind, item.title, item.edition());
             }
         }
-        (200, "discover" | "resolveCandidate" | "catalogEnsure" | "matchFingerprint") => {
-            if id != "matchFingerprint" {
-                named(
-                    media,
-                    "resolved",
-                    "Catalog record available",
-                    json!({"state":"resolved","entity_id":ID}),
-                );
-            }
+        (200, "discover" | "resolveCandidate" | "catalogEnsure") => {
+            named(
+                media,
+                "resolved",
+                "Catalog record available",
+                json!({"state":"resolved","entity_id":ID}),
+            );
             if id == "discover" {
                 named(
                     media,
@@ -700,12 +670,8 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                     }),
                 );
             }
-            if matches!(id, "discover" | "matchFingerprint") {
-                let hit = if id == "discover" {
-                    provider_hit("movie", "The Matrix")
-                } else {
-                    fingerprint_hit()
-                };
+            if id == "discover" {
+                let hit = provider_hit("movie", "The Matrix");
                 named(
                     media,
                     "provider_selection",
@@ -766,31 +732,6 @@ fn response_examples(media: &mut MediaType, id: &str, status: u16) {
                     "pending",
                     "Lookup is still in progress",
                     json!({"state":"pending","request_id":RECEIPT}),
-                );
-            }
-        }
-        (200, "lookupFingerprint") => {
-            named(
-                media,
-                "needs_selection",
-                "Recording candidates with AcoustID evidence",
-                json!({"state":"needs_selection","request_id":RECEIPT,"candidates":[fingerprint_hit()]}),
-            );
-            named(
-                media,
-                "no_match",
-                "AcoustID has no answer",
-                json!({"state":"no_match","request_id":RECEIPT}),
-            );
-            for (code, summary) in [
-                ("provider_disabled", "No usable AcoustID key is configured"),
-                ("credentials_rejected", "AcoustID refused the key"),
-            ] {
-                named(
-                    media,
-                    code,
-                    summary,
-                    json!({"state":"failed","request_id":RECEIPT,"error_code":code}),
                 );
             }
         }
@@ -1101,14 +1042,12 @@ mod tests {
                 let own = [
                     "discover",
                     "resolveCandidate",
-                    "matchFingerprint",
                     "searchAlbumEditions",
                     "catalogEnsure",
                     "ensureMovie",
                     "requestStatus",
                     "requestStatusBatch",
                     "submitLookup",
-                    "lookupFingerprint",
                     "lookupStatus",
                     "clientLimits",
                     "lookupCompletions",
@@ -1142,13 +1081,11 @@ mod tests {
                         "LookupResult" => validate!(LookupResult),
                         "CompletionPage" => validate!(CompletionPage),
                         "Selection" => validate!(Selection),
-                        "FingerprintInput" => validate!(FingerprintInput),
                         "Batch" => validate!(Batch),
                         "CatalogBulk" => validate!(CatalogBulk),
                         "NameIds" => validate!(NameIds),
                         "GenreIds" => validate!(GenreIds),
                         "CatalogBulkPage" => validate!(CatalogBulkPage),
-                        "FingerprintLookup" => validate!(FingerprintLookup),
                         "array" if id == "requestStatusBatch" && schema["type"] == "object" => {
                             validate!(std::collections::BTreeMap<uuid::Uuid, Progress>)
                         }

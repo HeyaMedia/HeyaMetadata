@@ -3,7 +3,6 @@ use super::lookup::{self, Decision};
 use crate::movies::SourceKey;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use riverqueue::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, types::Json};
@@ -224,16 +223,8 @@ impl Plan {
 }
 
 impl Prepared {
-    pub(super) async fn admit(&self, pool: &PgPool, jobs: &Client) -> Result<Decision> {
+    pub(super) async fn admit(&self, pool: &PgPool) -> Result<Decision> {
         let entry = &self.0;
-        lookup::request(
-            pool,
-            jobs,
-            Uuid::nil(),
-            &entry.source,
-            Some(entry.id),
-            false,
-        )
-        .await
+        lookup::request(pool, Uuid::nil(), &entry.source, Some(entry.id), false).await
     }
 }

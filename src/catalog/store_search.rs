@@ -572,7 +572,6 @@ fn choice(entry: Entry, provider: &str, bind: bool) -> Choice {
         ids: [(provider.into(), entry.id.clone())].into(),
         title: format!("{} — {}", entry.artist, entry.title),
         date: entry.date,
-        recording: None,
         artist: Some(entry.artist.clone()),
         duration_ms: entry.duration_ms,
         store: Some(StoreRecording {
@@ -692,7 +691,6 @@ fn parse_albums(key: &SourceKey, wanted: &Wanted, data: &Value) -> Option<Vec<Ch
                 ids: [(key.provider.clone(), album.id)].into(),
                 title: album.title,
                 date: album.date,
-                recording: None,
                 artist: Some(album.artist),
                 duration_ms: None,
                 store: None,
@@ -844,7 +842,6 @@ fn parse_check(provider: &str, ours: &[u32], data: &Value) -> Vec<Choice> {
         title,
         date: text(&record[if apple { "releaseDate" } else { "release_date" }])
             .and_then(|v| v.split('T').next().map(str::to_owned)),
-        recording: None,
         artist: Some(artist),
         duration_ms: None,
         store: None,
@@ -924,7 +921,6 @@ fn parse_clue(wanted: &Wanted, albums: bool, data: &Value) -> Vec<Choice> {
         ids: [("deezer".to_owned(), id.to_string())].into(),
         title,
         date: text(&data["release_date"]),
-        recording: None,
         artist: Some(artist),
         duration_ms: None,
         store: None,

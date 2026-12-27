@@ -2,7 +2,7 @@ use super::{
     model::Claims,
     screen::{list, text},
 };
-use heya_metadata_api::{FingerprintRecording, StoreRecording};
+use heya_metadata_api::StoreRecording;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,9 +14,6 @@ pub struct Choice {
     pub title: String,
     #[serde(default)]
     pub date: Option<String>,
-    /// Fingerprint evidence, saved with the choice so receipts can replay it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recording: Option<FingerprintRecording>,
     /// Artist credit and length of a music result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
@@ -82,7 +79,6 @@ pub fn parse_tmdb(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     )]),
                     title: text(&m["title"]).or_else(|| text(&m["name"]))?,
                     date: text(&m["release_date"]).or_else(|| text(&m["first_air_date"])),
-                    recording: None,
                     artist: None,
                     duration_ms: None,
                     store: None,
@@ -118,7 +114,6 @@ pub fn music(kind: &str, v: &Value) -> Option<Vec<Choice>> {
                     )]),
                     title: text(&m["name"]).or_else(|| text(&m["title"]))?,
                     date: text(&m["date"]).or_else(|| text(&m["first-release-date"])),
-                    recording: None,
                     artist: credit(m),
                     duration_ms: m["length"].as_i64().filter(|n| *n > 0),
                     store: None,

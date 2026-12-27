@@ -355,22 +355,6 @@ impl Client {
         )
         .await
     }
-    pub async fn lookup_fingerprint(
-        &self,
-        input: &FingerprintLookup,
-    ) -> Result<Submission<LookupResult>> {
-        let Some(_place) = self.pacer.place(self).await? else {
-            return Err(pace::full());
-        };
-        submit(
-            self,
-            self.http.post(self.url("lookups/fingerprint")).json(input),
-        )
-        .await
-    }
-    pub async fn fingerprint(&self, input: &FingerprintInput) -> Result<Submission> {
-        submit(self, self.http.post(self.url("fingerprints")).json(input)).await
-    }
     pub async fn ensure(
         &self,
         id: Uuid,
@@ -398,7 +382,7 @@ impl Client {
         get(self, self.http.get(self.url(&format!("requests/{id}")))).await
     }
 
-    /// Wait for a provider receipt from a record read, discovery, resolution, fingerprint or ensure.
+    /// Wait for a provider receipt from a record read, discovery, resolution or ensure.
     /// For durable lookups use lookup_status or completions.
     /// Missing and failed outcomes are returned unchanged. Nothing is resubmitted.
     pub async fn wait(&self, receipt: &Pending, budget: Duration) -> Result<Progress> {

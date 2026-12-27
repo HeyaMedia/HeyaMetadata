@@ -26,12 +26,6 @@ class Stub:
             def log_message(self, *args):
                 pass
 
-            def do_POST(handler):
-                assert handler.path == "/v2/lookup"
-                assert not any(key in handler.headers for key in ["Acoustid-App-Key", "Acoustid-User-Key"])
-                handler.params = parse_qs(handler.rfile.read(int(handler.headers["Content-Length"])).decode())
-                handler.do_GET()
-
             def do_GET(handler):
                 assert "Authorization" not in handler.headers
                 path = urlparse(handler.path)

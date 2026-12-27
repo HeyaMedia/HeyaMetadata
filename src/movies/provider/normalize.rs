@@ -100,7 +100,6 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             ids: [("musicbrainz".into(), id)].into(),
             title,
             date: None,
-            recording: None,
             artist: None,
             duration_ms: None,
             store: None,
@@ -121,11 +120,6 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
             crate::catalog::store_search::parse(key, &data)
         } else if crate::catalog::store_search::judged(key) {
             crate::catalog::store_search::parse_musicbrainz(key, &data)
-        } else if key.provider == "acoustid" {
-            if super::music::acoustid_refused(&data) {
-                return Outcome::Unauthorized;
-            }
-            crate::catalog::fingerprint::parse(&data)
         } else if key.provider == "musicbrainz" {
             crate::catalog::candidates::music(kind, &data)
         } else {

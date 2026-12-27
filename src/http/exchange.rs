@@ -18,7 +18,7 @@ use aide::axum::{
     routing::{get_with, post_with},
 };
 use axum::{
-    Extension, Json,
+    Json,
     extract::{ConnectInfo, FromRequestParts, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -28,7 +28,6 @@ use heya_metadata_api::{
     Document, DocumentAddress, EditionsSearch, Exchange, ExchangeLookup, ExchangePage,
     ExchangeRecord, LookupAnswer, LookupResult, LookupState, RecordAnswer, Search, SearchAnswer,
 };
-use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -83,7 +82,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 async fn exchange(
     reader: Reader,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Json(input): Json<Exchange>,
 ) -> Result<Response, ApiError> {
     let asked = input.lookups.len()
@@ -126,7 +124,7 @@ async fn exchange(
     let sought = input.store_searches.len();
     let (lookups, receipts, searches, records, found_editions, store_searches) = tokio::join!(
         stream::iter(input.lookups)
-            .map(|ask| submit(&pool, &jobs, actor, ask))
+            .map(|ask| submit(&pool, actor, ask))
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         stream::iter(input.receipts)
@@ -134,13 +132,13 @@ async fn exchange(
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         stream::iter(input.searches)
-            .map(|query| search(&pool, &jobs, &reader, query))
+            .map(|query| search(&pool, &reader, query))
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
-        records(&pool, &jobs, &reader, &input.records),
+        records(&pool, &reader, &input.records),
         editions::exchange(&pool, &input.editions),
         stream::iter(input.store_searches)
-            .map(|id| editions::search(&pool, &jobs, id))
+            .map(|id| editions::search(&pool, id))
             .buffered(AT_ONCE)
             .try_collect::<Vec<_>>(),
     );
@@ -235,14 +233,14 @@ fn result(result: LookupResult) -> LookupAnswer {
     }
 }
 
-async fn submit(pool: &PgPool, jobs: &Client, actor: Uuid, ask: ExchangeLookup) -> LookupAnswer {
+async fn submit(pool: &PgPool, actor: Uuid, ask: ExchangeLookup) -> LookupAnswer {
     let refused = |status, code: &str| LookupAnswer {
         status,
         code: Some(code.to_owned()),
         result: None,
         document: None,
     };
-    match flows::submit(pool, jobs, actor, ask.lookup, !ask.known_only).await {
+    match flows::submit(pool, actor, ask.lookup, !ask.known_only).await {
         Ok(Submission::Result(found)) => result(found),
         Ok(Submission::Invalid) => refused(400, "invalid_parameters"),
         Ok(Submission::Conflict) => refused(409, "idempotency_conflict"),
@@ -286,10 +284,10 @@ async fn receipt(pool: &PgPool, actor: Uuid, id: Uuid) -> LookupAnswer {
     }
 }
 
-async fn search(pool: &PgPool, jobs: &Client, reader: &Reader, query: Search) -> SearchAnswer {
+async fn search(pool: &PgPool, reader: &Reader, query: Search) -> SearchAnswer {
     // One that waits for providers would hold up all the others.
     let answer = if query.saved == Some(true) || query.exact == Some(true) {
-        catalog::find(pool, jobs, reader, &query).await
+        catalog::find(pool, reader, &query).await
     } else {
         Err(catalog::invalid())
     };
@@ -314,7 +312,6 @@ async fn search(pool: &PgPool, jobs: &Client, reader: &Reader, query: Search) ->
 /// by one.
 async fn records(
     pool: &PgPool,
-    jobs: &Client,
     reader: &Reader,
     asks: &[ExchangeRecord],
 ) -> Result<Vec<RecordAnswer>, ApiError> {
@@ -364,7 +361,7 @@ async fn records(
         }
         // Merged and retired IDs, and records that are only a name so far.
         let read: Vec<_> = stream::iter(others)
-            .map(|at| async move { (at, single(pool, jobs, reader, &asks[at], lang).await) })
+            .map(|at| async move { (at, single(pool, reader, &asks[at], lang).await) })
             .buffered(AT_ONCE)
             .collect()
             .await;
@@ -412,7 +409,6 @@ fn placed(place: &Place, ask: &ExchangeRecord) -> RecordAnswer {
 
 async fn single(
     pool: &PgPool,
-    jobs: &Client,
     reader: &Reader,
     ask: &ExchangeRecord,
     lang: &str,
@@ -447,7 +443,7 @@ async fn single(
     if !catalog::may_read(pool, reader, ask.id).await? {
         return Ok(answer(404, Some("not_cached"), None));
     }
-    let detail = access::detail(pool, jobs, reader.actor, ask.id, lang)
+    let detail = access::detail(pool, reader.actor, ask.id, lang)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(match detail {

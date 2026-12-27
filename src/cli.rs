@@ -298,9 +298,8 @@ pub async fn movie(
                 .context("no lookup recorded")?,
         ),
         MovieAction::Ensure | MovieAction::Retry => {
-            let jobs = riverqueue::Client::builder(pool.clone()).build()?;
             let retry = matches!(action, MovieAction::Retry);
-            match movies::ensure(pool, &jobs, uuid::Uuid::nil(), &key, retry).await? {
+            match movies::ensure(pool, uuid::Uuid::nil(), &key, retry).await? {
                 Admission::Fresh => json(&movies::get(pool, &key).await?.context("not cached")?.0),
                 Admission::Pending(_) => {
                     println!("Lookup pending for {id} ({})", key.language);

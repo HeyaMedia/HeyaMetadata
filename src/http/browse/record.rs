@@ -876,7 +876,6 @@ pub(super) async fn detail(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(requested): Path<Uuid>,
     Query(mut view): Query<View>,
-    axum::Extension(jobs): axum::Extension<riverqueue::Client>,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
@@ -901,7 +900,7 @@ pub(super) async fn detail(
     let asks = !matches!(found.kind.as_str(), "season" | "episode" | "collection");
     if !found.published && asks && may_ask && (operator() || limits::allow(&visitor(&req), "queue"))
     {
-        let decision = catalog::lookup::select(&pool, &jobs, Uuid::nil(), id)
+        let decision = catalog::lookup::select(&pool, Uuid::nil(), id)
             .await
             .map_err(ApiError::unavailable)?;
         // A name without a record. Give its first fetch a moment.

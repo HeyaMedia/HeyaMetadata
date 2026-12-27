@@ -7,7 +7,6 @@ use super::{
     read, translations,
 };
 use anyhow::Result;
-use riverqueue::Client;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -20,13 +19,7 @@ pub enum Detail {
 
 /// API and CLI detail reads can start one verified linked lookup. A browser
 /// uses the same reference on its protected POST after showing a preview.
-pub async fn detail(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    requested: Uuid,
-    lang: &str,
-) -> Result<Detail> {
+pub async fn detail(pool: &PgPool, actor: Uuid, requested: Uuid, lang: &str) -> Result<Detail> {
     let item = lookup::find(pool, requested).await?;
     let Some(item) = item.filter(|item| item.uuid == requested) else {
         let gone: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -48,7 +41,7 @@ pub async fn detail(
     if item.published {
         enrichment::on_read_item(pool, item.id);
     } else if !matches!(item.kind.as_str(), "season" | "episode" | "collection") {
-        let decision = lookup::select(pool, jobs, actor, requested).await?;
+        let decision = lookup::select(pool, actor, requested).await?;
         if matches!(
             decision.state.as_str(),
             "pending" | "failed" | "full" | "paused"

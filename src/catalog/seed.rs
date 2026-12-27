@@ -4,7 +4,6 @@ use super::{
     lookup::{self, Decision, Discovery},
 };
 use anyhow::{Context, Result, ensure};
-use riverqueue::Client;
 use serde::Deserialize;
 use sqlx::PgPool;
 use std::{
@@ -64,23 +63,18 @@ fn plan(groups: Vec<Group>, lang: &str) -> Result<VecDeque<Task>> {
 }
 
 /// Ask once, or ask again about what was pending. Asking joins the same source.
-async fn ask(pool: &PgPool, jobs: &Client, lang: &str, task: &Task) -> Result<Decision> {
+async fn ask(pool: &PgPool, lang: &str, task: &Task) -> Result<Decision> {
     let actor = Uuid::nil();
     match task {
-        Task::Discover(item, _) => lookup::discover(pool, jobs, actor, item).await,
+        Task::Discover(item, _) => lookup::discover(pool, actor, item).await,
         Task::Section(id, section) => {
-            lookup::ensure_section(pool, jobs, actor, *id, lang, section, false).await
+            lookup::ensure_section(pool, actor, *id, lang, section, false).await
         }
-        Task::Backfill(entry) => entry.admit(pool, jobs).await,
+        Task::Backfill(entry) => entry.admit(pool).await,
     }
 }
 
-pub async fn run(
-    pool: &PgPool,
-    jobs: &Client,
-    lang: &str,
-    file: &Path,
-) -> Result<BTreeMap<String, usize>> {
+pub async fn run(pool: &PgPool, lang: &str, file: &Path) -> Result<BTreeMap<String, usize>> {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut tasks = match serde_json::from_slice(&std::fs::read(file)?)? {
         SeedFile::Groups(groups) => plan(groups, lang)?,
@@ -108,7 +102,7 @@ pub async fn run(
             let Some(task) = pending.pop_front() else {
                 break;
             };
-            let result = ask(pool, jobs, lang, &task).await?;
+            let result = ask(pool, lang, &task).await?;
             let state = match result.state.as_str() {
                 "pending" => {
                     pending.push_back(task);

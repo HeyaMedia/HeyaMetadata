@@ -19,7 +19,6 @@ impl Provider {
         &self,
         key: &SourceKey,
         continuation: Option<&str>,
-        input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Result<Prepared<'_>, Outcome> {
         if !self.fixture
             && matches!(
@@ -43,7 +42,7 @@ impl Provider {
                 )),
                 login_step: None,
             }),
-            _ => self.music(key, continuation, input).await,
+            _ => self.music(key, continuation).await,
         }
     }
 }

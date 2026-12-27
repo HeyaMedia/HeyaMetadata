@@ -1250,7 +1250,6 @@ fn tile(row: &data::Tile, lazy: bool, group: &str) -> String {
 /// allowance see only what is saved.
 async fn beyond(
     pool: &PgPool,
-    jobs: &riverqueue::Client,
     filter: &Filters,
     rows: &[data::Tile],
     may_ask: bool,
@@ -1288,7 +1287,7 @@ async fn beyond(
         year: None,
         language: "en-US",
     };
-    let progress = found::outside(pool, jobs, Uuid::nil(), &ask, Duration::ZERO)
+    let progress = found::outside(pool, Uuid::nil(), &ask, Duration::ZERO)
         .await
         .map_err(ApiError::unavailable)?;
     changing();
@@ -1385,7 +1384,6 @@ async fn searched(
 
 async fn index(
     State(pool): State<PgPool>,
-    axum::Extension(jobs): axum::Extension<riverqueue::Client>,
     Query(mut filter): Query<Filters>,
     req: Request,
 ) -> Result<Html<String>, ApiError> {
@@ -1510,7 +1508,7 @@ async fn index(
                 .unwrap_or_default();
             let may_ask =
                 operator() || !limits::crawler(agent) && limits::allow(&visitor(&req), "search");
-            beyond(&pool, &jobs, &filter, &rows, may_ask).await?
+            beyond(&pool, &filter, &rows, may_ask).await?
         } else {
             String::new()
         };

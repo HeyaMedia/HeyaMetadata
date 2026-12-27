@@ -16,28 +16,10 @@ Supply secrets to workers through the deployment secret manager. Never place tok
 | Optional stores | `HEYA_METADATA_ENABLED=apple,deezer,wikidata,openopus,kitsu,anilist` enables the listed adapters. Discogs uses `HEYA_METADATA_DISCOGS_TOKEN` and Last.fm uses `HEYA_METADATA_LASTFM_KEY`. |
 | [TIDAL](https://developer.tidal.com/documentation/api-sdk/api-sdk-authorization), [Spotify](https://developer.spotify.com/documentation/web-api/tutorials/client-credentials-flow) | Set `HEYA_METADATA_TIDAL_CLIENT_ID` and `HEYA_METADATA_TIDAL_CLIENT_SECRET`, or the corresponding `HEYA_METADATA_SPOTIFY_CLIENT_ID` and `HEYA_METADATA_SPOTIFY_CLIENT_SECRET`. Artist and album data use direct MusicBrainz URL relations. With both Spotify settings absent, the worker verifies known artist, album and track links through [Spotify oEmbed](https://developer.spotify.com/documentation/embeds/reference/oembed) and adds the title as a search alias. A partial credential pair disables automatic Spotify jobs. The worker never switches modes after a provider error. It keeps audio previews, embedded HTML and Spotify artwork out of catalog records. |
 | Anime detail | `HEYA_METADATA_ANIDB_CLIENT` is the registered lowercase client name for AniDB HTTP API version 1. Its endpoint uses plain HTTP and receives only the client name, version and anime ID. Every AniDB request sends the user agent `heya-media/1.0 anidb-titles-sync`. MyAnimeList uses `HEYA_METADATA_MAL_CLIENT_ID`. Kitsu and AniList need their individual opt-ins. |
-| [AcoustID](https://acoustid.org/webservice) | Set `HEYA_METADATA_ACOUSTID_APP_KEY` and `HEYA_METADATA_ACOUSTID_USER_KEY`. See [AcoustID keys](#acoustid-keys). |
 | Additional recommendations | Apple Music uses `HEYA_METADATA_APPLE_MUSIC_TOKEN` and a US catalog ID. Trakt uses `HEYA_METADATA_TRAKT_CLIENT_ID` and an IMDb ID. ListenBrainz uses a verified MusicBrainz ID. |
 | Playback | `HEYA_METADATA_YOUTUBE_API_KEY` enables video search. Include `deezer` in `HEYA_METADATA_ENABLED` for short previews. |
 
 TVDB supplies aired positions for TV and anime. [TVDB episode and season records](../src/catalog/tvdb.rs) can fill missing seasons while preserving existing season links and TheXEM splits. On a request for a missing episode, Heya first checks the kept TVDB series answer for that exact episode ID. It verifies the parent series and the current source generation before publishing. A bulk request with `queue_missing` disabled only reads published records.
-
-### AcoustID keys
-
-Set both keys on each worker:
-
-| Variable | Value |
-| --- | --- |
-| `HEYA_METADATA_ACOUSTID_APP_KEY` | The application key. It is always required. |
-| `HEYA_METADATA_ACOUSTID_USER_KEY` | The key of an authorized user. It is required from 1 January 2027 UTC. |
-
-App-only lookups work before that date. Without a usable key, the worker sends no fingerprint and reports `provider_disabled`. If AcoustID refuses a key, the worker reports `credentials_rejected` and pauses AcoustID. There is no per-user account linking UI. Disable AcoustID when clients require separate upstream identities.
-
-To recover from a refused key:
-
-1. Correct the keys.
-2. Restart the workers.
-3. Run `heya-metadata provider resume --source acoustid`.
 
 TVDB, TIDAL and Spotify login requests each count as one charged call. Generated tokens are reused only in worker memory. A fresh worker may need another login. The fixture origin rejects real credentials. Use the same provider configuration on all replicas.
 
@@ -108,7 +90,7 @@ TMDB series can include several roles for each guest actor. Heya keeps up to 50,
 
 A detail read or successful publication queues missing sections for every configured provider that has a verified ID. The worker registers its capabilities at startup. It checks the same record again when new IDs arrive. A large backlog delays dispatch without dropping sections. The queue never follows links to other records automatically.
 
-Successful lookups and confirmed misses normally stay fresh for 24 hours. Searches stay fresh for 7 days, and AcoustID answers for 90 days. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 60 seconds.
+Successful lookups and confirmed misses normally stay fresh for 24 hours. Searches stay fresh for 7 days. Only explicit requests or an enabled [refresh schedule](operations.md#schedules) refresh existing observations. A worker checks for expired work every 30 seconds. A crashed worker's lease lasts 60 seconds.
 
 Shared provider budgets reserve one start before work begins, including retries.
 
@@ -216,7 +198,6 @@ removes an ID claimed earlier, unless a TVDB source describes the record.
 | --- | ---: | --- |
 | MusicBrainz (`musicbrainz`) | 1.1 s | [Public API](https://musicbrainz.org/doc/MusicBrainz_API#Application_rate_limiting_and_identification) **1/s per application** across searches, URL lookups and detail. [Enforcement](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) also measures the source IP average, User-Agent and service load. Sustained excess can reject every call from that IP with **503**. Identify the app and provide contact details. |
 | Cover Art Archive (`coverart`) | 1.1 s | The [CAA API](https://musicbrainz.org/doc/Cover_Art_Archive/API#Rate_limiting_rules) states no active rate rules at the CAA origin but lists 503 as a possible refusal. Downstream [Internet Archive](https://archive.org/developers/) limits are unknown. Heya charges each continuation separately. |
-| AcoustID (`acoustid`) | 1.1 s | [Public service](https://acoustid.org/webservice#rate-limiting) **3/s per user** for noncommercial access, with extra service-wide load protection. HTTP 429 or error 14 calls for increasing backoff. Heya supports a single authorized user scope. A user key is also required from 1 January 2027 UTC. [Commercial plans](https://acoustid.biz/) have separate allowances. |
 | Apple iTunes Search and Lookup (`apple`) | 3.2 s | [iTunes Search API](https://performance-partners.apple.com/search-api) publishes **about 20/min**, subject to change. Apply this conservatively to [Lookup](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/LookupExamples.html). No separate Lookup allowance or scope was verified. Heya allows 18.75/min on average. |
 | Deezer (`deezer`) | 0.25 s | **Reported** historical [50 requests/5 s per IP](https://stackoverflow.com/questions/28264392/does-the-deezer-api-request-quota-applies-by-url-or-oauth-token/28278457). The [official reference](https://developers.deezer.com/api) requires login. Check [quota error 4](https://github.com/miraclx/freyr-js/issues/32) in the JSON body. Current numeric allowance unconfirmed. |
 | Discogs (`discogs`) | 1.4 s | **Reported** [60/min authenticated and 25/min anonymous](https://apis.io/apis/discogs/discogs-database-api/), historically [per source IP](https://stackoverflow.com/questions/56686348/my-browser-based-js-api-client-works-but-seems-very-slow-to-process-requests-w). Check the [official guide](https://www.discogs.com/developers/#page:home,header:home-rate-limiting) for changes. Heya requires a token, averaging up to 42.86/min. Prefer actual [budget headers](https://pypi.org/project/discogs-sdk/0.6.0/) `X-Discogs-Ratelimit`, `-Used` and `-Remaining`. |

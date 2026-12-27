@@ -11,7 +11,6 @@ use heya_metadata_api::{
     BarcodeRelease, BarcodeReleases, EDITIONS, EditionSong, EditionsAnswer, EditionsAsk,
     EditionsSearchState, RecordingVersion, RecordingVersions, ReleaseEdition, ReleaseEditions,
 };
-use riverqueue::Client;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use std::collections::HashMap;
@@ -240,7 +239,7 @@ const SEARCH_READS: usize = 3;
 /// One Deezer album search with the title and first artist of the record, and
 /// a read of the albums that it names. Both go through the normal queue, and a
 /// saved answer is not asked again. Deezer's songs appear among the editions.
-pub(crate) async fn search(pool: &PgPool, jobs: &Client, id: Uuid) -> Result<EditionsSearchState> {
+pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchState> {
     let named: Option<(String, String)> = sqlx::query_as(
         "SELECT i.title, artist.title FROM items i
          LEFT JOIN releases r ON r.item_id=i.id
@@ -257,7 +256,7 @@ pub(crate) async fn search(pool: &PgPool, jobs: &Client, id: Uuid) -> Result<Edi
         return Ok(EditionsSearchState::Done);
     };
     let key = store_search::edition_search(&title, &artist)?;
-    match movies::admit(pool, jobs, Uuid::nil(), &key, None, false, None).await? {
+    match movies::admit(pool, Uuid::nil(), &key, None, false).await? {
         Admission::Pending(_) => return Ok(EditionsSearchState::Pending),
         Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
         Admission::Fresh => {}
@@ -274,7 +273,7 @@ pub(crate) async fn search(pool: &PgPool, jobs: &Client, id: Uuid) -> Result<Edi
     let found = choices.iter().filter_map(|c| c.ids.get("deezer"));
     for id in found.take(SEARCH_READS) {
         let record = store_search::album_record(id);
-        match movies::admit(pool, jobs, Uuid::nil(), &record, None, false, None).await? {
+        match movies::admit(pool, Uuid::nil(), &record, None, false).await? {
             Admission::Pending(_) => state = EditionsSearchState::Pending,
             Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
             _ => {}

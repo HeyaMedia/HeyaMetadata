@@ -22,7 +22,6 @@ pub mod episodic;
 pub(crate) mod explicit;
 pub mod extras;
 pub(crate) mod find;
-pub mod fingerprint;
 pub mod flows;
 pub mod found;
 pub mod guests;

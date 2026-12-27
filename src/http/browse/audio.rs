@@ -2,7 +2,7 @@
 //! from a live parent/recording link on every request, including polls.
 use super::*;
 use crate::movies::{self, Admission, SourceKey};
-use axum::{Extension, Json};
+use axum::Json;
 
 struct Track {
     album: String,
@@ -85,13 +85,12 @@ async fn read(pool: &PgPool, track: &Track) -> Result<Json<Clip>, ApiError> {
 
 pub(super) async fn request(
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<riverqueue::Client>,
     Path((parent, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Clip>, ApiError> {
     let track = resolve(&pool, parent, id).await?;
     let key = SourceKey::new("deezer", "album_preview", &track.album, "und");
     Ok(
-        match movies::admit(&pool, &jobs, Uuid::nil(), &key, None, false, None)
+        match movies::admit(&pool, Uuid::nil(), &key, None, false)
             .await
             .map_err(ApiError::unavailable)?
         {

@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// machine must reach the state within it, so no test may measure with it.
 const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
-const EVERY_PROVIDER: &str = "acoustid,anidb,anilist,anime_lists,apple,apple_music,coverart,deezer,\
+const EVERY_PROVIDER: &str = "anidb,anilist,anime_lists,apple,apple_music,coverart,deezer,\
     discogs,fanart,kitsu,lastfm,listenbrainz,lrclib,mal,musicbrainz,omdb,openopus,spotify,thexem,\
     tidal,tmdb,trakt,tvdb,tvmaze,wikidata,youtube";
 

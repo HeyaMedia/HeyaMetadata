@@ -8,17 +8,15 @@ pub(crate) mod video;
 mod worker;
 
 use anyhow::{Context, Result};
-use riverqueue::{Client, InsertOpts, JobArgs};
-use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub use crate::sources::SourceKey;
 pub use provider::Provider;
 pub(crate) use provider::{Outcome, answered};
 pub use worker::{
-    announce_release_types, fingerprint, park_abandoned, picture_votes, queue_artist_lists,
-    reapply, release_types, reparse, run, shop_dates,
+    announce_release_types, park_abandoned, picture_votes, queue_artist_lists, reapply,
+    release_types, reparse, run, shop_dates,
 };
 
 use crate::sources;
@@ -77,71 +75,6 @@ pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
         },
         status.fresh && status.state == "ready",
     )))
-}
-
-/// A lookup whose source answers from an audio fingerprint. The fingerprint
-/// lives only in the job.
-#[derive(Debug, Clone, Serialize, Deserialize, JobArgs)]
-#[river(kind = "fingerprint")]
-pub struct FingerprintJob {
-    pub(crate) source_id: i32,
-    pub(crate) duration: i32,
-    pub(crate) fingerprint: String,
-}
-
-/// A job of the queue that still holds the fingerprint of the source `s`. One
-/// that has run for long lost its worker.
-const LIVE_JOB: &str = "EXISTS(SELECT FROM river_job j
-    WHERE j.kind='fingerprint' AND (j.args->>'source_id')::int=s.id
-      AND (j.state IN ('available','pending','scheduled','retryable')
-           OR j.state='running' AND j.attempted_at>now()-interval '5 minutes'))";
-
-/// Give a waiting source that no job holds the fingerprint of one. The update
-/// of the source locks it, so that two who ask at once queue one job.
-pub(crate) async fn queue_fingerprint(
-    tx: &mut Transaction<'_, Postgres>,
-    jobs: &Client,
-    source: i32,
-    input: &crate::catalog::fingerprint::Input,
-) -> Result<()> {
-    // Only the job has the fingerprint, so the queue must not take this.
-    let waiting = sqlx::query("UPDATE sources SET retry_at=NULL WHERE id=$1 AND state='waiting'")
-        .bind(source)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-    if waiting == 0 {
-        return Ok(());
-    }
-    let held: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT {LIVE_JOB} FROM sources s WHERE s.id=$1"
-    )))
-    .bind(source)
-    .fetch_one(&mut **tx)
-    .await?;
-    if !held {
-        jobs.insert(FingerprintJob {
-            source_id: source,
-            duration: input.duration,
-            fingerprint: input.fingerprint.clone(),
-        })
-        .opts(InsertOpts::default().with_max_attempts(1))
-        .tx(tx)
-        .await?;
-    }
-    Ok(())
-}
-
-/// Give up on the fingerprint lookups whose job is gone. Whoever waits hears
-/// that it expired, and may ask again later.
-pub(crate) async fn expire_fingerprints(pool: &PgPool) -> sqlx::Result<()> {
-    sqlx::query(AssertSqlSafe(format!(
-        "UPDATE sources s SET state='failed',error='expired',checked_at=now()
-         WHERE s.provider='acoustid' AND s.state='waiting' AND NOT {LIVE_JOB}"
-    )))
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
@@ -216,26 +149,18 @@ pub enum Admission {
     NotFailed,
 }
 
-pub async fn ensure(
-    pool: &PgPool,
-    jobs: &Client,
-    caller: Uuid,
-    key: &Key,
-    retry: bool,
-) -> Result<Admission> {
-    admit(pool, jobs, caller, &key.source(), None, retry, None).await
+pub async fn ensure(pool: &PgPool, caller: Uuid, key: &Key, retry: bool) -> Result<Admission> {
+    admit(pool, caller, &key.source(), None, retry).await
 }
 
 /// Ask for one source. `owner` is the public ID of the item that it describes.
 /// A nil caller is the service itself and gets no receipt.
 pub async fn admit(
     pool: &PgPool,
-    jobs: &Client,
     caller: Uuid,
     key: &SourceKey,
     owner: Option<Uuid>,
     retry: bool,
-    input: Option<&crate::catalog::fingerprint::Input>,
 ) -> Result<Admission> {
     let mut tx = pool.begin().await?;
     let current = sources::status(&mut tx, key).await?;
@@ -292,11 +217,7 @@ pub async fn admit(
         .execute(&mut *tx)
         .await?;
     }
-    if let Some(input) = input {
-        queue_fingerprint(&mut tx, jobs, source, input).await?;
-    } else {
-        sources::urgent(&mut tx, source).await?;
-    }
+    sources::urgent(&mut tx, source).await?;
     let request_id = if caller.is_nil() {
         Uuid::nil()
     } else {

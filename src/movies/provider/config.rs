@@ -30,8 +30,6 @@ impl Provider {
                 "invalid AniDB client identifier"
             );
         }
-        let acoustid = opt("HEYA_METADATA_ACOUSTID_APP_KEY");
-        let acoustid_user = opt("HEYA_METADATA_ACOUSTID_USER_KEY");
         let discogs = opt("HEYA_METADATA_DISCOGS_TOKEN");
         let lastfm = opt("HEYA_METADATA_LASTFM_KEY");
         let youtube = opt("HEYA_METADATA_YOUTUBE_API_KEY");
@@ -54,8 +52,6 @@ impl Provider {
                     && tidal_secret.is_none()
                     && mal_client.is_none()
                     && anidb_client.is_none()
-                    && acoustid.is_none()
-                    && acoustid_user.is_none()
                     && discogs.is_none()
                     && lastfm.is_none()
                     && youtube.is_none()
@@ -107,8 +103,6 @@ impl Provider {
             lastfm,
             youtube,
             enabled,
-            acoustid,
-            acoustid_user,
         })
     }
 }
@@ -130,8 +124,6 @@ impl Provider {
             ("mal", self.mal_client.is_some()),
             ("discogs", self.discogs.is_some()),
             ("lastfm", self.lastfm.is_some()),
-            // The user key comes with a lookup, from the person who asks.
-            ("acoustid", self.acoustid.is_some()),
             ("youtube", self.youtube.is_some()),
             (
                 "spotify",

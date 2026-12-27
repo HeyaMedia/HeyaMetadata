@@ -13,7 +13,7 @@ The links to `127.0.0.1` open the pages of a service on your computer.
 Nobody signs up. What a route needs depends on what it answers:
 
 - **Open, without a token:** all reads of the catalog, such as records, search, documents, genres, studios, suggestions and changes. A search without a token asks the providers only a few times a minute. After that it answers from saved records, with `X-Heya-Search: unavailable`.
-- **With an identity:** what belongs to one installation. These are `/v1/lookups`, `/v1/completions`, `/v1/limits`, `/v1/requests`, `/v1/discoveries`, `/v1/resolutions`, `/v1/fingerprints`, both `ensure` routes and `/v1/catalog/{id}/editions/search`. `POST /v1/exchange` needs one for `lookups`, `receipts` and `store_searches` only.
+- **With an identity:** what belongs to one installation. These are `/v1/lookups`, `/v1/completions`, `/v1/limits`, `/v1/requests`, `/v1/discoveries`, `/v1/resolutions`, both `ensure` routes and `/v1/catalog/{id}/editions/search`. `POST /v1/exchange` needs one for `lookups`, `receipts` and `store_searches` only.
 
 An installation makes its identity itself: `open_` and 64 random hexadecimal digits in lower case. Send it as `Authorization: Bearer <identity>` and keep it. The service knows it from its first use, and stores a hash of it and nothing about the caller. A token that an operator [gave out](../README.md#connect-a-heya-server) works the same way and goes first at the providers.
 
@@ -218,15 +218,13 @@ Use strings for IDs in both discoveries and lookup evidence. An episode's `tmdb_
 
 The `wikidata` section can supply search aliases and Wikipedia links for a verified item ID. TVmaze show IDs and supported TIDAL, Apple, Deezer or Discogs IDs can start their own records. A storefront album is an edition.
 
-Shared names, barcodes, ISRCs or fingerprint scores never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
+Shared names, barcodes or ISRCs never establish a global identity. An exact crosswalk can connect sources. Conflicting existing claims require review. The catalog retains numbers, scripts, credited names, join phrases, ordered media and tracks, roles, rating scales, art references and source evidence.
 
 - `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000. Without an exact title, the first page also asks the providers and waits up to three seconds.
 - `X-Heya-Search` tells how a search ended: `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss.
 - Search includes imported MusicBrainz records. Open a result with the returned `id`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
-- `POST /v1/fingerprints` takes `duration` in seconds and a compressed URL-safe Chromaprint `fingerprint`. Compute it locally. Never upload audio. A configured AcoustID receives the fingerprint. The worker only proposes recordings, even on an exact score.
-- The CLI reads JSON on stdin with `catalog fingerprint`. `POST /v1/lookups/fingerprint` takes `{"key":"<uuid>","input":{...}}` and saves one outcome for that key.
 
 ### Recording text lookups and store songs
 
@@ -285,43 +283,6 @@ Several agreeing songs or recordings return `needs_selection` with only those. A
 ```
 
 `duration_ms` and `isrc` are absent when the store has no value. Older clients can ignore `store`. Select the candidate like any other provider hit.
-
-### Fingerprint candidates
-
-Each fingerprint candidate can carry a `recording` object. It holds what AcoustID reported, so a media server can judge the candidate. Other searches and lookups omit it.
-
-```json
-{
-  "id": null,
-  "musicbrainz": "20000000-0000-4000-8000-000000000001",
-  "kind": "recording",
-  "title": "Example Artist — Example recording",
-  "date": null,
-  "candidate": "30000000-0000-4000-8000-000000000001",
-  "recording": {
-    "score": 0.97,
-    "duration_ms": 217000,
-    "title": "Example recording",
-    "artists": ["Example Artist"],
-    "release_groups": [
-      {"id": "40000000-0000-4000-8000-000000000001", "title": "Example album", "primary_type": "Album", "secondary_types": []}
-    ]
-  }
-}
-```
-
-A result has at most 20 candidates, ordered by score. A candidate has at most 8 artists and 20 release groups. Albums come first, then EPs and singles, then all others. `duration_ms` and `primary_type` are absent if AcoustID has no value. Answers cached before these fields existed omit `recording` until they expire.
-
-`no_match` means that AcoustID has no answer. A key problem gives `failed` with one of these `error_code` values:
-
-| `error_code` | Meaning |
-| --- | --- |
-| `provider_disabled` | The worker has no usable AcoustID key. |
-| `credentials_rejected` | AcoustID refused a key. The service pauses AcoustID. |
-
-Neither failure is cached as an answer. After the operator [fixes the key](providers.md#acoustid-keys), submit the same audio with a new `key`. An old `key` replays its saved outcome. While AcoustID is paused, new fingerprint requests return `503 provider_paused`.
-
-A request queued before the pause can fail with `expired`. Submit it again with a new `key`.
 
 ### Search the catalog website
 

@@ -4,18 +4,15 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use heya_metadata_api::{
-    Completion, CompletionPage, Cursor, FingerprintLookup, Hit, LookupState as State,
-};
+use heya_metadata_api::{Completion, CompletionPage, Cursor, Hit, LookupState as State};
 pub use heya_metadata_api::{Lookup, LookupResult};
-use riverqueue::Client;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
     candidates::{Choice, Query},
-    enrichment, fingerprint,
+    enrichment,
     lookup::{self, Plan},
     store_search,
 };
@@ -57,7 +54,6 @@ struct Question {
     evidence: lookup::Discovery,
     language: String,
     item: Option<Uuid>,
-    acoustic: Option<(SourceKey, fingerprint::Input)>,
 }
 
 fn valid(input: &Lookup) -> bool {
@@ -82,13 +78,7 @@ fn valid(input: &Lookup) -> bool {
             .is_none_or(|id| !id.is_nil() && d.ids.is_empty() && d.query.is_none())
 }
 
-pub async fn submit(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    input: Lookup,
-    queue: bool,
-) -> Result<Submission> {
+pub async fn submit(pool: &PgPool, actor: Uuid, input: Lookup, queue: bool) -> Result<Submission> {
     if !valid(&input) {
         return Ok(Submission::Invalid);
     }
@@ -100,65 +90,14 @@ pub async fn submit(
             .to_owned(),
         item: input.candidate.or(input.entity_id),
         evidence: input.evidence,
-        acoustic: None,
     };
-    open(pool, jobs, actor, question, queue, false).await
-}
-
-pub async fn fingerprint(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    request: FingerprintLookup,
-) -> Result<Submission> {
-    let Some(source) = fingerprint::source(actor, &request.input) else {
-        return Ok(Submission::Invalid);
-    };
-    if request.key.is_nil() {
-        return Ok(Submission::Invalid);
-    }
-    let question = Question {
-        id: id_for(actor, request.key.as_bytes()),
-        checksum: Sha256::digest(format!("fingerprint:{}", source.external)).to_vec(),
-        evidence: lookup::Discovery {
-            kind: "recording".into(),
-            ..Default::default()
-        },
-        language: "und".into(),
-        item: None,
-        acoustic: Some((source, request.input)),
-    };
-    open(pool, jobs, actor, question, true, false).await
-}
-
-/// The same for a fingerprint that is only identified.
-pub(super) async fn identify(
-    pool: &PgPool,
-    jobs: &Client,
-    actor: Uuid,
-    source: SourceKey,
-    input: fingerprint::Input,
-) -> Result<Submission> {
-    let checksum = Sha256::digest(format!("fingerprint:{}", source.external)).to_vec();
-    let question = Question {
-        id: id_for(actor, &checksum),
-        checksum,
-        evidence: lookup::Discovery {
-            kind: "recording".into(),
-            ..Default::default()
-        },
-        language: "und".into(),
-        item: None,
-        acoustic: Some((source, input)),
-    };
-    open(pool, jobs, actor, question, true, true).await
+    open(pool, actor, question, queue, false).await
 }
 
 /// A discovery has no key of its own. The same one joins while it is pending
 /// and is judged again once it has ended.
 pub(super) async fn discovery(
     pool: &PgPool,
-    jobs: &Client,
     actor: Uuid,
     evidence: &lookup::Discovery,
     language: &str,
@@ -170,14 +109,12 @@ pub(super) async fn discovery(
         language: language.to_owned(),
         item: None,
         evidence: evidence.clone(),
-        acoustic: None,
     };
-    open(pool, jobs, actor, question, true, true).await
+    open(pool, actor, question, true, true).await
 }
 
 async fn open(
     pool: &PgPool,
-    jobs: &Client,
     actor: Uuid,
     question: Question,
     queue: bool,
@@ -189,7 +126,6 @@ async fn open(
         evidence: mut d,
         language,
         item,
-        acoustic,
     } = question;
     // Whatever our own records can answer is found before anything is locked.
     let (previous, answer) = tokio::join!(
@@ -199,12 +135,7 @@ async fn open(
         .bind(id)
         .bind(actor)
         .fetch_optional(pool),
-        async {
-            match &acoustic {
-                Some((source, _)) => Ok(Answer::Fetch(source.clone())),
-                None => answer(pool, &mut d, &language, item).await,
-            }
-        }
+        async { answer(pool, &mut d, &language, item).await }
     );
     let previous = previous?;
     if let Some((old, state)) = &previous {
@@ -297,12 +228,7 @@ async fn open(
         tx.rollback().await?;
         return repeated(pool, actor, id).await;
     }
-    let asking = Asking {
-        jobs: Some(jobs),
-        actor,
-        queue,
-        input: acoustic.as_ref().map(|(_, input)| input),
-    };
+    let asking = Asking { actor, queue };
     match step(&mut tx, &asking, key).await? {
         Step::Wait(source) => {
             wait(&mut tx, id, source).await?;
@@ -516,11 +442,9 @@ async fn wait(tx: &mut Tx<'_>, lookup: Uuid, source: i32) -> Result<()> {
     Ok(())
 }
 
-struct Asking<'a> {
-    jobs: Option<&'a Client>,
+struct Asking {
     actor: Uuid,
     queue: bool,
-    input: Option<&'a fingerprint::Input>,
 }
 
 enum End {
@@ -540,7 +464,7 @@ enum Step {
 }
 
 /// Follow a search as far as kept answers and our own records reach.
-async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Result<Step> {
+async fn step(tx: &mut Tx<'_>, asking: &Asking, mut key: SourceKey) -> Result<Step> {
     for _ in 0..8 {
         let search = key.kind.starts_with("search_");
         // MusicBrainz is our own copy. Nothing is sent to it.
@@ -579,12 +503,6 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
             };
             if matches!(status.state.as_str(), "waiting" | "running") {
                 sources::urgent(tx, status.id).await?;
-                // The job that held the fingerprint can be gone.
-                if key.provider == "acoustid"
-                    && let (Some(input), Some(jobs)) = (asking.input, asking.jobs)
-                {
-                    movies::queue_fingerprint(tx, jobs, status.id, input).await?;
-                }
                 return Ok(Step::Wait(status.id));
             }
             if settled {
@@ -639,14 +557,7 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
             &key.language,
         )
         .await?;
-        if key.provider == "acoustid" {
-            let (Some(input), Some(jobs)) = (asking.input, asking.jobs) else {
-                return Ok(Step::End(End::Failed("expired".into()), None));
-            };
-            movies::queue_fingerprint(tx, jobs, source, input).await?;
-        } else {
-            sources::urgent(tx, source).await?;
-        }
+        sources::urgent(tx, source).await?;
         return Ok(Step::Wait(source));
     }
     Ok(Step::End(End::NoMatch, None))
@@ -813,7 +724,6 @@ async fn mirrored(conn: &mut PgConnection, key: &SourceKey) -> Result<Vec<Choice
             ids: [("musicbrainz".to_owned(), r.uuid.to_string())].into(),
             title: r.title,
             date: r.date,
-            recording: None,
             artist: r.credit,
             duration_ms: r.length.map(i64::from),
             store: None,
@@ -1060,7 +970,6 @@ async fn barcoded(
         ids: [("musicbrainz".to_owned(), first.uuid.to_string())].into(),
         title: first.title,
         date: first.date,
-        recording: None,
         artist: first.credit,
         duration_ms: None,
         store: None,
@@ -1082,8 +991,7 @@ async fn offer(tx: &mut Tx<'_>, choices: &[Choice]) -> Result<Vec<i32>> {
             continue;
         }
         let name = choice.store.as_ref().map_or(&choice.title, |s| &s.title);
-        // A fingerprint names records that we already have, or none.
-        let item = if choice.recording.is_some() || name.is_empty() {
+        let item = if name.is_empty() {
             items::find(tx, &choice.kind, &ids).await?
         } else {
             Some(items::find_or_create(tx, &choice.kind, name, &ids).await?)
@@ -1243,10 +1151,8 @@ pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
     }
     for (id, client) in waiting {
         let asking = Asking {
-            jobs: None,
             actor: client,
             queue: true,
-            input: None,
         };
         let search = key.kind.starts_with("search_");
         // What was just learned counts, however short it stays fresh.
@@ -1433,7 +1339,6 @@ async fn candidates(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Hit>> {
         hit.date = choice.date.or_else(|| hit.date.take());
         hit.artist = choice.artist.or_else(|| hit.artist.take());
         hit.duration_ms = choice.duration_ms.or(hit.duration_ms);
-        hit.recording = choice.recording.or_else(|| hit.recording.take());
         hit.store = choice.store.or_else(|| hit.store.take());
     }
     Ok(hits)

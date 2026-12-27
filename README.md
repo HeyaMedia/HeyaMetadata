@@ -5,7 +5,7 @@ Heya Metadata collects facts, pictures and links for movies, TV, anime, music an
 
 ## What it can do
 
-- **Find a match.** A media server sends IDs, titles, durations or an audio fingerprint. It gets a record with a fixed ID, or a list of candidates to choose from.
+- **Find a match.** A media server sends IDs, titles and durations. It gets a record with a fixed ID, or a list of candidates to choose from.
 - **Join sources.** One record combines TMDB, TVDB, MusicBrainz, AniDB, AniList, Fanart.tv, Deezer, Apple Music, Wikidata and [others](docs/providers.md). It names where each fact came from.
 - **Tell what changed.** Servers follow a feed of changes and read only new versions.
 - **Sort out anime.** It maps the seasons and episode numbers of different sources, and connects sequels and prequels.

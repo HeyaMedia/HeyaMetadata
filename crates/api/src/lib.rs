@@ -197,9 +197,10 @@ pub struct Hit {
     pub date: Option<String>,
     /// Installation-private token for a provider hit. Select within 15 minutes.
     pub candidate: Option<Uuid>,
-    /// What AcoustID reported. Present only on fingerprint candidates. Lookups
-    /// cached before this field existed omit it.
+    /// What AcoustID reported. A media server fills it in for the candidates
+    /// that it found by sound. The service never sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     #[cfg_attr(feature = "server", sqlx(skip))]
     pub recording: Option<FingerprintRecording>,
     /// What a store reported. Present only on candidates that exist in a store
@@ -899,25 +900,6 @@ pub enum GroupingEvidence {
     LocalizedAlias,
     CrossScriptDate,
     OperatorReview,
-}
-
-#[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FingerprintInput {
-    /// Whole seconds of the original recording.
-    #[schemars(range(min = 1, max = 86400))]
-    pub duration: i32,
-    /// Compressed, URL-safe Chromaprint string.
-    #[schemars(length(min = 16, max = 65536), regex(pattern = "^[A-Za-z0-9_-]+$"))]
-    pub fingerprint: String,
-}
-
-/// Private recording candidates with a durable, installation-scoped receipt.
-#[derive(Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FingerprintLookup {
-    pub key: Uuid,
-    pub input: FingerprintInput,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]

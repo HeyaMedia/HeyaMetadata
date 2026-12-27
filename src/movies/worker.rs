@@ -9,13 +9,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use riverqueue::{Job, WorkContext, WorkOutcome};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::turns::{Next, Turns};
-use super::{FingerprintJob, Outcome, Provider, SourceKey, provider::Reply, video::Video};
+use super::{Outcome, Provider, SourceKey, provider::Reply, video::Video};
 use crate::{
     catalog::{
         enrichment, flows,
@@ -220,7 +219,7 @@ pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> R
                             started = true;
                             let (pool, provider) = (pool.clone(), provider.clone());
                             running.spawn(async move {
-                                execute(&pool, &provider, claim, None).await;
+                                execute(&pool, &provider, claim).await;
                             });
                         }
                         Ok(None) => {}
@@ -241,39 +240,6 @@ pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> R
     Ok(())
 }
 
-/// The River job of a fingerprint lookup. It waits its turn like the others.
-pub async fn fingerprint(
-    provider: Provider,
-    pool: PgPool,
-    _: WorkContext,
-    job: Job<FingerprintJob>,
-) -> Result<WorkOutcome> {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(20) {
-        if let Some(claim) = admit(&pool, "acoustid", Some(job.args.source_id)).await? {
-            let input = crate::catalog::fingerprint::Input {
-                duration: job.args.duration,
-                fingerprint: job.args.fingerprint.clone(),
-            };
-            execute(&pool, &provider, claim, Some(input)).await;
-            return Ok(WorkOutcome::Complete);
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let mut tx = pool.begin().await?;
-    let waiting: Option<i32> =
-        sqlx::query_scalar("SELECT id FROM sources WHERE id=$1 AND state='waiting' FOR UPDATE")
-            .bind(job.args.source_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(id) = waiting {
-        sources::finish(&mut tx, id, Finish::Failed("expired")).await?;
-        flows::settled(&mut tx, id).await?;
-    }
-    tx.commit().await?;
-    Ok(WorkOutcome::Complete)
-}
-
 /// The seconds to stay away, for the first ban and for each repeated one.
 fn backoff(provider: &str, bans: i32) -> i64 {
     // AniDB lifts a ban after about a day. A daily limit resets sooner.
@@ -284,17 +250,10 @@ fn backoff(provider: &str, bans: i32) -> i64 {
     (first << (bans - 1).clamp(0, 8)).min(longest)
 }
 
-async fn execute(
-    pool: &PgPool,
-    provider: &Provider,
-    claim: Claim,
-    input: Option<crate::catalog::fingerprint::Input>,
-) {
+async fn execute(pool: &PgPool, provider: &Provider, claim: Claim) {
     let key = claim.address();
     let result = tokio::time::timeout(Duration::from_secs(45), async {
-        let mut reply = provider
-            .load(pool, &key, None, claim.attempts.into(), input.as_ref())
-            .await;
+        let mut reply = provider.load(pool, &key, None, claim.attempts.into()).await;
         // A redirect or a second step is another request, spaced like the first.
         for _ in 0..2 {
             let Outcome::Continue(next) = &reply.outcome else {
@@ -308,13 +267,7 @@ async fn execute(
                 return settle(pool, &claim, reply, false).await;
             }
             reply = provider
-                .load(
-                    pool,
-                    &key,
-                    continuation.as_deref(),
-                    claim.attempts.into(),
-                    input.as_ref(),
-                )
+                .load(pool, &key, continuation.as_deref(), claim.attempts.into())
                 .await;
         }
         let closed = throttle(pool, &claim, &reply).await?;
@@ -448,9 +401,8 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
         return Ok(());
     }
     let retry = |code: &'static str, secs: u64| {
-        // A fingerprint is gone with its job, and a player only waits once.
+        // A player only waits once.
         if claim.attempts < ATTEMPTS
-            && claim.provider != "acoustid"
             && !matches!(claim.section.as_str(), "album_preview" | "track_video")
         {
             Finish::Retry(code, secs)
@@ -737,7 +689,6 @@ pub async fn park_abandoned(pool: &PgPool) -> Result<()> {
     .bind(ATTEMPTS)
     .execute(pool)
     .await?;
-    super::expire_fingerprints(pool).await?;
     flows::expire(pool).await?;
     flows::cleanup(pool).await?;
     Ok(())
@@ -758,8 +709,7 @@ const PASSES: [&str; 4] = [
         AND NOT starts_with(s.section,'search_')",
     "s.provider IN ('tvmaze','tvdb','musicbrainz','anime_lists','anidb')
         AND NOT starts_with(s.section,'search_')",
-    "s.provider NOT IN ('tmdb','tvmaze','tvdb','musicbrainz','anime_lists','anidb','lrclib','youtube',
-        'acoustid') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
+    "s.provider NOT IN ('tmdb','tvmaze','tvdb','musicbrainz','anime_lists','anidb','lrclib','youtube') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
 ];
 
 /// The Deezer ID that an artist's MusicBrainz web addresses name.

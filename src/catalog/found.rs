@@ -4,7 +4,6 @@
 use super::candidates::Query;
 use crate::movies::{self, Admission, SourceKey};
 use anyhow::Result;
-use riverqueue::Client;
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
@@ -48,7 +47,6 @@ pub enum Progress {
 /// own copy, which the search itself already covers.
 pub async fn outside(
     pool: &PgPool,
-    jobs: &Client,
     actor: Uuid,
     ask: &Ask<'_>,
     wait: Duration,
@@ -61,7 +59,7 @@ pub async fn outside(
         else {
             continue;
         };
-        match movies::admit(pool, jobs, actor, &key, None, false, None).await? {
+        match movies::admit(pool, actor, &key, None, false).await? {
             Admission::Pending(_) => waiting.push(key),
             Admission::Fresh | Admission::Missing => {}
             _ => progress = Progress::Unavailable,

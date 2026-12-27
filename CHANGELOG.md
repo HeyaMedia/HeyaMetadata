@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Removed
+
+- AcoustID. A media server now asks AcoustID itself, with a key that its owner approves. The fields for a fingerprint in lookups are gone, and so is `HEYA_METADATA_ACOUSTID_APP_KEY`.
+
 ## 0.1.33 (2026-12-27)
 
 ### Added

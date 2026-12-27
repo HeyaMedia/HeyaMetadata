@@ -2,7 +2,7 @@
 use super::*;
 use crate::catalog::model::{Link, Reference};
 use crate::movies::{self, Admission, SourceKey, video};
-use axum::{Extension, Json};
+use axum::Json;
 
 #[derive(serde::Serialize)]
 pub(super) struct Match {
@@ -68,12 +68,11 @@ async fn read(pool: &PgPool, key: &SourceKey) -> Result<Json<Match>, ApiError> {
 
 pub(super) async fn request(
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<riverqueue::Client>,
     Path((parent, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Match>, ApiError> {
     let key = checked(&pool, parent, id).await?;
     Ok(
-        match movies::admit(&pool, &jobs, Uuid::nil(), &key, None, false, None)
+        match movies::admit(&pool, Uuid::nil(), &key, None, false)
             .await
             .map_err(ApiError::unavailable)?
         {

@@ -44,8 +44,6 @@ pub struct Provider {
     lastfm: Option<String>,
     youtube: Option<String>,
     enabled: Vec<String>,
-    acoustid: Option<String>,
-    acoustid_user: Option<String>,
 }
 
 pub struct Payload {
@@ -156,12 +154,11 @@ impl Provider {
         key: &SourceKey,
         continuation: Option<&str>,
         attempt: i32,
-        input: Option<&crate::catalog::fingerprint::Input>,
     ) -> Reply {
         let mut hold = None;
         let mut raw = None;
         let outcome = self
-            .request(pool, key, continuation, attempt, input, &mut hold, &mut raw)
+            .request(pool, key, continuation, attempt, &mut hold, &mut raw)
             .await;
         Reply { outcome, hold, raw }
     }
@@ -173,7 +170,6 @@ impl Provider {
         key: &SourceKey,
         continuation: Option<&str>,
         attempt: i32,
-        input: Option<&crate::catalog::fingerprint::Input>,
         hold: &mut Option<u64>,
         raw: &mut Option<Vec<u8>>,
     ) -> Outcome {
@@ -242,7 +238,7 @@ impl Provider {
                 login_step: None,
             }
         } else {
-            match self.prepare(key, continuation, input).await {
+            match self.prepare(key, continuation).await {
                 Ok(request) => request,
                 Err(outcome) => return outcome,
             }
@@ -325,14 +321,6 @@ impl Provider {
                     _ => Outcome::Unauthorized,
                 };
             }
-            // AcoustID rejects a bad key with 400 and an error code.
-            StatusCode::BAD_REQUEST if key.provider == "acoustid" => {
-                let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
-                return match serde_json::from_slice(&body) {
-                    Ok(data) if music::acoustid_refused(&data) => Outcome::Unauthorized,
-                    _ => Outcome::invalid("unrecognised AcoustID refusal"),
-                };
-            }
             StatusCode::FORBIDDEN if key.provider == "youtube" => {
                 let body = response_body::prefix(response, QUOTA_BODY_LIMIT).await;
                 if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -396,7 +384,7 @@ impl Provider {
         let limit = match (key.provider.as_str(), key.kind.as_str()) {
             ("tmdb", "tv" | "anime" | "season" | "anime_season") => 16 * MIB,
             // A popular song has many recordings, each with many release groups.
-            ("acoustid", _) | ("musicbrainz", "search_recording") => 8 * MIB,
+            ("musicbrainz", "search_recording") => 8 * MIB,
             _ => 2 * MIB,
         };
         let body = match response_body::read(response, limit).await {

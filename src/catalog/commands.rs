@@ -2,7 +2,6 @@ use super::{coverage, lookup};
 use crate::cli::json;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use riverqueue::Client;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -64,20 +63,15 @@ enum Action {
         #[arg(required = true)]
         ids: Vec<Uuid>,
     },
-    /// List failed sources without disclosing search terms or fingerprints.
+    /// List failed sources without disclosing search terms.
     Failures {
         #[arg(long, default_value_t = 25)]
         limit: i64,
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
-    /// Permit one resubmission for a failed search or fingerprint after fixing the provider.
+    /// Permit one resubmission for a failed search after fixing the provider.
     AllowResubmit { source: i32 },
-    /// Read duration and compressed Chromaprint JSON from standard input.
-    Fingerprint {
-        #[arg(long)]
-        retry: bool,
-    },
     /// Compare a JSON batch of known IDs and revisions.
     Batch { input: String },
     /// Read a page of committed catalog events.
@@ -175,7 +169,6 @@ impl Catalog {
             _ => lookup::locale(Some(&self.language)),
         }
         .context("unsupported language")?;
-        let jobs = Client::builder(pool.clone()).build()?;
         let retry = matches!(self.command, Action::Retry { .. });
         match self.command {
             Action::ImportBook { file } => json(&super::books::import(pool, &file).await?),
@@ -189,7 +182,7 @@ impl Catalog {
                     .context("unknown recording")?,
             ),
             Action::Enrich { id } => json(&super::enrichment::backfill(pool, id).await?),
-            Action::Seed { file } => json(&super::seed::run(pool, &jobs, lang, &file).await?),
+            Action::Seed { file } => json(&super::seed::run(pool, lang, &file).await?),
             Action::Coverage {
                 domain,
                 id,
@@ -229,17 +222,12 @@ impl Catalog {
                 anyhow::ensure!(changed.rows_affected() == 1, "expected one failed search");
                 Ok(())
             }
-            Action::Fingerprint { retry } => {
-                use std::io::Read;
-                let input = serde_json::from_reader(std::io::stdin().lock().take(70000))?;
-                json(&super::fingerprint::discover(pool, &jobs, Uuid::nil(), &input, retry).await?)
-            }
             Action::RetrySource { evidence } => {
                 let d: lookup::Discovery = serde_json::from_str(&evidence)?;
                 let lang = lookup::locale(d.language.as_deref().or(Some(lang)))
                     .context("unsupported language")?;
                 let key = lookup::primary(&d.kind, &d.ids, lang).context("missing primary ID")?;
-                json(&lookup::request(pool, &jobs, Uuid::nil(), &key, None, true).await?)
+                json(&lookup::request(pool, Uuid::nil(), &key, None, true).await?)
             }
             Action::ResetStream => {
                 let id: Uuid =
@@ -320,19 +308,19 @@ impl Catalog {
                 json(&links)
             }
             Action::Select { candidate } => {
-                json(&lookup::select(pool, &jobs, Uuid::nil(), candidate).await?)
+                json(&lookup::select(pool, Uuid::nil(), candidate).await?)
             }
             Action::Discover { evidence } => {
                 let mut d: lookup::Discovery = serde_json::from_str(&evidence)?;
                 d.language.get_or_insert(lang.into());
-                json(&lookup::discover(pool, &jobs, Uuid::nil(), &d).await?)
+                json(&lookup::discover(pool, Uuid::nil(), &d).await?)
             }
             Action::Search { query, kind, year } => {
                 json(&lookup::search(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
             Action::Get { id } => {
                 use super::access::Detail;
-                match super::access::detail(pool, &jobs, Uuid::nil(), id, lang).await? {
+                match super::access::detail(pool, Uuid::nil(), id, lang).await? {
                     Detail::Saved(item) => json(&*item),
                     Detail::Lookup(decision) => json(&decision),
                     Detail::Retired(Some(next)) => anyhow::bail!("record moved to {next}"),
@@ -360,10 +348,9 @@ impl Catalog {
                         .context("unknown artist")?,
                 )
             }
-            Action::Ensure { id, section } | Action::Retry { id, section } => json(
-                &lookup::ensure_section(pool, &jobs, Uuid::nil(), id, lang, &section, retry)
-                    .await?,
-            ),
+            Action::Ensure { id, section } | Action::Retry { id, section } => {
+                json(&lookup::ensure_section(pool, Uuid::nil(), id, lang, &section, retry).await?)
+            }
         }
     }
 }

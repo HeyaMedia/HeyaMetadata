@@ -16,7 +16,7 @@ use aide::{
     transform::TransformOperation,
 };
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -25,7 +25,6 @@ use heya_metadata_api::{
     AnimeTitle, BarcodeReleases, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery,
     RecordingMatch, RecordingVersions, ReleaseEditions, Search, Selection,
 };
-use riverqueue::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -61,14 +60,6 @@ pub fn routes() -> ApiRouter<PgPool> {
             post_with(select, |op| {
                 decision(op).id("resolveCandidate").summary("Select a candidate")
                     .description("Submit the candidate token from a provider hit within 15 minutes. A local hit has an id you can read directly. If selection returns 202, poll the private receipt, then repeat selection or open the entity_id returned by the receipt.")
-            }),
-        )
-        .api_route(
-            "/v1/fingerprints",
-            post_with(fingerprint, |op| {
-                decision(op).id("matchFingerprint")
-                    .summary("Identify a recording")
-                    .description("Submit compressed Chromaprint evidence for private recording candidates. Repeat after the receipt completes. Never send audio. Selection is always explicit.")
             }),
         )
         .api_route(
@@ -286,11 +277,10 @@ fn reply(d: Decision) -> Result<Response, ApiError> {
 async fn discover(
     Actor(actor): Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Json(d): Json<Discovery>,
 ) -> Result<Response, ApiError> {
     reply(
-        lookup::discover(&pool, &jobs, actor, &d)
+        lookup::discover(&pool, actor, &d)
             .await
             .map_err(ApiError::unavailable)?,
     )
@@ -328,17 +318,15 @@ async fn recordings(
 async fn search(
     reader: Reader,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Query(q): Query<Search>,
 ) -> Result<Response, ApiError> {
-    let (state, hits) = find(&pool, &jobs, &reader, &q).await?;
+    let (state, hits) = find(&pool, &reader, &q).await?;
     Ok(([("x-heya-search", state)], Json(hits)).into_response())
 }
 
 /// The hits of a search, and how far the providers got.
 pub(super) async fn find(
     pool: &PgPool,
-    jobs: &Client,
     reader: &Reader,
     q: &Search,
 ) -> Result<(&'static str, Vec<Hit>), ApiError> {
@@ -378,7 +366,7 @@ pub(super) async fn find(
             year: q.year,
             language: lookup::locale(Some(lang)).unwrap_or("en-US"),
         };
-        let progress = found::outside(pool, jobs, reader.actor, &ask, Duration::from_secs(3))
+        let progress = found::outside(pool, reader.actor, &ask, Duration::from_secs(3))
             .await
             .map_err(ApiError::unavailable)?;
         state = match progress {
@@ -393,7 +381,6 @@ pub(super) async fn find(
 async fn detail(
     reader: Reader,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(opts): Query<CatalogLanguage>,
     headers: HeaderMap,
@@ -403,7 +390,7 @@ async fn detail(
     if !may_read(&pool, &reader, p.id).await? {
         return Err(absent());
     }
-    let found = catalog::access::detail(&pool, &jobs, reader.actor, p.id, lang)
+    let found = catalog::access::detail(&pool, reader.actor, p.id, lang)
         .await
         .map_err(ApiError::unavailable)?;
     let item = match found {
@@ -461,7 +448,6 @@ pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result
 async fn bulk(
     reader: Reader,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Json(input): Json<heya_metadata_api::CatalogBulk>,
 ) -> Result<Json<heya_metadata_api::CatalogBulkPage>, ApiError> {
     if !(1..=32).contains(&input.ids.len()) || input.ids.iter().any(Uuid::is_nil) || input.depth > 3
@@ -474,7 +460,7 @@ async fn bulk(
         .await
         .map_err(ApiError::unavailable)?;
     if let Some(roots) = roots {
-        lookup::enqueue_missing(&pool, &jobs, reader.actor, &roots, &mut page)
+        lookup::enqueue_missing(&pool, reader.actor, &roots, &mut page)
             .await
             .map_err(ApiError::unavailable)?;
     }
@@ -615,14 +601,12 @@ async fn sources(
 async fn ensure(
     Actor(actor): Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(opts): Query<EnsureOptions>,
 ) -> Result<Response, ApiError> {
     reply(
         lookup::ensure_section(
             &pool,
-            &jobs,
             actor,
             p.id,
             lookup::locale(opts.language.as_deref()).ok_or_else(invalid)?,
@@ -637,11 +621,10 @@ async fn ensure(
 async fn select(
     Actor(actor): Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Json(input): Json<Selection>,
 ) -> Result<Response, ApiError> {
     reply(
-        lookup::select(&pool, &jobs, actor, input.candidate)
+        lookup::select(&pool, actor, input.candidate)
             .await
             .map_err(ApiError::unavailable)?,
     )
@@ -650,12 +633,12 @@ async fn select(
 /// True if a link has a placement that agrees with every given filter.
 /// A release that something only mentioned has no tracks until it is read. A
 /// request for its tracks queues that read, at its provider's pace.
-async fn read_release(pool: &PgPool, jobs: &Client, actor: Uuid, id: Uuid) -> anyhow::Result<()> {
+async fn read_release(pool: &PgPool, actor: Uuid, id: Uuid) -> anyhow::Result<()> {
     if let Some(item) = lookup::find(pool, id).await?
         && item.kind == "release"
         && !item.published
     {
-        lookup::select(pool, jobs, actor, id).await?;
+        lookup::select(pool, actor, id).await?;
     }
     Ok(())
 }
@@ -663,7 +646,6 @@ async fn read_release(pool: &PgPool, jobs: &Client, actor: Uuid, id: Uuid) -> an
 async fn links(
     reader: Reader,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(q): Query<LinkQuery>,
 ) -> Result<Response, ApiError> {
@@ -694,7 +676,7 @@ async fn links(
     let unread = tracks && offset == 0 && links.is_empty();
     if unread
         && may_read(&pool, &reader, p.id).await?
-        && let Err(error) = read_release(&pool, &jobs, reader.actor, p.id).await
+        && let Err(error) = read_release(&pool, reader.actor, p.id).await
     {
         tracing::warn!(id=%p.id, %error, "could not queue the read of a release");
     }
@@ -766,10 +748,9 @@ async fn barcode_releases(
 async fn search_editions(
     _: Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
 ) -> Result<Json<EditionsSearch>, ApiError> {
-    let state = catalog::editions::search(&pool, &jobs, p.id)
+    let state = catalog::editions::search(&pool, p.id)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(Json(EditionsSearch { state }))
@@ -814,17 +795,4 @@ async fn batch(
         .await
         .map_err(ApiError::unavailable)
         .map(Json)
-}
-
-async fn fingerprint(
-    Actor(actor): Actor,
-    State(pool): State<PgPool>,
-    Extension(jobs): Extension<Client>,
-    Json(input): Json<catalog::fingerprint::Input>,
-) -> Result<Response, ApiError> {
-    reply(
-        catalog::fingerprint::discover(&pool, &jobs, actor, &input, false)
-            .await
-            .map_err(ApiError::unavailable)?,
-    )
 }

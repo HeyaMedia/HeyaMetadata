@@ -8,7 +8,7 @@ use aide::axum::{
     routing::{get_with, post_with},
 };
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -28,11 +28,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .description("Retry the identical body with the same installation-scoped key. A 202 returns a durable lookup at Location. For needs_selection, submit a fresh key, evidence.kind and exactly one of entity_id (local hit) or candidate (provider hit). A ready result links to the catalogue. Optional sections continue independently. Send Heya-Queue: none when the queue is full: the service answers from what it holds or already asks for, and returns 204, recording nothing, for a lookup that needs a new provider request.")
             .response::<200,Json<LookupResult>>().response::<202,Json<PendingDecision>>()
             .response::<204,()>()
-            .response::<409,Json<Problem>>().response::<429,Json<Problem>>()))
-        .api_route("/v1/lookups/fingerprint",post_with(fingerprint,|op|authenticated("Requests",op)
-            .id("lookupFingerprint").summary("Identify a track by Chromaprint")
-            .description("Send duration and compressed Chromaprint with a new request key. Results use private lookup receipts and require explicit selection. Only a digest and the results remain after processing.")
-            .response::<200,Json<LookupResult>>().response::<202,Json<PendingDecision>>()
             .response::<409,Json<Problem>>().response::<429,Json<Problem>>()))
         .api_route("/v1/lookups/{request_id}",get_with(status,|op|authenticated("Requests",op)
             .id("lookupStatus").summary("Recover a private lookup")
@@ -60,30 +55,16 @@ struct LookupPath {
 async fn submit(
     Actor(client): Actor,
     State(pool): State<PgPool>,
-    Extension(jobs): Extension<riverqueue::Client>,
     headers: HeaderMap,
     Json(input): Json<Lookup>,
 ) -> Result<Response, ApiError> {
     let queue = headers.get("heya-queue").is_none_or(|v| v != "none");
     // The headers can be one behind, which saves the client a trip.
     let (answer, room) = tokio::join!(
-        flows::submit(&pool, &jobs, client, input, queue),
+        flows::submit(&pool, client, input, queue),
         crate::limits::queue(&pool, client),
     );
     Ok(with_queue(room, reply(answer)))
-}
-
-async fn fingerprint(
-    Actor(client): Actor,
-    State(pool): State<PgPool>,
-    Extension(jobs): Extension<riverqueue::Client>,
-    Json(input): Json<heya_metadata_api::FingerprintLookup>,
-) -> Result<Response, ApiError> {
-    let answer = reply(flows::fingerprint(&pool, &jobs, client, input).await);
-    Ok(with_queue(
-        crate::limits::queue(&pool, client).await,
-        answer,
-    ))
 }
 
 /// Every lookup answer, refusals included, says how full the queue is.

@@ -224,7 +224,6 @@ pub(crate) fn matches_tag(headers: &axum::http::HeaderMap, tag: &str) -> bool {
 /// MusicBrainz API, when that is answered here too.
 pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Router> {
     crate::edge::note_in(&pool);
-    let jobs = riverqueue::Client::builder(pool.clone()).build()?;
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
         "/docs",
@@ -260,7 +259,6 @@ pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Route
             asset!("status.css", "text/css; charset=utf-8"),
         )
         .with_state(pool)
-        .layer(axum::Extension(jobs))
         .route("/openapi.json", description(&spec)?)
         .merge(
             docs.route_layer(middleware::map_response(async |mut page: Response| {

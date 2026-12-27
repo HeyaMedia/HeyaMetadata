@@ -566,7 +566,6 @@ pre { margin:0; padding:1.4rem; background:var(--surface); color:var(--ink); bor
 [data-provider=spotify] { --brand:#1ed760; --on:#000; }
 [data-provider=tidal] { --brand:#000; --tint:#9aa0ad; }
 [data-provider=lastfm] { --brand:#d51007; }
-[data-provider=acoustid] { --brand:#f28c28; --on:#2b1400; }
 [data-provider=coverart] { --brand:#eb743b; }
 [data-provider=fanart] { --brand:#3a3a55; --tint:#8f8fc7; }
 [data-provider=openopus] { --brand:#b5523b; }

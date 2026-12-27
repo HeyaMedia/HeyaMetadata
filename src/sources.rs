@@ -45,7 +45,7 @@ macro_rules! fresh {
         "coalesce(s.checked_at > now() - CASE
             WHEN s.state='missing' THEN interval '1 day'
             WHEN starts_with(s.section,'search_') THEN
-                CASE WHEN s.provider='acoustid' THEN interval '90 days' ELSE interval '7 days' END
+                interval '7 days'
             WHEN s.section='track_video' THEN interval '14 days'
             WHEN s.section='album_preview' THEN interval '5 minutes'
             ELSE interval '24 hours' END, false)"

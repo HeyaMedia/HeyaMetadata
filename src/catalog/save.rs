@@ -18,7 +18,6 @@ pub(super) const TRUST: &[&str] = &[
     "musicbrainz",
     "tmdb",
     "tvmaze",
-    "acoustid",
     "anidb",
     "anilist",
     "anime_lists",

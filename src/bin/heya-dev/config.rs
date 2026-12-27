@@ -406,7 +406,6 @@ async fn worker_settings(config: &mut Environment) -> Result<()> {
     // Only the application inherits these values. Cargo and cleanup use build_env.
     let fields = [
         "HEYA_METADATA_ENABLED",
-        "HEYA_METADATA_ACOUSTID_APP_KEY",
         "HEYA_METADATA_ANIDB_CLIENT",
         "HEYA_METADATA_DISCOGS_TOKEN",
         "HEYA_METADATA_FANART_KEY",
