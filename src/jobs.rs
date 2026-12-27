@@ -49,6 +49,7 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     });
     // Fetching runs beside the queue: the rows of `sources` are its own.
     let listeners = tokio::spawn(provider.clone().keep_listeners(pool.clone(), stop.clone()));
+    let charts = tokio::spawn(provider.clone().keep_charts(pool.clone(), stop.clone()));
     let fetch = tokio::spawn(crate::movies::run(pool.clone(), provider, stop.clone()));
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
     let stopped = run.wait();
@@ -65,5 +66,6 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     stop.cancel();
     fetch.await??;
     listeners.await?;
+    charts.await?;
     Ok(())
 }

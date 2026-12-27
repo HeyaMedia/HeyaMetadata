@@ -1,6 +1,7 @@
 //! One admitted provider call. The worker owns the budget and lease.
 //! Request builders never send requests or follow redirects.
 mod anime;
+mod charts;
 mod config;
 mod listeners;
 mod music;

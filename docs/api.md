@@ -408,6 +408,20 @@ Provider sections include `listenbrainz`, `lastfm_similar`, `similar` (Deezer), 
 
 Browse `GET /v1/studios` and `/v1/studios/tmdb/{kind}/{id}` for studios and networks. Use `/v1/genres` and `/v1/genres/titles?genre=Drama` for screen titles. Pass `group=music` to both genre routes for artists and album groups. Page with `limit` and use the returned `next` as `offset`.
 
+## Charts
+
+Lists for a start page. The worker reads them from TMDB and ListenBrainz, the front lists of films and series every six hours and the others once a day.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/charts` | The lists, and the genres, studios and networks that have one |
+| `GET /v1/charts/movies/{list}` and `/v1/charts/shows/{list}` | `trending`, `popular` or `upcoming` |
+| `GET /v1/charts/albums/{list}` | `new`, `upcoming` or `popular` |
+| `GET /v1/charts/artists/popular` | The artists of the last month with the most listeners |
+| `GET /v1/charts/movies/genre/{id}`, `/movies/studio/{id}`, `/shows/genre/{id}`, `/shows/network/{id}` | The best known titles, by TMDB's number |
+
+Page with `limit` (1 to 100, 40 at first) and use the returned `next` as `offset`. `id` is empty while the title has no record. Look it up by its number in `ids` then. A series with a record also has its `tvdb` number there, and `anime` says whether it is one. A front list that was not read yet has no items.
+
 ## Check an address from outside
 
 `POST /v1/reach` tells a media server its public address and checks one port there. It needs no token, connects only to the address that asks, and stores nothing.

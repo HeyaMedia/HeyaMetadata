@@ -1,6 +1,7 @@
 mod activity;
 pub(crate) mod browse;
 mod catalog;
+mod charts;
 mod contract;
 mod directory;
 mod error;
@@ -88,6 +89,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(movies::routes())
         .merge(catalog::routes())
         .merge(directory::routes())
+        .merge(charts::routes())
         .merge(recommendations::routes())
         .merge(flows::routes())
         .merge(exchange::routes())

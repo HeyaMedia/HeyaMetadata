@@ -21,7 +21,10 @@ const RECORDS: [&str; 3] = [
     "/v1/catalog/{id}/links",
 ];
 /// Reads for everybody that hold for an hour.
-const LISTS: [&str; 19] = [
+const LISTS: [&str; 22] = [
+    "/v1/charts",
+    "/v1/charts/{group}/{list}",
+    "/v1/charts/{group}/{part}/{id}",
     "/v1/catalog/{id}/recordings",
     "/v1/catalog/{id}/sources",
     "/v1/catalog/{id}/versions",

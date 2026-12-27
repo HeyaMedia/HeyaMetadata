@@ -64,6 +64,8 @@ async fn reads_are_open_and_an_installation_names_itself() {
         "/v1/genres".into(),
         "/v1/studios".into(),
         "/v1/viewing-orders".into(),
+        "/v1/charts".into(),
+        "/v1/charts/movies/trending".into(),
     ] {
         for token in [None, Some("heya_made_up"), Some(given)] {
             let (status, keep, body) = ask(Method::GET, &path, token, None).await;

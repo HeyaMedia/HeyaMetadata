@@ -903,6 +903,22 @@ fn example(id: &str, status: u16) -> Option<Value> {
         "exchange" => wire::<heya_metadata_api::ExchangePage>(json!({})),
         "stoppedProviders" => json!([]),
         "viewingOrders" => json!({"collections":[]}),
+        "charts" => json!({"charts":[{"path":"movies/trending","kind":"movie","count":100,
+            "updated_at":"2026-01-01T06:00:00Z"}],
+            "genres":{"movies":[{"id":18,"name":"Drama","logo":null,"path":"movies/genre/18"}],"shows":[]},
+            "studios":[],"networks":[]}),
+        "chart" => {
+            json!({"path":"movies/trending","name":null,"updated_at":"2026-01-01T06:00:00Z","next":40,"items":[
+            {"position":1,"kind":"movie","id":ID,"ids":{"tmdb":"77"},"anime":null,"title":"Harbor","artist":null,
+             "date":"2026-01-01","overview":"A harbor at night.","poster":null,"backdrop":null,
+             "rating":7.5,"votes":120,"genres":["Drama"]}]})
+        }
+        "chartOf" => {
+            json!({"path":"movies/genre/18","name":"Drama","updated_at":"2026-01-01T06:00:00Z","next":40,"items":[
+            {"position":1,"kind":"movie","id":ID,"ids":{"tmdb":"77"},"anime":null,"title":"Harbor","artist":null,
+             "date":"2026-01-01","overview":"A harbor at night.","poster":null,"backdrop":null,
+             "rating":7.5,"votes":120,"genres":["Drama"]}]})
+        }
         "document" => json!({"id":ID,"language":"en-US","version":"1","items":[]}),
         "catalogBulk" => json!({
             "items":[{"edition":kind_examples()[0].edition(),"links":[],"etag":etag_example("catalogDetail")}],
@@ -1108,6 +1124,8 @@ mod tests {
                         "ClientLimits" => validate!(ClientLimits),
                         "Document" => validate!(Document),
                         "ViewingOrders" => validate!(ViewingOrders),
+                        "Charts" => validate!(crate::http::charts::Charts),
+                        "Chart" => validate!(crate::http::charts::Chart),
                         "array" if id == "stoppedProviders" => validate!(Vec<StoppedProvider>),
                         "Exchange" => validate!(Exchange),
                         "ExchangePage" => validate!(ExchangePage),
