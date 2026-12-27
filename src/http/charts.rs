@@ -4,7 +4,8 @@ use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header::CACHE_CONTROL},
+    response::{IntoResponse, Response},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,15 @@ fn unknown() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "chart_not_found")
 }
 
-async fn index(State(pool): State<PgPool>) -> Result<Json<Charts>, ApiError> {
+/// A list that is still being filled is not kept by any cache on the way.
+fn answer(filled: bool, body: impl Serialize) -> Response {
+    if filled {
+        return Json(body).into_response();
+    }
+    ([(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn index(State(pool): State<PgPool>) -> Result<Response, ApiError> {
     let rows: Vec<Listed> = sqlx::query_as(
         "SELECT c.path,c.kind::text AS kind,c.name,c.logo,
              (SELECT count(*) FROM chart_items i WHERE i.chart_id=c.id) AS count,
@@ -181,7 +190,7 @@ async fn index(State(pool): State<PgPool>) -> Result<Json<Charts>, ApiError> {
     .fetch_all(&pool)
     .await
     .map_err(ApiError::unavailable)?;
-    let mut answer = Charts {
+    let mut lists = Charts {
         charts: vec![],
         genres: ByGroup::default(),
         studios: vec![],
@@ -190,7 +199,7 @@ async fn index(State(pool): State<PgPool>) -> Result<Json<Charts>, ApiError> {
     for row in rows {
         let parts: Vec<&str> = row.path.split('/').collect();
         let (Some(name), [group, part, id]) = (&row.name, &parts[..]) else {
-            answer.charts.push(Front {
+            lists.charts.push(Front {
                 path: row.path,
                 kind: row.kind,
                 count: row.count,
@@ -199,10 +208,10 @@ async fn index(State(pool): State<PgPool>) -> Result<Json<Charts>, ApiError> {
             continue;
         };
         let list = match (*group, *part) {
-            ("movies", "genre") => &mut answer.genres.movies,
-            ("shows", "genre") => &mut answer.genres.shows,
-            (_, "studio") => &mut answer.studios,
-            _ => &mut answer.networks,
+            ("movies", "genre") => &mut lists.genres.movies,
+            ("shows", "genre") => &mut lists.genres.shows,
+            (_, "studio") => &mut lists.studios,
+            _ => &mut lists.networks,
         };
         list.push(Named {
             id: id.parse().unwrap_or_default(),
@@ -211,28 +220,33 @@ async fn index(State(pool): State<PgPool>) -> Result<Json<Charts>, ApiError> {
             path: row.path.clone(),
         });
     }
-    Ok(Json(answer))
+    let filled = lists.charts.len() == FRONT.len()
+        && !lists.studios.is_empty()
+        && !lists.networks.is_empty();
+    Ok(answer(filled, lists))
 }
 
 async fn front(
     State(pool): State<PgPool>,
     Path(at): Path<FrontPath>,
     Query(page): Query<ChartPage>,
-) -> Result<Json<Chart>, ApiError> {
+) -> Result<Response, ApiError> {
     let path = format!("{}/{}", at.group, at.list);
     if !FRONT.contains(&path.as_str()) {
         return Err(unknown());
     }
-    read(&pool, path, page).await?.map(Json).ok_or_else(unknown)
+    let chart = read(&pool, path, page).await?.ok_or_else(unknown)?;
+    Ok(answer(!chart.items.is_empty(), chart))
 }
 
 async fn part(
     State(pool): State<PgPool>,
     Path(at): Path<PartPath>,
     Query(page): Query<ChartPage>,
-) -> Result<Json<Chart>, ApiError> {
+) -> Result<Response, ApiError> {
     let path = format!("{}/{}/{}", at.group, at.part, at.id);
-    read(&pool, path, page).await?.map(Json).ok_or_else(unknown)
+    let chart = read(&pool, path, page).await?.ok_or_else(unknown)?;
+    Ok(answer(!chart.items.is_empty(), chart))
 }
 
 /// A list that was not read yet is empty. Only a front list is known then.

@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- A list at `/v1/charts` that is still being filled is no longer kept by caches. It could look empty for minutes after it was full.
+
 ## 0.1.37 (2026-12-27)
 
 ### Added

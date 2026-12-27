@@ -64,13 +64,18 @@ async fn reads_are_open_and_an_installation_names_itself() {
         "/v1/genres".into(),
         "/v1/studios".into(),
         "/v1/viewing-orders".into(),
-        "/v1/charts".into(),
-        "/v1/charts/movies/trending".into(),
     ] {
         for token in [None, Some("heya_made_up"), Some(given)] {
             let (status, keep, body) = ask(Method::GET, &path, token, None).await;
             assert_eq!(status, 200, "{path}: {body}");
             assert!(keep.starts_with("public, max-age=300"), "{path}: {keep}");
+        }
+    }
+    // Nothing has filled the lists here, so no cache may hold them yet.
+    for path in ["/v1/charts", "/v1/charts/movies/trending"] {
+        for token in [None, Some("heya_made_up"), Some(given)] {
+            let (status, keep, body) = ask(Method::GET, path, token, None).await;
+            assert_eq!((status, keep.as_str()), (200, "no-store"), "{path}: {body}");
         }
     }
     let unknown = format!("/v1/catalog/{}", Uuid::new_v4());

@@ -92,8 +92,12 @@ async fn lists_are_read_ranked_and_open_to_everybody() {
     .await;
     let server = service.start("serve").await;
     let api = server.api();
-    let empty = api.get("/v1/charts/movies/trending", 200).await.json();
-    assert_eq!(empty["items"], json!([]));
+    let empty = api.get("/v1/charts/movies/trending", 200).await;
+    assert_eq!(empty.json()["items"], json!([]));
+    // What is still being filled must not stay in a cache on the way.
+    assert_eq!(empty.headers["cache-control"], "no-store");
+    let lists = api.get("/v1/charts", 200).await;
+    assert_eq!(lists.headers["cache-control"], "no-store");
     api.get("/v1/charts/movies/nonsense", 404).await;
     api.get("/v1/charts/movies/genre/18", 404).await;
     api.get("/v1/charts/movies/trending?limit=0", 400).await;
@@ -106,10 +110,10 @@ async fn lists_are_read_ranked_and_open_to_everybody() {
         (db.sql(read).await == "6").then_some(())
     })
     .await;
-    let trending = api
-        .get("/v1/charts/movies/trending?limit=1", 200)
-        .await
-        .json();
+    let trending = api.get("/v1/charts/movies/trending?limit=1", 200).await;
+    let kept = trending.headers["cache-control"].to_str().unwrap();
+    assert!(kept.starts_with("public"), "{kept}");
+    let trending = trending.json();
     assert_eq!(trending["next"], 1);
     let first = &trending["items"][0];
     assert_eq!(first["title"], "Harbor");
