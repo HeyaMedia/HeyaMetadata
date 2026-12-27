@@ -38,6 +38,8 @@ mod open_identity;
 mod open_limits;
 #[path = "service/idle.rs"]
 mod opt_in;
+#[path = "service/pages.rs"]
+mod pages;
 #[path = "service/part_releases.rs"]
 mod part_releases;
 #[path = "service/people_join.rs"]

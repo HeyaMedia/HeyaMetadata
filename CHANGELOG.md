@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- The front page shows what Heya is, with pictures, how to run it, and what does not work yet.
+- The download page has the packages of the newest app, with those for your computer first, and the steps to run the server.
+- A [changelog](https://heya.media/changelog) of the server and the app. The service reads the releases on GitHub every 15 minutes and keeps the last answer.
+
 ### Changed
 
 - The counts of music genres in `GET /v1/genres?group=music` are estimates, as on the website.
@@ -12,6 +18,7 @@ A release moves them under its version.
 
 ### Fixed
 
+- The front page and the lists said "0" for movies, because these were too rare beside millions of songs to be in the statistics of the database. They are counted now.
 - `GET /v1/genres` answers at once. It could take more than half a minute. So does `GET /v1/genres/titles` for a common music genre, which lists only its albums, the newest first.
 
 ## 0.1.32 (2026-12-27)

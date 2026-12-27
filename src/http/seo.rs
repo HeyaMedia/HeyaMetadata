@@ -306,7 +306,7 @@ async fn browse(pool: &PgPool) -> Result<Vec<String>, ApiError> {
         genre_names(pool, genres::Scope::Music),
         companies::find_page(pool, "", i64::MAX, 0),
     )?;
-    let mut paths = Vec::new();
+    let mut paths: Vec<String> = ["/", "/download", "/changelog"].map(Into::into).into();
     for (base, names) in [("/genres", screen), ("/music/genres", music)] {
         paths.extend(names.iter().map(|name| genre_path(base, name)));
     }

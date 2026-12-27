@@ -318,6 +318,8 @@ impl Service {
         }
         command
             .env("RUST_LOG", "info")
+            // No test asks GitHub.
+            .env("HEYA_METADATA_RELEASES", "off")
             .env("HEYA_DATA_DIR", data)
             .env("HEYA_METADATA_DATA_DIR", data)
             .envs(&self.settings)

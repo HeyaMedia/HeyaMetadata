@@ -387,6 +387,7 @@ pub fn routes() -> Router<PgPool> {
         .route("/", get(home::landing))
         .route("/catalog", get(index))
         .route("/download", get(home::download))
+        .route("/changelog", get(home::changelog))
         .route("/catalog/suggest", get(search::suggest))
         .route("/catalog/tiles", get(more))
         .route("/catalog/{id}", get(record::detail))

@@ -9,10 +9,12 @@ mod flows;
 mod health;
 mod keep;
 mod movies;
+mod notes;
 mod orders;
 mod page;
 mod reach;
 mod recommendations;
+mod releases;
 mod seo;
 mod shared;
 mod ui;
@@ -125,21 +127,55 @@ macro_rules! asset {
                 bytes
             };
             // Asset addresses carry no content hash, so caches check back hourly.
-            (
-                [
-                    ("content-type", $mime),
-                    (
-                        "cache-control",
-                        "public, max-age=3600, stale-while-revalidate=86400",
-                    ),
-                ],
-                bytes,
-            )
+            let kept = if cfg!(debug_assertions) {
+                "no-cache"
+            } else {
+                "public, max-age=3600, stale-while-revalidate=86400"
+            };
+            ([("content-type", $mime), ("cache-control", kept)], bytes)
         })
     };
 }
 
 pub use browse::warm;
+pub(crate) use releases::follow as follow_releases;
+
+/// The pictures of Heya on its own pages. Their addresses name the version.
+/// Where the art in them comes from is in shots/SOURCES.md.
+async fn shot(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    macro_rules! shots {
+        ($($file:literal),*) => {
+            match name.as_str() {
+                $($file => include_bytes!(concat!("shots/", $file)).as_slice(),)*
+                _ => return ApiError::new(StatusCode::NOT_FOUND, "not_found").into_response(),
+            }
+        };
+    }
+    let bytes = shots!(
+        "home.webp",
+        "film.webp",
+        "series.webp",
+        "music.webp",
+        "player.webp",
+        "books.webp",
+        "reader.webp",
+        "admin.webp",
+        "share.jpg"
+    );
+    let mime = if name.ends_with(".jpg") {
+        "image/jpeg"
+    } else {
+        "image/webp"
+    };
+    (
+        [
+            ("content-type", mime),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        axum::body::Bytes::from_static(bytes),
+    )
+        .into_response()
+}
 
 /// Zstandard, Brotli or gzip for text, whichever the client offers, at levels that cost little time. Pictures, fonts
 /// and event streams stay as they are, as does what is compressed already.
@@ -200,6 +236,7 @@ pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Route
     let app = api
         .merge(browse::routes())
         .merge(seo::routes())
+        .route("/shots/{name}", get(shot))
         .route("/status", get(page::index))
         .route("/icons.svg", asset!("icons.svg", "image/svg+xml"))
         .route("/mark.svg", asset!("mark.svg", "image/svg+xml"))

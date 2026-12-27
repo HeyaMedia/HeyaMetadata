@@ -217,6 +217,7 @@ async fn roles(
             .transpose()?;
         let router = http::router(pool.clone(), reader)?;
         tokio::spawn(http::warm(pool.clone()));
+        tokio::spawn(http::follow_releases());
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
         let done = stop.clone().cancelled_owned();
         tasks.spawn(async move {

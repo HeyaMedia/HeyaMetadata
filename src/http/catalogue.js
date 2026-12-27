@@ -5,6 +5,10 @@
   const set = (key, value) => { try { localStorage.setItem('heya.' + key, value); } catch {} };
   root.classList.add('js');
   root.dataset.theme = get('theme') === 'light' ? 'light' : 'dark';
+  // iPads call themselves Macs, but Macs have no touch screen.
+  const agent = navigator.userAgent;
+  root.dataset.system = /Android|iPhone|iPad/.test(agent) || (/Mac/.test(agent) && navigator.maxTouchPoints > 1) ? 'phone'
+    : /Windows/.test(agent) ? 'windows' : /Mac/.test(agent) ? 'macos' : /Linux/.test(agent) ? 'linux' : '';
   root.dataset.view = get('view') === 'list' ? 'list' : 'grid';
   // Following a link to a record that is not saved yet starts a lookup. Hold
   // the preview behind a spinner until the record is ready, for up to WAIT ms,
@@ -209,6 +213,9 @@
     // which removes its listeners and stops its timers.
     function setup(signal, completedLookup, recordRevision) {
       parsed = performance.now();
+      // The packages for this computer come first, also for the keyboard.
+      const own = document.querySelector(`.platform[data-system="${root.dataset.system}"]`);
+      if (own) own.parentElement.prepend(own);
       const progress = $('[data-enrich]');
       if (progress) recordProgress(progress, signal, recordRevision);
       for (const img of document.querySelectorAll(FADE)) if (!img.complete) img.classList.add('pending');
@@ -1615,6 +1622,22 @@
       } catch (error) {
         if (error.name !== 'AbortError') say('Copy failed');
       }
+    });
+    // A command on the download page.
+    document.addEventListener('click', async event => {
+      const button = event.target.closest('[data-copy]');
+      if (!button) return;
+      const pre = button.parentElement.querySelector('pre');
+      const label = button.querySelector('span');
+      try {
+        await navigator.clipboard.writeText(pre.textContent);
+        label.textContent = 'Copied';
+      } catch {
+        document.getSelection().selectAllChildren(pre);
+        label.textContent = 'Text selected';
+      }
+      clearTimeout(button.reset);
+      button.reset = setTimeout(() => { label.textContent = 'Copy'; }, 2000);
     });
     addEventListener('popstate', event => {
       // Only a change of page is swapped. A fragment change is the browser's.

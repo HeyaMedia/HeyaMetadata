@@ -8,10 +8,10 @@
   {head}
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/dm.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/status.css?v={version}">
-  <script src="/graph.js?v={version}" defer></script>
+  <link rel="stylesheet" href="/status.css?v={assets}">
+  <script src="/graph.js?v={assets}" defer></script>
   <!-- Blocking: it sets the theme and listens for image errors and page transitions before the first paint. -->
-  <script src="/catalogue.js?v={version}"></script>
+  <script src="/catalogue.js?v={assets}"></script>
 </head>
 <body>
   <a class="skip" href="#content">Skip to content</a>
@@ -25,7 +25,7 @@
   <main class="wrap" id="content">{content}</main>
   <footer class="wrap">
     <div><span>Heya Metadata · v{version}</span>
-    <nav aria-label="Service links"><a href="/stats">Stats JSON</a><a href="/openapi.json">OpenAPI</a><a href="/health/ready">Readiness</a></nav></div>
+    <nav aria-label="Service links"><a href="/changelog">Changelog</a><a href="https://github.com/HeyaMedia">GitHub</a><a href="/stats">Stats JSON</a><a href="/openapi.json">OpenAPI</a><a href="/health/ready">Readiness</a></nav></div>
     <p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming availability by <a href="https://www.justwatch.com/">JustWatch</a>. Additional data from <a href="https://www.tvmaze.com/">TVmaze</a>, <a href="https://thetvdb.com/">TheTVDB</a> and <a href="https://musicbrainz.org/">MusicBrainz</a>.</p>
   </footer>
 </body>

@@ -51,7 +51,8 @@ The service keeps everything in one PostgreSQL 18 database. All tables are in th
 | `HEYA_METADATA_CRON` | `false` | Run the scheduler in `serve` or `worker` |
 | `HEYA_METADATA_WORKER` | `false` | Run a worker in `serve` |
 | `HEYA_METADATA_LOG_JSON` | `false` | Write JSON logs, as with `--log-json` |
-| `HEYA_METADATA_DATA_DIR` | `.data` | Image previews and MusicBrainz downloads |
+| `HEYA_METADATA_DATA_DIR` | `.data` | Image previews, MusicBrainz downloads and the last list of releases |
+| `HEYA_METADATA_RELEASES` | GitHub | Where the download page reads the releases of Heya. `off` asks nobody |
 
 [Provider settings](providers.md#worker-configuration) lists credentials and provider switches. [MusicBrainz](musicbrainz.md) lists import settings. Set `RUST_LOG` to filter logs.
 

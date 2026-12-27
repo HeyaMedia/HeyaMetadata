@@ -1,5 +1,6 @@
 //! What lists and breadcrumbs show of a record. A list picks its IDs first and
 //! then reads the few fields of that page, never whole records.
+use super::kept::Kept;
 use crate::{
     catalog::{
         self,
@@ -10,7 +11,7 @@ use crate::{
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgPool};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
 /// Bounded counts stop here.
@@ -252,22 +253,51 @@ pub(super) async fn load(pool: &PgPool, items: &[i32], total: i64) -> Result<Vec
         .collect())
 }
 
-/// How many items of each kind of the API there are, from the planner's counts.
-pub(super) async fn totals(pool: &PgPool) -> sqlx::Result<HashMap<String, i64>> {
+/// How many items there are of each kind, by its name in the API. Small kinds
+/// are counted. Songs and albums are far too many for that, so these are what
+/// the statistics of the database say.
+pub(super) async fn totals(pool: &PgPool) -> sqlx::Result<Arc<HashMap<String, i64>>> {
+    static KEPT: Kept<HashMap<String, i64>> = Kept::new();
+    // In a small catalogue nothing has to be kept, and new titles show at once.
+    let small: bool = sqlx::query_scalar("SELECT pg_relation_size('heya.items')<32*1024*1024")
+        .fetch_one(pool)
+        .await?;
+    let pool = pool.clone();
+    if small {
+        return count(pool, true).await.map(Arc::new);
+    }
+    KEPT.get(count(pool, false)).await
+}
+
+async fn count(pool: PgPool, every: bool) -> sqlx::Result<HashMap<String, i64>> {
+    // A kind that is rare beside millions of songs is not in the statistics.
+    let counted = if every {
+        ""
+    } else {
+        " WHERE kind IN ('movie','show','collection','book')"
+    };
+    let exact: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT kind::text,count(*) FROM items{counted} GROUP BY kind
+         UNION ALL SELECT 'anime',count(*) FROM shows WHERE anime"
+    )))
+    .fetch_all(&pool)
+    .await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT v.kind,(v.share*greatest(c.reltuples,0))::bigint
          FROM pg_stats s
          JOIN pg_class c ON c.oid='heya.items'::regclass
          CROSS JOIN LATERAL unnest(s.most_common_vals::text::text[],s.most_common_freqs)
            AS v(kind,share)
-         WHERE s.schemaname='heya' AND s.tablename='items' AND s.attname='kind'
-         UNION ALL
-         SELECT 'anime',greatest(reltuples,0)::bigint FROM pg_class
-         WHERE oid='heya.idx_shows_anime'::regclass",
+         WHERE s.schemaname='heya' AND s.tablename='items' AND s.attname='kind'",
     )
-    .fetch_all(pool)
+    .fetch_all(&pool)
     .await?;
-    let mut out: HashMap<String, i64> = rows.into_iter().collect();
+    let mut out: HashMap<String, i64> = if every {
+        HashMap::new()
+    } else {
+        rows.into_iter().collect()
+    };
+    out.extend(exact);
     let anime = out.get("anime").copied().unwrap_or_default();
     let shows = out.remove("show").unwrap_or_default();
     out.insert("tv".into(), (shows - anime).max(0));

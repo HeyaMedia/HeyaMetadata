@@ -111,8 +111,10 @@ impl Card {
   <meta property="og:description" content="{description}">
   <meta name="twitter:card" content="{}">"#,
             self.kind,
-            // Films and shows share a wide backdrop. Music and people share a square.
-            if self.kind.starts_with("video.") && self.image.is_some() {
+            // Films, shows and our own pages share a wide picture. Music and people share a square.
+            if self.image.as_deref().is_some_and(|image| {
+                self.kind.starts_with("video.") || image.starts_with("/shots/")
+            }) {
                 "summary_large_image"
             } else {
                 "summary"
@@ -255,8 +257,23 @@ pub fn page_with_card(
         theme = icon("sun") + &icon("moon"),
         dock = dock,
         content = content,
-        version = crate::VERSION
+        version = crate::VERSION,
+        assets = assets(),
     ))
+}
+
+/// What the addresses of our own files end with, so that browsers read them
+/// again after an update. In development every start counts as one.
+pub fn assets() -> &'static str {
+    static ASSETS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        if cfg!(debug_assertions) {
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+            format!("{}-{}", crate::VERSION, now.as_secs())
+        } else {
+            crate::VERSION.into()
+        }
+    });
+    &ASSETS
 }
 /// A provider's logo on its brand colour, or its initials when no logo is bundled.
 pub fn mark(provider: &str) -> String {
