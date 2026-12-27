@@ -330,6 +330,56 @@ fn by_words(kinds: &[&str]) -> String {
         .collect()
 }
 
+/// Every way to read a query as an artist and an album, in either order.
+fn artist_and_title(query: &str) -> (Vec<String>, Vec<String>) {
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .filter(|word| word.contains(char::is_alphanumeric))
+        .collect();
+    // Nobody types more, and each way costs a read.
+    if words.len() > 12 {
+        return Default::default();
+    }
+    (1..words.len())
+        .flat_map(|at| {
+            let (first, last) = (words[..at].join(" "), words[at..].join(" "));
+            [(first.clone(), last.clone()), (last, first)]
+        })
+        .unzip()
+}
+
+/// The albums of an artist whose whole name is in the query, with the other
+/// words in their title. That is as good as a title with all the words, which
+/// covers often have, so votes decide between the two. It starts at the artist, because a word such as
+/// "home" is in far more titles than anybody has albums.
+fn by_artist() -> String {
+    format!(
+        " UNION ALL
+         (WITH who AS MATERIALIZED (
+             SELECT DISTINCT a.id,s.title,plainto_tsquery('simple',
+                 array_to_string(tsvector_to_array(words(s.title)),' ')) AS words
+             FROM unnest($8::text[],$9::text[]) s(artist,title)
+             CROSS JOIN LATERAL (
+                 SELECT i.id FROM items i WHERE i.kind='artist' AND fold(i.title)=fold(s.artist)
+                 UNION
+                 SELECT i.id FROM titles t JOIN items i ON i.id=t.item_id
+                 WHERE fold(t.title)=fold(s.artist) AND i.kind='artist') a
+             WHERE fold(s.artist)<>'' AND fold(s.title)<>''
+               AND a.id NOT IN (SELECT id FROM items WHERE uuid='{}')
+         ), theirs AS MATERIALIZED (
+             SELECT DISTINCT al.item_id,w.title,w.words FROM who w
+             JOIN artist_credit_names c ON c.artist_id=w.id
+             JOIN albums al ON al.artist_credit_id=c.artist_credit_id
+         )
+         SELECT o.item_id,CASE WHEN fold(n.title)=fold(o.title) THEN 0 ELSE 2 END
+         FROM theirs o CROSS JOIN LATERAL (
+             SELECT i.title FROM items i WHERE i.id=o.item_id
+             UNION ALL SELECT t.title FROM titles t WHERE t.item_id=o.item_id) n
+         WHERE words(n.title) @@ o.words)",
+        super::music::VARIOUS_ARTISTS
+    )
+}
+
 async fn find_named(
     pool: &PgPool,
     query: &str,
@@ -352,21 +402,43 @@ async fn find_named(
         Some(_) => return Ok(vec![]),
         None => GENERAL.to_vec(),
     };
-    let words = if words {
+    // Among other kinds, albums by editions would push the artists away.
+    let albums = words && kinds == ["album"];
+    let (artists, titles) = if albums {
+        artist_and_title(q)
+    } else {
+        Default::default()
+    };
+    let mut words = if words {
         by_words(&kinds)
     } else {
         String::new()
+    };
+    if !artists.is_empty() {
+        words.push_str(&by_artist());
+    }
+    // Thousands of albums share a title such as "Live". Rank all of them, or
+    // the known one can be missing. An album is as often known by a translated
+    // title as by its own, and what many people know comes out in many editions.
+    let (most, other_name, editions) = if albums {
+        (
+            5000,
+            "0",
+            "(SELECT count(*) FROM releases r WHERE r.album_id=i.id) DESC,",
+        )
+    } else {
+        (500, "1", "")
     };
     // Every branch stops early, so that a common word stays cheap.
     let sql = format!(
         "WITH found AS (
             (SELECT i.id,0 AS rank FROM items i
              WHERE i.kind=ANY($2::text[]::item_kind[]) AND fold(i.title)=fold($1) AND fold($1)<>''
-               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
+               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT {most})
             UNION ALL
-            (SELECT t.item_id,1 FROM titles t JOIN items i ON i.id=t.item_id WHERE fold(t.title)=fold($1)
+            (SELECT t.item_id,{other_name} FROM titles t JOIN items i ON i.id=t.item_id WHERE fold(t.title)=fold($1)
              AND fold($1)<>'' AND i.kind=ANY($2::text[]::item_kind[])
-               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT 500)
+               AND ($3::text IS NULL OR left(i.date,4)=$3) LIMIT {most})
             UNION ALL
             (SELECT e.item_id,0 FROM external_ids e WHERE e.kind=ANY($2::text[]::item_kind[])
              AND e.provider=ANY($7) AND e.value=$1 LIMIT 20){words}
@@ -375,7 +447,8 @@ async fn find_named(
          WHERE ($3::text IS NULL OR left(i.date,4)=$3)
            AND ($4::text IS NULL OR $4=({}))
          GROUP BY i.id
-         ORDER BY min(f.rank),i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,i.title,i.id
+         ORDER BY min(f.rank),i.votes DESC NULLS LAST,i.popularity DESC NULLS LAST,
+             {editions}i.title,i.id
          LIMIT $5 OFFSET $6",
         api_kind!()
     );
@@ -390,6 +463,8 @@ async fn find_named(
         .bind(limit)
         .bind(offset)
         .bind(SEARCHABLE.as_slice())
+        .bind(artists)
+        .bind(titles)
         .fetch_all(pool)
         .await?;
     if rows.is_empty() {

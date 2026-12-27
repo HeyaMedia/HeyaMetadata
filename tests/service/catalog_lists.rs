@@ -443,3 +443,53 @@ async fn genres_count_their_titles_and_list_the_newest_first() {
     );
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_album_is_found_with_its_artist_and_the_known_one_comes_first() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // Two have a "Slow Tide". The one of The Lanterns came out twice and is
+    // filed under its title in another language.
+    db.sql(
+        "INSERT INTO items(id,uuid,kind,title) OVERRIDING SYSTEM VALUE VALUES
+             (1,'00000000-0000-4000-8000-000000000001','artist','The Lanterns'),
+             (2,'00000000-0000-4000-8000-000000000002','artist','Moth'),
+             (3,'00000000-0000-4000-8000-000000000003','album','Langsame Flut'),
+             (4,'00000000-0000-4000-8000-000000000004','album','Slow Tide'),
+             (5,'00000000-0000-4000-8000-000000000005','album','Harbour'),
+             (6,'00000000-0000-4000-8000-000000000006','album','Lanterns at the Harbour'),
+             (7,'00000000-0000-4000-8000-000000000007','release','Langsame Flut'),
+             (8,'00000000-0000-4000-8000-000000000008','release','Slow Tide'),
+             (9,'00000000-0000-4000-8000-000000000009','album','Harbour'),
+             (10,'00000000-0000-4000-8000-000000000010','album','Moth - Harbour');
+         UPDATE items SET votes=5 WHERE id=9;
+         INSERT INTO artists(item_id) VALUES(1),(2);
+         INSERT INTO titles(item_id,provider,type,title) VALUES
+             (1,'musicbrainz','alias','Lanterns'),(3,'musicbrainz','alias','Slow Tide');
+         INSERT INTO artist_credits(id) OVERRIDING SYSTEM VALUE VALUES(1),(2);
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+             VALUES(1,1,0,'The Lanterns'),(2,2,0,'Moth');
+         INSERT INTO albums(item_id,artist_credit_id) VALUES(3,1),(4,2),(5,1),(6,2),(9,2),(10,1);
+         INSERT INTO releases(item_id,album_id,artist_credit_id) VALUES(7,3,1),(8,3,1);",
+    )
+    .await;
+    let search = async |query: &str| -> Vec<String> {
+        let hits = service
+            .json(&["catalog", "search", query, "--kind", "release_group"])
+            .await;
+        let id = |hit: &Value| hit["id"].as_str().unwrap()[35..].to_owned();
+        hits.as_array().unwrap().iter().map(id).collect()
+    };
+    assert_eq!(search("Slow Tide").await, ["3", "4"]);
+    // In either order, by another name of the artist, and with a dash.
+    assert_eq!(search("The Lanterns Harbour").await, ["5", "6", "0"]);
+    // The known album comes before a cover that has both names in its title.
+    assert_eq!(search("Moth - Harbour").await, ["9", "0", "6"]);
+    assert_eq!(search("slow tide lanterns").await, ["3"]);
+    // Not the albums of somebody else, and nothing by the artist alone.
+    assert_eq!(search("Moth Slow Tide").await, ["4"]);
+    assert!(search("Moth Langsame").await.is_empty());
+}

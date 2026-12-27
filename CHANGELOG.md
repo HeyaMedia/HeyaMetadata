@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- The search for albums understands an artist and a title together, in either order, such as "Autobahn Kraftwerk".
+- Of several albums with the same title, the best known one comes first, also when it is filed under a title in another language.
+
 ### Fixed
 
 - After an update the new version takes the stored pictures over. It left them alone until its next start.

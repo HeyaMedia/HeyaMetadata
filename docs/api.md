@@ -222,6 +222,7 @@ Shared names, barcodes or ISRCs never establish a global identity. An exact cros
 
 - `GET /v1/search?q=matrix&kind=movie&year=1999` searches saved titles, aliases and IDs. Use `limit` up to 100 and `offset` up to 10,000. Without an exact title, the first page also asks the providers and waits up to three seconds.
 - `X-Heya-Search` tells how a search ended: `complete`, `running` or `unavailable`. Repeat a `running` search for the remaining results. `unavailable` means that a provider did not answer. It is not a miss.
+- A search for `release_group` also reads the query as an artist and a title, in either order: `autobahn kraftwerk`. The artist's whole name has to be there. Albums with the same title come by votes, then by their number of editions.
 - Search includes imported MusicBrainz records. Open a result with the returned `id`.
 - A discovery with a `query` returns `needs_selection` or `no_match`. Optional local `hints` contain `cast`, `artist`, `duration_ms` and `track_count`. They rank the first 20 results. Names alone cannot confirm a match. Keep filenames, paths, private tags and sidecars local.
 - An unknown IMDb ID can also request one TMDB find. A private candidate lasts 15 minutes. Send `{"candidate":"<token>"}` to `POST /v1/resolutions` to fetch or reuse the selected detail. Local candidates already have an ID. The media server saves the user's choice.
