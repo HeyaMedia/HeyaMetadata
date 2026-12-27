@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.37 (2026-12-27)
+
 ### Added
 
 - Lists of what is trending, popular and coming, for films, series, albums and artists, and the best known titles of genres, studios and networks. Read them at `/v1/charts`, without a token.
