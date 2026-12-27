@@ -5,6 +5,15 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- The counts of music genres in `GET /v1/genres?group=music` are estimates, as on the website.
+- A record that is not known yet holds for one minute at Cloudflare too. It was five.
+
+### Fixed
+
+- `GET /v1/genres` answers at once. It could take more than half a minute. So does `GET /v1/genres/titles` for a common music genre, which lists only its albums, the newest first.
+
 ## 0.1.32 (2026-12-27)
 
 Version 0.1.31 was not built.

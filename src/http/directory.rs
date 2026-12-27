@@ -1,7 +1,8 @@
-//! Authenticated, local-only reverse lookups for the catalogue.
+//! Local-only reverse lookups for the catalogue.
 use super::{
     ApiError,
     browse::{
+        self,
         companies::{self, Company},
         genres::Scope,
     },
@@ -30,11 +31,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .response::<200,Json<StudioTitles>>()))
     .api_route("/v1/genres",get_with(genres,|op|shared::open("Catalog",op)
         .id("genres").summary("List genres and distinct title counts")
-        .description("Case-insensitive genre groups, alphabetically by name. Defaults to screen titles. Use group=music for artists and album groups. Follow next as offset.")
+        .description("Case-insensitive genre groups, alphabetically by name. Defaults to screen titles. Use group=music for artists and album groups, whose counts are estimates. Follow next as offset.")
         .response::<200,Json<Genres>>()))
     .api_route("/v1/genres/titles",get_with(titles,|op|shared::open("Catalog",op)
         .id("genreTitles").summary("Browse titles in a genre")
-        .description("Use a genre name and the same group as /v1/genres. Defaults to screen titles. Each saved title appears once, newest first. Read its UUID at /v1/catalog/{id}. Follow next as offset.")
+        .description("Use a genre name and the same group as /v1/genres. Defaults to screen titles. Each saved title appears once, newest first. A music genre with very many titles lists its albums only. Read its UUID at /v1/catalog/{id}. Follow next as offset.")
         .response::<200,Json<GenreTitles>>()))
 }
 
@@ -112,8 +113,8 @@ pub(super) struct StudioTitles {
     next: Option<i64>,
 }
 #[derive(Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct GenreCount {
-    pub name: String,
+struct GenreCount {
+    name: String,
     titles: i64,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -160,19 +161,22 @@ fn stored(kinds: &[&str]) -> (Vec<&'static str>, Vec<bool>) {
     (items, anime)
 }
 
-/// Distinct titles per genre name, by name or else most titles first.
-pub(super) async fn genre_counts(
+/// Distinct titles per genre of films and shows, by name. The items are few
+/// beside those of music, so they lead to the genres and not the other way.
+async fn screen_counts(
     pool: &PgPool,
     kinds: &[&str],
-    page: Option<(i64, i64)>,
+    limit: i64,
+    offset: i64,
 ) -> sqlx::Result<Vec<GenreCount>> {
     let (items, anime) = stored(kinds);
-    let (limit, offset) = page.map_or((None, 0), |(limit, offset)| (Some(limit), offset));
     sqlx::query_as(
         "SELECT min(t.name) AS name,count(DISTINCT g.item_id) AS titles
-         FROM genres t JOIN item_genres g ON g.genre_id=t.id JOIN items i ON i.id=g.item_id
-         WHERE t.type='genre' AND i.kind=ANY($1::item_kind[])
-           AND (i.kind<>'show' OR EXISTS(SELECT FROM shows s WHERE s.item_id=i.id AND s.anime=ANY($2)))
+         FROM (SELECT item_id FROM movies WHERE 'movie'=ANY($1)
+               UNION ALL SELECT item_id FROM shows WHERE 'show'=ANY($1) AND anime=ANY($2)
+               UNION ALL SELECT id FROM items WHERE 'collection'=ANY($1) AND kind='collection') k
+         JOIN item_genres g ON g.item_id=k.item_id JOIN genres t ON t.id=g.genre_id
+         WHERE t.type='genre'
          GROUP BY lower(t.name) ORDER BY lower(t.name) LIMIT $3 OFFSET $4",
     )
     .bind(items)
@@ -181,6 +185,72 @@ pub(super) async fn genre_counts(
     .bind(offset)
     .fetch_all(pool)
     .await
+}
+
+/// The genres of music, by name, from the list that the website keeps.
+async fn music_counts(pool: &PgPool, limit: i64, offset: i64) -> anyhow::Result<Vec<GenreCount>> {
+    let kept = browse::genres::cards(pool, Scope::Music).await?;
+    let mut all: Vec<_> = kept.iter().collect();
+    all.sort_by_cached_key(|genre| genre.name().to_lowercase());
+    Ok(all
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|genre| GenreCount {
+            name: genre.name().to_owned(),
+            titles: genre.titles(),
+        })
+        .collect())
+}
+
+/// A genre of music with more uses than this is read from the newest album on,
+/// and one with fewer from its own items. Most uses are songs.
+const COMMON: i64 = 50_000;
+
+/// The newest albums and artists of a genre. One that is used very often lists
+/// its albums only: they are more than any page reaches.
+async fn music_titles(
+    pool: &PgPool,
+    genre: &str,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<DirectoryTitle>> {
+    let (ids, common): (Vec<i32>, bool) = sqlx::query_as(
+        "WITH named AS MATERIALIZED (
+             SELECT id FROM genres WHERE type='genre' AND lower(name)=lower($1))
+         SELECT ARRAY(SELECT id FROM named),
+             (SELECT count(*) FROM (SELECT FROM item_genres
+                 WHERE genre_id=ANY(ARRAY(SELECT id FROM named)) LIMIT $2) used)=$2",
+    )
+    .bind(genre)
+    .bind(COMMON)
+    .fetch_one(pool)
+    .await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = if common {
+        "SELECT i.uuid AS id,'release_group' AS kind,i.title,i.date FROM items i
+         WHERE i.kind='album' AND EXISTS(SELECT FROM item_genres g
+             WHERE g.item_id=i.id AND g.genre_id=ANY($1))
+         ORDER BY i.date DESC NULLS LAST,i.uuid LIMIT $2 OFFSET $3"
+    } else {
+        // Songs are left out before anything of an item is read.
+        "SELECT i.uuid AS id,CASE i.kind WHEN 'album' THEN 'release_group' ELSE 'artist' END AS kind,
+             i.title,i.date
+         FROM (SELECT g.item_id FROM item_genres g JOIN albums k ON k.item_id=g.item_id
+                   WHERE g.genre_id=ANY($1)
+               UNION SELECT g.item_id FROM item_genres g JOIN artists k ON k.item_id=g.item_id
+                   WHERE g.genre_id=ANY($1)) f
+         JOIN items i ON i.id=f.item_id
+         ORDER BY i.date DESC NULLS LAST,i.uuid LIMIT $2 OFFSET $3"
+    };
+    sqlx::query_as(sql)
+        .bind(ids)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await
 }
 
 async fn search(
@@ -273,9 +343,15 @@ async fn genres(
     }
     .bounds()?;
     let kinds = group(q.group.as_deref())?;
-    let mut items = genre_counts(&pool, &kinds, Some((limit + 1, offset)))
-        .await
-        .map_err(ApiError::unavailable)?;
+    let mut items = if q.group.as_deref() == Some("music") {
+        music_counts(&pool, limit + 1, offset)
+            .await
+            .map_err(ApiError::unavailable)?
+    } else {
+        screen_counts(&pool, &kinds, limit + 1, offset)
+            .await
+            .map_err(ApiError::unavailable)?
+    };
     Ok(Json(Genres {
         next: next(&mut items, limit, offset),
         items,
@@ -295,6 +371,15 @@ async fn titles(
         return Err(invalid());
     }
     let kinds = group(f.group.as_deref())?;
+    if f.group.as_deref() == Some("music") {
+        let mut items = music_titles(&pool, genre, limit + 1, offset)
+            .await
+            .map_err(ApiError::unavailable)?;
+        return Ok(Json(GenreTitles {
+            next: next(&mut items, limit, offset),
+            items,
+        }));
+    }
     let (stored_kinds, anime) = stored(&kinds);
     let mut items: Vec<DirectoryTitle> = sqlx::query_as(concat!(
         "SELECT i.uuid AS id,",

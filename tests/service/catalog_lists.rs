@@ -369,3 +369,77 @@ async fn a_placement_link_gives_the_tvdb_id_and_place() {
         std::fs::write(out, serde_json::to_vec_pretty(&page).unwrap()).unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn genres_count_their_titles_and_list_the_newest_first() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO items(uuid,kind,title,date) VALUES
+             ('00000000-0000-4000-8000-000000000001','movie','Harbour','2019'),
+             ('00000000-0000-4000-8000-000000000002','show','Harbour Tales','2021'),
+             ('00000000-0000-4000-8000-000000000003','show','Paper Moon Crew','2020'),
+             ('00000000-0000-4000-8000-000000000004','album','Old Tide','1990'),
+             ('00000000-0000-4000-8000-000000000005','album','New Tide','2015-02'),
+             ('00000000-0000-4000-8000-000000000006','artist','Someone',NULL),
+             ('00000000-0000-4000-8000-000000000007','song','Tide',NULL);
+         INSERT INTO movies(item_id) SELECT id FROM items WHERE kind='movie';
+         INSERT INTO shows(item_id,anime) SELECT id,title='Paper Moon Crew' FROM items
+             WHERE kind='show';
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE kind='artist';
+         INSERT INTO artist_credits(id) VALUES(1000000);
+         INSERT INTO albums(item_id,artist_credit_id) SELECT id,1000000 FROM items
+             WHERE kind='album';
+         INSERT INTO genres(type,name) VALUES('genre','Seafaring');
+         INSERT INTO genres(type,name,musicbrainz_id)
+             VALUES('genre','harbour jazz',gen_random_uuid());
+         INSERT INTO item_genres(item_id,genre_id,provider)
+             SELECT i.id,g.id,'tmdb' FROM items i JOIN genres g ON
+                 (g.name='Seafaring')=(i.kind IN ('movie','show'))
+             WHERE g.name IN ('Seafaring','harbour jazz');",
+    )
+    .await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let titles = async |path: &str| {
+        let body = api.get(path, 200).await.json();
+        let names: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect();
+        names
+    };
+    for (group, count) in [
+        ("", 3),
+        ("?group=movies", 1),
+        ("?group=tv", 1),
+        ("?group=anime", 1),
+    ] {
+        let found = api.get(&format!("/v1/genres{group}"), 200).await.json();
+        assert_eq!(
+            found["items"],
+            json!([{"name":"Seafaring","titles":count}]),
+            "{group}"
+        );
+    }
+    let music = api.get("/v1/genres?group=music", 200).await.json();
+    assert_eq!(music["items"][0]["name"], "harbour jazz");
+    assert_eq!(
+        titles("/v1/genres/titles?genre=seafaring").await,
+        ["Harbour Tales", "Paper Moon Crew", "Harbour"]
+    );
+    assert_eq!(
+        titles("/v1/genres/titles?genre=Harbour%20Jazz&group=music").await,
+        ["New Tide", "Old Tide", "Someone"]
+    );
+    assert_eq!(
+        titles("/v1/genres/titles?genre=harbour%20jazz&group=music&limit=1&offset=1").await,
+        ["Old Tide"]
+    );
+    running.stop().await;
+}

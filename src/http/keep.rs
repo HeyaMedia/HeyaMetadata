@@ -1,11 +1,17 @@
 //! How long everybody may hold what the API gives to everybody. Most of these
 //! answers then come from a cache near the caller and never reach the service.
-use crate::musicbrainz::api::{HELD, Keep, SHORT, WHOLE};
+use crate::musicbrainz::api::{HELD, Keep, WHOLE};
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderValue, Method, StatusCode, Uri, header},
     response::Response,
 };
+
+/// What is not known yet can be known a minute later.
+const SOON: Keep = [
+    ("cache-control", "public, max-age=60"),
+    ("cdn-cache-control", "public, max-age=60"),
+];
 
 /// Reads whose answer changes only with the records that it names. It holds for
 /// long and is flushed when one of them changes.
@@ -93,8 +99,7 @@ pub(super) async fn mark(
             if held { HELD } else { WHOLE }
         }
         StatusCode::OK | StatusCode::NOT_MODIFIED => WHOLE,
-        // Not known yet, which can be over in a minute.
-        _ => SHORT,
+        _ => SOON,
     };
     for (name, value) in keep {
         response

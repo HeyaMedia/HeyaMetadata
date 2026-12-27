@@ -57,7 +57,7 @@ pub(crate) const HELD: Keep = keep(
 );
 /// A search that was cut short can find more the next time, and the next
 /// packet can bring what is missing.
-pub(crate) const SHORT: Keep = keep("public, max-age=60", "public, max-age=300");
+const SHORT: Keep = keep("public, max-age=60", "public, max-age=300");
 /// A request that cannot be understood stays so until the next release.
 const WRONG: Keep = keep("public, max-age=300", "public, max-age=300");
 const NEVER: Keep = keep("private, no-store", "no-store");

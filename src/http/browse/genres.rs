@@ -71,6 +71,9 @@ impl Genre {
     pub(in crate::http) fn name(&self) -> &str {
         &self.name
     }
+    pub(in crate::http) fn titles(&self) -> i64 {
+        self.titles
+    }
 }
 
 /// The most used genres get a card. The long tail follows as plain links.
