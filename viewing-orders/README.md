@@ -1,9 +1,9 @@
 # Viewing orders
 
-Our own viewing orders of film and TV franchises, one YAML file per franchise.
-They are compiled into the server, so a new file needs a build.
+This folder holds the viewing orders of Heya for film and TV franchises, with one YAML file for each franchise.
+The build compiles them into the service, so a new file needs a build.
 
-Ours are read together with the packs of
+The service reads them together with the packs of
 [jellyfin-doomsday](https://github.com/tjklint/jellyfin-doomsday/tree/main/packs).
 A file here with the same `key` as a pack adds its orders to that franchise. An
 order with the same `name` (or `key`) as one of the pack replaces it.
@@ -57,9 +57,9 @@ orders:
 - `titles` names each film or show once. `orders` lists them by those names.
 - `type` is `movie` or `tv`. Give at least one of `tmdb`, `imdb` and `tvdb`.
   They are tried in that order.
-- `title` and `year` check the ID: the item we find must have this title (or one
+- `title` and `year` check the ID: the item that the service finds must have this title (or one
   of its other titles) and this year, or one year off. If not, the title is left
-  out and logged. Nothing is searched by name.
+  out and logged. The service never searches by name here.
 - `seasons` limits a show to those seasons. Without it, the entry is the show.
 - `episodes` needs exactly one season. Without `to`, it runs to the season's end.
 - The order with the key `release` comes first. The others keep the file's order.
