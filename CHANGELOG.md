@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.38 (2026-12-27)
+
 ### Added
 
 - `GET /v1/catalog/{id}?view=head` answers with only what the top of a page shows: names, text, genres, ratings, IDs and one picture of each kind. It reads much less from the disk, so a title that nobody opened lately appears sooner.
