@@ -18,7 +18,7 @@ use std::{
     io::Cursor,
     num::NonZeroUsize,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -29,6 +29,11 @@ const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 const BROWSER_TTL: &str = "private, max-age=604800, immutable";
 const FAILURE_TTL: Duration = Duration::from_secs(300);
 type Shared = Arc<Cache>;
+/// Empty while the version before this one still owns the folder.
+type Opened = Arc<OnceLock<Shared>>;
+/// How long a picture waits for that version to end.
+const HANDOVER: Duration = Duration::from_secs(20);
+const RETRY: Duration = Duration::from_millis(500);
 
 struct Cache {
     hits: AtomicU64,
@@ -305,13 +310,33 @@ fn encode(data: &[u8], width: u32) -> Option<Vec<u8>> {
     (result.len() as u64 <= MAX_OUTPUT).then(|| result.to_vec())
 }
 
+async fn opened(cache: &Opened) -> Option<Shared> {
+    let end = Instant::now() + HANDOVER;
+    loop {
+        if let Some(cache) = cache.get() {
+            return Some(cache.clone());
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
 async fn serve(
-    State(cache): State<Shared>,
+    State(cache): State<Opened>,
     Path(file): Path<String>,
     headers: HeaderMap,
 ) -> Response {
     let Some(key) = file.strip_suffix(".webp").filter(|s| valid(s)) else {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    let Some(cache) = opened(&cache).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
     };
     let result = tokio::time::timeout(Duration::from_secs(40), cache.resolve(key)).await;
     let Ok(Some((data, source))) = result else {
@@ -365,24 +390,51 @@ async fn serve(
     }
 }
 
-pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
-    let Some(dir) = location() else {
-        return Ok(app);
-    };
-    let cache = match Cache::new(dir) {
-        Ok(cache) => cache,
-        // Another server on this host owns the folder. Pages then link the
-        // providers' images directly rather than refuse to start.
+/// The cache, or nothing while another process owns the folder.
+fn open(dir: &std::path::Path) -> anyhow::Result<Option<Shared>> {
+    match Cache::new(dir.to_owned()) {
+        Ok(cache) => Ok(Some(cache)),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
         {
-            tracing::warn!(%error, "image cache in use by another process; serving without it");
-            return Ok(app);
+            Ok(None)
         }
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
+    let Some(dir) = location() else {
+        return Ok(app);
     };
+    let cache = Opened::default();
+    if let Some(found) = open(&dir)? {
+        let _ = cache.set(found);
+    } else {
+        // During an update the version before this one still owns the folder.
+        // Until it ends, pages link the providers' images directly.
+        tracing::info!("image cache in use by another process; waiting for it");
+        let waiting = cache.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RETRY).await;
+                match open(&dir) {
+                    Ok(None) => {}
+                    Ok(Some(found)) => {
+                        let _ = waiting.set(found);
+                        tracing::info!("image cache opened");
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "could not open the image cache");
+                        return;
+                    }
+                }
+            }
+        });
+    }
     let previews = Router::new()
         .route("/images/v1/{file}", get(serve))
         .layer(middleware::map_response(
@@ -399,8 +451,13 @@ pub(crate) fn attach(app: Router) -> anyhow::Result<Router> {
     Ok(app
         .layer(middleware::from_fn(
             move |request: axum::extract::Request, next: Next| {
-                let cache = cache.clone();
-                async move { CURRENT.scope(cache, next.run(request)).await }
+                let cache = cache.get().cloned();
+                async move {
+                    match cache {
+                        Some(cache) => CURRENT.scope(cache, next.run(request)).await,
+                        None => next.run(request).await,
+                    }
+                }
             },
         ))
         .merge(previews))

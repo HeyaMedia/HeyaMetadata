@@ -209,3 +209,38 @@ async fn preview_cache_and_activity_visibility() {
     );
     server.stop().await;
 }
+
+/// During an update two versions run beside each other. The new one takes the
+/// pictures over when the old one has ended.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_next_version_takes_the_pictures_over() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let cache = tempfile::tempdir().unwrap();
+    let mut service = Service::metadata(db.url());
+    service.settings.insert(
+        "HEYA_METADATA_DATA_DIR",
+        cache.path().to_str().unwrap().to_owned(),
+    );
+    service.cli(&["migrate"]).await;
+    let picture = format!("/images/v1/{}.webp", "a".repeat(64));
+    let old = service.start("serve").await;
+    old.api().get(&picture, 404).await;
+    let name = picture.rsplit('/').next().unwrap();
+    let new = service.start("serve").await;
+    let api = new.api();
+    api.get("/health/ready", 200).await;
+    // What the old one saved last is there for the new one.
+    fs::write(
+        cache.path().join("previews-v1").join(name),
+        b"RIFF1234WEBPdata",
+    )
+    .unwrap();
+    let asked = tokio::spawn(async move { api.get(&picture, 200).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!asked.is_finished());
+    old.stop().await;
+    assert_eq!(asked.await.unwrap().text(), "RIFF1234WEBPdata");
+    new.stop().await;
+}

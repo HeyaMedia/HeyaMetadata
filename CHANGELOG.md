@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- After an update the new version takes the stored pictures over. It left them alone until its next start.
+
 ## 0.1.35 (2026-12-27)
 
 ### Changed
