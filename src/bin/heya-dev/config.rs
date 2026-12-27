@@ -306,15 +306,31 @@ fn local_backend(config: &mut Environment) -> Result<()> {
     Ok(())
 }
 
+/// Where the shared service is. This belongs to the person who runs it, so it
+/// is in a file of theirs and not here.
+fn place(key: &str) -> Result<String> {
+    let file = home()?.join(".config/heya-dev/metadata.env");
+    let text = fs::read_to_string(&file).with_context(|| {
+        format!(
+            "{} is missing. It needs the lines KUBE_CONTEXT=... and DATABASE_HOST=...",
+            file.display()
+        )
+    })?;
+    text.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .map(|value| value.trim().to_owned())
+        .with_context(|| format!("{key} is missing in {}", file.display()))
+}
+
 async fn kube_fields(
     resource: &str,
     name: &str,
     fields: &[&str],
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    const CONTEXT: &str = "k0s-kmininas";
+    let context = place("KUBE_CONTEXT")?;
     let kubeconfig = home()?
         .join(".kube/configs")
-        .join(format!("{CONTEXT}.yaml"));
+        .join(format!("{context}.yaml"));
     let section = if resource == "configmap" {
         "binaryData"
     } else {
@@ -333,7 +349,7 @@ async fn kube_fields(
     };
     kubectl.kill_on_drop(true).args([
         "--context",
-        CONTEXT,
+        context.as_str(),
         "--namespace",
         "heya",
         "get",
@@ -420,8 +436,8 @@ async fn worker_settings(config: &mut Environment) -> Result<()> {
 }
 
 async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
-    const DOMAIN: &str = "drum-ray.ts.net";
     const DATABASE: &str = "heya_catalog";
+    let host = place("DATABASE_HOST")?;
     let password = secret("heya-secrets", "APP_PASSWORD").await?;
     let pg = utf8_percent_encode(&password, NON_ALPHANUMERIC);
     config.retain(|key, _| {
@@ -432,7 +448,7 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
             ("HEYA_METADATA_LISTEN", "127.0.0.1:3071".into()),
             (
                 "HEYA_METADATA_DATABASE_URL",
-                format!("postgres://heya:{pg}@kmininas-heya-postgres.{DOMAIN}:5432/{DATABASE}"),
+                format!("postgres://heya:{pg}@{host}:5432/{DATABASE}"),
             ),
             ("HEYA_METADATA_CRON", run_jobs.to_string()),
             ("HEYA_METADATA_WORKER", run_jobs.to_string()),
