@@ -5,7 +5,7 @@ use super::{
         companies::{self, Company},
         genres::Scope,
     },
-    shared::{self, Actor},
+    shared,
 };
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
@@ -20,19 +20,19 @@ use uuid::Uuid;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
-    .api_route("/v1/studios",get_with(search,|op|shared::authenticated("Catalog",op)
+    .api_route("/v1/studios",get_with(search,|op|shared::open("Catalog",op)
         .id("studioSearch").summary("Search studios and networks")
         .description("List credited TMDB studios and networks, optionally filtering by name. Each result includes its kind, numeric ID as a string and distinct title count. Use kind and value in the studio detail path.")
         .response::<200,Json<StudioSearch>>()))
-    .api_route("/v1/studios/tmdb/{kind}/{id}",get_with(studio,|op|shared::authenticated("Catalog",op)
+    .api_route("/v1/studios/tmdb/{kind}/{id}",get_with(studio,|op|shared::open("Catalog",op)
         .id("studioTitles").summary("Browse a studio or network")
         .description("Use company or network and its TMDB ID. Published movies, series, anime and collections appear once each, newest first. Follow next as offset.")
         .response::<200,Json<StudioTitles>>()))
-    .api_route("/v1/genres",get_with(genres,|op|shared::authenticated("Catalog",op)
+    .api_route("/v1/genres",get_with(genres,|op|shared::open("Catalog",op)
         .id("genres").summary("List genres and distinct title counts")
         .description("Case-insensitive genre groups, alphabetically by name. Defaults to screen titles. Use group=music for artists and album groups. Follow next as offset.")
         .response::<200,Json<Genres>>()))
-    .api_route("/v1/genres/titles",get_with(titles,|op|shared::authenticated("Catalog",op)
+    .api_route("/v1/genres/titles",get_with(titles,|op|shared::open("Catalog",op)
         .id("genreTitles").summary("Browse titles in a genre")
         .description("Use a genre name and the same group as /v1/genres. Defaults to screen titles. Each saved title appears once, newest first. Read its UUID at /v1/catalog/{id}. Follow next as offset.")
         .response::<200,Json<GenreTitles>>()))
@@ -184,7 +184,6 @@ pub(super) async fn genre_counts(
 }
 
 async fn search(
-    _: Actor,
     State(pool): State<PgPool>,
     Query(q): Query<StudioQuery>,
 ) -> Result<Json<StudioSearch>, ApiError> {
@@ -205,7 +204,6 @@ async fn search(
 }
 
 async fn studio(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(id): Path<StudioId>,
     Query(page): Query<Page>,
@@ -266,7 +264,6 @@ async fn studio(
 }
 
 async fn genres(
-    _: Actor,
     State(pool): State<PgPool>,
     Query(q): Query<GenreQuery>,
 ) -> Result<Json<Genres>, ApiError> {
@@ -285,7 +282,6 @@ async fn genres(
     }))
 }
 async fn titles(
-    _: Actor,
     State(pool): State<PgPool>,
     Query(f): Query<GenreFilter>,
 ) -> Result<Json<GenreTitles>, ApiError> {

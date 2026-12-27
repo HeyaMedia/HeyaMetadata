@@ -5,6 +5,17 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- Everybody can read the catalog without a token: records, search, lists, genres, studios, suggestions and changes. Before, only documents and the MusicBrainz API were open.
+- A Heya server makes its identity for lookups itself, and the service knows it from its first use. Tokens from the operator go on working and go first at the providers.
+- Installations take turns at each provider, so that the first scan of a large library does not hold up the others.
+
+### Changed
+
+- Open reads say how long they hold, so that Cloudflare can answer most of them. Records are flushed there when they change.
+- The Rust client stays below 25 requests a second. After a `429` it holds all of its requests as long as `Retry-After` says, and then sends them again.
+
 ## 0.1.30 - 2026-12-27
 
 ### Added

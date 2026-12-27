@@ -41,23 +41,23 @@ const LONGEST: usize = 8_000;
 
 /// How long an answer holds: for the client, and for the proxy in front of us.
 /// `s-maxage` would switch off the two stale rules there.
-type Keep = [(&'static str, &'static str); 2];
+pub(crate) type Keep = [(&'static str, &'static str); 2];
 const fn keep(client: &'static str, edge: &'static str) -> Keep {
     [("cache-control", client), ("cdn-cache-control", edge)]
 }
 /// A new packet comes every hour.
-const WHOLE: Keep = keep(
+pub(crate) const WHOLE: Keep = keep(
     "public, max-age=300, stale-while-revalidate=86400",
     "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=86400",
 );
 /// The same while what changes is flushed at the edge.
-const HELD: Keep = keep(
+pub(crate) const HELD: Keep = keep(
     "public, max-age=300, stale-while-revalidate=86400",
     "public, max-age=31536000, stale-while-revalidate=86400, stale-if-error=604800",
 );
 /// A search that was cut short can find more the next time, and the next
 /// packet can bring what is missing.
-const SHORT: Keep = keep("public, max-age=60", "public, max-age=300");
+pub(crate) const SHORT: Keep = keep("public, max-age=60", "public, max-age=300");
 /// A request that cannot be understood stays so until the next release.
 const WRONG: Keep = keep("public, max-age=300", "public, max-age=300");
 const NEVER: Keep = keep("private, no-store", "no-store");

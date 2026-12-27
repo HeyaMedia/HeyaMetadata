@@ -3,6 +3,7 @@ pub use heya_metadata_api::{Movie, Progress, Receipt, Snapshot};
 pub(crate) mod clips;
 mod login;
 mod provider;
+mod turns;
 pub(crate) mod video;
 mod worker;
 
@@ -266,8 +267,7 @@ pub async fn admit(
         if !sources::enabled(&mut tx, &key.provider).await? {
             return Ok(Admission::Paused);
         }
-        let (open, own) = crate::limits::open(&mut tx, caller).await?;
-        if open >= crate::limits::ALL_QUEUE || own >= crate::limits::CLIENT_QUEUE {
+        if crate::limits::full(crate::limits::open(&mut tx, caller).await?) {
             return Ok(Admission::Full);
         }
     }

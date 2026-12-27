@@ -294,3 +294,58 @@ async fn linked_record_returns_a_provider_receipt_before_it_has_an_etag() {
     );
     server.abort();
 }
+
+/// A proxy that refuses everything for a while, in its own words.
+#[tokio::test]
+async fn too_many_requests_hold_all_of_them_and_lose_none() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
+    let first = Arc::new(Mutex::new(None::<Instant>));
+    let early = Arc::new(AtomicUsize::new(0));
+    let (began, soon) = (first.clone(), early.clone());
+    let app = Router::new().fallback(move || {
+        let since = began
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        // The rest of the first ones is on its way already.
+        if since > Duration::from_millis(500) && since < Duration::from_millis(1900) {
+            soon.fetch_add(1, Ordering::SeqCst);
+        }
+        async move {
+            if since < Duration::from_millis(1900) {
+                let page = "<html>Error 1015</html>";
+                let wait = [(header::RETRY_AFTER, "2")];
+                return (StatusCode::TOO_MANY_REQUESTS, wait, page).into_response();
+            }
+            Json(json!([])).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let person = Client::new(&base, "synthetic-crowd").unwrap();
+    let client = person.clone().background();
+    let search = heya_metadata_client::api::Search {
+        q: "Quiet Harbour".into(),
+        ..Default::default()
+    };
+    let asks: Vec<_> = (0..20)
+        .map(|_| {
+            let (client, search) = (client.clone(), search.clone());
+            tokio::spawn(async move { client.search(&search).await })
+        })
+        .collect();
+    for ask in asks {
+        assert!(ask.await.unwrap().unwrap().is_empty());
+    }
+    assert_eq!(early.load(Ordering::SeqCst), 0, "asked during the pause");
+    assert!(person.search(&search).await.unwrap().is_empty());
+    task.abort();
+}

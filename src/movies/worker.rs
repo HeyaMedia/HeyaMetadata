@@ -14,6 +14,7 @@ use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use super::turns::{Next, Turns};
 use super::{FingerprintJob, Outcome, Provider, SourceKey, provider::Reply, video::Video};
 use crate::{
     catalog::{
@@ -86,6 +87,17 @@ macro_rules! admit {
                 s.attempts"
         )
     };
+}
+
+/// Claim what no lookup waits for, such as a renewal or the read of a visitor.
+async fn admit_background(pool: &PgPool, provider: &str) -> sqlx::Result<Option<Claim>> {
+    sqlx::query_as(admit!(
+        "retry_at<=now() AND NOT EXISTS(SELECT FROM lookup_sections w JOIN lookups l ON l.id=w.lookup_id
+                        WHERE w.source_id=sources.id AND l.state='pending')"
+    ))
+    .bind(provider)
+    .fetch_optional(pool)
+    .await
 }
 
 async fn admit(pool: &PgPool, provider: &str, only: Option<i32>) -> sqlx::Result<Option<Claim>> {
@@ -186,6 +198,7 @@ async fn due(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 /// Admit and send until stopped. Requests in progress finish first.
 pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> Result<()> {
     let mut running = JoinSet::new();
+    let mut turns = Turns::default();
     while !stop.is_cancelled() {
         while running.try_join_next().is_some() {}
         let mut started = false;
@@ -195,7 +208,14 @@ pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> R
                     if running.len() >= WORKERS {
                         break;
                     }
-                    match admit(&pool, &name, None).await {
+                    let next = turns.next(&pool, &name).await;
+                    let claim = match next {
+                        Ok(Next::Any) => admit(&pool, &name, None).await,
+                        Ok(Next::Background) => admit_background(&pool, &name).await,
+                        Ok(Next::Source(id)) => admit(&pool, &name, Some(id)).await,
+                        Err(error) => Err(error),
+                    };
+                    match claim {
                         Ok(Some(claim)) => {
                             started = true;
                             let (pool, provider) = (pool.clone(), provider.clone());

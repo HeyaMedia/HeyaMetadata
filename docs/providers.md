@@ -98,7 +98,7 @@ Searches send the artist and title under the client name `MetadataClient/1.0`. T
 
 All workers sharing PostgreSQL share [start times](../src/movies/worker.rs) and [budgets](../src/budget.rs). Account for other applications, databases, IP addresses and credentials drawing on the same upstream allowance. A cache hit costs no HTTP call.
 
-Heya admits up to 500 distinct resources, with up to 100 initiated by one installation. A worker runs at most 16 requests at once. Each provider allows one request at a time, except TMDB with two and Deezer with four.
+Heya admits up to 500 distinct resources from installations with a token of the operator and 500 from all others, with up to 100 initiated by one installation. Installations take turns at each provider, and those with a token have at least every second turn. When 60 % of a budget is used, the rest is for them and for the service itself. A worker runs at most 16 requests at once. Each provider allows one request at a time, except TMDB with two and Deezer with four.
 
 Each request has at most three attempts. Each call times out after ten seconds. Most responses have a 2 MiB limit. TMDB series and season responses, including anime, have a 16 MiB limit. The shared Anime Lists file has a 12 MiB limit.
 

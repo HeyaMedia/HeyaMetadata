@@ -627,7 +627,7 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking<'_>, mut key: SourceKey) -> Resul
         }
         let (open, own) = crate::limits::open(tx, asking.actor).await?;
         // This lookup is already counted.
-        if open > crate::limits::ALL_QUEUE || own > crate::limits::CLIENT_QUEUE {
+        if crate::limits::full((open - 1, own - 1)) {
             return Ok(Step::Full);
         }
         let source = sources::request(

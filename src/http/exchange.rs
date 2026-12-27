@@ -1,7 +1,10 @@
 //! Many questions of one installation in one request. A media server that
 //! matches a library asks for thousands of items, and one trip for each of
 //! them costs both sides more than the answers do.
-use super::{ApiError, Problem, catalog, flows as lookups, shared};
+use super::{
+    ApiError, Problem, catalog, flows as lookups,
+    shared::{self, Reader},
+};
 use crate::catalog::{
     access::{self, Detail},
     documents::{self, Place},
@@ -44,10 +47,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/exchange",
         post_with(exchange, |op| {
-            shared::authenticated("Requests", op)
+            shared::optional("Requests", op)
                 .id("exchange")
                 .summary("Ask many things at once")
-                .description("Submit lookups, recover receipts, search saved records, find the documents that hold records and compare the editions of albums. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work.")
+                .description("Submit lookups, recover receipts, search saved records, find the documents that hold records and compare the editions of albums. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work. Lookups, receipts and store_searches need an installation token, the rest is open to everybody.")
                 .response::<200, Json<ExchangePage>>()
                 .response::<429, Json<Problem>>()
         }),
@@ -78,7 +81,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 async fn exchange(
-    shared::Actor(actor): shared::Actor,
+    reader: Reader,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<Client>,
     Json(input): Json<Exchange>,
@@ -99,6 +102,11 @@ async fn exchange(
     {
         return Err(catalog::invalid());
     }
+    // What belongs to one installation needs to know which it is.
+    if !(input.lookups.is_empty() && input.receipts.is_empty() && input.store_searches.is_empty()) {
+        reader.installation()?;
+    }
+    let actor = reader.actor;
     let languages: Vec<String> = input
         .lookups
         .iter()
@@ -126,10 +134,10 @@ async fn exchange(
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         stream::iter(input.searches)
-            .map(|query| search(&pool, &jobs, actor, query))
+            .map(|query| search(&pool, &jobs, &reader, query))
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
-        records(&pool, &jobs, actor, &input.records),
+        records(&pool, &jobs, &reader, &input.records),
         editions::exchange(&pool, &input.editions),
         stream::iter(input.store_searches)
             .map(|id| editions::search(&pool, &jobs, id))
@@ -278,10 +286,10 @@ async fn receipt(pool: &PgPool, actor: Uuid, id: Uuid) -> LookupAnswer {
     }
 }
 
-async fn search(pool: &PgPool, jobs: &Client, actor: Uuid, query: Search) -> SearchAnswer {
+async fn search(pool: &PgPool, jobs: &Client, reader: &Reader, query: Search) -> SearchAnswer {
     // One that waits for providers would hold up all the others.
     let answer = if query.saved == Some(true) || query.exact == Some(true) {
-        catalog::find(pool, jobs, actor, &query).await
+        catalog::find(pool, jobs, reader, &query).await
     } else {
         Err(catalog::invalid())
     };
@@ -307,7 +315,7 @@ async fn search(pool: &PgPool, jobs: &Client, actor: Uuid, query: Search) -> Sea
 async fn records(
     pool: &PgPool,
     jobs: &Client,
-    actor: Uuid,
+    reader: &Reader,
     asks: &[ExchangeRecord],
 ) -> Result<Vec<RecordAnswer>, ApiError> {
     let mut answers = vec![RecordAnswer::default(); asks.len()];
@@ -356,7 +364,7 @@ async fn records(
         }
         // Merged and retired IDs, and records that are only a name so far.
         let read: Vec<_> = stream::iter(others)
-            .map(|at| async move { (at, single(pool, jobs, actor, &asks[at], lang).await) })
+            .map(|at| async move { (at, single(pool, jobs, reader, &asks[at], lang).await) })
             .buffered(AT_ONCE)
             .collect()
             .await;
@@ -405,7 +413,7 @@ fn placed(place: &Place, ask: &ExchangeRecord) -> RecordAnswer {
 async fn single(
     pool: &PgPool,
     jobs: &Client,
-    actor: Uuid,
+    reader: &Reader,
     ask: &ExchangeRecord,
     lang: &str,
 ) -> Result<RecordAnswer, ApiError> {
@@ -436,7 +444,10 @@ async fn single(
             None => answer(404, Some("not_cached"), None),
         });
     }
-    let detail = access::detail(pool, jobs, actor, ask.id, lang)
+    if !catalog::may_read(pool, reader, ask.id).await? {
+        return Ok(answer(404, Some("not_cached"), None));
+    }
+    let detail = access::detail(pool, jobs, reader.actor, ask.id, lang)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(match detail {
@@ -446,6 +457,7 @@ async fn single(
         Detail::Unknown => answer(404, Some("not_cached"), None),
         Detail::Lookup(decision) => match (decision.state.as_str(), decision.request_id) {
             ("pending", Some(id)) => answer(202, None, Some(id)),
+            ("pending", None) => answer(404, Some("not_cached"), None),
             ("full", _) => answer(429, Some("queue_full"), None),
             ("paused", _) => answer(503, Some("provider_paused"), None),
             _ => answer(409, Some("operator_retry_required"), None),
@@ -473,7 +485,7 @@ impl<S: Sync> FromRequestParts<S> for Peer {
 
 /// Documents that callers without a token have in the making at once. The
 /// rest of the places stay free for media servers, which have one.
-static STRANGERS: Semaphore = Semaphore::const_new(4);
+static STRANGERS: Semaphore = Semaphore::const_new(8);
 
 /// A caller that is neither the operator nor a client with a token.
 async fn stranger(pool: &PgPool, headers: &HeaderMap) -> Result<bool, ApiError> {
@@ -485,7 +497,8 @@ async fn stranger(pool: &PgPool, headers: &HeaderMap) -> Result<bool, ApiError> 
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
-    let Some((_, token)) = token else {
+    // Anybody can make up an identity.
+    let Some((_, token)) = token.filter(|(_, token)| !crate::clients::own_identity(token)) else {
         return Ok(true);
     };
     Ok(crate::clients::identify(pool, token)

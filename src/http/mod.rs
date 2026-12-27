@@ -7,6 +7,7 @@ mod error;
 mod exchange;
 mod flows;
 mod health;
+mod keep;
 mod movies;
 mod orders;
 mod page;
@@ -97,7 +98,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
                     scheme: "bearer".into(),
                     bearer_format: None,
                     description: Some(
-                        "Generate one token per Heya installation with client add.".into(),
+                        "One token for each installation. An installation makes it itself: `open_` and 64 random hexadecimal digits. The service knows it from its first use. An operator can also give one out with client add.".into(),
                     ),
                     extensions: Default::default(),
                 },
@@ -264,7 +265,10 @@ async fn access_log(request: Request, next: Next) -> Response {
     let path = request.extensions().get::<MatchedPath>().cloned();
     let private = request.uri().path().starts_with("/v1/");
     let no_cache = private || matches!(request.uri().path(), "/stats" | "/stats/activity");
-    let mut response = next.run(request).await;
+    let uri = request.uri().clone();
+    let response = next.run(request).await;
+    let route = path.as_ref().map_or("-", MatchedPath::as_str);
+    let (mut response, open) = keep::mark(route, &method, &uri, response).await;
     if private
         && response
             .headers()
@@ -285,11 +289,10 @@ async fn access_log(request: Request, next: Next) -> Response {
             response = problem.into_response();
         }
     }
-    // Only documents say for themselves how long everybody may keep them.
-    let public = path
-        .as_ref()
-        .is_some_and(|p| p.as_str().starts_with("/v1/documents/"))
-        && (response.status() == StatusCode::OK || response.status().is_redirection());
+    // Documents say for themselves how long everybody may keep them.
+    let public = open
+        || route.starts_with("/v1/documents/")
+            && (response.status() == StatusCode::OK || response.status().is_redirection());
     // What does not say how long it holds would be kept by a proxy as that
     // sees fit, also an error or something that is still being fetched.
     let silent = !response.headers().contains_key("cache-control");
@@ -299,10 +302,17 @@ async fn access_log(request: Request, next: Next) -> Response {
             HeaderValue::from_static("private, no-store"),
         );
     }
+    // A caller that is too fast always learns how long to wait.
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .entry("retry-after")
+            .or_insert(HeaderValue::from_static("10"));
+    }
     response
         .headers_mut()
         .insert("x-request-id", id.parse().unwrap());
-    tracing::info!(%id, %method, route = path.as_ref().map_or("-", MatchedPath::as_str),
+    tracing::info!(%id, %method, route,
         status = response.status().as_u16(), duration_ms = start.elapsed().as_millis(), "request");
     response
 }

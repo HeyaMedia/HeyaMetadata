@@ -251,6 +251,11 @@ pub(crate) fn caller(headers: &axum::http::HeaderMap, peer: Option<std::net::IpA
     address(headers, peer)
 }
 
+/// Count one action of a visitor that starts provider work.
+pub(super) fn visitor_may(visitor: &str, action: &'static str) -> bool {
+    limits::allow(visitor, action)
+}
+
 /// Count one request of the public MusicBrainz API. After too many it gives
 /// the seconds to wait.
 pub(crate) fn may_ask_musicbrainz(caller: &str, search: bool) -> Result<(), u64> {

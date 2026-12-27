@@ -43,11 +43,34 @@ pub async fn revoke(pool: &PgPool, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What starts an identity that an installation made itself.
+const OWN: &str = "open_";
+
+/// Whether a token is an identity that an installation made itself: 32 random
+/// bytes. Nobody has to ask for one.
+pub fn own_identity(token: &str) -> bool {
+    token.strip_prefix(OWN).is_some_and(|id| {
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Whether the operator gave out this token, as far as is known without asking.
+pub fn remembered(token: &str) -> bool {
+    !own_identity(token)
+        && SEEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hash(token))
+            .is_some_and(|(_, at)| at.elapsed() < REMEMBERED)
+}
+
 /// Clients seen lately, by the hash of their token. A revoked one can go on
 /// for this long.
 const REMEMBERED: Duration = Duration::from_secs(30);
 static SEEN: LazyLock<Mutex<HashMap<Vec<u8>, (Uuid, Instant)>>> = LazyLock::new(Mutex::default);
 
+/// The installation behind a token. One that made its identity itself is
+/// written down when it is first seen, with nothing but that.
 pub async fn identify(pool: &PgPool, token: &str) -> sqlx::Result<Option<Uuid>> {
     let key = hash(token).to_vec();
     {
@@ -61,10 +84,25 @@ pub async fn identify(pool: &PgPool, token: &str) -> sqlx::Result<Option<Uuid>> 
         .bind(&key)
         .fetch_optional(pool)
         .await?;
+    let id = match id {
+        None if own_identity(token) => Some(meet(pool, &key).await?),
+        known => known,
+    };
     if let Some(id) = id {
         SEEN.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, (id, Instant::now()));
     }
     Ok(id)
+}
+
+async fn meet(pool: &PgPool, key: &[u8]) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "INSERT INTO clients(name,token_hash,open) VALUES ($1,$2,true)
+         ON CONFLICT (token_hash) DO UPDATE SET open=true RETURNING id",
+    )
+    .bind(format!("open {}", hex::encode(&key[..16])))
+    .bind(key)
+    .fetch_one(pool)
+    .await
 }

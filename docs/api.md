@@ -8,7 +8,16 @@ This reference describes the HTTP API of Heya Metadata and the website that come
 
 The links to `127.0.0.1` open the pages of a service on your computer.
 
-Use `Authorization: Bearer <installation-token>` for the `/v1` routes. Only `/v1/documents` and `/v1/reach` need no token. The operator of the service [issues the tokens](../README.md#connect-a-heya-server).
+### Open reads and own lookups
+
+Nobody signs up. What a route needs depends on what it answers:
+
+- **Open, without a token:** all reads of the catalog, such as records, search, documents, genres, studios, suggestions and changes. A search without a token asks the providers only a few times a minute. After that it answers from saved records, with `X-Heya-Search: unavailable`.
+- **With an identity:** what belongs to one installation. These are `/v1/lookups`, `/v1/completions`, `/v1/limits`, `/v1/requests`, `/v1/discoveries`, `/v1/resolutions`, `/v1/fingerprints`, both `ensure` routes and `/v1/catalog/{id}/editions/search`. `POST /v1/exchange` needs one for `lookups`, `receipts` and `store_searches` only.
+
+An installation makes its identity itself: `open_` and 64 random hexadecimal digits in lower case. Send it as `Authorization: Bearer <identity>` and keep it. The service knows it from its first use, and stores a hash of it and nothing about the caller. A token that an operator [gave out](../README.md#connect-a-heya-server) works the same way and goes first at the providers.
+
+Answers to open `GET` routes say in `Cache-Control` how long you can keep them. A record that is not known yet holds for one minute.
 
 Each deployment shares a catalog and change feed across its installations. Request outcomes and candidate tokens are private. Use separate deployments for different data access rights.
 
@@ -353,15 +362,18 @@ If admission is full, the API returns `429`. A paused provider returns `503`.
 | Provider requests that its open lookups wait for (queue limit) | 100 |
 | Requests in progress at once (request limit) | 64 |
 | Requests that it starts in a minute | 12,000 |
+| Requests to `heya.media` from one address, without those that a cache answers | 300 in 10 seconds |
 
-All installations together may have 500 provider requests outstanding.
+Without a token from the operator, an address counts as one installation for the requests.
+
+All installations with their own identity together may have 500 provider requests outstanding, and each always has at least 5 places. Those with a token from the operator have 500 more. At each provider the installations take turns.
 
 A lookup needs no place in the queue when stored data or a waiting request answers it.
 Some providers start less than one request every two seconds. Lookups that wait only for them take no place until 1,000 of them wait.
 Follow-up work, such as optional sections, has its own share of 40.
 
 `GET /v1/limits` reports the queue limit and the request limit with what is open. Every lookup answer repeats them in `Heya-Queue-Open`, `Heya-Queue-Limit`, `Heya-Request-Limit` and `Heya-Requests-Remaining`.
-A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`.
+A `429` names the limit, `queue_full` or `too_many_requests`, and carries `Retry-After`. The one of `heya.media` comes from the proxy and has no JSON. Hold all requests for that long, then send them again.
 
 With the queue full, send a lookup with `Heya-Queue: none`. The service then answers from what it holds or already asks for, or gives `204` and records nothing. The Rust client paces itself by these values.
 

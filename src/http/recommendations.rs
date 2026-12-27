@@ -1,9 +1,5 @@
 //! Ranked local recommendations. A library request never queues a fetch.
-use super::{
-    ApiError,
-    browse::graph,
-    shared::{self, Actor},
-};
+use super::{ApiError, browse::graph, shared};
 use crate::catalog::model::{Link, RecommendationSource, Reference};
 use aide::axum::{
     ApiRouter,
@@ -23,31 +19,31 @@ use uuid::Uuid;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
-        .api_route("/v1/catalog/{id}/similar",get_with(similar,|op|shared::authenticated("Catalog",op)
+        .api_route("/v1/catalog/{id}/similar",get_with(similar,|op|shared::open("Catalog",op)
             .id("catalogSimilar").summary("Read similar and recommended titles")
             .description("Outgoing suggestions on one published record. Each match includes source, relation, rank and native score where available. A missing ID means only a provider reference is known. A known ID may still lack published metadata.")
             .response::<200,Json<Recommendations>>()))
-        .api_route("/v1/recommendations",post_with(recommend,|op|shared::authenticated("Catalog",op)
+        .api_route("/v1/recommendations",post_with(recommend,|op|shared::open("Catalog",op)
             .id("libraryRecommendations").summary("Recommend additions to a library")
             .description("Send 1–50 published Heya UUIDs. Seeds and up to 1000 exclusions are removed. Sort by distinct seed count, provider count, then reciprocal rank. Scores from different providers are never added. The library is not stored. No upstream calls.")
             .response::<200,Json<Recommendations>>()))
-        .api_route("/v1/artists/{id}/memberships",get_with(memberships,|op|shared::authenticated("Music",op)
+        .api_route("/v1/artists/{id}/memberships",get_with(memberships,|op|shared::open("Music",op)
             .id("artistMemberships").summary("Read band members and groups")
             .description("MusicBrainz memberships with instruments and periods. Discogs members fill in for a group that MusicBrainz lists none for. Reads saved data and the local mirror only.")
             .response::<200,Json<ArtistMemberships>>()))
-        .api_route("/v1/artists/{id}/move-proof",get_with(move_proof,|op|shared::authenticated("Music",op)
+        .api_route("/v1/artists/{id}/move-proof",get_with(move_proof,|op|shared::open("Music",op)
             .id("artistMoveProof").summary("Judge whether an album record is this artist's")
             .description("For a media server that would move an album between artists of one name. Says whether MusicBrainz credits the record to the artist, and whether releases that MusicBrainz credits prove or dispute the artist's shop pages. Releases made from a shop do not count. Reads saved data only.")
             .response::<200,Json<MoveProof>>()))
-        .api_route("/v1/artists/{id}/guests",get_with(guests,|op|shared::authenticated("Music",op)
+        .api_route("/v1/artists/{id}/guests",get_with(guests,|op|shared::open("Music",op)
             .id("artistGuests").summary("Find which artist of a name is a guest of this one")
             .description("For a credit such as \"Artist, Guest\" when several artists have the guest's name. Lists those that MusicBrainz credits together with this artist on a recording or a release. Exactly one is a proof. Reads saved data only.")
             .response::<200,Json<ArtistGuests>>()))
-        .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::authenticated("Music",op)
+        .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::open("Music",op)
             .id("artistVideos").summary("Read an artist's official videos")
             .description("MusicBrainz video recordings with a YouTube link. Reads saved data and the local mirror only.")
             .response::<200,Json<ArtistVideos>>()))
-        .api_route("/v1/artists/{id}/connections",get_with(connections,|op|shared::authenticated("Music",op)
+        .api_route("/v1/artists/{id}/connections",get_with(connections,|op|shared::open("Music",op)
             .id("artistConnections").summary("Explore artist relationships and shared credits")
             .description("Membership, collaborators, other artist relationships and similar artists. Up to 15 per class. Totals describe the bounded local graph. Equal names alone never establish an identity.")
             .response::<200,Json<graph::Graph>>()))
@@ -113,7 +109,6 @@ fn invalid() -> ApiError {
 }
 
 async fn memberships(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
 ) -> Result<Json<ArtistMemberships>, ApiError> {
@@ -140,7 +135,6 @@ struct GuestQuery {
 }
 
 async fn guests(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
     Query(query): Query<GuestQuery>,
@@ -156,7 +150,6 @@ async fn guests(
 }
 
 async fn move_proof(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
     Query(query): Query<MoveQuery>,
@@ -175,7 +168,6 @@ async fn move_proof(
 }
 
 async fn videos(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
 ) -> Result<Json<ArtistVideos>, ApiError> {
@@ -189,7 +181,6 @@ async fn videos(
 }
 
 async fn connections(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
 ) -> Result<Json<graph::Graph>, ApiError> {
@@ -199,7 +190,6 @@ async fn connections(
     graph::build(&pool, id).await?.map(Json).ok_or_else(missing)
 }
 async fn similar(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<RecommendationIdentity>,
     Query(q): Query<SimilarQuery>,
@@ -216,7 +206,6 @@ async fn similar(
     .await
 }
 async fn recommend(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(input): Json<LibrarySeeds>,
 ) -> Result<Json<Recommendations>, ApiError> {

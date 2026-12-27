@@ -25,7 +25,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/movies/tmdb/{id}",
             get_with(get_movie, |op| {
-                authenticated("Movies",op)
+                shared::open("Movies",op)
                     .id("getMovie")
                     .summary("Read the last successful TMDB movie snapshot")
                     .description(
@@ -103,7 +103,6 @@ struct RequestPath {
 }
 
 async fn get_movie(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(path): Path<MoviePath>,
     Query(query): Query<MovieOptions>,

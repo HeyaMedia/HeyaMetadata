@@ -77,7 +77,7 @@ Pass `worker` or `cron` in place of `serve` for separate processes, or use `serv
 - **Visitors** can play, preview and load details. Each visitor has an allowance for each minute, and crawlers cannot start these actions. The actions accept the origin of the requested host and that of `HEYA_METADATA_PUBLIC_URL`.
 - **Documents:** An address without a token may have 3,000 new documents made a minute. Set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that.
 - **Forwarding headers** count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`. `cf-connecting-ip` counts only when that address belongs to Cloudflare. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges.
-- **API:** The `/v1` routes need an installation token, except [documents](api.md#many-questions-at-once-whole-documents) and the [reach check](api.md#check-an-address-from-outside).
+- **API:** Reads are [open to everybody](api.md#open-reads-and-own-lookups). An installation makes its identity itself, and the service enters it in the table `clients` with `open` set. The commands `client`, `provider` and `budget` run only on the server itself.
 
 Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 
@@ -222,7 +222,7 @@ Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for 
 | `migrate` | Apply the database and queue migrations |
 | `stats [--json]` | Show service and queue counts |
 | `queue-ping` | Queue a job to check a worker |
-| `client add NAME`, `client revoke NAME` | Manage installation tokens |
+| `client add NAME`, `client revoke NAME` | Manage the tokens of installations that go first at the providers |
 | `provider pause` or `resume`, with `--source NAME` | Stop or allow new provider requests |
 | `budget NAME LIMIT` | Set the AniDB, OMDb, Last.fm or YouTube allowance |
 | `sql FILE` | Run a file of SQL steps. Each step starts with `-- step: name` and commits by itself |
@@ -307,7 +307,7 @@ Use `catalog anime-titles 呪術廻戦` or `GET /v1/anime/titles?q=呪術廻戦`
 
 Without a flush, Cloudflare holds a finished answer for up to an hour. Set both `HEYA_METADATA_CLOUDFLARE_` settings to hold answers until a record in them changes:
 
-- Lookups and browses of the MusicBrainz API: a year.
+- Lookups and browses of the MusicBrainz API, and records, links and discographies of the `/v1` API: a year.
 - Pages of one record: a week. A visit also brings a record up to date, so its page has to be asked for now and then.
 - Searches, ISRC lookups, lists and errors keep their short times.
 
@@ -315,4 +315,12 @@ The worker flushes changed answers within seconds, and once more two minutes lat
 
 When the flush has not worked for ten minutes, new answers go back to the short times. The log then says `could not flush the edge` and why. After a success it says `Flushed the edge` and how many answers are `left`.
 
-The cache rule of the zone has to take its time from the origin. The tables `edge_answers`, `edge_changes` and `edge_state` hold only public addresses and record IDs.
+The cache rule of the zone has to take its time from the origin. A second rule passes `/v1` requests with an `Authorization` header by the cache, except documents, so that an installation never reads an old record after a change.
+
+The tables `edge_answers`, `edge_changes` and `edge_state` hold only public addresses and record IDs.
+
+### Limit the speed of one address
+
+`heya.media` has one rate limiting rule at Cloudflare: 300 requests in 10 seconds for each address, for the whole host. Above it, the address gets `429` for 10 seconds. Answers from the cache do not count. The free plan allows one such rule, and only a period of 10 seconds.
+
+The service has its own limit of 12,000 requests a minute for whoever reaches it another way.

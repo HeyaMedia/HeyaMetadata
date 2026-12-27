@@ -32,6 +32,8 @@ mod mirror;
 mod musicbrainz_api;
 #[path = "service/numbers.rs"]
 mod numbers;
+#[path = "service/open_identity.rs"]
+mod open_identity;
 #[path = "service/open_limits.rs"]
 mod open_limits;
 #[path = "service/idle.rs"]

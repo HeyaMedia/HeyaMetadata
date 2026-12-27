@@ -4,13 +4,14 @@ use crate::clients;
 use aide::OperationInput;
 use axum::{
     Json,
-    extract::FromRequestParts,
+    extract::{ConnectInfo, FromRequestParts},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 pub(super) fn authenticated<'a>(
@@ -25,21 +26,89 @@ pub(super) fn authenticated<'a>(
         .response::<503, Json<Problem>>()
 }
 
+/// A read for everybody. It takes no token.
+pub(super) fn open<'a>(
+    tag: &'static str,
+    op: aide::transform::TransformOperation<'a>,
+) -> aide::transform::TransformOperation<'a> {
+    op.tag(tag)
+        .response::<400, Json<Problem>>()
+        .response::<404, Json<Problem>>()
+        .response::<429, Json<Problem>>()
+        .response::<503, Json<Problem>>()
+}
+
+/// Some of what this answers belongs to one installation. The rest is for
+/// everybody.
+pub(super) fn optional<'a>(
+    tag: &'static str,
+    mut op: aide::transform::TransformOperation<'a>,
+) -> aide::transform::TransformOperation<'a> {
+    op = authenticated(tag, op);
+    op.inner_mut().security.push(Default::default());
+    op
+}
+
+/// The token of a request, if it has one.
+fn token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+/// Whoever reads what is open. The nil ID stands for a caller that did not say
+/// which installation it is.
+pub(super) struct Reader {
+    pub actor: Uuid,
+    visitor: String,
+}
+impl OperationInput for Reader {}
+impl FromRequestParts<PgPool> for Reader {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, ApiError> {
+        let actor = match token(&parts.headers) {
+            Some(token) => clients::identify(pool, token)
+                .await
+                .map_err(ApiError::unavailable)?,
+            None => None,
+        };
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        Ok(Self {
+            actor: actor.unwrap_or_default(),
+            visitor: super::browse::caller(&parts.headers, peer),
+        })
+    }
+}
+impl Reader {
+    /// Whether this read may ask a provider for what is missing. A caller
+    /// without an identity may do as much as a visitor of the website.
+    pub fn may_ask(&self, action: &'static str) -> bool {
+        !self.actor.is_nil() || super::browse::visitor_may(&self.visitor, action)
+    }
+
+    /// The installation, for what belongs to one.
+    pub fn installation(&self) -> Result<Uuid, ApiError> {
+        if self.actor.is_nil() {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token"));
+        }
+        Ok(self.actor)
+    }
+}
+
+/// The installation that asks for what belongs to it.
 pub(super) struct Actor(pub Uuid);
 impl OperationInput for Actor {}
 impl FromRequestParts<PgPool> for Actor {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, ApiError> {
         let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token");
-        let (scheme, token) = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            .ok_or_else(unauthorized)?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(unauthorized());
-        }
+        let token = token(&parts.headers).ok_or_else(unauthorized)?;
         let client = clients::identify(pool, token)
             .await
             .map_err(ApiError::unavailable)?

@@ -31,7 +31,7 @@ pub(super) fn describe(spec: &mut OpenApi) {
     }).collect();
     spec.info.description=Some(r#"## Getting started
 
-Run `heya-metadata client add living-room` once per Heya installation. In **Authentication**, select bearer authentication and enter the returned token. Keep it on your server. All `/v1` operations require authentication. Catalog IDs, receipt IDs and tokens in the examples are synthetic.
+Reads of the catalogue need no token and no sign-up. Lookups and their receipts belong to one installation, which makes its token itself: `open_` and 64 random hexadecimal digits. Keep it on your server and send it as the bearer. In **Authentication**, select bearer authentication and enter it. An operator can also give one out with `heya-metadata client add living-room`. Catalog IDs, receipt IDs and tokens in the examples are synthetic.
 
 ## Library lookups
 
@@ -72,18 +72,17 @@ Store the stream ID and advance the cursor only after applying a page. On **409 
     let Some(paths) = spec.paths.as_mut() else {
         return;
     };
-    for path in paths
-        .paths
-        .values_mut()
-        .filter_map(ReferenceOr::as_item_mut)
-    {
+    for (address, path) in &mut paths.paths {
+        let Some(path) = path.as_item_mut() else {
+            continue;
+        };
         for operation in [&mut path.get, &mut path.post].into_iter().flatten() {
-            document(operation);
+            document(address, operation);
         }
     }
 }
 
-fn document(op: &mut Operation) {
+fn document(path: &str, op: &mut Operation) {
     let id = op.operation_id.as_deref().unwrap_or_default();
     // Shared operations remain single routes and have one operationId.
     match id {
@@ -225,7 +224,8 @@ fn document(op: &mut Operation) {
     // The private extractor wrapper normalizes 422 to 400 and uses the
     // service's JSON problem for media type, length, and timeout errors.
     // The check of a port needs no token, and its answer is private as well.
-    let private = !op.security.is_empty() || id == "reach";
+    let kept = super::keep::open(path);
+    let private = path.starts_with("/v1/") && !path.starts_with("/v1/documents/");
     if private {
         responses.shift_remove(&StatusCode::Code(422));
         if let Some(problem) = responses.get(&StatusCode::Code(400)).cloned() {
@@ -267,8 +267,16 @@ fn document(op: &mut Operation) {
             header(
                 res,
                 "Cache-Control",
-                "Private API responses cannot be stored by HTTP caches.",
-                json!("private, no-store"),
+                if kept {
+                    "How long everybody may hold this answer. Errors and what is still being fetched are not stored."
+                } else {
+                    "Private API responses cannot be stored by HTTP caches."
+                },
+                json!(if kept && matches!(n, 200 | 304) {
+                    "public, max-age=300, stale-while-revalidate=86400"
+                } else {
+                    "private, no-store"
+                }),
                 true,
             );
         }
@@ -1089,16 +1097,29 @@ mod tests {
             for op in methods.as_object().unwrap().values() {
                 let id = op["operationId"].as_str().unwrap();
                 assert!(operation_ids.insert(id), "{id}");
-                // A document's address is public, so that it can be cached anywhere.
-                // The check of a port tells only what the caller may know.
-                if path.starts_with("/v1/documents/") || path == "/v1/reach" {
+                // Only what belongs to one installation needs to know which it is.
+                let own = [
+                    "discover",
+                    "resolveCandidate",
+                    "matchFingerprint",
+                    "searchAlbumEditions",
+                    "catalogEnsure",
+                    "ensureMovie",
+                    "requestStatus",
+                    "requestStatusBatch",
+                    "submitLookup",
+                    "lookupFingerprint",
+                    "lookupStatus",
+                    "clientLimits",
+                    "lookupCompletions",
+                ];
+                let token = serde_json::json!({"serverToken":[]});
+                if id == "exchange" {
+                    assert_eq!(op["security"], serde_json::json!([token, {}]));
+                } else if own.contains(&id) {
+                    assert_eq!(op["security"], serde_json::json!([token]), "{id}");
+                } else {
                     assert!(op["security"].is_null(), "{id}");
-                } else if path.starts_with("/v1/") {
-                    assert_eq!(
-                        op["security"],
-                        serde_json::json!([{"serverToken":[]}]),
-                        "{id}"
-                    );
                 }
                 let params = op["parameters"].as_array();
                 assert_eq!(

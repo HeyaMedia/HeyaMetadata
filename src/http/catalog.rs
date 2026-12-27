@@ -1,6 +1,6 @@
 use super::{
     ApiError, Problem,
-    shared::{self, Actor},
+    shared::{self, Actor, Reader},
 };
 use crate::catalog::{
     self,
@@ -36,14 +36,14 @@ use uuid::Uuid;
 pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route("/v1/catalog/{id}/recordings",get_with(recordings,|op|{
-            shared::authenticated("Music",op).id("recordingMatches").summary("Compare recording versions")
+            shared::open("Music",op).id("recordingMatches").summary("Compare recording versions")
                 .description("Compare saved recordings across providers by primary artist, duration and ISRC or title. Confidence measures evidence strength. No identities are merged.")
                 .response::<200,Json<Vec<RecordingMatch>>>()
         }))
         .api_route(
             "/v1/anime/titles",
             get_with(anime_titles, |op| {
-                shared::authenticated("Anime",op).id("animeTitles").summary("Look up an AniDB title")
+                shared::open("Anime",op).id("animeTitles").summary("Look up an AniDB title")
                     .description("Search up to 25 exact normalized names and aliases in the local title index. Only verified cour mappings supply series UUIDs.")
                     .response::<200, Json<Vec<AnimeTitle>>>()
             }),
@@ -74,7 +74,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/search",
             get_with(search, |op| {
-                auth(op).id("search").summary("Search records")
+                open(op).id("search").summary("Search records")
                     .description("Search saved titles, aliases and identifiers. Without an exact title, the first page also asks the providers and waits up to three seconds. X-Heya-Search is complete, running or unavailable. Repeat a running search for its remaining results. Read a hit by its ID to fetch its full record. Open an artist by its catalog ID or MusicBrainz ID. For other hits without a catalog ID, submit the MusicBrainz ID in discovery ids.")
                     .response::<200, Json<Vec<Hit>>>()
             }),
@@ -82,7 +82,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}",
             get_with(detail, |op| {
-                auth(op).id("catalogDetail").summary("Read a record")
+                open(op).id("catalogDetail").summary("Read a record")
                     .description("Use a Heya ID or the MusicBrainz ID of an imported music record. A detail read schedules missing sections for every configured provider with a verified ID. A linked item can return 202 during its first lookup. Use record.id for subsequent events. English is the default. Choose a locale from available_languages to read saved translations. Title and overview can each fall back independently. Their evidence identifies the source and language. Use record.language with revision for sync and cache ETags separately per requested locale. X-Heya-Freshness reports source freshness even on 304. A merged record redirects to its current UUID.")
                     .response::<200, Json<Edition>>()
                     .response::<202, Json<shared::PendingDecision>>()
@@ -96,7 +96,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}/sources",
             get_with(sources, |op| {
-                auth(op).id("catalogSources").summary("Inspect sources")
+                open(op).id("catalogSources").summary("Inspect sources")
                     .description("Explain selected fields and check source availability.")
                     .response::<200, Json<Explanation>>()
             }),
@@ -104,7 +104,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}/discography",
             get_with(discography, |op| {
-                auth(op).id("artistDiscography").summary("Browse a discography")
+                open(op).id("artistDiscography").summary("Browse a discography")
                     .description("Items are ordered by release date, newest first. Undated releases appear last. Versions retain preference order. Open the first version's entity_id for the default edition.")
                     .response::<200, Json<catalog::discography::Discography>>()
             }),
@@ -112,7 +112,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}/links",
             get_with(links, |op| {
-                auth(op).id("catalogLinks").summary("Browse related records")
+                open(op).id("catalogLinks").summary("Browse related records")
                     .description("Filter by relation such as `cast`, `season`, `episode`, `cour`, `track` or `store_track`. Use a link's entity_id for a saved record. If it has no snapshot, send target.kind and the target's scheme and value in discovery ids. order, season and number match a single placement. Follow next as the offset with the same filters and language.")
                     .response::<200, Json<LinkPage>>()
             }),
@@ -120,7 +120,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/barcode/{code}",
             get_with(barcode_releases, |op| {
-                auth(op).id("barcodeReleases").summary("Find releases by barcode")
+                open(op).id("barcodeReleases").summary("Find releases by barcode")
                     .description("The saved MusicBrainz releases with a barcode of 8 to 14 digits, written with or without leading zeros, with their release group and credited names. At most 25. Nothing is queued or fetched.")
                     .response::<200, Json<BarcodeReleases>>()
             }),
@@ -128,7 +128,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}/versions",
             get_with(recording_versions, |op| {
-                auth(op).id("recordingVersions").summary("Find other versions of a recording")
+                open(op).id("recordingVersions").summary("Find other versions of a recording")
                     .description("Other saved recordings by an artist of this recording whose title is `title` or `also`, with length, disambiguation and the albums that hold them. At most 100. Nothing is queued or fetched.")
                     .response::<200, Json<RecordingVersions>>()
             }),
@@ -136,7 +136,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/{id}/editions",
             get_with(editions, |op| {
-                auth(op).id("albumEditions").summary("Compare album editions")
+                open(op).id("albumEditions").summary("Compare album editions")
                     .description("The saved editions of the album behind a release or release group ID, with the songs of each: the release, the releases of its group, and releases of the same artist with the same title. Saved data only, nothing is queued or fetched. songs is how many songs the caller has. At most 60 editions, those with the closest song count first; more says that some were left out. The ETag changes with the answer.")
                     .response::<200, Json<ReleaseEditions>>()
                     .response::<304, ()>()
@@ -160,7 +160,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/bulk",
             post_with(bulk, |op| {
-                auth(op).id("catalogBulk").summary("Read a saved hierarchy")
+                open(op).id("catalogBulk").summary("Read a saved hierarchy")
                     .description("Send 1 to 32 canonical IDs and a depth of 0 to 3. Returns full editions and links together. At most 96 records or 4 MiB of item data. Continue deferred IDs in smaller groups. Use individual detail reads for unavailable or oversized IDs. Only roots trigger enrichment.")
                     .response::<200, Json<heya_metadata_api::CatalogBulkPage>>()
             }),
@@ -168,7 +168,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/names",
             post_with(other_names, |op| {
-                auth(op).id("catalogNames").summary("Read names in other scripts")
+                open(op).id("catalogNames").summary("Read names in other scripts")
                     .description("Send 1 to 500 canonical IDs of songs and albums. Returns the names of each in another script than its title, such as the English and romaji names of a Japanese song. Unknown IDs and other kinds are left out. Reads saved data only and triggers no enrichment.")
                     .response::<200, Json<Vec<heya_metadata_api::ItemNames>>>()
             }),
@@ -176,7 +176,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/album-series",
             post_with(album_series, |op| {
-                auth(op).id("albumSeries").summary("Read the series of albums")
+                open(op).id("albumSeries").summary("Read the series of albums")
                     .description("Send 1 to 500 MusicBrainz IDs of release groups and releases. Returns each series that one of them is part of, with all its albums in order. Lists of albums by others, such as charts and prizes, are left out. Reads the local MusicBrainz copy only.")
                     .response::<200, Json<Vec<heya_metadata_api::AlbumSeries>>>()
             }),
@@ -184,7 +184,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/genres",
             post_with(genres, |op| {
-                auth(op).id("catalogGenres").summary("Read genres")
+                open(op).id("catalogGenres").summary("Read genres")
                     .description("Send 1 to 500 canonical IDs. Returns the genres of each, as its record has them. Unknown IDs are left out. Reads saved data only and triggers no enrichment.")
                     .response::<200, Json<Vec<heya_metadata_api::ItemGenres>>>()
             }),
@@ -192,7 +192,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/catalog/credits",
             post_with(credits, |op| {
-                auth(op).id("musicCredits").summary("Read music credits")
+                open(op).id("musicCredits").summary("Read music credits")
                     .description("Send up to 500 MusicBrainz recording IDs and 16 release IDs. Returns artist relationships of each, and the writers of each performed work, from the local MusicBrainz copy. Returns 503 until that copy is published.")
                     .response::<200, Json<CreditPage>>()
             }),
@@ -200,7 +200,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/batch",
             post_with(batch, |op| {
-                auth(op).id("catalogBatch").summary("Compare revisions")
+                open(op).id("catalogBatch").summary("Compare revisions")
                     .description("Compare up to 100 saved revisions in request order. Set each item's language to record.language from the earlier read so a change from fallback to a translation is detected even if their revisions match.")
                     .response::<200, Json<Vec<sync::BatchStatus>>>()
             }),
@@ -208,7 +208,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/changes",
             get_with(changes, |op| {
-                auth(op).id("catalogChanges").summary("Replay changes")
+                open(op).id("catalogChanges").summary("Replay changes")
                     .description("Send stream_id and after=next for subsequent pages. On 409 discard the cursor and reconcile local IDs with batch before replay.")
                     .response::<200, Json<sync::ChangePage>>()
                     .response::<409, Json<Problem>>()
@@ -216,11 +216,14 @@ pub fn routes() -> ApiRouter<PgPool> {
         )
 }
 
-fn auth(op: TransformOperation<'_>) -> TransformOperation<'_> {
+fn open(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    shared::open("Catalog", op)
+}
+fn own(op: TransformOperation<'_>) -> TransformOperation<'_> {
     shared::authenticated("Catalog", op)
 }
 fn decision(op: TransformOperation<'_>) -> TransformOperation<'_> {
-    auth(op)
+    own(op)
         .response::<200, Json<Decision>>()
         .response::<202, Json<shared::PendingDecision>>()
         .response::<409, Json<Problem>>()
@@ -248,6 +251,9 @@ impl CatalogLanguage {
         lookup::read_locale(self.language.as_deref()).ok_or_else(invalid)
     }
 }
+
+/// For an answer that may be another one a minute later.
+pub(super) const SOON: &str = "public, max-age=60";
 
 pub(super) fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters")
@@ -296,7 +302,6 @@ struct AnimeTitleQuery {
 }
 
 async fn anime_titles(
-    _: Actor,
     State(pool): State<PgPool>,
     Query(query): Query<AnimeTitleQuery>,
 ) -> Result<Json<Vec<AnimeTitle>>, ApiError> {
@@ -310,7 +315,6 @@ async fn anime_titles(
 }
 
 async fn recordings(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
 ) -> Result<Json<Vec<RecordingMatch>>, ApiError> {
@@ -322,12 +326,12 @@ async fn recordings(
 }
 
 async fn search(
-    Actor(actor): Actor,
+    reader: Reader,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<Client>,
     Query(q): Query<Search>,
 ) -> Result<Response, ApiError> {
-    let (state, hits) = find(&pool, &jobs, actor, &q).await?;
+    let (state, hits) = find(&pool, &jobs, &reader, &q).await?;
     Ok(([("x-heya-search", state)], Json(hits)).into_response())
 }
 
@@ -335,7 +339,7 @@ async fn search(
 pub(super) async fn find(
     pool: &PgPool,
     jobs: &Client,
-    actor: Uuid,
+    reader: &Reader,
     q: &Search,
 ) -> Result<(&'static str, Vec<Hit>), ApiError> {
     let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
@@ -364,14 +368,17 @@ pub(super) async fn find(
     use catalog::found::{self, Ask, Progress};
     let mut kinds = kind.map_or_else(|| found::GENERAL.to_vec(), |kind| vec![kind]);
     kinds.retain(|kind| !hits.iter().any(|hit| hit.exact && hit.kind == *kind));
-    if offset == 0 && !kinds.is_empty() && !exact && q.saved != Some(true) {
+    let outside = offset == 0 && !kinds.is_empty() && !exact && q.saved != Some(true);
+    if outside && !reader.may_ask("search") {
+        state = "unavailable";
+    } else if outside {
         let ask = Ask {
             query: &q.q,
             kinds: &kinds,
             year: q.year,
             language: lookup::locale(Some(lang)).unwrap_or("en-US"),
         };
-        let progress = found::outside(pool, jobs, actor, &ask, Duration::from_secs(3))
+        let progress = found::outside(pool, jobs, reader.actor, &ask, Duration::from_secs(3))
             .await
             .map_err(ApiError::unavailable)?;
         state = match progress {
@@ -384,7 +391,7 @@ pub(super) async fn find(
     Ok((state, hits))
 }
 async fn detail(
-    Actor(actor): Actor,
+    reader: Reader,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
@@ -393,10 +400,13 @@ async fn detail(
 ) -> Result<Response, ApiError> {
     let lang = opts.lang()?;
     use catalog::access::Detail;
-    let item = match catalog::access::detail(&pool, &jobs, actor, p.id, lang)
+    if !may_read(&pool, &reader, p.id).await? {
+        return Err(absent());
+    }
+    let found = catalog::access::detail(&pool, &jobs, reader.actor, p.id, lang)
         .await
-        .map_err(ApiError::unavailable)?
-    {
+        .map_err(ApiError::unavailable)?;
+    let item = match found {
         Detail::Saved(item) => *item,
         Detail::Retired(Some(id)) => {
             return Ok((
@@ -409,6 +419,11 @@ async fn detail(
                 .into_response());
         }
         Detail::Retired(None) => return Err(ApiError::new(StatusCode::GONE, "retired")),
+        // Nobody holds a receipt for this one. It is there when it is asked for
+        // again.
+        Detail::Lookup(d) if d.state == "pending" && d.request_id.is_none() => {
+            return Err(absent());
+        }
         Detail::Lookup(d) => return reply(d),
         Detail::Unknown => return Err(absent()),
     };
@@ -431,8 +446,20 @@ async fn detail(
     let tag = catalog::bulk::tag(&item, lang);
     shared::conditional(headers, tag, item, fresh)
 }
+/// Whether a read may go on. That of a record which is only a name so far asks
+/// a provider for the rest.
+pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result<bool, ApiError> {
+    if !reader.actor.is_nil() {
+        return Ok(true);
+    }
+    let found = catalog::access::find(pool, id, false)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(found.is_none_or(|item| item.published) || reader.may_ask("queue"))
+}
+
 async fn bulk(
-    Actor(actor): Actor,
+    reader: Reader,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<Client>,
     Json(input): Json<heya_metadata_api::CatalogBulk>,
@@ -442,12 +469,12 @@ async fn bulk(
         return Err(invalid());
     }
     let lang = lookup::read_locale(input.language.as_deref()).ok_or_else(invalid)?;
-    let roots = input.queue_missing.then(|| input.ids.clone());
+    let roots = (input.queue_missing && !reader.actor.is_nil()).then(|| input.ids.clone());
     let mut page = catalog::bulk::read(&pool, input, lang)
         .await
         .map_err(ApiError::unavailable)?;
     if let Some(roots) = roots {
-        lookup::enqueue_missing(&pool, &jobs, actor, &roots, &mut page)
+        lookup::enqueue_missing(&pool, &jobs, reader.actor, &roots, &mut page)
             .await
             .map_err(ApiError::unavailable)?;
     }
@@ -455,7 +482,6 @@ async fn bulk(
 }
 
 async fn album_series(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(input): Json<heya_metadata_api::SeriesRequest>,
 ) -> Result<Json<Vec<heya_metadata_api::AlbumSeries>>, ApiError> {
@@ -469,7 +495,6 @@ async fn album_series(
 }
 
 async fn other_names(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(input): Json<heya_metadata_api::NameIds>,
 ) -> Result<Json<Vec<heya_metadata_api::ItemNames>>, ApiError> {
@@ -483,7 +508,6 @@ async fn other_names(
 }
 
 async fn genres(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(input): Json<heya_metadata_api::GenreIds>,
 ) -> Result<Json<Vec<heya_metadata_api::ItemGenres>>, ApiError> {
@@ -497,7 +521,6 @@ async fn genres(
 }
 
 async fn credits(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(input): Json<CreditRequest>,
 ) -> Result<Json<CreditPage>, ApiError> {
@@ -557,7 +580,6 @@ async fn stored(
 }
 
 async fn sources(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
     Query(opts): Query<CatalogLanguage>,
@@ -639,12 +661,12 @@ async fn read_release(pool: &PgPool, jobs: &Client, actor: Uuid, id: Uuid) -> an
 }
 
 async fn links(
-    Actor(actor): Actor,
+    reader: Reader,
     State(pool): State<PgPool>,
     Extension(jobs): Extension<Client>,
     Path(p): Path<Identity>,
     Query(q): Query<LinkQuery>,
-) -> Result<Json<LinkPage>, ApiError> {
+) -> Result<Response, ApiError> {
     let lang = lookup::read_locale(q.language.as_deref()).ok_or_else(invalid)?;
     let limit = q.limit.unwrap_or(25);
     let offset = q.offset.unwrap_or_default();
@@ -669,18 +691,23 @@ async fn links(
     let next = (links.len() > limit as usize).then_some(offset + limit);
     links.truncate(limit as usize);
     let tracks = matches!(q.relation.as_deref(), Some("track" | "store_track"));
-    if tracks
-        && offset == 0
-        && links.is_empty()
-        && let Err(error) = read_release(&pool, &jobs, actor, p.id).await
+    let unread = tracks && offset == 0 && links.is_empty();
+    if unread
+        && may_read(&pool, &reader, p.id).await?
+        && let Err(error) = read_release(&pool, &jobs, reader.actor, p.id).await
     {
         tracing::warn!(id=%p.id, %error, "could not queue the read of a release");
     }
-    Ok(Json(LinkPage {
+    let page = Json(LinkPage {
         revision: found.revision,
         links,
         next,
-    }))
+    });
+    // They can be there a moment later.
+    if unread {
+        return Ok(([(header::CACHE_CONTROL, SOON)], page).into_response());
+    }
+    Ok(page.into_response())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -690,7 +717,6 @@ struct EditionQuery {
 }
 
 async fn editions(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
     Query(q): Query<EditionQuery>,
@@ -711,7 +737,6 @@ struct VersionQuery {
 }
 
 async fn recording_versions(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Query(q): Query<VersionQuery>,
@@ -726,7 +751,6 @@ async fn recording_versions(
 }
 
 async fn barcode_releases(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
 ) -> Result<Json<BarcodeReleases>, ApiError> {
@@ -752,7 +776,6 @@ async fn search_editions(
 }
 
 async fn discography(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
 ) -> Result<Json<catalog::discography::Discography>, ApiError> {
@@ -767,7 +790,6 @@ async fn discography(
 }
 
 async fn changes(
-    _: Actor,
     State(pool): State<PgPool>,
     Query(cursor): Query<sync::Cursor>,
 ) -> Result<Json<sync::ChangePage>, ApiError> {
@@ -781,7 +803,6 @@ async fn changes(
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reset_cursor"))
 }
 async fn batch(
-    _: Actor,
     State(pool): State<PgPool>,
     Json(b): Json<sync::Batch>,
 ) -> Result<Json<Vec<sync::BatchStatus>>, ApiError> {

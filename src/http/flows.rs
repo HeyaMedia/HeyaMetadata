@@ -42,7 +42,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("clientLimits").summary("Read this installation's limits")
             .description("The queue limit counts lookups waiting on providers. The request limit counts requests in progress. Pace lookups by both; a 429 names the one that was hit (queue_full or too_many_requests) and carries Retry-After.")
             .response::<200,Json<ClientLimits>>()))
-        .api_route("/v1/providers/stopped",get_with(stopped,|op|authenticated("Requests",op)
+        .api_route("/v1/providers/stopped",get_with(stopped,|op|super::shared::open("Requests",op)
             .id("stoppedProviders").summary("Read the providers that are not asked now")
             .description("Empty while everything runs. Items that need a stopped provider wait and go on by themselves.")
             .response::<200,Json<Vec<StoppedProvider>>>()))
@@ -108,7 +108,6 @@ pub(super) fn with_queue(
 async fn limits(
     Actor(client): Actor,
     State(pool): State<PgPool>,
-    request: HeaderMap,
 ) -> Result<Json<ClientLimits>, ApiError> {
     let (queue_open, queue_limit) = crate::limits::queue(&pool, client)
         .await
@@ -116,15 +115,12 @@ async fn limits(
     Ok(Json(ClientLimits {
         queue_open,
         queue_limit,
-        requests_open: crate::limits::requests_open(&request),
+        requests_open: crate::limits::requests_open(),
         request_limit: crate::limits::CLIENT_REQUESTS,
     }))
 }
 
-async fn stopped(
-    _: Actor,
-    State(pool): State<PgPool>,
-) -> Result<Json<Vec<StoppedProvider>>, ApiError> {
+async fn stopped(State(pool): State<PgPool>) -> Result<Json<Vec<StoppedProvider>>, ApiError> {
     crate::stats::stopped(&pool)
         .await
         .map(Json)
