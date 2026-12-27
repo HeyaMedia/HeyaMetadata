@@ -360,3 +360,68 @@ fn workspace_metadata_worker() {
 fn workspace_metadata_once() {
     exercise("metadata", "once", false);
 }
+
+/// HeyArr reads neither the settings of the others nor their arguments, and its
+/// pages are compiled in.
+#[test]
+fn workspace_heyarr() {
+    const HEYARR: &str = r#"
+fn main() {
+    assert_eq!(std::env::args().count(), 1);
+    assert!(option_env!("HEYARR_PORT").is_none());
+    assert_eq!(std::env::var("HEYARR_PORT").unwrap(), "3080");
+    let _page = include_str!("page.js");
+    std::fs::write("started", std::process::id().to_string()).unwrap();
+    loop { std::thread::park(); }
+}
+"#;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let base = root.join("heyarr");
+    for folder in ["src", "migrations"] {
+        fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    fs::write(base.join("src/main.rs"), HEYARR).unwrap();
+    fs::write(base.join("src/page.js"), "// One").unwrap();
+    let manifest = "[package]\nname = \"heyarr\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    fs::write(base.join("Cargo.toml"), manifest).unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let status = Command::new(program).args(args).current_dir(&base).status();
+        assert!(status.unwrap().success());
+    };
+    run(env!("CARGO"), &["generate-lockfile", "--offline"]);
+    run("git", &["init", "-q"]);
+    let log = root.join("launcher.log");
+    let output = File::create(&log).unwrap();
+    let mut launcher = Launcher {
+        child: Command::new(env!("CARGO_BIN_EXE_heya-dev"))
+            .arg("--workspace")
+            .arg(&root)
+            .arg("heyarr")
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("HEYARR_PORT", "3080")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+        marker: base.join("started"),
+        log,
+    };
+    let first = launcher.wait("first launch", || launcher.pid());
+    fs::write(base.join("src/page.js"), "// Two").unwrap();
+    let second = launcher.wait("a changed page", || {
+        launcher.pid().filter(|pid| *pid != first)
+    });
+    // A migration that nobody has committed stays away from the database.
+    let migration = base.join("migrations/0001_example.sql");
+    fs::write(&migration, "SELECT 1;").unwrap();
+    launcher.wait("the note about the migration", || {
+        let log = launcher.log();
+        log.contains("is not committed yet").then_some(())
+    });
+    assert_eq!(launcher.pid(), Some(second));
+    assert!(alive(second));
+    launcher.stop();
+    assert!(!alive(second));
+}

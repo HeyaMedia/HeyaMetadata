@@ -11,7 +11,7 @@ use riverqueue::jiff::Timestamp;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::config::Launch;
+use super::config::{Launch, Service};
 
 type Snapshot = BTreeMap<PathBuf, (SystemTime, u64, u64)>;
 
@@ -26,7 +26,7 @@ fn remember(path: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
     }
 }
 
-fn sources(directory: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
+fn sources(directory: &Path, kinds: &[&str], snapshot: &mut Snapshot) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -36,11 +36,12 @@ fn sources(directory: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            sources(&path, snapshot)?;
-        } else if matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("rs" | "sql" | "html" | "yaml" | "yml")
-        ) {
+            sources(&path, kinds, snapshot)?;
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| kinds.contains(&ext))
+        {
             remember(&path, snapshot)?;
         }
     }
@@ -49,6 +50,11 @@ fn sources(directory: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
 
 fn snapshot(launch: &Launch) -> io::Result<Snapshot> {
     let mut snapshot = Snapshot::new();
+    let mut kinds = vec!["rs", "sql", "html", "yaml", "yml"];
+    // HeyArr has the files of its pages and its rules compiled in.
+    if launch.service == Service::Heyarr {
+        kinds.extend(["css", "js", "svg", "json"]);
+    }
     for name in ["Cargo.toml", "Cargo.lock"] {
         remember(&launch.manifest_root.join(name), &mut snapshot)?;
     }
@@ -57,8 +63,8 @@ fn snapshot(launch: &Launch) -> io::Result<Snapshot> {
             remember(&package.join(name), &mut snapshot)?;
         }
         // The viewing order files are compiled in.
-        for name in ["src", "migrations", "viewing-orders"] {
-            sources(&package.join(name), &mut snapshot)?;
+        for name in ["src", "migrations", "viewing-orders", "trash"] {
+            sources(&package.join(name), &kinds, &mut snapshot)?;
         }
     }
     Ok(snapshot)
@@ -134,6 +140,17 @@ impl Drop for ManagedChild {
 }
 
 async fn ready(launch: &Launch, binary: &Path) -> bool {
+    // HeyArr applies its migrations when it starts. One that is still being
+    // written must not reach the database.
+    if launch.service == Service::Heyarr {
+        let mut git = launch.build_command("git");
+        git.arg("-C")
+            .arg(&launch.manifest_root)
+            .args(["status", "--porcelain", "--", "migrations"])
+            .stderr(Stdio::null());
+        let status = timeout(Duration::from_secs(10), git.output()).await;
+        return matches!(status, Ok(Ok(output)) if output.stdout.is_empty());
+    }
     let mut command = launch.command(binary);
     command
         .args(["stats", "--json"])
@@ -255,7 +272,9 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
                         } else {
                             "No server runs."
                         },
-                        if launch.migrates {
+                        if launch.service == Service::Heyarr {
+                            "A migration is not committed yet."
+                        } else if launch.migrates {
                             "Restart this command to apply new migrations."
                         } else {
                             "A release applies new migrations to the shared database."

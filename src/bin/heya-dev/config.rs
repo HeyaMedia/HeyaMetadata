@@ -21,6 +21,8 @@ pub enum Service {
     MetadataOnce,
     /// Run one metadata command with the shared storage settings.
     MetadataRun,
+    /// The request service. It has its own settings and database.
+    Heyarr,
 }
 
 #[derive(Parser)]
@@ -77,8 +79,8 @@ impl Launch {
             "selecting this service requires --workspace"
         );
         ensure!(
-            args.service != Service::MetadataOnce || !args.worker,
-            "metadata-once only serves HTTP"
+            !matches!(args.service, Service::MetadataOnce | Service::Heyarr) || !args.worker,
+            "this service only serves HTTP"
         );
         ensure!(
             !args.work || args.service == Service::Metadata,
@@ -90,7 +92,7 @@ impl Launch {
                     args.service,
                     Service::Backend | Service::Metadata | Service::MetadataRun
                 ),
-            "--binary does not run metadata-once"
+            "--binary does not run this service"
         );
         let root = match args.workspace {
             Some(path) => path.canonicalize()?,
@@ -101,6 +103,7 @@ impl Launch {
         build_env.retain(|key, _| {
             let key = key.to_string_lossy();
             !key.starts_with("HEYA_")
+                && !key.starts_with("HEYARR_")
                 && !key.starts_with("INFISICAL_")
                 && !matches!(&*key, "MAKEFLAGS" | "MFLAGS" | "MAKEOVERRIDES")
         });
@@ -127,7 +130,8 @@ impl Launch {
                 }
             });
 
-        let shared = combined && args.service != Service::Backend && !args.worker;
+        let heyarr = args.service == Service::Heyarr;
+        let shared = combined && args.service != Service::Backend && !heyarr && !args.worker;
         let (manifest_root, packages, name) = if args.service == Service::Backend {
             local_backend(&mut app_env)?;
             let backend = root.join("backend");
@@ -137,6 +141,11 @@ impl Launch {
                 vec![backend, vendor.join("api"), vendor.join("client")],
                 "heya",
             )
+        } else if heyarr {
+            let own = root.join("heyarr");
+            let parts = ["fetch", "names", "rules"].map(|part| own.join(part));
+            let packages = std::iter::once(own.clone()).chain(parts).collect();
+            (own, packages, "heyarr")
         } else {
             if shared {
                 let jobs = args.work || args.service == Service::MetadataRun;
@@ -170,7 +179,8 @@ impl Launch {
             app_env,
             build_env,
             worker: args.worker,
-            migrates: !shared || args.work,
+            // HeyArr does that itself when it starts.
+            migrates: !heyarr && (!shared || args.work),
             arguments: args.command,
             fixed: args.binary,
         })
@@ -258,7 +268,10 @@ impl Launch {
         command
             .env_clear()
             .envs(&self.app_env)
-            .current_dir(&self.root)
+            .current_dir(match self.service {
+                Service::Heyarr => &self.manifest_root,
+                _ => &self.root,
+            })
             .kill_on_drop(true);
         command
     }
@@ -267,7 +280,7 @@ impl Launch {
         let mut command = self.command(binary);
         if self.service == Service::MetadataRun {
             command.args(&self.arguments);
-        } else {
+        } else if self.service != Service::Heyarr {
             command.arg(if self.worker { "worker" } else { "serve" });
         }
         command
