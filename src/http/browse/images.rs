@@ -48,7 +48,8 @@ pub(super) fn external(path: &str) -> Option<Url> {
         | "cdn-images.dzcdn.net"
         | "e-cdns-images.dzcdn.net"
         | "resources.tidal.com"
-        | "assets.fanart.tv" => Some(url),
+        | "assets.fanart.tv"
+        | "r2.theaudiodb.com" => Some(url),
         "raw.githubusercontent.com" if logo_card(url.path()) => Some(url),
         _ => None,
     }
@@ -115,6 +116,7 @@ fn provider_preview(path: &str) -> Option<String> {
         "assets.fanart.tv" if path.starts_with("/fanart/") => {
             Some(path.replacen("/fanart/", "/bigpreview/", 1))
         }
+        "r2.theaudiodb.com" if path.starts_with("/images/media/") => Some(format!("{path}/small")),
         "artworks.thetvdb.com" if path.starts_with("/banners/") => file
             .rsplit_once('.')
             .filter(|(stem, ext)| !stem.ends_with("_t") && matches!(*ext, "jpg" | "png" | "jpeg"))

@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use super::{Read, Reader, canary, run, store};
+use super::{Read, Reader, canary, public, run, store};
 use crate::{movies::Provider, sources};
 
 #[derive(Args)]
@@ -32,6 +32,10 @@ enum Action {
     Refused { provider: String },
     /// Ask a source again that closed itself.
     Open { provider: String },
+    /// Show what a source says on every page, from its kept answers. Its terms must allow it.
+    Show { provider: String },
+    /// Take what a source says off every page again. Its answers stay.
+    Hide { provider: String },
     /// Delete everything that came from a source, in small steps.
     Remove { provider: String },
 }
@@ -88,6 +92,16 @@ impl Sources {
                 run::open(&mut tx, known(&provider)?.provider()).await?;
                 tx.commit().await?;
                 println!("{provider} · open");
+            }
+            Action::Show { provider } => {
+                let reader = known(&provider)?;
+                store::register(pool, &[reader.provider()]).await?;
+                public::allow(pool, reader.provider()).await?;
+                read(pool, reader, false).await?;
+            }
+            Action::Hide { provider } => {
+                let items = public::hide(pool, known(&provider)?.provider()).await?;
+                println!("{provider} · taken off {items} records");
             }
             Action::Remove { provider } => {
                 let gone = store::remove(pool, known(&provider)?.provider()).await?;

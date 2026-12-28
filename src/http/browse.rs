@@ -446,7 +446,7 @@ pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::
 }
 
 /// The catalogue's content security policy, for its pages and its error pages.
-const CSP: &str = "default-src 'none'; connect-src 'self'; media-src https://cdnt-preview.dzcdn.net; frame-src https://www.youtube-nocookie.com; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' https://i.ytimg.com https://image.tmdb.org https://coverartarchive.org https://archive.org https://*.archive.org https://cdn-images.dzcdn.net https://e-cdns-images.dzcdn.net https://resources.tidal.com https://assets.fanart.tv https://i.discogs.com https://artworks.thetvdb.com https://static.tvmaze.com https://s4.anilist.co https://media.kitsu.app https://*.mzstatic.com; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
+const CSP: &str = "default-src 'none'; connect-src 'self'; media-src https://cdnt-preview.dzcdn.net; frame-src https://www.youtube-nocookie.com; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' https://i.ytimg.com https://image.tmdb.org https://coverartarchive.org https://archive.org https://*.archive.org https://cdn-images.dzcdn.net https://e-cdns-images.dzcdn.net https://resources.tidal.com https://assets.fanart.tv https://r2.theaudiodb.com https://i.discogs.com https://artworks.thetvdb.com https://static.tvmaze.com https://s4.anilist.co https://media.kitsu.app https://*.mzstatic.com; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
 
 /// A browser that meets an error sees a page in the site's layout with the
 /// same status. Scripts and API clients keep the JSON problem.

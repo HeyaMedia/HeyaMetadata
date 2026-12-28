@@ -12,19 +12,22 @@ mod canary;
 pub(crate) mod commands;
 mod contract;
 mod genius;
+mod moods;
+mod public;
 mod run;
 mod store;
+mod wikipedia;
 
 use anyhow::Result;
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 pub(crate) use canary::keep;
 pub(crate) use run::{Answer, Job, work};
 pub(crate) use store::register;
 
-const READERS: &[&dyn Reader] = &[&audiodb::AudioDb, &genius::Genius];
+const READERS: &[&dyn Reader] = &[&audiodb::AudioDb, &genius::Genius, &wikipedia::Wikipedia];
 
 pub(crate) fn reader(provider: &str) -> Option<&'static dyn Reader> {
     READERS.iter().copied().find(|r| r.provider() == provider)
@@ -122,7 +125,6 @@ pub(crate) enum Read {
     Record(Box<Record>),
     Missing,
     /// Another request is needed, such as for the record that a search found.
-    #[allow(dead_code, reason = "for the sources that are searched first")]
     Next(String),
     /// It breaks the contract, and why. Nothing of it is used.
     Broken(String),
@@ -320,4 +322,56 @@ pub(crate) async fn ask(pool: &PgPool, reader: &dyn Reader, items: &[Uuid]) -> R
     .execute(pool)
     .await?
     .rows_affected())
+}
+
+/// Last.fm allows about 50,000 requests a month, and others need it too.
+const LASTFM_A_DAY: i64 = 1000;
+
+/// Queue what these sources may add to an item that somebody opens. Only those
+/// that may show it are asked, and each once.
+pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Result<()> {
+    let public: Vec<String> =
+        sqlx::query_scalar("SELECT provider FROM source_rules WHERE public ORDER BY 1")
+            .fetch_all(&mut **tx)
+            .await?;
+    for reader in public.iter().filter_map(|name| reader(name)) {
+        // An article only fills a gap, so it is not asked for beside a text.
+        let gap = reader.provider() == "wikipedia";
+        sqlx::query(
+            "INSERT INTO sources(provider,section,key,state,retry_at)
+             SELECT $1,i.kind::text,i.uuid::text,'waiting',now()
+             FROM items i JOIN musicbrainz_records m ON m.item_id=i.id
+             WHERE i.id=$2 AND i.kind::text=ANY($3) AND NOT ($4 AND EXISTS(
+               SELECT FROM descriptions d WHERE d.item_id=i.id AND d.type='biography'))
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(reader.provider())
+        .bind(item)
+        .bind(reader.sections())
+        .bind(gap)
+        .execute(&mut **tx)
+        .await?;
+    }
+    // Last of all Last.fm, once nobody else can still bring a text.
+    sqlx::query(
+        "INSERT INTO sources(item_id,provider,section,key,state,retry_at)
+         SELECT i.id,'lastfm','artist',i.uuid::text,'waiting',now()
+         FROM items i JOIN musicbrainz_records m ON m.item_id=i.id
+         WHERE i.id=$1 AND i.kind='artist' AND i.uuid<>$3
+           AND NOT EXISTS(SELECT FROM descriptions d WHERE d.item_id=i.id AND d.type='biography')
+           AND NOT EXISTS(SELECT FROM sources s WHERE s.state IN ('waiting','running')
+             AND (s.provider='discogs' AND s.item_id=i.id
+               OR s.provider IN ('wikipedia','audiodb') AND s.section='artist' AND s.key=i.uuid::text))
+           AND EXISTS(SELECT FROM providers p WHERE p.provider='lastfm' AND NOT p.paused
+             AND p.blocked_until IS DISTINCT FROM 'infinity')
+           AND (SELECT coalesce(sum(c.count),0) FROM provider_charges c
+             WHERE c.provider='lastfm' AND c.started_at>now()-interval '24 hours')<$2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(item)
+    .bind(LASTFM_A_DAY)
+    .bind(crate::catalog::music::VARIOUS_ARTISTS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }

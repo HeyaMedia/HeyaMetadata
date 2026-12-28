@@ -225,8 +225,9 @@ These sources share one base in `src/catalog/more/`. Each has a reader that says
 
 | Source | Asked by | Pace | Kept | Terms |
 | --- | --- | --- | --- | --- |
-| TheAudioDB (`audiodb`) | MusicBrainz ID only | One request in 2.5 seconds. The free key allows 30 a minute. | For good. Asked again after 30 days at the earliest. | Its content may be copied and changed. Name it as the source and link to it wherever its facts or pictures show. Leave its logos as they are, and do not sell the data. The free key is for development. An app or a public service needs a paid key, set as `HEYA_METADATA_AUDIODB_KEY`. |
+| TheAudioDB (`audiodb`) | MusicBrainz ID only | One request in 2.5 seconds with the free key, which allows 30 a minute. One in 0.75 seconds with a paid key, which allows 100. The pace is written when the source is first set up, so change `providers.interval_ms` when the key changes. | For good. Asked again after 30 days at the earliest. | Its content may be copied and changed. Name it as the source and link to it wherever its facts or pictures show. Leave its logos as they are, and do not sell the data. The free key is for development. An app or a public service needs a paid key, set as `HEYA_METADATA_AUDIODB_KEY`. |
 | Genius (`genius`) | A search by name, then the song. An ID at Spotify, Apple or YouTube or a link from MusicBrainz proves a song. Without one, artist, title and version must agree, and no second song may. An artist always needs an ID or a link. | The API answers with a limit of 10,000 requests a day for each token. Heya takes up to 2,500 jobs of two requests, 1.1 seconds apart. | For good. Asked again after 180 days at the earliest. | **Not read yet**, so nothing of it is public. Its website turns programs away, so only the [API](https://docs.genius.com/) is asked. The API gives no lyrics. Heya notes only that there are some. |
+| Wikipedia (`wikipedia`) | The Wikidata entity that MusicBrainz links to, for artists without a biography | One request in a second, two for an artist. | For good. Asked again after 90 days at the earliest. | Its texts are under CC BY-SA 4.0. Wherever one shows, name Wikipedia, link to the article and name the license. Its official interface takes no key, but asks for a user agent that names the program. |
 
 ### An answer that changed
 
@@ -244,6 +245,22 @@ Three good tries in a row open it again. Nobody works around a robot check.
 
 Every day the worker reads a few well-known records of each source and compares them with what we expect. A difference shows in the log and on the status page. It stops nothing and changes no record.
 
+### What shows
+
+A source shows nothing until its terms allow it and somebody runs `sources show`. Its facts then go to the tables that all providers use, with its name:
+
+| Fact | Rule |
+| --- | --- |
+| Biography or description | In every language that it has. Another provider's text in the same language stays in front. |
+| Portrait, logo, banner, cover | Only where no other provider has one. |
+| Backgrounds, cutout, clear art, wide picture | All of them, behind those of others. |
+| Mood | In `moods`, apart from the genres. One of eleven fixed names, see `src/catalog/more/moods.rs`. An unknown word is left out. |
+| Genre | Only where no other provider names one. Styles are left out, as they are coarse. |
+
+Somebody who opens a record queues the sources that may show. Wikipedia is asked only for an artist without a biography. Last.fm comes last, when no other source can still bring one, and for at most 1,000 requests a day.
+
+A record never takes its main picture or text from such a source while it has one from elsewhere. Where a text of TheAudioDB shows, `evidence.overview` names it.
+
 ### Commands
 
 | Command | What it does |
@@ -253,6 +270,8 @@ Every day the worker reads a few well-known records of each source and compares 
 | `heya-metadata sources refused audiodb` | Print the refused answers |
 | `heya-metadata sources read audiodb` | Read the kept answers again after a change of the reader, without a request |
 | `heya-metadata sources read audiodb --show` | Print what the kept answers say, and write nothing |
+| `heya-metadata sources show audiodb` | Show what its kept answers say on every page |
+| `heya-metadata sources hide audiodb` | Take that off every page again. The answers stay |
 | `heya-metadata sources open audiodb` | Ask a source again that closed itself |
 | `heya-metadata sources remove audiodb` | Delete everything that came from a source |
 

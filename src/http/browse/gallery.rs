@@ -84,14 +84,16 @@ fn category(a: &Image) -> (&'static str, &'static str) {
     let path = &a.path;
     match a.category.as_str() {
         _ if logo(a) => ("Logos", "wide"),
-        "movieart" | "hdmovieclearart" | "clearart" | "hdclearart" => ("Clear art", "wide"),
+        "movieart" | "hdmovieclearart" | "clearart" | "hdclearart" | "cutout" => {
+            ("Clear art", "wide")
+        }
         "characterart" => ("Characters", "tall"),
         "moviebanner" | "seasonbanner" | "tvbanner" | "musicbanner" => ("Banners", "banner"),
         "moviedisc" | "cdart" => ("Disc art", "square"),
         "profile" | "artistthumb" => ("Portraits", "square"),
         "movieposter" | "tvposter" | "poster" | "entry_poster" => ("Posters", "tall"),
         "seasonposter" => ("Season posters", "tall"),
-        "moviethumb" | "tvthumb" | "seasonthumb" => ("Thumbnails", "wide"),
+        "moviethumb" | "tvthumb" | "seasonthumb" | "wide" => ("Thumbnails", "wide"),
         "moviesquare" | "tvsquare" => ("Square art", "square"),
         "still" => ("Stills", "wide"),
         "cover" | "front" | "back" | "albumcover" => ("Covers", "square"),

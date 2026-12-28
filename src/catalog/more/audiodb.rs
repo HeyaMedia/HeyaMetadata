@@ -6,6 +6,7 @@ use serde_json::Value;
 use super::{
     Canary, Manners, Picture, Proof, Read, Reader, Record, Request, Target, Text, Video,
     contract::{Checked, Fields},
+    moods,
 };
 
 pub(super) struct AudioDb;
@@ -31,6 +32,11 @@ const HOSTS: &[&str] = &["r2.theaudiodb.com", "www.theaudiodb.com"];
 const LONGEST: usize = 200_000;
 const NAME: usize = 500;
 
+fn own_key() -> Option<String> {
+    let key = std::env::var("HEYA_METADATA_AUDIODB_KEY").ok()?;
+    Some(key.trim().to_owned()).filter(|key| !key.is_empty())
+}
+
 impl Reader for AudioDb {
     fn provider(&self) -> &'static str {
         "audiodb"
@@ -38,8 +44,8 @@ impl Reader for AudioDb {
 
     fn manners(&self) -> Manners {
         Manners {
-            // The free key allows 30 requests a minute.
-            interval_ms: 2500,
+            // The free key allows 30 requests a minute, a paid one 100.
+            interval_ms: if own_key().is_some() { 750 } else { 2500 },
             jobs_a_day: None,
             keep_days: None,
             again_after_days: 30,
@@ -52,11 +58,7 @@ impl Reader for AudioDb {
 
     /// Its guide names the free key.
     fn secret(&self) -> Option<String> {
-        let own = std::env::var("HEYA_METADATA_AUDIODB_KEY").ok();
-        Some(
-            own.filter(|key| !key.trim().is_empty())
-                .unwrap_or_else(|| "123".into()),
-        )
+        Some(own_key().unwrap_or_else(|| "123".into()))
     }
 
     /// It answers 404 to a key that it does not know, and an empty list where it
@@ -436,7 +438,11 @@ fn tags(f: &mut Fields<'_>, r: &mut Record, more: &[(&str, &'static str)]) -> Ch
         if let Some(name) = f.text(field, 200)?
             && name.chars().any(char::is_alphanumeric)
         {
-            r.tags.push((*kind, name));
+            let name = match *kind {
+                "mood" => moods::named(&name).map(str::to_owned),
+                _ => Some(name),
+            };
+            r.tags.extend(name.map(|name| (*kind, name)));
         }
     }
     Ok(())

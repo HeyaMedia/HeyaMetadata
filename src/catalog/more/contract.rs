@@ -36,7 +36,7 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| format!("the field {name} is gone"))?;
         let text = match value {
             Value::Null => None,
-            Value::String(text) => Some(text.trim().to_owned()).filter(|t| !t.is_empty()),
+            Value::String(text) => Some(lines(text).trim().to_owned()).filter(|t| !t.is_empty()),
             Value::Number(number) => Some(number.to_string()),
             _ => return Err(format!("the field {name} has another form")),
         };
@@ -120,6 +120,13 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Some people type a line break as a tag. Any other tag is a changed answer.
+fn lines(text: &str) -> String {
+    ["<br />", "<br/>", "<br>"]
+        .iter()
+        .fold(text.to_owned(), |text, tag| text.replace(tag, "\n"))
+}
+
 /// A tag that opens or closes. Names such as `<3` or `<PIG>` are none.
 fn markup(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -162,12 +169,13 @@ mod tests {
     #[test]
     fn a_field_that_is_gone_or_changed_refuses_and_an_empty_one_does_not() {
         let record = json!({"empty":null,"blank":" ","name":" A ","number":"12","list":[1],
-            "page":"<div>Sign in</div>","heart":"I <3 you"});
+            "page":"<div>Sign in</div>","lines":"One.<br /><br>Two.","heart":"I <3 you"});
         let mut fields = Fields::new(&record, &["empty", "name"]).unwrap();
         assert_eq!(fields.text("empty", 9), Ok(None));
         assert_eq!(fields.text("blank", 9), Ok(None));
         assert_eq!(fields.text("name", 9), Ok(Some("A".into())));
         assert_eq!(fields.text("heart", 9), Ok(Some("I <3 you".into())));
+        assert_eq!(fields.text("lines", 99), Ok(Some("One.\n\nTwo.".into())));
         assert_eq!((fields.expected, fields.filled), (2, 1));
         assert_eq!(fields.number("number", 1.0..=12.0), Ok(Some(12.0)));
         assert_eq!(fields.maybe("gone", 9), Ok(None));

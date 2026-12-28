@@ -8,6 +8,14 @@ A release moves them under its version.
 ### Added
 
 - **Genius** is a new source on trial, asked over its official interface: the story of a song, who made it, and the songs that it samples, covers or remixes. Nothing of it is public until its terms are read.
+- `heya-metadata sources show` puts what a source on trial says on every page, behind what others say. `sources hide` takes it off again.
+- Music records have `moods`, apart from their genres.
+- Wikipedia can be read for artists without a biography. It is on trial, as TheAudioDB is.
+
+### Fixed
+
+- An artist whose MusicBrainz record links to Discogs is now looked up there. Many known artists had no biography because of that.
+- An artist that still has no biography is looked up at Last.fm when somebody opens it, for at most 1,000 requests a day.
 
 ## 0.1.52 (2026-12-28)
 

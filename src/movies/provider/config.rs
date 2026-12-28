@@ -111,7 +111,7 @@ impl Provider {
 
 /// Providers on trial. A worker leaves their rows alone, and does not close
 /// them either, until `HEYA_METADATA_ENABLED` or `HEYA_METADATA_ONLY` names them.
-const TRIAL: [&str; 9] = [
+const TRIAL: [&str; 10] = [
     "audiodb",
     "bandcamp",
     "beatport",
@@ -121,6 +121,7 @@ const TRIAL: [&str; 9] = [
     "qobuz",
     "setlistfm",
     "ticketmaster",
+    "wikipedia",
 ];
 
 /// The providers of `HEYA_METADATA_ONLY`. A worker with it works beside the

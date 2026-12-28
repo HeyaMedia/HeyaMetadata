@@ -478,6 +478,19 @@ async fn header(
         } else {
             write!(out, r#"<p class="synopsis"{attrs}>{}</p>"#, esc(trimmed)).unwrap();
         }
+        let named = match r.evidence.get("overview").map(|e| e.source.as_str()) {
+            Some("audiodb") => audiodb(r).map(|page| (page, "TheAudioDB", "")),
+            Some("wikipedia") => article(r).map(|page| (page, "Wikipedia", LICENSE)),
+            _ => None,
+        };
+        if let Some((page, name, terms)) = named {
+            write!(
+                out,
+                r#"<p class="credited">Text from <a href="{}">{name}</a>{terms}</p>"#,
+                esc(&page)
+            )
+            .unwrap();
+        }
     }
     out.push_str(&ratings(r));
     // The buttons and where to watch or listen sit together in the bottom right corner.
@@ -734,18 +747,30 @@ fn metadata(
         }
         out.push_str("</dd></div>");
     }
+    if !r.moods.is_empty() {
+        write!(
+            out,
+            r#"<div><dt>Mood</dt><dd>{}</dd></div>"#,
+            esc(&r.moods.join(" · "))
+        )
+        .unwrap();
+    }
     write!(
         out,
         r#"</dl><h3>{}Identifiers</h3><dl class="ids">"#,
         icon("box")
     )
     .unwrap();
+    let own = audiodb(r);
     for (scheme, value) in &r.ids {
+        let value = match own.as_ref().filter(|_| scheme == "audiodb") {
+            Some(page) => format!(r#"<a href="{page}">{}</a>"#, esc(value)),
+            None => esc(value).to_string(),
+        };
         write!(
             out,
-            "<div><dt>{}</dt><dd>{}</dd></div>",
+            "<div><dt>{}</dt><dd>{value}</dd></div>",
             esc(ui::provider(scheme)),
-            esc(value)
         )
         .unwrap();
     }
@@ -1315,6 +1340,35 @@ fn localize(card: &mut ui::Card, available: &[String], lang: &str) {
             .map(|l| (language::hreflang(l), at(l)))
             .collect();
     }
+}
+
+/// The page of a record at TheAudioDB, which asks for a link wherever its texts
+/// and pictures show.
+fn audiodb(r: &Record) -> Option<String> {
+    let page = match r.detail {
+        Detail::Artist(_) => "artist",
+        Detail::ReleaseGroup(_) => "album",
+        Detail::Recording(_) => "track",
+        _ => return None,
+    };
+    let id = r.ids.get("audiodb")?;
+    catalog::lookup::positive(id).then(|| format!("https://www.theaudiodb.com/{page}/{id}"))
+}
+
+/// The license of Wikipedia's texts, which wants to be named and linked.
+const LICENSE: &str =
+    r#", <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>"#;
+
+/// The article of a record, from an ID such as `en:The Paper Boats`.
+fn article(r: &Record) -> Option<String> {
+    let (language, title) = r.ids.get("wikipedia")?.split_once(':')?;
+    let plain = language.bytes().all(|c| c.is_ascii_lowercase());
+    let mut url = reqwest::Url::parse(&format!("https://{language}.wikipedia.org/wiki/")).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push(&title.replace(' ', "_"));
+    plain.then(|| url.into())
 }
 
 /// How a record reads when its link is shared.

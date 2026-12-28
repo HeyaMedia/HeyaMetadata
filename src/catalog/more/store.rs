@@ -4,7 +4,7 @@ use anyhow::Result;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{Reader, Record, Target};
+use super::{Reader, Record, Target, public};
 
 /// The row of a source with its manners, for those that have none yet.
 pub(crate) async fn register(pool: &PgPool, providers: &[&str]) -> Result<()> {
@@ -148,6 +148,9 @@ pub(super) async fn record(
             .await?;
         }
     }
+    if public::allowed(tx, reader.provider()).await? {
+        public::write(tx, item, reader.provider(), record).await?;
+    }
     Ok(())
 }
 
@@ -202,6 +205,7 @@ pub(super) async fn tidy(pool: &PgPool) -> Result<u64> {
 /// Delete all that came from a source, in small steps so that nobody waits. The
 /// source itself stays known. Returns how many answers went.
 pub(super) async fn remove(pool: &PgPool, provider: &str) -> Result<u64> {
+    public::hide(pool, provider).await?;
     let mut all = 0;
     loop {
         let gone = sqlx::query(

@@ -43,7 +43,7 @@ pub(super) const TRUST: &[&str] = &[
 /// Kinds of picture, the one that stands for an item first.
 /// Sources that only fill a gap. Their text or picture never leads a record
 /// that has one from elsewhere, whatever its language or kind.
-const BEHIND: &[&str] = &["audiodb", "genius"];
+pub(super) const BEHIND: &[&str] = &["audiodb", "genius", "wikipedia"];
 pub(super) const PICTURES: &[&str] = &[
     "poster",
     "cover",
@@ -110,7 +110,7 @@ async fn optional(
 }
 
 /// The terms of language tags. `und` and no tag mean no language.
-async fn languages<'a>(
+pub(super) async fn languages<'a>(
     conn: &mut PgConnection,
     tags: impl Iterator<Item = &'a str>,
 ) -> Result<HashMap<&'a str, i16>> {
@@ -642,7 +642,11 @@ fn genre_names(facts: &Facts) -> (Vec<&str>, Vec<&str>) {
         .unzip()
 }
 
-async fn new_genres(conn: impl sqlx::PgExecutor<'_>, types: &[&str], names: &[&str]) -> Result<()> {
+pub(super) async fn new_genres(
+    conn: impl sqlx::PgExecutor<'_>,
+    types: &[&str],
+    names: &[&str],
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO genres(type,name)
          SELECT w.t,w.n FROM unnest($1::text[],$2::text[]) w(t,n)

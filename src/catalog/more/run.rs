@@ -6,7 +6,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::{Read, Reader, Record, Target, contract, store};
+use super::{Read, Reader, Record, Target, contract, public, store};
 use crate::{
     movies::{self, Provider},
     sources::{self, Finish},
@@ -178,6 +178,7 @@ async fn settle(
         }
         Verdict::Missing => {
             store::forget(&mut tx, job.source).await?;
+            public::take(&mut tx, provider, &[target.item]).await?;
             Finish::Missing
         }
         // What it said before stays.
@@ -199,7 +200,12 @@ async fn settle(
         tracing::warn!(provider, section = %job.section, source = job.source,
             attempt = job.attempts, code, reason, "source fetch failed");
     }
+    let done = matches!(finish, Finish::Ready | Finish::Missing | Finish::Failed(_));
     sources::finish(&mut tx, job.source, finish).await?;
+    if done {
+        // Another source can be next, now that this one has answered.
+        super::plan(&mut tx, target.item).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

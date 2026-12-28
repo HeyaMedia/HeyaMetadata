@@ -1,6 +1,9 @@
 //! Fill gaps on the requested record only. What was already asked, including
 //! misses and failures, belongs to refresh and retry, never to a page view.
-use super::lookup::{self, Item};
+use super::{
+    lookup::{self, Item},
+    model::Link,
+};
 use crate::{movies::SourceKey, sources};
 use anyhow::Result;
 use lru::LruCache;
@@ -59,6 +62,42 @@ async fn schedule(pool: &PgPool, item: i32) -> Result<u64> {
     Ok(queued)
 }
 
+/// The Discogs ID that an artist's MusicBrainz addresses name, unless another
+/// record has it. Discogs often has the only text about an artist.
+async fn discogs_address(
+    tx: &mut Transaction<'_, Postgres>,
+    artist: i32,
+) -> Result<Option<String>> {
+    let addresses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT url,type FROM websites
+         WHERE item_id=$1 AND provider='musicbrainz' AND type='discogs' AND NOT ended",
+    )
+    .bind(artist)
+    .fetch_all(&mut **tx)
+    .await?;
+    let links: Vec<Link> = addresses
+        .into_iter()
+        .map(|(title, role)| Link {
+            relation: "url".into(),
+            title,
+            role: Some(role),
+            ..Default::default()
+        })
+        .collect();
+    let Some(id) = super::music::crosswalks("artist", &links).remove("discogs") else {
+        return Ok(None);
+    };
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM external_ids
+         WHERE kind='artist' AND provider='discogs' AND value=$1 AND item_id<>$2)",
+    )
+    .bind(&id)
+    .bind(artist)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((!taken).then_some(id))
+}
+
 /// The sections of an item that no source covers yet, at providers that a
 /// worker asks.
 async fn gaps(tx: &mut Transaction<'_, Postgres>, item: &Item) -> Result<Vec<(String, SourceKey)>> {
@@ -66,7 +105,14 @@ async fn gaps(tx: &mut Transaction<'_, Postgres>, item: &Item) -> Result<Vec<(St
     if !item.published || item.kind == "artist" && item.ids.get("musicbrainz") == Some(&various) {
         return Ok(Vec::new());
     }
-    let mut wanted: Vec<(String, SourceKey)> = lookup::automatic(&item.api_kind, &item.ids)
+    let mut ids = item.ids.clone();
+    if item.kind == "artist"
+        && !ids.contains_key("discogs")
+        && let Some(id) = discogs_address(tx, item.id).await?
+    {
+        ids.insert("discogs".into(), id);
+    }
+    let mut wanted: Vec<(String, SourceKey)> = lookup::automatic(&item.api_kind, &ids)
         .into_iter()
         // Last.fm has a monthly budget, far below one read for every record
         // that someone looks at. It is asked only by name.
@@ -112,6 +158,9 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
     let gaps = gaps(tx, &item).await?;
     let keys: Vec<&SourceKey> = gaps.iter().map(|g| &g.1).collect();
     sources::queue(tx, item.id, &keys).await?;
+    if item.published {
+        super::more::plan(tx, item.id).await?;
+    }
     Ok(keys.len() as u64 + seasons(tx, &item).await?)
 }
 

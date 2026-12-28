@@ -239,6 +239,11 @@ pub struct Record {
     pub names: Option<Vec<String>>,
     pub date: Option<String>,
     pub genres: Vec<String>,
+    /// How the music feels, from a fixed list: `Happy`, `Energetic`, `Angry`,
+    /// `Intense`, `Epic`, `Dreamy`, `Relaxed`, `Reflective`, `Dark`, `Sad` or
+    /// `Romantic`. Only music records have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moods: Vec<String>,
     #[serde(default)]
     pub lyrics: Option<Lyrics>,
     #[serde(default)]

@@ -92,7 +92,8 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
     service.cli(&["migrate"]).await;
     for n in 1..=9 {
         db.sql(&format!(
-            "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{}','artist','Artist {n}') RETURNING id)
+            "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{}','artist','Artist {n}') RETURNING id),
+             a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i)
              INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i",
             uuid(n)
         ))
@@ -172,6 +173,48 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
     assert_eq!(db.sql(answers).await, "1");
     worker.stop().await;
 
+    // Shown, it fills the gaps and stays behind what is there.
+    db.sql(&format!(
+        "WITH i AS (SELECT id FROM heya.items WHERE uuid='{0}'),
+         a AS (INSERT INTO heya.artwork(item_id,provider,type,url)
+           SELECT id,'fanart','hdmusiclogo','https://assets.fanart.tv/logo.png' FROM i RETURNING id)
+         INSERT INTO heya.descriptions(item_id,provider,type,language_id,text)
+           SELECT i.id,'lastfm','biography',(SELECT id FROM heya.terms WHERE family='language' AND code='da'),'Fire venner.' FROM i;
+         UPDATE heya.items SET image_id=(SELECT max(id) FROM heya.artwork),
+           overview_id=(SELECT max(id) FROM heya.descriptions) WHERE uuid='{0}'",
+        uuid(9)
+    ))
+    .await;
+    service.cli(&["sources", "show", "audiodb"]).await;
+    let shown = "SELECT (SELECT string_agg(type,',' ORDER BY position) FROM heya.artwork WHERE provider='audiodb')
+        ||' '||(SELECT string_agg(g.type||':'||g.name,',' ORDER BY i.position) FROM heya.item_genres i JOIN heya.genres g ON g.id=i.genre_id WHERE i.provider='audiodb')
+        ||' '||(SELECT text FROM heya.descriptions WHERE provider='audiodb')";
+    assert_eq!(
+        db.sql(shown).await,
+        "artistthumb genre:Indie,mood:Happy Four friends."
+    );
+    let front = format!(
+        "SELECT d.provider||' '||a.provider FROM heya.items i JOIN heya.descriptions d ON d.id=i.overview_id
+         JOIN heya.artwork a ON a.id=i.image_id WHERE i.uuid='{}'",
+        uuid(9)
+    );
+    assert_eq!(db.sql(&front).await, "lastfm fanart");
+    let page = server
+        .api()
+        .get(&format!("/catalog/{}", uuid(9)), 200)
+        .await;
+    assert!(
+        page.text()
+            .contains("Text from <a href=\"https://www.theaudiodb.com/artist/9\"")
+    );
+    assert!(page.text().contains("<dt>Mood</dt><dd>Happy</dd>"));
+    service.cli(&["sources", "hide", "audiodb"]).await;
+    let public = "SELECT (SELECT count(*) FROM heya.artwork WHERE provider='audiodb')
+        +(SELECT count(*) FROM heya.descriptions WHERE provider='audiodb')
+        +(SELECT count(*) FROM heya.item_genres WHERE provider='audiodb')";
+    assert_eq!(db.sql(public).await, "0");
+    assert_eq!(db.sql(&front).await, "lastfm fanart");
+
     // Read again without a request, and taken out as a whole.
     db.sql("UPDATE heya.source_records SET members=1").await;
     let before = fixture.count(PAGE);
@@ -183,4 +226,48 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
         +(SELECT count(*) FROM heya.source_records)+(SELECT count(*) FROM heya.answers)
         +(SELECT count(*) FROM heya.refused_answers)+(SELECT count(*) FROM heya.source_reads)";
     assert_eq!(db.sql(left).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_artist_that_musicbrainz_links_to_discogs_is_asked_for_there() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql("INSERT INTO heya.providers(provider,interval_ms,slots) VALUES('lastfm',1100,1) ON CONFLICT DO NOTHING").await;
+    // The second one's address belongs to another record, the third has two.
+    for (n, addresses) in [(1, vec![101]), (2, vec![102]), (3, vec![103, 104])] {
+        db.sql(&format!(
+            "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{0}','artist','Artist {n}') RETURNING id),
+             a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i),
+             m AS (INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i),
+             e AS (INSERT INTO heya.external_ids(item_id,kind,provider,value) SELECT id,'artist','musicbrainz','{0}' FROM i)
+             INSERT INTO heya.sources(provider,section,key,item_id,state,changed_at,checked_at)
+               SELECT 'fanart','artist','{0}',id,'ready',now(),now() FROM i",
+            uuid(n)
+        ))
+        .await;
+        for address in addresses {
+            db.sql(&format!(
+                "INSERT INTO heya.websites(item_id,provider,type,url)
+                 SELECT id,'musicbrainz','discogs','https://www.discogs.com/artist/{address}'
+                 FROM heya.items WHERE uuid='{}'",
+                uuid(n)
+            ))
+            .await;
+        }
+    }
+    db.sql(
+        "WITH i AS (INSERT INTO heya.items(kind,title) VALUES('artist','Another') RETURNING id)
+         INSERT INTO heya.external_ids(item_id,kind,provider,value) SELECT id,'artist','discogs','102' FROM i",
+    )
+    .await;
+    service.cli(&["catalog", "enrich"]).await;
+    let asked = "SELECT string_agg(key,',') FROM heya.sources WHERE provider='discogs'";
+    assert_eq!(db.sql(asked).await, "101");
+    // Last.fm is only asked where nobody else can still bring a text.
+    let last =
+        "SELECT count(*)||' '||bool_or(key LIKE '%1') FROM heya.sources WHERE provider='lastfm'";
+    assert_eq!(db.sql(last).await, "2 false");
 }

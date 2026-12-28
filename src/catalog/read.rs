@@ -15,7 +15,11 @@ use sqlx::{AssertSqlSafe, FromRow, PgPool, types::Json};
 use uuid::Uuid;
 
 use super::anime::{absolute, order};
-use super::{kind::derived_kind, model::*, save::TRUST};
+use super::{
+    kind::derived_kind,
+    model::*,
+    save::{BEHIND, TRUST},
+};
 
 /// Release groups of one artist in a record. A page of links shows fewer.
 const LISTED: i64 = 10_000;
@@ -747,9 +751,23 @@ fn namesakes(found: Vec<Namesake>) -> HashMap<i32, (bool, bool)> {
         .collect()
 }
 
+/// Take the moods out of the genres of an item.
+fn moods(found: &mut Vec<GenreRow>) -> Vec<String> {
+    let mut moods = Vec::new();
+    found.retain(|row| {
+        let mood = row.1 == "mood";
+        if mood && !moods.contains(&row.2) {
+            moods.push(row.2.clone());
+        }
+        !mood
+    });
+    moods
+}
+
 /// The genres and the keywords of an item, each once. A joined genre goes when
 /// another source has one of its parts, and otherwise gives way to its parts.
-fn genre_lists(found: Vec<GenreRow>, passed_over: bool) -> (Vec<String>, Vec<String>) {
+fn genre_lists(mut found: Vec<GenreRow>, passed_over: bool) -> (Vec<String>, Vec<String>) {
+    moods(&mut found);
     let (mut genres, mut keywords) = (Vec::new(), Vec::new());
     let single: HashSet<String> = found
         .iter()
@@ -1272,10 +1290,19 @@ async fn read(
                         trust(&d.provider),
                     )
                 })
-                .map(|(_, d)| d.text.clone())
+                .map(|(_, d)| d)
         };
-        let overview = text(&["overview", "biography", "note"]);
-        let tagline = text(&["tagline"]);
+        let told = text(&["overview", "biography", "note"]);
+        // These sources ask to be named wherever their texts show.
+        let told_by = told
+            .filter(|d| BEHIND.contains(&d.provider.as_str()))
+            .map(|d| Evidence {
+                source: d.provider.clone(),
+                language: d.language.clone(),
+                rule: "provider_text".into(),
+            });
+        let overview = told.map(|d| d.text.clone());
+        let tagline = text(&["tagline"]).map(|d| d.text.clone());
         let original_title = original.map(|t| t.title.clone());
         let mut aliases: BTreeSet<String> = names.iter().map(|t| t.title.clone()).collect();
         aliases.insert(head.title.clone());
@@ -1349,8 +1376,9 @@ async fn read(
             ids.insert("musicbrainz".into(), head.uuid.to_string());
         }
 
-        let (genre_names, keywords) =
-            genre_lists(genres.remove(&id).unwrap_or_default(), passed_over);
+        let mut named = genres.remove(&id).unwrap_or_default();
+        let moods = moods(&mut named);
+        let (genre_names, keywords) = genre_lists(named, passed_over);
         let sites = websites.remove(&id).unwrap_or_default();
         // MusicBrainz names a shop's artist or album by its address alone.
         if head.musicbrainz {
@@ -1497,6 +1525,7 @@ async fn read(
             .cloned()
             .unwrap_or_else(|| series_id.clone());
         let mut evidence = BTreeMap::new();
+        evidence.extend(told_by.map(|by| ("overview".to_owned(), by)));
         if ordered || mapped {
             evidence.insert(
                 "season_order".to_owned(),
@@ -1917,6 +1946,7 @@ async fn read(
             names: known,
             date: head.date.or(shop_date),
             genres: genre_names,
+            moods,
             // The media server has the lyrics itself.
             lyrics: None,
             metrics: BTreeMap::new(),
