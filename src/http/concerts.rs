@@ -7,7 +7,9 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use heya_metadata_api::{ArtistConcerts, Concert, ConcertSong, ConcertSource};
+use heya_metadata_api::{
+    ArtistConcerts, ArtistNews, Concert, ConcertSong, ConcertSource, NewsStory,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -31,6 +33,69 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 .response::<200, Json<ArtistConcerts>>()
         }),
     )
+    .api_route(
+        "/v1/artists/{id}/news",
+        get_with(news, |op| {
+            shared::open("Music", op)
+                .id("artistNews")
+                .summary("Read titles of music papers about an artist")
+                .description("Stories of the last 30 days whose title and tags name the artist, the newest first, up to 20. Only the title and the link: name the paper beside it. An artist with a namesake has none. Reads saved data only.")
+                .response::<200, Json<ArtistNews>>()
+        }),
+    )
+}
+
+async fn news(
+    State(pool): State<PgPool>,
+    Path(artist): Path<ConcertsOf>,
+) -> Result<Json<ArtistNews>, ApiError> {
+    papers(&pool, artist.id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))
+}
+
+async fn papers(pool: &PgPool, id: Uuid) -> Result<Option<ArtistNews>> {
+    let id = access::open_id(pool, id).await?;
+    let item: Option<i32> =
+        sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1 AND kind='artist'")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT s.key,n.title,n.url,
+             to_char(n.published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM source_news_items l JOIN source_news n ON n.id=l.news_id
+         JOIN sources s ON s.id=n.source_id JOIN source_rules r ON r.provider=s.provider AND r.public
+         WHERE l.item_id=$1
+           AND (r.keep_days IS NULL OR n.published_at>now()-make_interval(days=>r.keep_days))
+         ORDER BY n.published_at DESC,n.id DESC LIMIT 20",
+    )
+    .bind(item)
+    .fetch_all(pool)
+    .await?;
+    let stories = rows
+        .into_iter()
+        .filter_map(|(key, title, url, published_at)| {
+            // A paper that was taken out shows nothing more.
+            let paper = more::news::PAPERS.iter().find(|paper| paper.key == key)?;
+            Some(NewsStory {
+                title,
+                url,
+                published_at,
+                paper: paper.name.into(),
+                paper_url: paper.site.into(),
+            })
+        })
+        .collect();
+    Ok(Some(ArtistNews {
+        artist_id: id,
+        stories,
+    }))
 }
 
 #[derive(Deserialize, JsonSchema)]

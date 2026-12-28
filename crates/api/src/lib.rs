@@ -839,6 +839,24 @@ pub struct MusicVideo {
     pub featured: bool,
 }
 
+/// Titles of music papers that name an artist, the newest first.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistNews {
+    pub artist_id: Uuid,
+    pub stories: Vec<NewsStory>,
+}
+
+/// A story of a paper. Name the paper, and link to the story.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct NewsStory {
+    pub title: String,
+    pub url: String,
+    /// In UTC, RFC 3339.
+    pub published_at: String,
+    pub paper: String,
+    pub paper_url: String,
+}
+
 /// The concerts of an artist, as the sources that may be shown name them.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistConcerts {

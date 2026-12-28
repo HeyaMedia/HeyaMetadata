@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::{Canary, READERS, Reader, run, store};
+use super::{Canary, READERS, Reader, news, run, store};
 use crate::movies::{self, Provider};
 use anyhow::Result;
 
@@ -26,6 +26,15 @@ pub(crate) async fn keep(pool: PgPool, provider: Provider, stop: CancellationTok
             Ok(0) => {}
             Ok(gone) => tracing::info!(gone, "deleted answers that are past their days"),
             Err(error) => tracing::warn!("could not delete answers past their days: {error:#}"),
+        }
+        if served.contains(&(news::NEWS, true)) {
+            let read = tokio::select! {
+                () = stop.cancelled() => return,
+                read = news::round(&pool, &provider) => read,
+            };
+            if let Err(error) = read {
+                tracing::warn!("could not read the music news: {error:#}");
+            }
         }
         if provider.fixture() {
             continue;

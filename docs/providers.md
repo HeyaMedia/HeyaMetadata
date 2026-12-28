@@ -230,6 +230,7 @@ These sources share one base in `src/catalog/more/`. Each has a reader that says
 | TheAudioDB (`audiodb`) | MusicBrainz ID only | One request in 2.5 seconds with the free key, which allows 30 a minute. One in 0.75 seconds with a paid key, which allows 100. The pace is written when the source is first set up, so change `providers.interval_ms` when the key changes. | For good. Asked again after 30 days at the earliest. | Its content may be copied and changed. Name it as the source and link to it wherever its facts or pictures show. Leave its logos as they are, and do not sell the data. The free key is for development. An app or a public service needs a paid key, set as `HEYA_METADATA_AUDIODB_KEY`. |
 | Genius (`genius`) | A search by name, then the song. An ID at Spotify, Apple or YouTube or a link from MusicBrainz proves a song. Without one, artist, title and version must agree, and no second song may. An artist always needs an ID or a link. | The API answers with a limit of 10,000 requests a day for each token. Heya takes up to 2,500 jobs of two requests, 1.1 seconds apart. | For good. Asked again after 180 days at the earliest. | **Not read yet**, so nothing of it is public. Its website turns programs away, so only the [API](https://docs.genius.com/) is asked. The API gives no lyrics. Heya notes only that there are some. |
 | setlist.fm (`setlistfm`) | MusicBrainz ID only, when somebody opens an artist | One request, two a second at most. The key is `HEYA_METADATA_SETLISTFM_KEY`. | 7 days, then deleted with the raw answer. Asked again after 3 days. | Free for non-commercial use. Its data may be kept only for a short time. Show the link to the setlist beside it, open to search engines. |
+| Music news (`music_news`) | A tag of the story that its title says too, and only for the one artist of that name | One request for each paper every 3 hours. | 30 days after a story came out. Only its title, link and date, never the text or the picture. | Differs from paper to paper, see [Music news](#music-news). Name the paper, and link to the story. |
 | Ticketmaster (`ticketmaster`) | A search by name, and then only the attraction whose own links name the artist's MusicBrainz ID or Spotify page. Never by name alone. | Two requests an artist, up to 2,000 artists a day. It allows 5 requests a second and 5,000 a day. The key is `HEYA_METADATA_TICKETMASTER_KEY`. | 7 days, then deleted with the raw answer. Asked again after 1 day, as dates move. | Its data may be kept only for a reasonable time. Link each concert to its page there. |
 | Wikipedia (`wikipedia`) | The Wikidata entity that MusicBrainz links to, for artists without a biography | One request in a second, two for an artist. | For good. Asked again after 90 days at the earliest. | Its texts are under CC BY-SA 4.0. Wherever one shows, name Wikipedia, link to the article and name the license. Its official interface takes no key, but asks for a user agent that names the program. |
 
@@ -282,6 +283,18 @@ A record never takes its main picture or text from such a source while it has on
 ### Concerts
 
 `GET /v1/artists/{id}/concerts` asks setlist.fm and Ticketmaster, and gives what is kept. Nothing else asks them, so no concert is read ahead. How long a source is kept is one number: `source_rules.keep_days`. A shorter one counts at once.
+
+### Music news
+
+`GET /v1/artists/{id}/news` gives what is kept. The papers are a list in `src/catalog/more/news.rs`. A paper comes in only when its robots.txt and its terms allow it, and its feed names the artists of a story in tags. We read the terms on 28 December 2026.
+
+| Paper | Taken | Why |
+| --- | --- | --- |
+| Stereogum, Saving Country Music | Yes | A public feed, no terms against it on the site, and artists in the tags |
+| The Quietus, No Depression | No | Allowed, but the tags name no artists |
+| Blabbermouth, Clash, Mixmag, NME, NPR, Pitchfork, The Guardian, Bandcamp Daily | No | Their terms allow personal use only, or forbid collecting |
+| Consequence | No | robots.txt forbids it |
+| DJ Mag, Metal Injection | No | They refuse to show us their terms |
 
 ### Lyrics
 

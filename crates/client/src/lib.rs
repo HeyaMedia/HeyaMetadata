@@ -497,6 +497,14 @@ impl Client {
         )
         .await
     }
+    /// Titles of music papers that name one artist.
+    pub async fn news(&self, artist: Uuid) -> Result<ArtistNews> {
+        get(
+            self,
+            self.http.get(self.url(&format!("artists/{artist}/news"))),
+        )
+        .await
+    }
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(
             self,

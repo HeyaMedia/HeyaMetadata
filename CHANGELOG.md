@@ -7,6 +7,7 @@ A release moves them under its version.
 
 ### Added
 
+- `GET /v1/artists/{id}/news` gives the titles of **music news** about an artist, with the paper and the link. Two papers for now: Stereogum and Saving Country Music. Off until an operator shows it.
 - A **concert** has an `id` that stays the same, and `local_time`, the time on the clocks of its place.
 
 ## 0.1.58 (2026-12-28)

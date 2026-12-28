@@ -887,6 +887,10 @@ fn example(id: &str, status: u16) -> Option<Value> {
                 "past":[{"provider":"setlistfm","id":"63de4613","day":"2026-11-20","status":"over","tour":"Example Tour","venue":"Example Hall","city":"Copenhagen","country":"DK",
                     "url":"https://www.setlist.fm/setlist/example.html","songs":[{"title":"Example Song","part":"Encore","tape":false}]}]}))
         }
+        "artistNews" => wire::<heya_metadata_api::ArtistNews>(
+            json!({"artist_id":ID,"stories":[{"title":"Example Artist Announces A Tour","url":"https://stereogum.com/1/example/",
+            "published_at":"2026-12-28T12:00:00Z","paper":"Stereogum","paper_url":"https://stereogum.com/"}]}),
+        ),
         "artistVideos" => wire::<heya_metadata_api::ArtistVideos>(
             json!({"artist_id":ID,"videos":[{"youtube":"abcdefghijk","title":"Harbor","recording":ID,
             "featured":false}]}),
@@ -1156,6 +1160,7 @@ mod tests {
                         "ArtistMemberships" => validate!(ArtistMemberships),
                         "ArtistVideos" => validate!(ArtistVideos),
                         "ArtistConcerts" => validate!(ArtistConcerts),
+                        "ArtistNews" => validate!(ArtistNews),
                         "MoveProof" => validate!(MoveProof),
                         "ArtistGuests" => validate!(ArtistGuests),
                         "Snapshot" => validate!(Snapshot),

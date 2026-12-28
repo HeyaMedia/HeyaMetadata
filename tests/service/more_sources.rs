@@ -362,3 +362,72 @@ async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
     worker.stop().await;
     server.stop().await;
 }
+
+/// A paper's feed is read ahead, and a story shows with an artist only when
+/// nobody else has the name.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn news_show_with_the_only_artist_of_a_name() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let today = db
+        .sql("SELECT to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS \"+0000\"')")
+        .await;
+    fixture.request_route("/feed", move |_, _| {
+        let item = |n: i32, title: &str, tag: &str| {
+            format!(
+                "<item><title>{title}</title><link>https://stereogum.com/{n}/</link>
+                 <pubDate>{}</pubDate><category>{tag}</category></item>",
+                today
+            )
+        };
+        format!(
+            "<rss><channel>{}{}</channel></rss>",
+            item(1, "Paper Boats Share A Song", "Paper Boats"),
+            item(2, "Low Harbour Announce A Tour", "Low Harbour")
+        )
+        .into_response()
+    });
+    let mut service = Service::metadata(db.url());
+    for (key, value) in [
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_ONLY", "music_news".into()),
+    ] {
+        service.settings.insert(key, value);
+    }
+    service.cli(&["migrate"]).await;
+    for (n, name) in [(1, "Paper Boats"), (2, "Low Harbour"), (3, "Low Harbour")] {
+        db.sql(&format!(
+            "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{}','artist','{name}') RETURNING id),
+             a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i)
+             INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i",
+            uuid(n)
+        ))
+        .await;
+    }
+    let worker = service.start("worker").await;
+    let server = service.start("serve").await;
+    let api = server.api();
+    eventually("the news", async || {
+        (db.sql("SELECT count(*) FROM heya.source_news").await == "2").then_some(())
+    })
+    .await;
+    let path = |n| format!("/v1/artists/{}/news", uuid(n));
+    let token = format!("open_{}", "ab".repeat(32));
+    let hidden = api.authenticated(&token, &path(1), 200).await;
+    assert_eq!(
+        hidden["stories"],
+        json!([]),
+        "nobody has said that it may show"
+    );
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider='music_news'")
+        .await;
+    let read = api.authenticated(&token, &path(1), 200).await;
+    assert_eq!(read["stories"][0]["title"], "Paper Boats Share A Song");
+    assert_eq!(read["stories"][0]["paper"], "Stereogum");
+    let namesake = api.authenticated(&token, &path(2), 200).await;
+    assert_eq!(namesake["stories"], json!([]));
+    worker.stop().await;
+    server.stop().await;
+}

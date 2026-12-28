@@ -13,6 +13,7 @@ pub(crate) mod commands;
 mod contract;
 mod genius;
 mod moods;
+pub(crate) mod news;
 mod public;
 mod run;
 mod setlistfm;
@@ -32,6 +33,7 @@ pub(crate) use store::register;
 const READERS: &[&dyn Reader] = &[
     &audiodb::AudioDb,
     &genius::Genius,
+    &news::News,
     &setlistfm::SetlistFm,
     &ticketmaster::Ticketmaster,
     &wikipedia::Wikipedia,
@@ -196,6 +198,8 @@ pub(crate) struct Record {
     pub credits: Vec<Credit>,
     pub relations: Vec<Relation>,
     pub concerts: Vec<Concert>,
+    /// Of a feed, which has no other facts.
+    pub news: Vec<news::Story>,
     /// How many fields such a record usually fills, and how many it did.
     pub expected: i16,
     pub filled: i16,
@@ -229,6 +233,7 @@ impl Record {
             credits: Vec::new(),
             relations: Vec::new(),
             concerts: Vec::new(),
+            news: Vec::new(),
             expected: 0,
             filled: 0,
         }
