@@ -72,3 +72,5 @@ mod song_families;
 mod store_search;
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/wikipedia_backfill.rs"]
+mod wikipedia_backfill;

@@ -263,7 +263,9 @@ A source shows nothing until its terms allow it and somebody runs `sources show`
 | Mood | In `moods`, apart from the genres. One of eleven fixed names, see `src/catalog/more/moods.rs`. An unknown word is left out. |
 | Genre | Only where no other provider names one. Styles are left out, as they are coarse. |
 
-Somebody who opens a record queues the sources that may show. Wikipedia is asked only for an artist without a biography. Last.fm comes last, when no other source can still bring one, and for at most 1,000 requests a day.
+Opening a record queues the sources that may show. Wikipedia is asked only for an artist without a biography. Last.fm comes last when other sources cannot supply a text, at most 1,000 requests a day.
+
+The metadata worker also queues up to 500 artists for Wikipedia every 24 hours. An artist needs a Wikidata ID and must have neither a biography nor a previous Wikipedia request. This batch uses the same source queue and request spacing as requests from a page.
 
 A record never takes its main picture or text from such a source while it has one from elsewhere. Where a text of TheAudioDB shows, `evidence.overview` names it.
 

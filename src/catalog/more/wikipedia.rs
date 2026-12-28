@@ -10,6 +10,28 @@ use super::{
 
 pub(super) struct Wikipedia;
 
+pub(super) const PROVIDER: &str = "wikipedia";
+const DAILY_ARTISTS: i64 = 500;
+
+/// Queue one portion for the existing source worker. The daily claim and its
+/// artist requests enter the database in the same statement.
+pub(super) async fn backfill(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '20s'")
+        .execute(&mut *tx)
+        .await?;
+    let added = sqlx::query(include_str!("wikipedia_backfill.sql"))
+        .bind(DAILY_ARTISTS)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    if added > 0 {
+        tracing::info!(added, "queued Wikipedia biographies");
+    }
+    Ok(())
+}
+
 /// The languages that are asked for, by the name of their edition.
 const EDITIONS: [(&str, &str, &str); 13] = [
     ("enwiki", "en", "en.wikipedia.org"),
@@ -32,7 +54,7 @@ const LONGEST: usize = 50_000;
 
 impl Reader for Wikipedia {
     fn provider(&self) -> &'static str {
-        "wikipedia"
+        PROVIDER
     }
 
     fn manners(&self) -> Manners {

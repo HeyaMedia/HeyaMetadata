@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::{Canary, READERS, Reader, news, run, store, wikidata};
+use super::{Canary, READERS, Reader, news, run, store, wikidata, wikipedia};
 use crate::movies::{self, Provider};
 use anyhow::Result;
 
@@ -47,6 +47,15 @@ pub(crate) async fn keep(pool: PgPool, provider: Provider, stop: CancellationTok
         }
         if provider.fixture() {
             continue;
+        }
+        if served.contains(&(wikipedia::PROVIDER, true)) {
+            let queued = tokio::select! {
+                () = stop.cancelled() => return,
+                queued = wikipedia::backfill(&pool) => queued,
+            };
+            if let Err(error) = queued {
+                tracing::warn!("could not queue Wikipedia biographies: {error:#}");
+            }
         }
         for reader in READERS {
             if !served.contains(&(reader.provider(), true)) {
