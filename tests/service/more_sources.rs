@@ -175,7 +175,8 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
 
     // Shown, it fills the gaps and stays behind what is there.
     db.sql(&format!(
-        "WITH i AS (SELECT id FROM heya.items WHERE uuid='{0}'),
+        "INSERT INTO heya.terms(family,code,name) VALUES('language','da','Danish') ON CONFLICT DO NOTHING;
+         WITH i AS (SELECT id FROM heya.items WHERE uuid='{0}'),
          a AS (INSERT INTO heya.artwork(item_id,provider,type,url)
            SELECT id,'fanart','hdmusiclogo','https://assets.fanart.tv/logo.png' FROM i RETURNING id)
          INSERT INTO heya.descriptions(item_id,provider,type,language_id,text)
@@ -208,12 +209,25 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
             .contains("Text from <a href=\"https://www.theaudiodb.com/artist/9\"")
     );
     assert!(page.text().contains("<dt>Mood</dt><dd>Happy</dd>"));
+    // A text that names no language stays before one in the reader's.
+    db.sql(&format!(
+        "INSERT INTO heya.descriptions(item_id,provider,type,text)
+         SELECT id,'discogs','biography','Four friends from a harbor town.' FROM heya.items WHERE uuid='{}'",
+        uuid(9)
+    ))
+    .await;
+    let page = server
+        .api()
+        .get(&format!("/catalog/{}?look=1", uuid(9)), 200)
+        .await;
+    assert!(page.text().contains("from a harbor town"));
+    assert!(!page.text().contains("Text from <a"));
     service.cli(&["sources", "hide", "audiodb"]).await;
     let public = "SELECT (SELECT count(*) FROM heya.artwork WHERE provider='audiodb')
         +(SELECT count(*) FROM heya.descriptions WHERE provider='audiodb')
         +(SELECT count(*) FROM heya.item_genres WHERE provider='audiodb')";
     assert_eq!(db.sql(public).await, "0");
-    assert_eq!(db.sql(&front).await, "lastfm fanart");
+    assert_eq!(db.sql(&front).await, "discogs fanart");
 
     // Read again without a request, and taken out as a whole.
     db.sql("UPDATE heya.source_records SET members=1").await;

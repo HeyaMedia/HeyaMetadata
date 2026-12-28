@@ -1286,6 +1286,10 @@ async fn read(
                     (
                         *rank == 5,
                         shared && d.provider == "lastfm",
+                        // Discogs states no language, and its text still stays
+                        // before one that came later. Wikipedia is asked only
+                        // where there was none, so it displaces nothing.
+                        BEHIND.contains(&d.provider.as_str()) && d.provider != "wikipedia",
                         *rank,
                         trust(&d.provider),
                     )
