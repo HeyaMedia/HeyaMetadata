@@ -7,7 +7,7 @@
 //! those on trial in `movies/provider/config.rs`. Note its terms in
 //! `docs/providers.md`.
 
-mod audiodb;
+pub(crate) mod audiodb;
 mod canary;
 pub(crate) mod commands;
 mod contract;

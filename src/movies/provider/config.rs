@@ -111,8 +111,7 @@ impl Provider {
 
 /// Providers on trial. A worker leaves their rows alone, and does not close
 /// them either, until `HEYA_METADATA_ENABLED` or `HEYA_METADATA_ONLY` names them.
-const TRIAL: [&str; 10] = [
-    "audiodb",
+const TRIAL: [&str; 8] = [
     "bandcamp",
     "beatport",
     "genius",
@@ -121,7 +120,6 @@ const TRIAL: [&str; 10] = [
     "qobuz",
     "setlistfm",
     "ticketmaster",
-    "wikipedia",
 ];
 
 /// The providers of `HEYA_METADATA_ONLY`. A worker with it works beside the
@@ -167,6 +165,7 @@ impl Provider {
             ("listenbrainz", true),
             ("thexem", true),
             ("tvmaze", true),
+            ("wikipedia", true),
             (
                 "anime_lists",
                 self.anidb_client.is_some()
@@ -190,9 +189,16 @@ impl Provider {
             let reader = crate::catalog::more::reader(name);
             (name, reader.is_some_and(|r| r.secret().is_some()))
         }));
+        all.push(("audiodb", true));
+        // Without a paid key this worker has no say about TheAudioDB. Closing it
+        // here would close it for a worker that is started to try it.
+        let paid = !self.fixture && crate::catalog::more::audiodb::own_key().is_some();
         all.retain(|(name, _)| {
-            (self.only.is_empty() || only(name))
-                && (!TRIAL.contains(name) || enabled(name) || only(name))
+            let on = match *name {
+                "audiodb" => paid,
+                name => !TRIAL.contains(&name),
+            };
+            (self.only.is_empty() || only(name)) && (on || enabled(name) || only(name))
         });
         all
     }

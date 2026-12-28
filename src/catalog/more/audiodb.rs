@@ -32,9 +32,17 @@ const HOSTS: &[&str] = &["r2.theaudiodb.com", "www.theaudiodb.com"];
 const LONGEST: usize = 200_000;
 const NAME: usize = 500;
 
-fn own_key() -> Option<String> {
-    let key = std::env::var("HEYA_METADATA_AUDIODB_KEY").ok()?;
-    Some(key.trim().to_owned()).filter(|key| !key.is_empty())
+/// The free key, which TheAudioDB gives to everyone for development.
+const FREE_KEY: &str = "123";
+
+/// The key that somebody pays for. The service is only on with one.
+pub(crate) fn own_key() -> Option<String> {
+    paid(&std::env::var("HEYA_METADATA_AUDIODB_KEY").ok()?)
+}
+
+fn paid(key: &str) -> Option<String> {
+    let key = key.trim();
+    (!key.is_empty() && key != FREE_KEY).then(|| key.to_owned())
 }
 
 impl Reader for AudioDb {
@@ -58,7 +66,7 @@ impl Reader for AudioDb {
 
     /// Its guide names the free key.
     fn secret(&self) -> Option<String> {
-        Some(own_key().unwrap_or_else(|| "123".into()))
+        Some(own_key().unwrap_or_else(|| FREE_KEY.into()))
     }
 
     /// It answers 404 to a key that it does not know, and an empty list where it
@@ -500,6 +508,12 @@ fn youtube(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_free_key_is_no_paid_one() {
+        assert_eq!(paid(" 523532 "), Some("523532".into()));
+        assert_eq!((paid(" 123 "), paid("  ")), (None, None));
+    }
     use serde_json::json;
 
     const ID: &str = "11111111-2222-4333-8444-555555555555";

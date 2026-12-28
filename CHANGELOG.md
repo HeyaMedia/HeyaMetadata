@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- Wikipedia is always on, without a setting. It needs no key.
+- TheAudioDB is on as soon as `HEYA_METADATA_AUDIODB_KEY` holds a paid key. Without one its requests wait.
+
 ## 0.1.53 (2026-12-28)
 
 ### Added

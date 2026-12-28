@@ -101,6 +101,11 @@ async fn a_worker_of_some_providers_works_beside_the_other() {
         .await
     };
 
+    // The free key of TheAudioDB does not turn it on.
+    let mut service = service;
+    service
+        .settings
+        .insert("HEYA_METADATA_AUDIODB_KEY", "123".into());
     let released = service.start("worker").await;
     service.cli(&["queue-ping"]).await;
     eventually("the queue", async || {

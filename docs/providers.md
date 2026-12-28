@@ -48,7 +48,9 @@ The stores are searched only if MusicBrainz leaves no candidates:
 3. Check a Deezer ISRC (International Standard Recording Code) once in MusicBrainz.
 4. Read the chosen track by its ID.
 
-A new source starts on trial. The worker of the service leaves its requests alone until `HEYA_METADATA_ENABLED` lists it. A second worker with `HEYA_METADATA_ONLY=audiodb` asks only the listed sources. It works beside the first one and touches no other source, queue or schedule.
+Wikipedia needs no key and is always on. TheAudioDB is on when `HEYA_METADATA_AUDIODB_KEY` holds a paid key. The free key `123` does not count. Without a paid key a worker leaves its requests alone.
+
+Any other new source starts on trial. The worker of the service leaves its requests alone until `HEYA_METADATA_ENABLED` lists it. A second worker with `HEYA_METADATA_ONLY=audiodb` asks only the listed sources. It works beside the first one and touches no other source, queue or schedule.
 
 [More sources of music facts](#more-sources-of-music-facts) have rules of their own.
 
