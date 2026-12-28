@@ -23,35 +23,35 @@ async fn a_full_queue_and_a_paused_or_busy_provider() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "greedy"]).await;
-    let other = service.cli(&["client", "add", "patient"]).await;
     let running = service.start("serve").await;
     let api = running.api();
-    let ask = |token: &str, body: &Value| {
-        api.request(Method::POST, "/v1/lookups", Some(token))
+    let ask = |address: &str, body: &Value| {
+        api.request(Method::POST, "/v1/lookups", None)
+            .header("x-forwarded-for", address)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
     };
 
     // No worker runs, so every lookup stays open.
-    let limit = api.authenticated(&token, "/v1/limits", 200).await["queue_limit"]
+    let limit = api.get("/v1/limits", 200).await.json()["queue_limit"]
         .as_u64()
         .unwrap() as usize;
     for id in 1..=limit {
-        api.send(ask(&token, &film(id)), 202).await;
+        api.send(ask("2001:db8::1", &film(id)), 202).await;
     }
-    let refused = api.send(ask(&token, &film(limit + 1)), 429).await;
+    let refused = api.send(ask("2001:db8::abcd", &film(limit + 1)), 429).await;
     assert!(refused.headers.contains_key(header::RETRY_AFTER));
     assert_eq!(refused.json()["code"], "queue_full");
-    // One installation's queue is not another's.
-    api.send(ask(&other, &film(limit + 2)), 202).await;
+    // A different IPv6 /64 has its own queue.
+    api.send(ask("2001:db8:0:1::1", &film(limit + 2)), 202)
+        .await;
 
     service.cli(&["provider", "pause"]).await;
-    let paused = api.send(ask(&other, &film(limit + 3)), 503).await;
-    assert_eq!(paused.json()["code"], "provider_paused");
-    let stopped = api
-        .authenticated(&other, "/v1/providers/stopped", 200)
+    let paused = api
+        .send(ask("2001:db8:0:1::1", &film(limit + 3)), 503)
         .await;
+    assert_eq!(paused.json()["code"], "provider_paused");
+    let stopped = api.get("/v1/providers/stopped", 200).await.json();
     assert!(stopped.to_string().contains("tmdb"), "{stopped}");
     service.cli(&["provider", "resume"]).await;
 
@@ -59,7 +59,10 @@ async fn a_full_queue_and_a_paused_or_busy_provider() {
     db.sql("DELETE FROM lookups; DELETE FROM sources; DELETE FROM river_job;")
         .await;
     stub.reply(900, 429, json!({}));
-    let waiting = api.send(ask(&other, &film(900)), 202).await.json();
+    let waiting = api
+        .send(ask("2001:db8:0:1::1", &film(900)), 202)
+        .await
+        .json();
     let worker = service.start("worker").await;
     eventually("the refused request", async || {
         (stub.calls(900, "en-US") >= 1).then_some(())
@@ -68,7 +71,7 @@ async fn a_full_queue_and_a_paused_or_busy_provider() {
     stub.reply(900, 200, json!({"title":"After the wait"}));
     let path = format!("/v1/lookups/{}", waiting["request_id"].as_str().unwrap());
     let done = eventually("the lookup after the wait", async || {
-        let answer = api.authenticated(&other, &path, 200).await;
+        let answer = api.get(&path, 200).await.json();
         (answer["state"] != "pending").then_some(answer)
     })
     .await;

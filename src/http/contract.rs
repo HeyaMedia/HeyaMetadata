@@ -22,7 +22,7 @@ pub(super) fn describe(spec: &mut OpenApi) {
         ("TV", "Discover a series with `kind: tv`. Read its links with `relation=season`, then use `relation=episode` on a season. Open a saved link via its `entity_id`, or discover its `target` by kind and provider ID. TMDB seasons use `series/season` and episodes use `series/season/episode`. Season 0 contains specials."),
         ("Anime", "Discover a series with `kind: anime`. For original TMDB order, discover an `anime_season` using `ids.tmdb_order: 100565/1` or an `anime_episode` using `ids.tmdb_order: 100565/1/1`. For mapped order, request `section=numbering` on a series with a TVDB ID, then read `record.detail.data.season_order`. Open a mapped season by its `entity_id` and follow `/links?relation=episode`, or find a specific number on the series with `/links?order=thexem&season=2&number=1`. For an uncached episode, use the link's `target` to discover its original TMDB episode path. `relation=source_season` opens the original season. A mapped `cour` link supplies IDs for an explicit series section such as `anilist:116589`."),
         ("Music", "Discover an `artist`, then read its consolidated discography. With a Deezer ID, request `section=discography` for albums, `top_tracks` for recordings, or `similar` for related artists. Use `listenbrainz` or `lastfm_similar` on an artist or recording with a verified MusicBrainz ID. `apple_similar` requires an Apple Music token. Use `trakt` on a movie, TV or anime record with a verified IMDb ID. With a MusicBrainz ID, request `section=release_groups` for the first page of MusicBrainz release groups. Read `record.metrics` keys `musicbrainz.release_groups.through` and `musicbrainz.release_groups.total`. When more groups remain, request `release_groups:100`, then `release_groups:200`, in order, up to 2,000 groups. Read the resulting `release_group` links or use the discography. On a durable artist lookup, the optional `musicbrainz` section can look for a match from a known Deezer or Apple ID, and `release_groups` can request the first browse page. `lastfm` and `artwork` also use verified MusicBrainz IDs. Storefront sections use verified storefront IDs. A `release_group` can link to several `release` editions. Open the selected edition and follow `track` (MusicBrainz) or `store_track` (Apple Music and Deezer) links to recordings."),
-        ("Requests", "Start a durable lookup for a library item. Read private completions in bulk or recover a lookup by ID. Once ready, follow that entity on the separate catalogue changes feed. Direct discovery and ensure calls use short-lived provider receipts."),
+        ("Requests", "Start a durable lookup for a library item. Read results together by receipt ID. Once ready, follow that entity on the separate catalogue changes feed. Direct discovery and ensure calls use short-lived provider receipts."),
         ("Service", "Check process health, database readiness and aggregate counts."),
     ].into_iter().map(|(name, description)| Tag {
         name: name.into(),
@@ -31,12 +31,12 @@ pub(super) fn describe(spec: &mut OpenApi) {
     }).collect();
     spec.info.description=Some(r#"## Getting started
 
-Reads of the catalogue need no token and no sign-up. Lookups and their receipts belong to one installation, which makes its token itself: `open_` and 64 random hexadecimal digits. Keep it on your server and send it as the bearer. In **Authentication**, select bearer authentication and enter it. An operator can also give one out with `heya-metadata client add living-room`. Catalog IDs, receipt IDs and tokens in the examples are synthetic.
+No sign-up or token is needed. Anyone who knows a receipt ID may read its result. Keep IDs private.
 
 ## Library lookups
 
 1. Submit structured evidence and a unique key with `POST /v1/lookups`. Repeat the same key and payload if the response is lost. The worker fills all eligible sections using configured providers. You can also request specific sections.
-2. Save a **202** request ID. Poll `GET /v1/completions` for lookups that finished asynchronously, or poll `GET /v1/lookups/{request_id}` using the delay in `Retry-After`. Status keeps terminal outcomes for 30 days.
+2. Save each **202** request ID. Pass up to 64 IDs in `receipts` to `POST /v1/exchange` or poll `GET /v1/lookups/{request_id}` after `Retry-After`. Results expire after 24 hours. Repeat the original question for a missing receipt.
 3. For **needs_selection**, submit a fresh key and `evidence.kind`. Set `entity_id` to the local hit's `id`, or set `candidate` to the provider hit's token. Omit `evidence.ids` and `evidence.query`. For **ready**, read `/v1/catalog/{id}` and keep its ETag. Track later revisions via `GET /v1/changes` with a separate cursor.
 
 ## One-off discovery
@@ -68,7 +68,7 @@ Fanart.tv artwork has an optional integer `likes` count. Within a category the h
 
 ## Synchronization
 
-Store the stream ID and advance the cursor only after applying a page. On **409 reset_cursor**, capture the new head first. For catalogue changes, compare local revisions with `/v1/batch`. For private completions, check outstanding lookup IDs by status. Then replay after the captured head. For **409 operator_retry_required**, stop automatic retries. A stale record can still be read."#.into());
+Store the stream ID and advance the cursor only after applying a page. On **409 reset_cursor**, capture the new head first. For catalogue changes, compare local revisions with `/v1/batch`. Then replay after the captured head. For **409 operator_retry_required**, stop automatic retries. A stale record can still be read."#.into());
     let Some(paths) = spec.paths.as_mut() else {
         return;
     };
@@ -366,13 +366,9 @@ fn document(path: &str, op: &mut Operation) {
             308 => "The identity was merged. Follow the local Location path.",
             400 => "Invalid parameters or JSON body.",
             401 => "Missing, unknown or revoked token.",
-            404 if id == "resolveCandidate" => {
-                "Candidate unknown, expired or owned by another installation."
-            }
+            404 if id == "resolveCandidate" => "Candidate unknown or expired.",
             404 if id == "submitLookup" => "Candidate or selected catalog record is unavailable.",
-            404 if matches!(id, "requestStatus" | "lookupStatus") => {
-                "Request unknown, expired or owned by another installation."
-            }
+            404 if matches!(id, "requestStatus" | "lookupStatus") => "Request unknown or expired.",
             404 if id == "ensureMovie" => {
                 "Provider reported the movie missing, or no snapshot is available."
             }
@@ -1086,25 +1082,8 @@ mod tests {
             for op in methods.as_object().unwrap().values() {
                 let id = op["operationId"].as_str().unwrap();
                 assert!(operation_ids.insert(id), "{id}");
-                // Only what belongs to one installation needs to know which it is.
-                let own = [
-                    "discover",
-                    "resolveCandidate",
-                    "searchAlbumEditions",
-                    "catalogEnsure",
-                    "ensureMovie",
-                    "requestStatus",
-                    "requestStatusBatch",
-                    "submitLookup",
-                    "lookupStatus",
-                    "clientLimits",
-                    "lookupCompletions",
-                ];
                 let token = serde_json::json!({"serverToken":[]});
-                // Anybody may read these, and a server says who it is to have them asked.
-                if ["exchange", "artistConcerts"].contains(&id) {
-                    assert_eq!(op["security"], serde_json::json!([token, {}]));
-                } else if own.contains(&id) {
+                if id == "lookupCompletions" {
                     assert_eq!(op["security"], serde_json::json!([token]), "{id}");
                 } else {
                     assert!(op["security"].is_null(), "{id}");

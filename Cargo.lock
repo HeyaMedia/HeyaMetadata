@@ -1148,6 +1148,8 @@ dependencies = [
  "hex",
  "heya-metadata-api",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "image",
  "libc",
  "liblzma",

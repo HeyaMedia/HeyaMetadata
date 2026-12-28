@@ -76,9 +76,9 @@ Pass `worker` or `cron` in place of `serve` for separate processes, or use `serv
 `serve` also serves the catalog website, with the same pages and controls on every listener. Put a public site behind a proxy that adds forwarding headers, such as Cloudflare.
 
 - **Visitors** can play, preview and load details. Each visitor has an allowance for each minute, and crawlers cannot start these actions. The actions accept the origin of the requested host and that of `HEYA_METADATA_PUBLIC_URL`.
-- **Documents:** An address without a token may have 3,000 new documents made a minute. Set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that.
+- **Documents:** One address may have 3,000 new documents made a minute. Set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that.
 - **Forwarding headers** count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`. `cf-connecting-ip` counts only when that address belongs to Cloudflare. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges.
-- **API:** Reads are [open to everybody](api.md#open-reads-and-own-lookups). An installation makes its identity itself, and the service enters it in the table `clients` with `open` set. The commands `client`, `provider` and `budget` run only on the server itself.
+- **API:** [Lookups](api.md#access) need no token. The service remembers the address in memory for up to six minutes for limits and provider turns. Use `serve --worker` to share those turns with the worker. A worker on a separate host sees one queue in arrival order.
 
 Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 
@@ -158,7 +158,7 @@ The `cleanup` task and the worker apply these limits.
 
 ## Backup and restore
 
-This procedure copies the database and restores it. The database holds the catalog, the MusicBrainz mirror, queues, schedules and client tokens.
+This procedure copies the database and restores it. The database holds the catalog, the MusicBrainz mirror, queues, schedules and lookup receipts.
 
 ### Prerequisites
 
@@ -169,7 +169,7 @@ This procedure copies the database and restores it. The database holds the catal
 ### Procedure
 
 1. Run `pg_dump --format=custom --file=heya-metadata.dump "$DATABASE"`.
-2. Treat the dump as private. It holds provider answers and token hashes.
+2. Treat the dump as private. It holds provider answers and receipts. During the transition it also contains legacy token hashes.
 3. Stop the API, workers and scheduler before a restore.
 4. Run `pg_restore --no-owner --exit-on-error --dbname="$TARGET" heya-metadata.dump`.
 5. Set `HEYA_METADATA_DATABASE_URL` to the target database.
@@ -223,7 +223,7 @@ Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for 
 | `migrate` | Apply the database and queue migrations |
 | `stats [--json]` | Show service and queue counts |
 | `queue-ping` | Queue a job to check a worker |
-| `client add NAME`, `client revoke NAME` | Manage the tokens of installations that go first at the providers |
+| `client add NAME`, `client revoke NAME` | Manage legacy feed access during the transition |
 | `provider pause` or `resume`, with `--source NAME` | Stop or allow new provider requests |
 | `budget NAME LIMIT` | Set the AniDB, OMDb, Last.fm or YouTube allowance |
 | `sql FILE` | Run a file of SQL steps. Each step starts with `-- step: name` and commits by itself |
@@ -316,7 +316,7 @@ The worker flushes changed answers within seconds, and once more two minutes lat
 
 When the flush has not worked for ten minutes, new answers go back to the short times. The log then says `could not flush the edge` and why. After a success it says `Flushed the edge` and how many answers are `left`.
 
-The cache rule of the zone has to take its time from the origin. A second rule passes `/v1` requests with an `Authorization` header by the cache, except documents, so that an installation never reads an old record after a change.
+The cache rule must respect the origin’s `Cache-Control`, including `private, no-store` on lookup results.
 
 The tables `edge_answers`, `edge_changes` and `edge_state` hold only public addresses and record IDs.
 

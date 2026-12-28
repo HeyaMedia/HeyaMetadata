@@ -63,6 +63,14 @@ struct Ledger {
 
 static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 
+pub(super) fn forget() {
+    if let Some(ledger) = LEDGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        ledger
+            .visitors
+            .retain(|_, window| window.start.elapsed() < WINDOW);
+    }
+}
+
 /// Count one action and say whether it is still within both allowances.
 pub(super) fn allow(visitor: &str, action: &'static str) -> bool {
     allow_at(visitor, action, Instant::now())

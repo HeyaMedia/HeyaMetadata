@@ -54,23 +54,12 @@ pub fn own_identity(token: &str) -> bool {
     })
 }
 
-/// Whether the operator gave out this token, as far as is known without asking.
-pub fn remembered(token: &str) -> bool {
-    !own_identity(token)
-        && SEEN
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&hash(token))
-            .is_some_and(|(_, at)| at.elapsed() < REMEMBERED)
-}
-
 /// Clients seen lately, by the hash of their token. A revoked one can go on
 /// for this long.
 const REMEMBERED: Duration = Duration::from_secs(30);
 static SEEN: LazyLock<Mutex<HashMap<Vec<u8>, (Uuid, Instant)>>> = LazyLock::new(Mutex::default);
 
-/// The installation behind a token. One that made its identity itself is
-/// written down when it is first seen, with nothing but that.
+/// Read only pre-existing registrations while old clients drain their feeds.
 pub async fn identify(pool: &PgPool, token: &str) -> sqlx::Result<Option<Uuid>> {
     let key = hash(token).to_vec();
     {
@@ -84,25 +73,18 @@ pub async fn identify(pool: &PgPool, token: &str) -> sqlx::Result<Option<Uuid>> 
         .bind(&key)
         .fetch_optional(pool)
         .await?;
-    let id = match id {
-        None if own_identity(token) => Some(meet(pool, &key).await?),
-        known => known,
-    };
     if let Some(id) = id {
         SEEN.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, (id, Instant::now()));
     }
-    Ok(id)
+    Ok(id.or_else(|| own_identity(token).then_some(ANONYMOUS)))
 }
 
-async fn meet(pool: &PgPool, key: &[u8]) -> sqlx::Result<Uuid> {
-    sqlx::query_scalar(
-        "INSERT INTO clients(name,token_hash,open) VALUES ($1,$2,true)
-         ON CONFLICT (token_hash) DO UPDATE SET open=true RETURNING id",
-    )
-    .bind(format!("open {}", hex::encode(&key[..16])))
-    .bind(key)
-    .fetch_one(pool)
-    .await
+/// Temporary marker in the old call chain. Nil means an internal read that
+/// needs no receipt. Neither marker is ever written to the database.
+pub const ANONYMOUS: Uuid = Uuid::max();
+
+pub fn legacy(actor: Uuid) -> Option<Uuid> {
+    (actor != ANONYMOUS && !actor.is_nil()).then_some(actor)
 }

@@ -1,41 +1,41 @@
-//! What one installation may ask of the service. Clients read these limits
-//! and pace themselves, so a refusal is an exception.
+//! Per-address request and queue limits, kept strictly in memory (bounded and
+//! short-lived, IPv6 grouped by /64, never written to the database).
 use axum::{
     extract::{ConnectInfo, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use lru::LruCache;
 use sqlx::{PgConnection, PgPool};
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, SocketAddr},
-    sync::{LazyLock, Mutex},
+    num::NonZeroUsize,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-/// Lookups that may wait on providers: one client's, and everything together.
-/// Installations with a token from the operator, and those without one, each
-/// have the whole number to themselves.
+/// Lookups that may wait on providers: one address's, and everything together.
 pub(crate) const CLIENT_QUEUE: i64 = 100;
 pub(crate) const ALL_QUEUE: i64 = 500;
-/// Places that a client always has, however many others there are.
+/// Places that a caller always has, however many others there are.
 const CLIENT_LEAST: i64 = 5;
-/// Lookups of one client, and of all, that wait for a slow store without
-/// taking one of these places. The other providers would stand still behind
-/// them. Beyond this they count like any other.
+/// Lookups of one address, and of all, that wait for a slow store without
+/// taking one of these places. Beyond this they count like any other.
 const CLIENT_SLOW: i64 = 1_000;
 const ALL_SLOW: i64 = 5_000;
-/// Requests one client may have in progress at once. Most only read what is
-/// here already. What asks a provider is held back by the queue instead.
+/// Requests one address may have in progress at once.
 pub(crate) const CLIENT_REQUESTS: u32 = 64;
-
-/// Requests one client may start in a minute. A media server that imports a
-/// library stays below this, and one that is idle asks once a minute what changed.
+/// Requests one address may start in a minute.
 const CLIENT_MINUTE: u32 = 12_000;
+/// Bounded in-memory tracking of pending lookups per address; gone after
+/// five minutes and never written down.
+const ADDRESS_CAP: usize = 16_384;
+const PENDING_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// The minute, and what each client started in it.
+/// The minute, and what each caller started in it.
 static MINUTE: LazyLock<Mutex<(u64, HashMap<u64, u32>)>> = LazyLock::new(Default::default);
 
 fn seconds() -> u64 {
@@ -53,6 +53,9 @@ fn started(key: u64) -> Result<(), u64> {
     if minute.0 != now / 60 {
         *minute = (now / 60, HashMap::new());
     }
+    if minute.1.len() >= ADDRESS_CAP && !minute.1.contains_key(&key) {
+        return Err(60 - now % 60);
+    }
     let n = minute.1.entry(key).or_default();
     if *n >= CLIENT_MINUTE {
         return Err(60 - now % 60);
@@ -61,24 +64,15 @@ fn started(key: u64) -> Result<(), u64> {
     Ok(())
 }
 
-/// Requests in progress, by a digest of the bearer token.
+/// Requests in progress, by caller key.
 static OPEN: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(Default::default);
 
-/// Who a request counts for: a token that the operator gave out, else the
-/// address, because anybody can make up tokens.
+/// Count only the peer, or a verified proxy's address. A header or token
+/// chosen by the caller must never buy more places.
 fn key(headers: &HeaderMap, peer: Option<IpAddr>) -> u64 {
-    let mut hash = DefaultHasher::new();
-    let token = headers.get(header::AUTHORIZATION);
-    if token
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .is_some_and(|(_, token)| crate::clients::remembered(token))
-    {
-        token.map(HeaderValue::as_bytes).hash(&mut hash);
-    } else {
-        crate::http::browse::caller(headers, peer).hash(&mut hash);
-    }
-    hash.finish()
+    use std::hash::BuildHasher;
+    static HASH: LazyLock<std::hash::RandomState> = LazyLock::new(Default::default);
+    HASH.hash_one(crate::http::browse::caller(headers, peer))
 }
 
 tokio::task_local! {
@@ -109,9 +103,12 @@ impl Drop for Place {
     }
 }
 
-/// Count this request among the client's open ones, unless it has too many.
+/// Count this request among the caller's open ones, unless it has too many.
 fn take(key: u64) -> Option<(Place, u32)> {
     let mut open = OPEN.lock().ok()?;
+    if open.len() >= ADDRESS_CAP && !open.contains_key(&key) {
+        return None;
+    }
     let n = open.entry(key).or_default();
     if *n >= CLIENT_REQUESTS {
         return None;
@@ -150,35 +147,88 @@ pub(crate) async fn gate(request: Request, next: Next) -> Response {
     response
 }
 
-/// Open lookups: those of all clients of its sort, and this client's. A
-/// client that made its identity itself never takes the place of one with a
-/// token. Those that only wait for a
-/// provider that starts less than one request every two seconds are left out.
-pub(crate) async fn open(conn: &mut PgConnection, client: Uuid) -> sqlx::Result<(i64, i64)> {
-    // The pending lookups are few: these limits hold them down.
-    sqlx::query_as(
-        "WITH waiting AS (
-             SELECT l.client_id=$1 AS own,EXISTS(
-                 SELECT FROM lookup_sections w JOIN sources s ON s.id=w.source_id
-                 JOIN providers p ON p.provider=s.provider
-                 WHERE w.lookup_id=l.id AND s.state IN ('waiting','running')
-                   AND p.interval_ms>=2000) AS slow
-             FROM lookups l JOIN clients c ON c.id=l.client_id
-             WHERE l.state='pending'
-               AND c.open=coalesce((SELECT m.open FROM clients m WHERE m.id=$1),false)),
-         counted AS (
-             SELECT count(*) FILTER (WHERE NOT slow) AS quick,
-                    count(*) FILTER (WHERE slow) AS slow,
-                    count(*) FILTER (WHERE own AND NOT slow) AS own_quick,
-                    count(*) FILTER (WHERE own AND slow) AS own_slow
-             FROM waiting)
-         SELECT quick+greatest(slow-$2,0),own_quick+greatest(own_slow-$3,0) FROM counted",
+// One entry per receipt, independent of how many addresses have asked.
+// Keep the original turn when another request joins the same lookup.
+type Pending = LruCache<Uuid, (u64, Instant)>;
+static PENDING: LazyLock<Mutex<Pending>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(ADDRESS_CAP).unwrap())));
+
+fn pending() -> std::sync::MutexGuard<'static, Pending> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn remember_pending(id: Uuid) {
+    if !id.is_nil()
+        && let Ok(address) = ASKING.try_with(|key| *key)
+    {
+        let mut map = pending();
+        if !map.contains(&id) {
+            map.put(id, (address, Instant::now()));
+        }
+    }
+}
+
+pub(crate) fn address(id: Uuid) -> Option<u64> {
+    pending()
+        .peek(&id)
+        .filter(|(_, at)| at.elapsed() < PENDING_TTL)
+        .map(|p| p.0)
+}
+
+fn expire(cache: &mut Pending, now: Instant) {
+    while cache
+        .peek_lru()
+        .is_some_and(|(_, (_, at))| now.saturating_duration_since(*at) >= PENDING_TTL)
+    {
+        cache.pop_lru();
+    }
+}
+
+pub(crate) async fn forget() {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        expire(&mut pending(), Instant::now());
+        if let Ok(mut minute) = MINUTE.lock()
+            && minute.0 != seconds() / 60
+        {
+            minute.1.clear();
+        }
+        crate::http::browse::forget_visitors();
+    }
+}
+
+/// Open lookups: total pending across the service, and those queued by this
+/// caller's network address in memory.
+pub(crate) async fn open(conn: &mut PgConnection, _caller: Uuid) -> sqlx::Result<(i64, i64)> {
+    // Fetch only public queue state. Even a database statement log must
+    // never contain a list of the questions from one address.
+    let waiting: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT l.id, EXISTS(
+            SELECT FROM lookup_sections w JOIN sources s ON s.id=w.source_id
+            JOIN providers p ON p.provider=s.provider
+            WHERE w.lookup_id=l.id AND s.state IN ('waiting','running')
+              AND p.interval_ms>=2000)
+         FROM lookups l WHERE l.state='pending'",
     )
-    .bind(client)
-    .bind(ALL_SLOW)
-    .bind(CLIENT_SLOW)
-    .fetch_one(conn)
-    .await
+    .fetch_all(conn)
+    .await?;
+    let key = ASKING.try_with(|key| *key).ok();
+    let map = pending();
+    let (mut all, mut own) = ([0_i64; 2], [0_i64; 2]);
+    for (id, slow) in waiting {
+        let lane = usize::from(slow);
+        all[lane] += 1;
+        if map
+            .peek(&id)
+            .is_some_and(|(address, at)| Some(*address) == key && at.elapsed() < PENDING_TTL)
+        {
+            own[lane] += 1;
+        }
+    }
+    Ok((
+        all[0] + (all[1] - ALL_SLOW).max(0),
+        own[0] + (own[1] - CLIENT_SLOW).max(0),
+    ))
 }
 
 /// Whether there is no place for one more lookup.
@@ -186,11 +236,28 @@ pub(crate) fn full((all, own): (i64, i64)) -> bool {
     own >= CLIENT_QUEUE || all >= ALL_QUEUE && own >= CLIENT_LEAST
 }
 
-/// The queue places a client's lookups use and may use.
-pub(crate) async fn queue(pool: &PgPool, client: Uuid) -> anyhow::Result<(u32, u32)> {
-    let (all, own) = open(&mut *pool.acquire().await?, client).await?;
+/// The queue places this caller's lookups use and may use.
+pub(crate) async fn queue(pool: &PgPool, _caller: Uuid) -> anyhow::Result<(u32, u32)> {
+    let (all, own) = open(&mut *pool.acquire().await?, _caller).await?;
     let room = (CLIENT_QUEUE - own)
         .min((ALL_QUEUE - all).max(CLIENT_LEAST - own))
         .max(0);
     Ok((u32::try_from(own)?, u32::try_from(own + room)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_lookups_are_bounded_per_address_and_expire_in_memory() {
+        let mut cache = Pending::new(NonZeroUsize::new(64).unwrap());
+        let start = Instant::now();
+        for _ in 0..100 {
+            cache.put(Uuid::new_v4(), (42, start));
+        }
+        assert_eq!(cache.len(), 64);
+        expire(&mut cache, start + PENDING_TTL);
+        assert!(cache.is_empty());
+    }
 }

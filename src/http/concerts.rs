@@ -26,7 +26,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/artists/{id}/concerts",
         get_with(read, |op| {
-            shared::optional("Music", op)
+            shared::open("Music", op)
                 .id("artistConcerts")
                 .summary("Read an artist's concerts")
                 .description("Coming concerts and what was played at past ones. Ask when somebody opens the artist, and not ahead: this asks the sources again when what they said is old, and says so in `reading`. What is there comes at once. Do not keep it for longer than a day.")

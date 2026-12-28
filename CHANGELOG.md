@@ -5,6 +5,15 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- Servers can ask for metadata without registering or sending a token. Save the lookup IDs and ask for up to 64 results together. Older servers can still read their completion feed.
+- Requests from one network address share limits. IPv6 addresses share them within a /64.
+
+### Fixed
+
+- Slow connections have a deadline. Only a request from the site can start a preview on a shared page.
+
 ## 0.1.64 (2026-12-28)
 
 ### Added

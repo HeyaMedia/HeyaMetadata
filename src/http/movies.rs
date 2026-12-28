@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, Problem,
-    shared::{self, Actor, authenticated},
+    shared::{self, Actor, open},
 };
 use crate::movies::{self, Admission, Key, Progress, Receipt, Snapshot};
 
@@ -38,7 +38,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/movies/tmdb/{id}/ensure",
             post_with(ensure_movie, |op| {
-                authenticated("Movies",op)
+                open("Movies",op)
                     .id("ensureMovie")
                     .summary("Return a fresh movie or request one fetch")
                     .description(
@@ -54,7 +54,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/requests/batch",
             post_with(status_batch, |op| {
-                authenticated("Requests", op)
+                open("Requests", op)
                     .id("requestStatusBatch")
                     .summary("Check up to 32 private receipts in one request")
                     .description("Send an array of request IDs. The response maps known IDs to their status. Expired and unknown IDs are omitted.")
@@ -64,12 +64,12 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/requests/{request_id}",
             get_with(status, |op| {
-                authenticated("Requests",op)
+                open("Requests",op)
                     .id("requestStatus")
                     .summary("Inspect your request until the next refresh")
                     .description(
                         "States are queued, running, ready, missing or failed. When ready, \
-                        repeat the original discovery to confirm all identifiers or read the requested record. A receipt belongs to one client and expires on the next refresh.",
+                        repeat the original discovery to confirm all identifiers or read the requested record. Keep each receipt ID private. Finished receipts expire after 24 hours.",
                     )
                     .response::<200, Json<Progress>>()
             }),
@@ -152,25 +152,23 @@ async fn ensure_movie(
 type ReceiptStatuses = std::collections::BTreeMap<Uuid, Progress>;
 
 async fn status_batch(
-    Actor(caller): Actor,
     State(pool): State<PgPool>,
     Json(ids): Json<Vec<Uuid>>,
 ) -> Result<Json<ReceiptStatuses>, ApiError> {
     if !(1..=32).contains(&ids.len()) || ids.iter().any(Uuid::is_nil) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_receipts"));
     }
-    movies::progress_batch(&pool, caller, &ids)
+    movies::progress_batch(&pool, &ids)
         .await
         .map(Json)
         .map_err(ApiError::unavailable)
 }
 
 async fn status(
-    Actor(caller): Actor,
     State(pool): State<PgPool>,
     Path(path): Path<RequestPath>,
 ) -> Result<Json<Progress>, ApiError> {
-    movies::progress(&pool, caller, path.request_id)
+    movies::progress(&pool, path.request_id)
         .await
         .map_err(ApiError::unavailable)?
         .map(Json)

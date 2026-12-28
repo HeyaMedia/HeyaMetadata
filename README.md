@@ -69,19 +69,7 @@ Read [Run the service](docs/operations.md) before you let others reach it. The p
 
 ## Connect a Heya server
 
-A Heya server needs only the address of the service. Set `HEYA_METADATA_URL` on it, such as to `http://127.0.0.1:3071`. It makes its identity itself.
-
-On a service that others use too, you can give your own servers a token. Their lookups then go first at the providers.
-
-1. Issue a token for the server. The command prints it once, and the database keeps only its hash.
-
-   ```sh
-   docker exec heya-metadata heya-metadata client add living-room
-   ```
-
-2. Set `HEYA_METADATA_TOKEN` on the Heya server to this token.
-
-Use one token for each server. `client revoke living-room` takes it back.
+A Heya server needs only the address of the service. Set `HEYA_METADATA_URL` on it, such as to `http://127.0.0.1:3071`. No token is needed. Keep lookup receipts private.
 
 ## How the parts fit together
 

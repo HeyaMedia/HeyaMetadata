@@ -247,6 +247,10 @@ pub(super) fn stranger_may_make(
     limits::allow(&address(headers, peer), "document")
 }
 
+pub(crate) fn forget_visitors() {
+    limits::forget();
+}
+
 /// The visitor behind a request, for whoever counts them.
 pub(crate) fn caller(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> String {
     address(headers, peer)
@@ -427,6 +431,7 @@ pub fn routes() -> Router<PgPool> {
             "/catalog/{id}/grouping",
             axum::routing::post(discography::review),
         )
+        .route("/share/{id}/deezer", axum::routing::post(share::deezer))
         .route_layer(middleware::from_fn(actions));
     pages
         .merge(actions)
@@ -434,7 +439,6 @@ pub fn routes() -> Router<PgPool> {
         // A picture says itself how long it holds.
         .route("/share/{id}/preview.jpg", get(share::preview))
         .route("/share/{id}/colors.css", get(share::colors))
-        .route("/share/{id}/deezer", axum::routing::post(share::deezer))
 }
 
 pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::uri::Authority> {

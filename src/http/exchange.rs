@@ -46,10 +46,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/exchange",
         post_with(exchange, |op| {
-            shared::optional("Requests", op)
+            shared::open("Requests", op)
                 .id("exchange")
                 .summary("Ask many things at once")
-                .description("Submit lookups, recover receipts, search saved records, find the documents that hold records and compare the editions of albums. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work. Lookups, receipts and store_searches need an installation token, the rest is open to everybody.")
+                .description("Submit lookups, recover receipts, search saved records, find the documents that hold records and compare the editions of albums. Every answer has the status it would have had by itself. Prefer this over single requests for unattended work. Pass up to 64 receipt IDs. Answers are in request order. Repeat the original question for a missing ID.")
                 .response::<200, Json<ExchangePage>>()
                 .response::<429, Json<Problem>>()
         }),
@@ -99,10 +99,6 @@ async fn exchange(
         || input.store_searches.len() > 50
     {
         return Err(catalog::invalid());
-    }
-    // What belongs to one installation needs to know which it is.
-    if !(input.lookups.is_empty() && input.receipts.is_empty() && input.store_searches.is_empty()) {
-        reader.installation()?;
     }
     let actor = reader.actor;
     let languages: Vec<String> = input

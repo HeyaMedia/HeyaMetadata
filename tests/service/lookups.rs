@@ -187,3 +187,55 @@ async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
     .await;
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn receipt_ids_are_enough_to_read_results() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let post = async |path: &str, body: Value, status: u16| {
+        let response = api
+            .request(reqwest::Method::POST, path, None)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap()
+    };
+    let ask = async || {
+        post(
+            "/v1/lookups",
+            json!({
+                "key":Uuid::new_v4(),"evidence":{"kind":"movie","ids":{"tmdb":"913771"}}
+            }),
+            202,
+        )
+        .await
+    };
+    let (a, b) = tokio::join!(ask(), ask());
+    assert_eq!(a["request_id"], b["request_id"]);
+    let id = a["request_id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    let answers = post("/v1/exchange", json!({"receipts":[id,Uuid::new_v4()]}), 200).await;
+    assert_eq!(answers["receipts"][0]["result"]["state"], "pending");
+    assert_eq!(answers["receipts"][1]["status"], 404);
+    assert_eq!(db.sql("SELECT count(*) FROM clients").await.trim(), "0");
+    assert_eq!(
+        db.sql("SELECT count(*) FROM lookups WHERE client_id IS NULL")
+            .await
+            .trim(),
+        "1"
+    );
+    db.sql("UPDATE lookups SET state='no_match',finished_at=now()")
+        .await;
+    assert_eq!(
+        api.get(&format!("/v1/lookups/{id}"), 200).await.json()["state"],
+        "no_match"
+    );
+}

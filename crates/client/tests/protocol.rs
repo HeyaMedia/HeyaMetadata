@@ -7,7 +7,7 @@ use axum::{
 };
 use heya_metadata_client::{
     Client, Error, Read, Submission, Uuid,
-    api::{Cursor, Detail, Discovery, Lookup},
+    api::{Detail, Discovery, Lookup},
 };
 use serde_json::json;
 use std::time::Duration;
@@ -16,14 +16,10 @@ use std::time::Duration;
 async fn receipts_etags_redirects_and_errors() {
     let id = Uuid::from_u128(123);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::new(
-        &format!("http://{}/prefix", listener.local_addr().unwrap()),
-        "synthetic-token",
-    )
-    .unwrap();
+    let client = Client::new(&format!("http://{}/prefix", listener.local_addr().unwrap())).unwrap();
     let app=Router::new()
         .route("/prefix/v1/discoveries",post(move|headers:HeaderMap,Json(query):Json<Discovery>|async move{
-            assert_eq!(headers[header::AUTHORIZATION],"Bearer synthetic-token");
+            assert!(!headers.contains_key(header::AUTHORIZATION));
             assert_eq!(query.kind,"movie");
             (StatusCode::ACCEPTED,[(header::RETRY_AFTER,"1")],Json(json!({"state":"pending","request_id":id})))
         }))
@@ -86,15 +82,15 @@ async fn receipts_etags_redirects_and_errors() {
 }
 
 #[tokio::test]
-async fn durable_lookup_uses_its_own_status_and_completion_stream() {
+async fn receipts_are_polled_together_without_credentials() {
     let id = Uuid::from_u128(123);
     let record = Uuid::from_u128(456);
-    let stream = Uuid::from_u128(789);
+    let missing = Uuid::from_u128(789);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::new(
-        &format!("http://{}/prefix/", listener.local_addr().unwrap()),
-        "synthetic-token",
-    )
+    let client = Client::new(&format!(
+        "http://{}/prefix/",
+        listener.local_addr().unwrap()
+    ))
     .unwrap();
     let ready = json!({"request_id":id,"state":"ready","entity_id":record});
     let completed = ready.clone();
@@ -116,14 +112,11 @@ async fn durable_lookup_uses_its_own_status_and_completion_stream() {
             get(move || async move { Json(ready) }),
         )
         .route(
-            "/prefix/v1/completions",
-            get(move |axum::extract::Query(cursor): axum::extract::Query<Cursor>| async move {
-                assert_eq!(cursor.stream_id, Some(stream));
-                assert_eq!(cursor.after, Some(1));
-                Json(json!({
-                    "stream_id":stream,"head":2,"next":2,
-                    "completions":[{"seq":2,"result":completed}]
-                }))
+            "/prefix/v1/exchange",
+            post(move |headers: HeaderMap,Json(input): Json<serde_json::Value>| async move {
+                assert!(!headers.contains_key(header::AUTHORIZATION));
+                assert_eq!(input["receipts"],json!([id,missing]));
+                Json(json!({"receipts":[{"status":200,"result":completed},{"status":404,"code":"request_not_found"}]}))
             }),
         )
         .route(
@@ -172,16 +165,10 @@ async fn durable_lookup_uses_its_own_status_and_completion_stream() {
     ));
     assert!(result.candidates.is_empty());
     assert!(result.error_code.is_none());
-    let page = client
-        .completions(&Cursor {
-            stream_id: Some(stream),
-            after: Some(1),
-            limit: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!((page.stream_id, page.next, page.head), (stream, 2, 2));
-    assert_eq!(page.completions[0].result.entity_id, Some(record));
+    let results = client.lookup_results(&[id, missing]).await.unwrap();
+    assert_eq!(results[0].as_ref().unwrap().entity_id, Some(record));
+    assert!(results[1].is_none());
+    assert!(client.lookup_results(&[id; 65]).await.is_err());
     let Read::Found {
         value, fresh: true, ..
     } = client.record(record, None, None).await.unwrap()
@@ -204,11 +191,7 @@ async fn durable_lookup_uses_its_own_status_and_completion_stream() {
 async fn prefixed_redirects_and_invalid_responses() {
     let id = Uuid::from_u128(123);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::new(
-        &format!("http://{}/prefix", listener.local_addr().unwrap()),
-        "synthetic-token",
-    )
-    .unwrap();
+    let client = Client::new(&format!("http://{}/prefix", listener.local_addr().unwrap())).unwrap();
     let app = Router::new()
         .route(
             &format!("/prefix/v1/catalog/{}", Uuid::from_u128(1)),
@@ -260,11 +243,7 @@ async fn linked_record_returns_a_provider_receipt_before_it_has_an_etag() {
     let record = Uuid::from_u128(221);
     let id = Uuid::from_u128(222);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::new(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        "test-token",
-    )
-    .unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let app = Router::new()
         .route(
             &format!("/v1/catalog/{record}"),
@@ -330,7 +309,7 @@ async fn too_many_requests_hold_all_of_them_and_lose_none() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let person = Client::new(&base, "synthetic-crowd").unwrap();
+    let person = Client::new(&base).unwrap();
     let client = person.clone().background();
     let search = heya_metadata_client::api::Search {
         q: "Quiet Harbour".into(),

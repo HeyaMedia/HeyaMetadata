@@ -19,13 +19,23 @@ mod stats;
 mod storage;
 mod terms;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
-use axum::serve::{ListenerExt, TapIo};
+use axum::{Router, body::Body, extract::ConnectInfo, serve::Listener};
 use clap::Parser;
 use cli::{Cli, Command};
-use tokio::net::{TcpListener, TcpStream};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::{net::TcpListener, sync::Semaphore};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tower::ServiceExt;
+use tower_http::timeout::TimeoutBody;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");
@@ -189,14 +199,135 @@ async fn shutdown() {
     tracing::info!("draining active requests and jobs");
 }
 
-/// Send the end of an answer at once, and not when the caller has confirmed
-/// what came before it.
-fn at_once(socket: TcpListener) -> TapIo<TcpListener, fn(&mut TcpStream)> {
-    socket.tap_io(|stream| {
+/// Timeout between requests and while reading request headers.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle timeout between chunks of a request body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent connections across one listener, and per address (generous for
+/// shared NATs and proxies).
+const MAX_CONNECTIONS: usize = 2048;
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 256;
+
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) >> 64 << 64)),
+        v4 => v4,
+    }
+}
+
+struct ConnectionLimits {
+    total: Semaphore,
+    per_address: Mutex<HashMap<IpAddr, usize>>,
+    max_per_address: usize,
+}
+
+impl ConnectionLimits {
+    fn new(total: usize, max_per_address: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total: Semaphore::new(total),
+            per_address: Mutex::new(HashMap::new()),
+            max_per_address,
+        })
+    }
+
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionPermit> {
+        let _total = self.total.try_acquire().ok()?;
+        let key = peer_key(ip);
+        let mut map = self
+            .per_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = map.entry(key).or_default();
+        if *count >= self.max_per_address {
+            return None;
+        }
+        *count += 1;
+        drop(map);
+        // Transfer permit ownership safely by forgetting the borrowed guard and
+        // adding a permit back on drop.
+        std::mem::forget(_total);
+        Some(ConnectionPermit {
+            limits: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+struct ConnectionPermit {
+    limits: Arc<ConnectionLimits>,
+    key: IpAddr,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut map = self
+            .limits
+            .per_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+        drop(map);
+        self.limits.total.add_permits(1);
+    }
+}
+
+async fn serve_http(
+    mut socket: TcpListener,
+    app: Router,
+    stop: CancellationToken,
+    header_timeout: Duration,
+    body_timeout: Duration,
+) {
+    let limits = ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_ADDRESS);
+    let active = TaskTracker::new();
+    loop {
+        let (stream, address) = tokio::select! {
+            () = stop.cancelled() => break,
+            next = Listener::accept(&mut socket) => next,
+        };
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "could not send without a delay");
         }
-    })
+        let Some(permit) = limits.admit(address.ip()) else {
+            tracing::debug!("refused connection over limit");
+            drop(stream);
+            continue;
+        };
+        let (app, stop) = (app.clone(), stop.clone());
+        active.spawn(async move {
+            let _permit = permit;
+            let service = service_fn(move |request: axum::http::Request<Incoming>| {
+                let mut request =
+                    request.map(|body| Body::new(TimeoutBody::new(body_timeout, body)));
+                request.extensions_mut().insert(ConnectInfo(address));
+                app.clone().oneshot(request)
+            });
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            let mut conn = std::pin::pin!(conn);
+            let done = tokio::select! {
+                done = conn.as_mut() => done,
+                () = stop.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(error) = done {
+                tracing::debug!(%error, "a connection broke off");
+            }
+        });
+    }
+    drop(socket);
+    active.close();
+    active.wait().await;
 }
 
 async fn roles(
@@ -205,7 +336,7 @@ async fn roles(
     worker: bool,
     cron: bool,
 ) -> Result<()> {
-    let stop = tokio_util::sync::CancellationToken::new();
+    let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
     if let Some((listen, musicbrainz, public)) = http {
         let socket = TcpListener::bind(listen)
@@ -219,16 +350,11 @@ async fn roles(
         let router = http::router(pool.clone(), reader)?;
         tokio::spawn(http::warm(pool.clone()));
         tokio::spawn(http::follow_releases());
+        tokio::spawn(limits::forget());
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
-        let done = stop.clone().cancelled_owned();
+        let done = stop.clone();
         tasks.spawn(async move {
-            // The peer address tells the operator at the server from visitors.
-            axum::serve(
-                at_once(socket),
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(done)
-            .await?;
+            serve_http(socket, router, done, HEADER_TIMEOUT, BODY_TIMEOUT).await;
             Ok(())
         });
         if let Some(listen) = musicbrainz {
@@ -237,11 +363,9 @@ async fn roles(
                 .context("bind the listener of the MusicBrainz API")?;
             let router = musicbrainz::api::router(db::reader(musicbrainz::api::CONNECTIONS)?);
             tracing::info!(listen=%socket.local_addr()?,"answering the MusicBrainz API");
-            let done = stop.clone().cancelled_owned();
+            let done = stop.clone();
             tasks.spawn(async move {
-                axum::serve(at_once(socket), router)
-                    .with_graceful_shutdown(done)
-                    .await?;
+                serve_http(socket, router, done, HEADER_TIMEOUT, BODY_TIMEOUT).await;
                 Ok(())
             });
         }
@@ -261,4 +385,49 @@ async fn roles(
         joined??;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn connection_limits_cap_per_address_and_total() {
+        let limits = ConnectionLimits::new(3, 2);
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let b: IpAddr = "198.51.100.2".parse().unwrap();
+        let p1 = limits.admit(a).unwrap();
+        let p2 = limits.admit(a).unwrap();
+        assert!(limits.admit(a).is_none(), "per-address limit reached");
+        let p3 = limits.admit(b).unwrap();
+        assert!(limits.admit(b).is_none(), "global limit reached");
+        drop(p1);
+        assert!(limits.admit(a).is_some(), "slot freed on drop");
+        drop((p2, p3));
+    }
+
+    #[tokio::test]
+    async fn silent_connection_closes_after_header_timeout() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(serve_http(
+            socket,
+            app,
+            stop.clone(),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("server must close silent client")
+            .unwrap();
+        assert_eq!(read, 0);
+        stop.cancel();
+        server.await.unwrap();
+    }
 }

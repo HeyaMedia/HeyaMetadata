@@ -31,7 +31,7 @@ use aide::{
 use axum::{
     Json, Router,
     extract::{MatchedPath, Request, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -106,7 +106,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
                     scheme: "bearer".into(),
                     bearer_format: None,
                     description: Some(
-                        "One token for each installation. An installation makes it itself: `open_` and 64 random hexadecimal digits. The service knows it from its first use. An operator can also give one out with client add.".into(),
+                        "Only older clients reading their completion feed need a token.".into(),
                     ),
                     extensions: Default::default(),
                 },
@@ -355,6 +355,10 @@ async fn access_log(request: Request, next: Next) -> Response {
             .entry("retry-after")
             .or_insert(HeaderValue::from_static("10"));
     }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
         .headers_mut()
         .insert("x-request-id", id.parse().unwrap());
@@ -397,6 +401,11 @@ mod tests {
                 if docs { DOCS } else { "private, no-store" },
                 "{path}"
             );
+            assert_eq!(
+                res.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "{path}"
+            );
             let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
             assert!(!body.is_empty());
             if path == "/openapi.json" {
@@ -405,5 +414,24 @@ mod tests {
                 assert!(spec["paths"]["/health/ready"]["get"]["responses"]["503"].is_object());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn share_deezer_requires_same_site_action_header() {
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
+        let app = router(pool, None).unwrap();
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/share/{}/deezer", Uuid::new_v4()))
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::USER_AGENT, "Googlebot/2.1")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            res.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
     }
 }

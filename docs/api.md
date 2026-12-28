@@ -4,18 +4,13 @@ This reference describes the HTTP API of Heya Metadata and the website that come
 
 [Setup](../README.md#get-it-running) · [Interactive API](http://127.0.0.1:3071/docs) · [OpenAPI JSON](http://127.0.0.1:3071/openapi.json) · [Lookup tests](../tests/service/lookups.rs)
 
-[Library lookups](#library-lookups) · [Event feeds](#two-feeds-two-cursors) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Reach check](#check-an-address-from-outside) · [Catalog website](#catalog-website)
+[Library lookups](#library-lookups) · [Event feeds](#results-and-catalog-changes) · [Discovery](#discovery-and-enrichment) · [Languages](#languages) · [Recommendations](#recommendations-and-artist-connections) · [TV and anime](#tv-and-anime) · [Music](#artists-and-releases) · [Reach check](#check-an-address-from-outside) · [Catalog website](#catalog-website)
 
 The links to `127.0.0.1` open the pages of a service on your computer.
 
-### Open reads and own lookups
+### Access
 
-Nobody signs up. What a route needs depends on what it answers:
-
-- **Open, without a token:** all reads of the catalog, such as records, search, documents, genres, studios, suggestions and changes. A search without a token asks the providers only a few times a minute. After that it answers from saved records, with `X-Heya-Search: unavailable`.
-- **With an identity:** what belongs to one installation. These are `/v1/lookups`, `/v1/completions`, `/v1/limits`, `/v1/requests`, `/v1/discoveries`, `/v1/resolutions`, both `ensure` routes and `/v1/catalog/{id}/editions/search`. `POST /v1/exchange` needs one for `lookups`, `receipts` and `store_searches` only.
-
-An installation makes its identity itself: `open_` and 64 random hexadecimal digits in lower case. Send it as `Authorization: Bearer <identity>` and keep it. The service knows it from its first use, and stores a hash of it and nothing about the caller. A token that an operator [gave out](../README.md#connect-a-heya-server) works the same way and goes first at the providers.
+No sign-up or token is needed. Anyone with a receipt ID may read its result. Keep these random IDs private. Ask for up to 64 at once with `POST /v1/exchange` and `{"receipts":["…","…"]}`. Answers come in request order. Repeat the original question for each `404 request_not_found`.
 
 Answers to open `GET` routes say in `Cache-Control` how long you can keep them. A record that is not known yet holds for one minute.
 
@@ -53,7 +48,7 @@ sequenceDiagram
         alt Usable verified identity
             M->>DB: Commit the answer, the record, events and optional work
             Note over Q,DB: Deezer is ready. MusicBrainz can wait.
-            H->>M: GET /v1/completions or /v1/lookups/asdf1234
+            H->>M: POST /v1/exchange or /v1/lookups/asdf1234
             M-->>H: asdf1234 ready · entity fdsa1234
             H->>H: Bind fdsa1234 and schedule a durable read
             H->>M: GET /v1/catalog/fdsa1234
@@ -73,7 +68,7 @@ sequenceDiagram
 
 A media server that matches a library uses two calls. It asks in batches, and it reads complete documents.
 
-1. `POST /v1/exchange` takes up to 64 `lookups`, 64 `receipts`, 32 `searches` of saved records, 64 `records` and 50 `editions`. The answers come in the same order, each with the `status` it would have had by itself. A pending lookup gives a request ID. Watch `GET /v1/completions` for it.
+1. `POST /v1/exchange` takes up to 64 `lookups`, 64 `receipts`, 32 `searches` of saved records, 64 `records` and 50 `editions`. The answers come in the same order, each with the `status` it would have had by itself. A pending lookup gives a request ID. Send the IDs in `receipts` on the next exchange.
 2. Every record that was found comes with a `document` address: `id`, `language` and `version`. Read it with one `GET /v1/documents/{language}/{id}/{version}`.
 
 A document holds everything below its record, with all links: an artist with all albums, editions and songs, or a series with all seasons and episodes. An album of another artist, and every album of a very large artist such as Various Artists, has its own document. So has a song that is in none of these.
@@ -127,10 +122,10 @@ Keep local artwork, chapter IDs and progress independent of catalog revisions.
 }
 ```
 
-- `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. Changing the body under that key returns `409 idempotency_conflict`. Keys, outcomes and private events are retained for 30 days after completion.
+- `202 pending` returns the private `request_id`, status `Location` and `Retry-After`. Retry a lost POST with the same body and key. The service can share a pending question across retries. Finished results expire after 24 hours.
 - `200` returns a terminal `ready`, `needs_selection`, `no_match` or `failed`. Only `ready` binds an entity. All supplied ID claims must agree. Keep the existing binding on an inconclusive rescan.
 - A name such as `{"kind":"person","query":"Alex"}` checks saved records first. A name alone never establishes identity. Without one that agrees on name, year, artist and length, the search continues at TMDB or MusicBrainz. A recording can then continue at the [store fallback](#recording-text-lookups-and-store-songs). Results are kept, so a later search finds them without a provider. The field `upstream` of older callers has no effect.
-- To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a hit's `id` or `candidate` for an installation-private provider token. An `id` without a saved record fetches it first. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
+- To confirm a choice, send a fresh `key`, the chosen kind and language in `evidence`, and one selection field at the top level. Use `entity_id` for a hit's `id` or `candidate` for a provider candidate ID. An `id` without a saved record fetches it first. Repeat the requested sections. Tokens expire after 15 minutes or earlier if the source expires. Repeat the search with a new key if necessary.
 - One verified source can satisfy the lookup. Heya schedules all missing sections supported by the configured providers and verified IDs. You can also name any distinct sections for this kind. Explicit requests wait up to one hour for prerequisites and capacity. A failed enrichment preserves the previous snapshot.
 - Save the binding and a durable read task together. Always read the current entity on first binding in case its first change arrived before the request finished.
 
@@ -166,16 +161,15 @@ sequenceDiagram
 
 The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` and an optional redirect target. `language` is always `und`: a change covers every language. `action` is `upsert`, `redirect` or `delete`. It never includes a client's request ID, query or file path. Another server that already uses Ado can pick up the new revision even if it never requested this enrichment.
 
-## Two feeds, two cursors
+## Results and catalog changes
 
 | Feed | Scope | When Heya reads it | Recovery after `409 reset_cursor` |
 | --- | --- | --- | --- |
-| `GET /v1/completions` | One installation. One event per asynchronous terminal result, including misses, choices and failures. Synchronous results return directly. | While requests are pending, every 30 seconds, or every 5 while many are | Capture a new head, check outstanding request IDs via `GET /v1/lookups/{request_id}`, resume after that head. A missing receipt is parked as `request_expired`. |
-| `GET /v1/changes` | All authenticated installations. Published entity revisions, redirects and deletions. | At startup, then every 10–15 minutes with jitter | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
+| `GET /v1/changes` | Everyone. Published entity revisions, redirects and deletions. | At startup, then every 10–15 minutes with jitter | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
 
-Both feeds accept `?stream_id=…&after=…&limit=…` and return `stream_id`, `head` and `next`. Start without a cursor. Save the stream ID and `next` only after committing that page's effects or refresh tasks. Use `next` as `after` until it reaches `head`. Each feed has its own cursor. Page sizes range from 1 to 500.
+The change feed accepts `?stream_id=…&after=…&limit=…` and returns `stream_id`, `head` and `next`. Start without a cursor. Save the stream ID and `next` only after committing that page's effects or refresh tasks. Use `next` as `after` until it reaches `head`. Page sizes range from 1 to 500.
 
-Completed private lookups expire after 30 days. The shared feed retains at least 90 days. A stale cursor returns `409 reset_cursor`. Reconcile all tracked locales on a reset. Follow `308` for merged IDs and `410` for retirements. Preserve local overrides.
+Lookup results expire after 24 hours. The shared feed retains at least 90 days. A stale cursor returns `409 reset_cursor`. Reconcile all tracked locales on a reset. Follow `308` for merged IDs and `410` for retirements. Preserve local overrides.
 
 Use `POST /v1/batch` to reconcile known items on first sync or after a reset. It preserves request order and returns `changed`, `unchanged`, `unknown`, `redirect` or `deleted`. Fetch changed records separately. In this example the client prefers Danish and previously saved English.
 
@@ -185,7 +179,7 @@ Use `POST /v1/batch` to reconcile known items on first sync or after a reset. It
 
 ## Run the Heya consumer
 
-This example uses the separate `heya` media server CLI. Migrate its own database with `heya migrate` first. Use a separate installation token per Heya server. Set `HEYA_METADATA_TOKEN` on the Heya worker or sync command. Set `HEYA_METADATA_URL` to override the default root `http://127.0.0.1:3071`. The first successful connection binds the Heya database to that root.
+This example uses the separate `heya` media server CLI. Migrate its own database with `heya migrate` first. Set `HEYA_METADATA_URL` to override the default root `http://127.0.0.1:3071`. The first successful connection binds the Heya database to that root.
 
 ```sh
 printf '%s\n' '{"kind":"artist","ids":{"deezer":"155448802"}}' |
@@ -319,16 +313,14 @@ If admission is full, the API returns `429`. A paused provider returns `503`.
 
 ### Limits
 
-| Limit of one installation | Value |
+| Limit per address | Value |
 | --- | ---: |
 | Provider requests that its open lookups wait for (queue limit) | 100 |
 | Requests in progress at once (request limit) | 64 |
 | Requests that it starts in a minute | 12,000 |
 | Requests to `heya.media` from one address, without those that a cache answers | 300 in 10 seconds |
 
-Without a token from the operator, an address counts as one installation for the requests.
-
-All installations with their own identity together may have 500 provider requests outstanding, and each always has at least 5 places. Those with a token from the operator have 500 more. At each provider the installations take turns.
+Limits and provider turns use the network address, grouped by /64 for IPv6. The service forgets addresses after a few minutes. The shared queue has 500 places, with at least five available to each address.
 
 A lookup needs no place in the queue when stored data or a waiting request answers it.
 Some providers start less than one request every two seconds. Lookups that wait only for them take no place until 1,000 of them wait.
@@ -352,9 +344,9 @@ Previous misses and failed requests follow the refresh and retry rules.
 - A series that was asked for the first time comes before its episodes do. Its record then has `filling: true`. Read it again after a minute, without `If-None-Match`.
 - `GET /v1/catalog/{id}?view=head` has the same shape and answers sooner. It leaves out counts, watch offers, homepage, releases, broadcast, network and season order, and gives the first picture of each category. Show it first, and read the whole record or its links at the same time.
 - `X-Heya-Freshness` describes the known source rows for that answer. `GET /v1/catalog/{id}/sources` shows each source with its state, error, attempts, freshness and the hash of its answer. Sections never requested are absent. A failed enrichment leaves the last good revision readable.
-- `POST /v1/requests/batch` checks 1–32 provider receipts in a single read. Send a JSON array of request UUIDs. The response maps each known UUID to the same status as `GET /v1/requests/{request_id}`. Expired IDs and receipts belonging to another installation are omitted. Checking status never starts a fetch.
+- `POST /v1/requests/batch` checks 1–32 provider receipts in a single read. Send a JSON array of request UUIDs. The response maps each known UUID to the same status as `GET /v1/requests/{request_id}`. Expired and unknown IDs are omitted. Checking status never starts a fetch.
 - `POST /v1/catalog/{id}/ensure?section=...` selects one provider resource. The default is `detail`. Missing applicable IDs give 400. A failed budget returns 409, saturated admission 429, and paused admission 503. Poll `GET /v1/requests/{request_id}` for queued work.
-- These provider receipts expire on the next generation, revocation or cleanup after 30 days. Durable lookup outcomes have their own 30-day window.
+- The service cleans up finished receipts after 24 hours.
 - `GET /v1/catalog/{id}/links` accepts `relation`, `offset`, `limit` up to 100, `order`, `season`, `number` and `language`. Follow `next` while the page revision stays constant. A referenced ID can be a stub. Pass its provider reference to discovery to load detail explicitly. A filtered order can return multiple placements.
 
 The source-specific movie routes `/v1/movies/tmdb/{id}` and `/v1/movies/tmdb/{id}/ensure` have their own revisions. Use the catalog revision for synchronization.

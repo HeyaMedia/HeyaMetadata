@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,7 +9,6 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, ValueEnum};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::Url;
 use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
@@ -143,7 +141,6 @@ impl Launch {
         let heyarr = args.service == Service::Heyarr;
         let shared = combined && args.service != Service::Backend && !heyarr && !args.worker;
         let (manifest_root, packages, name) = if args.service == Service::Backend {
-            local_backend(&mut app_env)?;
             let backend = root.join("backend");
             let vendor = backend.join("vendor/metadata");
             (
@@ -309,47 +306,6 @@ impl Launch {
 
 fn home() -> Result<PathBuf> {
     env::home_dir().context("Could not find the home directory")
-}
-
-fn local_backend(config: &mut Environment) -> Result<()> {
-    let Some(database) = config
-        .get(std::ffi::OsStr::new("HEYA_DATABASE_URL"))
-        .and_then(|value| value.to_str())
-        .and_then(|value| Url::parse(value).ok())
-    else {
-        return Ok(());
-    };
-    if (database.host_str(), database.port(), database.path())
-        != (Some("127.0.0.1"), Some(5470), "/heya")
-    {
-        return Ok(());
-    }
-    let origin = config
-        .get(std::ffi::OsStr::new("HEYA_METADATA_URL"))
-        .and_then(|value| value.to_str())
-        .unwrap_or("http://127.0.0.1:3071");
-    if config.contains_key(std::ffi::OsStr::new("HEYA_METADATA_TOKEN"))
-        || origin.trim_end_matches('/') != "http://127.0.0.1:3071"
-    {
-        return Ok(());
-    }
-    let token = home()?.join(".config/heya/metadata-local.token");
-    match fs::metadata(&token) {
-        Ok(file) if file.is_file() => {
-            ensure!(
-                file.permissions().mode() & 0o077 == 0,
-                "Set permissions on the local metadata token to 0600."
-            );
-            config.insert(
-                "HEYA_METADATA_TOKEN".into(),
-                fs::read_to_string(token)?.trim().into(),
-            );
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
 }
 
 /// Where the shared service is. This belongs to the person who runs it, so it

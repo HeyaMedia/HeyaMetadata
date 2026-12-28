@@ -236,7 +236,7 @@ fn open(op: TransformOperation<'_>) -> TransformOperation<'_> {
     shared::open("Catalog", op)
 }
 fn own(op: TransformOperation<'_>) -> TransformOperation<'_> {
-    shared::authenticated("Catalog", op)
+    shared::open("Catalog", op)
 }
 fn decision(op: TransformOperation<'_>) -> TransformOperation<'_> {
     own(op)
@@ -478,7 +478,7 @@ async fn detail(
 /// Whether a read may go on. That of a record which is only a name so far asks
 /// a provider for the rest.
 pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result<bool, ApiError> {
-    if !reader.actor.is_nil() {
+    if crate::clients::legacy(reader.actor).is_some() {
         return Ok(true);
     }
     let found = catalog::access::find(pool, id, false)
@@ -497,7 +497,7 @@ async fn bulk(
         return Err(invalid());
     }
     let lang = lookup::read_locale(input.language.as_deref()).ok_or_else(invalid)?;
-    let roots = (input.queue_missing && !reader.actor.is_nil()).then(|| input.ids.clone());
+    let roots = input.queue_missing.then(|| input.ids.clone());
     let mut page = catalog::bulk::read(&pool, input, lang)
         .await
         .map_err(ApiError::unavailable)?;

@@ -78,17 +78,13 @@ pub async fn get(pool: &PgPool, key: &Key) -> Result<Option<(Snapshot, bool)>> {
     )))
 }
 
-pub async fn progress(pool: &PgPool, client: Uuid, request: Uuid) -> Result<Option<Progress>> {
-    Ok(progress_batch(pool, client, &[request])
-        .await?
-        .remove(&request))
+pub async fn progress(pool: &PgPool, request: Uuid) -> Result<Option<Progress>> {
+    Ok(progress_batch(pool, &[request]).await?.remove(&request))
 }
 
-/// Resolve private receipts together. An unknown ID and a receipt issued to
-/// another installation are both absent from the result.
+/// Resolve lookup receipts together by their random IDs.
 pub async fn progress_batch(
     pool: &PgPool,
-    client: Uuid,
     requests: &[Uuid],
 ) -> Result<std::collections::BTreeMap<Uuid, Progress>> {
     #[derive(sqlx::FromRow)]
@@ -110,10 +106,9 @@ pub async fn progress_batch(
          LEFT JOIN lookup_sections w ON w.lookup_id=l.id
          LEFT JOIN sources s ON s.id=w.source_id
          LEFT JOIN items i ON i.id=l.item_id
-         WHERE l.client_id=$1 AND l.id=ANY($2)
+         WHERE l.id=ANY($1)
          GROUP BY l.id,i.uuid",
     )
-    .bind(client)
     .bind(requests)
     .fetch_all(pool)
     .await?;
@@ -155,7 +150,7 @@ pub async fn ensure(pool: &PgPool, caller: Uuid, key: &Key, retry: bool) -> Resu
 }
 
 /// Ask for one source. `owner` is the public ID of the item that it describes.
-/// A nil caller is the service itself and gets no receipt.
+/// An internal caller is the service itself and gets no receipt.
 pub async fn admit(
     pool: &PgPool,
     caller: Uuid,
@@ -225,5 +220,6 @@ pub async fn admit(
         crate::catalog::flows::receipt(&mut tx, caller, key, source).await?
     };
     tx.commit().await?;
+    crate::limits::remember_pending(request_id);
     Ok(Admission::Pending(Receipt { request_id }))
 }

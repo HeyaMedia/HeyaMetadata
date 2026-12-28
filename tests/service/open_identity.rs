@@ -1,11 +1,10 @@
-//! Reads are open to everybody. An installation makes its identity itself.
+//! Compatibility while existing servers still read their completion feed.
 
 use reqwest::{Method, header};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::fixtures::Movies;
-use super::support::{Postgres, Service, eventually};
+use super::support::{Postgres, Service};
 
 const ADA: &str = "00000000-0000-4000-8000-0000000000a1";
 const BEA: &str = "00000000-0000-4000-8000-0000000000a2";
@@ -20,14 +19,10 @@ fn film(id: usize) -> Value {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
-async fn reads_are_open_and_an_installation_names_itself() {
+async fn existing_clients_keep_their_feed_without_registering_new_servers() {
     let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
-    let stub = Movies::start().await;
-    let mut service = Service::metadata(db.url());
-    service
-        .settings
-        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
     let given = service.cli(&["client", "add", "own"]).await;
     let given = given.trim();
@@ -93,70 +88,47 @@ async fn reads_are_open_and_an_installation_names_itself() {
     let (status, _, body) = ask(Method::POST, "/v1/exchange", None, Some(records)).await;
     assert_eq!(status, 200, "{body}");
 
-    // What belongs to one installation needs to know which it is.
-    for token in [None, Some("heya_made_up"), Some("open_short")] {
-        for path in ["/v1/limits", "/v1/completions"] {
-            assert_eq!(ask(Method::GET, path, token, None).await.0, 401, "{path}");
-        }
-        let receipts = json!({"receipts":[ADA]});
-        for (path, body) in [("/v1/lookups", film(1)), ("/v1/exchange", receipts)] {
-            assert_eq!(
-                ask(Method::POST, path, token, Some(body)).await.0,
-                401,
-                "{path}"
-            );
-        }
-    }
-    assert_eq!(db.sql("SELECT count(*) FROM clients").await.trim(), "1");
-
-    // A new installation is known from its first lookup, and only by that.
-    let (one, two) = (identity('a'), identity('b'));
-    let (status, keep, body) = ask(Method::POST, "/v1/lookups", Some(&one), Some(film(603))).await;
+    assert_eq!(ask(Method::GET, "/v1/completions", None, None).await.0, 401);
     assert_eq!(
-        (status, keep.as_str()),
-        (202, "private, no-store"),
-        "{body}"
+        ask(Method::GET, "/v1/completions", Some(given), None)
+            .await
+            .0,
+        200
     );
+    let (status, _, body) = ask(Method::POST, "/v1/lookups", Some(given), Some(film(603))).await;
+    assert_eq!(status, 202, "{body}");
     let receipt: Value = serde_json::from_str(&body).unwrap();
     let path = format!("/v1/lookups/{}", receipt["request_id"].as_str().unwrap());
-    assert_eq!(ask(Method::GET, &path, Some(&one), None).await.0, 200);
-    for other in [two.as_str(), given] {
-        assert_eq!(ask(Method::GET, &path, Some(other), None).await.0, 404);
+    assert_eq!(ask(Method::GET, &path, None, None).await.0, 200);
+    assert_eq!(ask(Method::GET, "/v1/limits", None, None).await.0, 200);
+    for id in 1..=8 {
+        let own = identity(char::from_digit(id, 16).unwrap());
+        assert_eq!(
+            ask(
+                Method::POST,
+                "/v1/lookups",
+                Some(&own),
+                Some(film(id as usize))
+            )
+            .await
+            .0,
+            202
+        );
     }
-    let known = db
-        .sql("SELECT count(*) FROM clients WHERE open AND name ~ '^open [0-9a-f]{32}$'")
-        .await;
-    assert_eq!(known.trim(), "2");
-
-    // However much strangers have waiting, the given token has its places.
-    for id in 1..=20 {
-        ask(Method::POST, "/v1/lookups", Some(&one), Some(film(id))).await;
-    }
+    assert_eq!(db.sql("SELECT count(*) FROM clients").await.trim(), "1");
     db.sql(
-        "INSERT INTO lookups(client_id,kind,checksum,state)
-         SELECT c.id,'movie','','pending' FROM clients c,generate_series(1,600)
-         WHERE c.id=(SELECT client_id FROM lookups LIMIT 1)",
+        "INSERT INTO lookups(kind,checksum,state)
+        SELECT 'movie','','pending' FROM generate_series(1,600)",
     )
     .await;
-    let own = ask(Method::POST, "/v1/lookups", Some(given), Some(film(41))).await;
-    assert_eq!(own.0, 202, "{}", own.2);
-    let few = ask(Method::POST, "/v1/lookups", Some(&two), Some(film(42))).await;
-    assert_eq!(few.0, 202, "{}", few.2);
-    let full = ask(Method::POST, "/v1/lookups", Some(&one), Some(film(43))).await;
-    assert_eq!(full.0, 429, "{}", full.2);
-    db.sql("DELETE FROM lookups WHERE checksum=''").await;
-
-    // The provider is asked for everybody in turn.
-    for id in [41, 42] {
-        stub.reply(id, 200, json!({"title": format!("Film {id}")}));
+    // Rotation of bearer text cannot buy another turn at the same address.
+    for token in [None, Some(given), Some(identity('e').as_str())] {
+        assert_eq!(
+            ask(Method::POST, "/v1/lookups", token, Some(film(43)))
+                .await
+                .0,
+            429
+        );
     }
-    let worker = service.start("worker").await;
-    eventually("the two others", async || {
-        (stub.calls(41, "en-US") >= 1 && stub.calls(42, "en-US") >= 1).then_some(())
-    })
-    .await;
-    let before = (1..=20).filter(|id| stub.calls(*id, "en-US") > 0).count();
-    assert!(before < 12, "{before} of the long queue went first");
-    worker.stop().await;
     running.stop().await;
 }
