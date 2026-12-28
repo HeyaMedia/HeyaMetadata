@@ -13,6 +13,7 @@ album links[artist_credit].image_source
 album links[artist_credit].image_thumbnail
 album links[artist_credit].position
 album links[artist_credit].relation
+album links[artist_credit].source
 album links[artist_credit].target.kind
 album links[artist_credit].target.scheme
 album links[artist_credit].target.value
@@ -30,6 +31,7 @@ album links[release].image_source
 album links[release].image_thumbnail
 album links[release].relation
 album links[release].release_type
+album links[release].source
 album links[release].target.kind
 album links[release].target.scheme
 album links[release].target.value
@@ -370,6 +372,7 @@ artist links[release_group].image_source
 artist links[release_group].image_thumbnail
 artist links[release_group].relation
 artist links[release_group].release_type
+artist links[release_group].source
 artist links[release_group].target.kind
 artist links[release_group].target.scheme
 artist links[release_group].target.value
@@ -811,6 +814,7 @@ release links[artist_credit].image_source
 release links[artist_credit].image_thumbnail
 release links[artist_credit].position
 release links[artist_credit].relation
+release links[artist_credit].source
 release links[artist_credit].target.kind
 release links[artist_credit].target.scheme
 release links[artist_credit].target.value
@@ -844,6 +848,7 @@ release links[release_group].image_source
 release links[release_group].image_thumbnail
 release links[release_group].relation
 release links[release_group].release_type
+release links[release_group].source
 release links[release_group].target.kind
 release links[release_group].target.scheme
 release links[release_group].target.value
@@ -863,6 +868,7 @@ release links[track].image_thumbnail
 release links[track].medium
 release links[track].position
 release links[track].relation
+release links[track].source
 release links[track].target.kind
 release links[track].target.scheme
 release links[track].target.value
@@ -1201,6 +1207,7 @@ song links[artist_credit].image_source
 song links[artist_credit].image_thumbnail
 song links[artist_credit].position
 song links[artist_credit].relation
+song links[artist_credit].source
 song links[artist_credit].target.kind
 song links[artist_credit].target.scheme
 song links[artist_credit].target.value
@@ -1218,6 +1225,7 @@ song links[release].image_source
 song links[release].image_thumbnail
 song links[release].relation
 song links[release].release_type
+song links[release].source
 song links[release].target.kind
 song links[release].target.scheme
 song links[release].target.value

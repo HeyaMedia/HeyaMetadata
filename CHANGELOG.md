@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.48 (2026-12-28)
+
+This version has the content of 0.1.47, which got no image.
+
 ## 0.1.47 (2026-12-28)
 
 ### Added
