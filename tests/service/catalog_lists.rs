@@ -402,8 +402,15 @@ async fn genres_count_their_titles_and_list_the_newest_first() {
              WHERE g.name IN ('Seafaring','harbour jazz');",
     )
     .await;
+    db.sql("INSERT INTO songs(item_id,explicit) SELECT id,'explicit' FROM items WHERE kind='song'")
+        .await;
+    let token = service.cli(&["client", "add", "lists"]).await;
     let running = service.start("serve").await;
     let api = running.api();
+    let [album, song] = [5, 7].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
+    let asked = json!({"ids":[album, song]});
+    let explicit = api.post(&token, "/v1/catalog/explicit", &asked, 200).await;
+    assert_eq!(explicit, json!([song]));
     let titles = async |path: &str| {
         let body = api.get(path, 200).await.json();
         let names: Vec<String> = body["items"]

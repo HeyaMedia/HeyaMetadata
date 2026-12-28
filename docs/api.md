@@ -489,6 +489,12 @@ Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/genres` to read only their 
 The response is a list with the `id` and the `genres` of each known item. The names and their order are those of the full record.
 The service reads saved data only.
 
+### Explicit songs
+
+Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/explicit` to read which of them are explicit.
+The response is a list with the IDs of the songs that Deezer or Apple calls explicit. A song that is not in it is not explicit, or no shop says.
+The service reads saved data only.
+
 ### Related anime
 
 Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/anime-relations` to read which anime belong to them.

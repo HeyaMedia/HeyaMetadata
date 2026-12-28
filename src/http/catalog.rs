@@ -189,6 +189,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/catalog/explicit",
+            post_with(explicit, |op| {
+                open(op).id("catalogExplicit").summary("Read which songs are explicit")
+                    .description("Send 1 to 500 canonical IDs. Returns those of songs that a shop calls explicit. Reads saved data only and triggers no enrichment.")
+                    .response::<200, Json<Vec<Uuid>>>()
+            }),
+        )
+        .api_route(
             "/v1/catalog/credits",
             post_with(credits, |op| {
                 open(op).id("musicCredits").summary("Read music credits")
@@ -539,6 +547,19 @@ async fn genres(
         return Err(invalid());
     }
     catalog::read::genres(&pool, &input.ids)
+        .await
+        .map_err(ApiError::unavailable)
+        .map(Json)
+}
+
+async fn explicit(
+    State(pool): State<PgPool>,
+    Json(input): Json<heya_metadata_api::GenreIds>,
+) -> Result<Json<Vec<Uuid>>, ApiError> {
+    if !(1..=500).contains(&input.ids.len()) {
+        return Err(invalid());
+    }
+    catalog::read::explicit(&pool, &input.ids)
         .await
         .map_err(ApiError::unavailable)
         .map(Json)

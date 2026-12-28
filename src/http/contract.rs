@@ -164,6 +164,7 @@ fn document(path: &str, op: &mut Operation) {
             "albumSeries" => Some(json!({"albums":[ID]})),
             "animeRelations" => Some(json!({"ids":[ID]})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
+            "catalogExplicit" => Some(json!({"ids":[ID]})),
             "reach" => {
                 Some(json!({"port":3070,"secret":"ab".repeat(32),"name":"heya.example.com"}))
             }
@@ -935,6 +936,7 @@ fn example(id: &str, status: u16) -> Option<Value> {
              "title":"Harbor Nights 2","date":"2027-01-09",
              "record":{"id":ID,"kind":"show","title":"Harbor Nights","season":2}}]}]),
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
+        "catalogExplicit" => json!([ID]),
         "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false,
             "leads_here":true,"secure":true}),
         "requestStatusBatch" => {
@@ -1115,6 +1117,7 @@ mod tests {
                         "array" if id == "albumSeries" => validate!(Vec<AlbumSeries>),
                         "array" if id == "animeRelations" => validate!(Vec<AnimeRelations>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
+                        "array" if id == "catalogExplicit" => validate!(Vec<uuid::Uuid>),
                         "ReachRequest" => validate!(crate::http::reach::Ask),
                         "Reach" => validate!(crate::http::reach::Reach),
                         "Problem" => validate!(Problem),

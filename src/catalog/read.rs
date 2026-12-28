@@ -792,6 +792,17 @@ fn genre_lists(found: Vec<GenreRow>, passed_over: bool) -> (Vec<String>, Vec<Str
 
 /// Only the genres of many items, as their records have them. An unknown ID is
 /// left out.
+/// Those of these items that are songs a shop calls explicit.
+pub(crate) async fn explicit(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT i.uuid FROM items i JOIN songs s ON s.item_id=i.id
+         WHERE i.uuid=ANY($1) AND s.explicit='explicit' ORDER BY i.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub(crate) async fn genres(
     pool: &PgPool,
     ids: &[Uuid],
