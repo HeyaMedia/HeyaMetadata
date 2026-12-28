@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.54 (2026-12-28)
+
 ### Changed
 
 - Wikipedia is always on, without a setting. It needs no key.
