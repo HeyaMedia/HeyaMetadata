@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.59 (2026-12-28)
+
 ### Added
 
 - `GET /v1/artists/{id}/news` gives the titles of **music news** about an artist, with the paper and the link. Two papers for now: Stereogum and Saving Country Music. Off until an operator shows it.
