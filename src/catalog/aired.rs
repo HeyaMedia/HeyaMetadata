@@ -67,9 +67,11 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
     let Some((section, series, body)) = kept else {
         return Ok(0);
     };
-    let Some(facts) = read(&section, &series, &body)? else {
+    let Some(mut facts) = read(&section, &series, &body)? else {
         return Ok(0);
     };
+    let newer = newer(tx, show, &series).await?;
+    renew(&mut facts.links, newer);
     let since = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400;
     let today = day("1970-01-01").unwrap_or_default() + since as i64;
     let all: BTreeSet<String> = facts
@@ -128,6 +130,64 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         filled += translated(tx, &pages).await?;
     }
     Ok(filled)
+}
+
+/// The episodes in the lists that were read after the series itself. A list is
+/// kept for its names in one language, but it also has each number and day.
+async fn newer(tx: &mut Tx<'_>, show: i32, series: &str) -> Result<Vec<Link>> {
+    let kept: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT s.section,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+         JOIN sources m ON m.item_id=s.item_id AND m.provider='tvdb' AND m.section=s.section
+           AND m.key=$3 AND s.checked_at>m.checked_at
+         WHERE s.item_id=$1 AND s.provider='tvdb' AND starts_with(s.key,$2)
+         ORDER BY s.checked_at,s.id",
+    )
+    .bind(show)
+    .bind(format!("{series}{}", super::translations::PART))
+    .bind(series)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut links = Vec::new();
+    for (section, body) in kept {
+        let body: serde_json::Value = serde_json::from_slice(&sources::unpack(&body)?)?;
+        let episodes = body["data"]["episodes"].as_array().into_iter().flatten();
+        links.extend(episodes.filter_map(|episode| {
+            let number = |field: &str| i32::try_from(episode[field].as_i64()?).ok();
+            super::tvdb::placement(
+                episode,
+                series,
+                number("seasonNumber")?,
+                number("number")?,
+                section == "anime",
+            )
+        }));
+    }
+    Ok(links)
+}
+
+/// A newer list adds episodes and says their present number and day. Names stay,
+/// as a list is in one language. A list has one page of many, so what it does
+/// not name is no less there.
+fn renew(links: &mut Vec<Link>, newer: Vec<Link>) {
+    for link in newer {
+        let Some(value) = link.target.as_ref().map(|target| target.value.clone()) else {
+            continue;
+        };
+        let held = links.iter_mut().find(|held| {
+            held.relation == "placement"
+                && held
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.value == value)
+        });
+        match held {
+            Some(held) => {
+                held.placements = link.placements;
+                held.date = link.date.or(held.date.take());
+            }
+            None => links.push(link),
+        }
+    }
 }
 
 /// How long after its day an announced episode can still be corrected. TVDB is

@@ -647,6 +647,24 @@ async fn an_announced_episode_follows_tvdb_until_it_airs() {
     let fourth = format!("{held}, 1/4 The Third 2999-01-08");
     assert_eq!(read(&list).await, fourth);
     assert_eq!(read(&[one]).await, held, "taken back");
+
+    // An episode list that was read after the series knows more than it.
+    let list = json!({"data": {"id": 7, "name": "A Show", "episodes": [
+        {"id": 73, "seriesId": 7, "seasonNumber": 1, "number": 3, "aired": "2999-01-15",
+         "name": "Third at Last"}]}});
+    answer(&db, "tvdb", "7/episodes/eng/0", &list.to_string()).await;
+    db.sql(
+        "UPDATE sources SET checked_at=now() WHERE key='7';
+         UPDATE sources SET checked_at=now()+interval '1 minute' WHERE key='7/episodes/eng/0';
+         UPDATE sources SET language_id=(SELECT id FROM terms WHERE code='eng' OR code='en' LIMIT 1)
+         WHERE key='7/episodes/eng/0'",
+    )
+    .await;
+    service.cli(&["reparse", "--provider", "tvdb"]).await;
+    let found = db
+        .sql("SELECT i.title||' '||i.date FROM items i JOIN episodes e ON e.item_id=i.id AND e.number=3")
+        .await;
+    assert_eq!(found, "Third at Last 2999-01-15");
 }
 
 /// AniDB's episode holds the place, and TMDB's stands beside the season. As one
