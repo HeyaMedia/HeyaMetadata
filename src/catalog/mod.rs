@@ -6,6 +6,7 @@ pub(crate) mod album_series;
 pub mod anime;
 pub(crate) mod anime_relations;
 pub mod anime_sources;
+mod annotation;
 pub(crate) mod artist_join;
 mod biography;
 mod books;

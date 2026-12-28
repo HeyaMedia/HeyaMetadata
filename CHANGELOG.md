@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- **Texts from MusicBrainz** show without their wiki markup: links read as their name, and bold and italics lose their signs.
+
 ## 0.1.61 (2026-12-28)
 
 ### Fixed

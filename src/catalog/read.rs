@@ -1305,7 +1305,12 @@ async fn read(
                 language: d.language.clone(),
                 rule: "provider_text".into(),
             });
-        let overview = told.map(|d| d.text.clone());
+        let overview = told
+            .map(|d| match d.provider.as_str() {
+                "musicbrainz" => super::annotation::plain(&d.text),
+                _ => d.text.clone(),
+            })
+            .filter(|text| !text.is_empty());
         let tagline = text(&["tagline"]).map(|d| d.text.clone());
         let original_title = original.map(|t| t.title.clone());
         let mut aliases: BTreeSet<String> = names.iter().map(|t| t.title.clone()).collect();

@@ -459,7 +459,8 @@ pub fn normalize(key: &SourceKey, v: &Value) -> Option<Facts> {
     };
     f.ids.insert("musicbrainz".into(), key.external.clone());
     if let Some(value) = text(&v["annotation"]) {
-        f.descriptions.insert("und".into(), value);
+        f.descriptions
+            .insert("und".into(), super::annotation::plain(&value));
     }
     for a in list(&v["aliases"]) {
         if let (Some(locale), Some(name)) = (text(&a["locale"]), text(&a["name"]))
