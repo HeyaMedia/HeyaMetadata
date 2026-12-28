@@ -383,11 +383,13 @@ async fn news_show_with_the_only_artist_of_a_name() {
             )
         };
         format!(
-            "<rss><channel>{}{}{}{}</channel></rss>",
+            "<rss><channel>{}{}{}{}{}{}</channel></rss>",
             item(1, "Paper Boats Share A Song", "Paper Boats"),
             item(2, "Low Harbour Announce A Tour", "Low Harbour"),
             item(4, "Night Ferry Are Back", "Night Ferry"),
-            item(6, "Who Plays At Small Fest", "Small Fest")
+            item(6, "Who Plays At Small Fest", "Small Fest"),
+            item(7, "A Record On The Tin Chart", "Tin Chart"),
+            item(8, "Old Quay Sing Again", "Old Quay")
         )
         .into_response()
     });
@@ -407,6 +409,8 @@ async fn news_show_with_the_only_artist_of_a_name() {
         (4, "Night Ferry", 10),
         (5, "Night Ferry", 0),
         (6, "Small Fest", 1),
+        (7, "Tin Chart", 10),
+        (8, "Old Quay", 20),
     ] {
         db.sql(&format!(
             "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{}','artist','{name}') RETURNING id),
@@ -422,11 +426,17 @@ async fn news_show_with_the_only_artist_of_a_name() {
         ))
         .await;
     }
+    // A paper and a stage with the names of artists.
+    db.sql(
+        "INSERT INTO heya.items(uuid,kind,title)
+         VALUES(gen_random_uuid(),'label','Tin Chart'),(gen_random_uuid(),'place','Old Quay')",
+    )
+    .await;
     let worker = service.start("worker").await;
     let server = service.start("serve").await;
     let api = server.api();
     eventually("the news", async || {
-        (db.sql("SELECT count(*) FROM heya.source_news").await == "4").then_some(())
+        (db.sql("SELECT count(*) FROM heya.source_news").await == "6").then_some(())
     })
     .await;
     let path = |n| format!("/v1/artists/{}/news", uuid(n));
@@ -444,10 +454,29 @@ async fn news_show_with_the_only_artist_of_a_name() {
     assert_eq!(read["stories"][0]["paper"], "Stereogum");
     let known = api.authenticated(&token, &path(4), 200).await;
     assert_eq!(known["stories"][0]["title"], "Night Ferry Are Back");
-    for unclear in [2, 3, 5, 6] {
+    for unclear in [2, 3, 5, 6, 7] {
         let none = api.authenticated(&token, &path(unclear), 200).await;
         assert_eq!(none["stories"], json!([]), "{unclear}");
     }
+    worker.stop().await;
+    // The next reading takes a wrong artist away and keeps the right one.
+    db.sql(&format!(
+        "INSERT INTO heya.source_news_items SELECT n.id,i.id FROM heya.source_news n,heya.items i
+         WHERE n.title LIKE 'Paper Boats%' AND i.uuid='{}'",
+        uuid(6)
+    ))
+    .await;
+    db.sql(
+        "UPDATE heya.sources SET checked_at=now()-interval '4 hours' WHERE provider='music_news'",
+    )
+    .await;
+    let worker = service.start("worker").await;
+    eventually("the wrong artist to go", async || {
+        let left = "SELECT string_agg(i.title,',' ORDER BY i.title) FROM heya.source_news_items l
+                    JOIN heya.items i ON i.id=l.item_id";
+        (db.sql(left).await == "Night Ferry,Old Quay,Paper Boats").then_some(())
+    })
+    .await;
     worker.stop().await;
     server.stop().await;
 }

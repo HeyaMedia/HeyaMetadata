@@ -48,6 +48,8 @@ const SECTION: usize = 4;
 /// Albums of the only artist of a name, and of one with namesakes.
 const ALONE: i64 = 2;
 const AMONG: i64 = 10;
+/// Albums of one whose name is also that of a label or a place.
+const SHARED: i64 = 20;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Story {
@@ -299,7 +301,10 @@ pub(super) async fn round(pool: &PgPool, provider: &Provider) -> Result<()> {
 /// name a festival, a place or a film, and somebody small often has that name.
 /// So one album alone proves nothing, and with a namesake it takes more.
 /// Without them the news of the best known are lost, as most have a namesake
-/// that is only a name. (Judged by eye on 128 stories, 28 December 2026.)
+/// that is only a name. A paper, a chart or a stage has its name in the catalog
+/// as a label or a place, as `Billboard` has, so there it takes the most.
+/// Events do not count, as a concert is often named after its artist.
+/// (Judged by eye on 128 stories and on the first 58 matches, 28 December 2026.)
 async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Result<()> {
     sqlx::query(
         "INSERT INTO source_news(source_id,published_at,url,title)
@@ -312,6 +317,15 @@ async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Resul
     .bind(news.iter().map(|s| &s.published_at).collect::<Vec<_>>())
     .bind(news.iter().map(|s| &s.url).collect::<Vec<_>>())
     .bind(news.iter().map(|s| &s.title).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    // What is found now counts, so that a wrong artist does not stay.
+    sqlx::query(
+        "DELETE FROM source_news_items l USING source_news n
+         WHERE n.id=l.news_id AND n.source_id=$1 AND n.url=ANY($2)",
+    )
+    .bind(source)
+    .bind(news.iter().map(|s| &s.url).collect::<Vec<_>>())
     .execute(&mut *tx)
     .await?;
     let (urls, names): (Vec<_>, Vec<_>) = news
@@ -327,7 +341,10 @@ async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Resul
                    WHERE c.artist_id=i.id) AS albums
                FROM items i WHERE i.kind='artist' AND fold(i.title)=fold(n.name)) s
              HAVING count(*) FILTER(WHERE albums>0)=1
-               AND max(albums)>=CASE WHEN count(*)=1 THEN $4 ELSE $5 END) AS item_id
+               AND max(albums)>=CASE
+                 WHEN EXISTS(SELECT 1 FROM items x WHERE x.kind IN('label','place')
+                   AND fold(x.title)=fold(n.name)) THEN $6
+                 WHEN count(*)=1 THEN $4 ELSE $5 END) AS item_id
            FROM (SELECT DISTINCT name FROM named) n)
          INSERT INTO source_news_items(news_id,item_id)
          SELECT s.id,o.item_id FROM named n JOIN one o ON o.name=n.name AND o.item_id IS NOT NULL
@@ -339,6 +356,7 @@ async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Resul
     .bind(names)
     .bind(ALONE)
     .bind(AMONG)
+    .bind(SHARED)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

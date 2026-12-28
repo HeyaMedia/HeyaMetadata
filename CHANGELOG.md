@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- **Music news** no longer take a paper, a chart or a stage for an artist: a name that is also a label or a place needs 20 albums. A wrong artist goes at the next reading.
+
 ## 0.1.60 (2026-12-28)
 
 ### Changed
