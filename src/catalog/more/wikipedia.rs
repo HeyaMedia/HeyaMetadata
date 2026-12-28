@@ -174,6 +174,25 @@ fn edition(answer: &Value, entity: &str) -> Checked<Read> {
     Ok(Read::Missing)
 }
 
+/// Wikipedia leaves out how a name is spoken and written, but not the marks around
+/// it: "Ada ( ; born 1980)".
+fn tidy(text: &str) -> String {
+    let mut parts = text.trim().split('(');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let rest = part.trim_start_matches([' ', '\u{a0}', ';', ',']);
+        if let Some(after) = rest.strip_prefix(')') {
+            // Nothing was left inside. One space stays before a word.
+            out.truncate(out.trim_end_matches(' ').len());
+            out.push_str(after);
+        } else {
+            out.push('(');
+            out.push_str(rest);
+        }
+    }
+    out
+}
+
 fn article(answer: &Value, entity: &str) -> Checked<Read> {
     let page = answer["query"]["pages"]
         .as_array()
@@ -200,7 +219,7 @@ fn article(answer: &Value, entity: &str) -> Checked<Read> {
         .iter()
         .find(|e| url.starts_with(&format!("https://{}/", e.2)))
         .ok_or("the address is no article of Wikipedia")?;
-    let text = text.trim();
+    let text = &tidy(text);
     if text.chars().count() > LONGEST || text.contains("</") {
         return Err(format!("the text of {host} has another form"));
     }
@@ -212,7 +231,7 @@ fn article(answer: &Value, entity: &str) -> Checked<Read> {
     record.texts.push(Text {
         kind: "biography",
         language: Some(language),
-        text: text.into(),
+        text: text.clone(),
     });
     (record.expected, record.filled) = (1, 1);
     Ok(Read::Record(Box::new(record)))
@@ -259,6 +278,24 @@ mod tests {
         // Two entities, or none, prove nothing.
         assert!(Wikipedia.ask(&target(&["Q7", "Q8"]), None, "").is_none());
         assert!(Wikipedia.ask(&target(&[]), None, "").is_none());
+    }
+
+    #[test]
+    fn marks_around_a_name_that_was_left_out_go_too() {
+        for (said, shown) in [
+            ("Ada ( ; born 1980) sings.", "Ada (born 1980) sings."),
+            (
+                "Ada ( AH-da) and Ben (  ) sing.",
+                "Ada (AH-da) and Ben sing.",
+            ),
+            (
+                "Ada (born 1980), a singer.\n\nShe sings.",
+                "Ada (born 1980), a singer.\n\nShe sings.",
+            ),
+            ("Ada ().", "Ada."),
+        ] {
+            assert_eq!(tidy(said), shown);
+        }
     }
 
     #[test]

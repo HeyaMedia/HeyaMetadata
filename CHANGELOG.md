@@ -9,6 +9,10 @@ A release moves them under its version.
 
 - **Music news** find more artists and fewer wrong ones: a story shows with the one artist of a name who has albums. The papers are read by themselves, and nothing shows until `sources show music_news`.
 
+### Fixed
+
+- Biographies from Wikipedia no longer keep **empty brackets** where a pronunciation was left out.
+
 ## 0.1.59 (2026-12-28)
 
 ### Added
