@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.42 (2026-12-28)
+
 ### Added
 
 - A series lists the episodes that TVDB has announced, with number, title and date. TVDB's next answer corrects them, or takes them back, until shortly after they air.
