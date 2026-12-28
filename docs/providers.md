@@ -226,6 +226,7 @@ These sources share one base in `src/catalog/more/`. Each has a reader that says
 | Source | Asked by | Pace | Kept | Terms |
 | --- | --- | --- | --- | --- |
 | TheAudioDB (`audiodb`) | MusicBrainz ID only | One request in 2.5 seconds. The free key allows 30 a minute. | For good. Asked again after 30 days at the earliest. | Its content may be copied and changed. Name it as the source and link to it wherever its facts or pictures show. Leave its logos as they are, and do not sell the data. The free key is for development. An app or a public service needs a paid key, set as `HEYA_METADATA_AUDIODB_KEY`. |
+| Genius (`genius`) | A search by name, then the song. An ID at Spotify, Apple or YouTube or a link from MusicBrainz proves a song. Without one, artist, title and version must agree, and no second song may. An artist always needs an ID or a link. | The API answers with a limit of 10,000 requests a day for each token. Heya takes up to 2,500 jobs of two requests, 1.1 seconds apart. | For good. Asked again after 180 days at the earliest. | **Not read yet**, so nothing of it is public. Its website turns programs away, so only the [API](https://docs.genius.com/) is asked. The API gives no lyrics. Heya notes only that there are some. |
 
 ### An answer that changed
 

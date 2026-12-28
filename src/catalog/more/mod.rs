@@ -11,6 +11,7 @@ mod audiodb;
 mod canary;
 pub(crate) mod commands;
 mod contract;
+mod genius;
 mod run;
 mod store;
 
@@ -23,7 +24,7 @@ pub(crate) use canary::keep;
 pub(crate) use run::{Answer, Job, work};
 pub(crate) use store::register;
 
-const READERS: &[&dyn Reader] = &[&audiodb::AudioDb];
+const READERS: &[&dyn Reader] = &[&audiodb::AudioDb, &genius::Genius];
 
 pub(crate) fn reader(provider: &str) -> Option<&'static dyn Reader> {
     READERS.iter().copied().find(|r| r.provider() == provider)
@@ -88,6 +89,8 @@ pub(crate) struct Target {
     pub item: i32,
     pub section: String,
     pub title: String,
+    /// What tells it from others of its name, such as "live, 1999".
+    pub disambiguation: Option<String>,
     pub date: Option<String>,
     /// Its MusicBrainz ID, where MusicBrainz has the record.
     pub mbid: Option<String>,

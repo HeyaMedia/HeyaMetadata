@@ -5,11 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
-## 0.1.52 (2026-12-28)
-
 ### Added
 
 - **Genius** is a new source on trial, asked over its official interface: the story of a song, who made it, and the songs that it samples, covers or remixes. Nothing of it is public until its terms are read.
+
+## 0.1.52 (2026-12-28)
 
 ### Fixed
 

@@ -45,7 +45,7 @@ pub(crate) async fn register(pool: &PgPool, providers: &[&str]) -> Result<()> {
 /// The item with this public ID, with what can prove a record to be it.
 pub(super) async fn target(pool: &PgPool, id: Uuid) -> Result<Option<Target>> {
     Ok(sqlx::query_as(
-        "SELECT i.id,i.kind::text AS section,i.title,i.date,
+        "SELECT i.id,i.kind::text AS section,i.title,i.disambiguation,i.date,
             CASE WHEN EXISTS(SELECT FROM musicbrainz_records m WHERE m.item_id=i.id)
               THEN i.uuid::text END AS mbid,
             ARRAY(SELECT n.name FROM artist_credit_names n
