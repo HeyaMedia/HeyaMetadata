@@ -171,11 +171,7 @@ impl Song {
         {
             return None;
         }
-        Some(format!(
-            "{} {} official music video",
-            self.artist,
-            forms(&self.title).last()?
-        ))
+        Some(format!("{} {}", self.artist, forms(&self.title).last()?))
     }
     fn score(&self, v: &Value) -> Option<(u8, Video)> {
         let video = v["id"].as_str()?;
@@ -303,7 +299,7 @@ impl Song {
                 .iter()
                 .filter_map(|v| v["id"]["videoId"].as_str())
                 .filter(|s| valid_id(s))
-                .take(8)
+                .take(25)
                 .collect::<Vec<_>>();
             return if ids.is_empty() {
                 Outcome::Missing

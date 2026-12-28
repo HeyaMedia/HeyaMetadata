@@ -1,13 +1,14 @@
 //! The page behind a link that somebody sent: one card with the picture, the
 //! name and the ways to listen. It is made for a phone and for people who do
-//! not know Heya. Songs, albums and artists have a card; other records lead to
+//! not know Heya. Music, films and series have a card; other records lead to
 //! their page in the catalogue. Nothing on it tells who shared the link.
 mod picture;
 mod read;
+mod screen;
 
 use super::*;
 use axum::response::{IntoResponse, Redirect};
-use read::{Shared, gather};
+use read::{Shape, Shared, gather};
 use reqwest::Url;
 
 /// The record of this ID: ours, the one it became part of, or the song, album
@@ -53,16 +54,22 @@ fn video_id(url: &str) -> Option<String> {
 }
 
 impl Shared {
+    fn screen(&self) -> bool {
+        self.shape != Shape::Square
+    }
+
     fn heading(&self) -> String {
         if self.by.is_empty() {
             self.title.clone()
+        } else if self.screen() {
+            format!("{} · {}", self.by, self.title)
         } else {
             format!("{} – {}", self.title, self.by)
         }
     }
 
     /// Where to look for it at the services that we have no link for.
-    fn search(&self, listen: &[(Url, bool)]) -> Vec<(&'static str, Url)> {
+    fn search(&self, listen: &[(Url, bool)]) -> Vec<Url> {
         let words = format!("{} {}", self.by, self.title);
         [
             ("Spotify", "https://open.spotify.com/search/"),
@@ -77,7 +84,7 @@ impl Shared {
                 .iter()
                 .any(|(url, _)| sites::mark(url).1 == Some(*name))
         })
-        .filter_map(|(name, start)| {
+        .filter_map(|(_, start)| {
             let mut url = Url::parse(start).ok()?;
             if url.query().is_some() {
                 let key = url.query_pairs().next()?.0.into_owned();
@@ -91,7 +98,7 @@ impl Shared {
                     .pop_if_empty()
                     .push(words.trim());
             }
-            Some((name, url))
+            Some(url)
         })
         .collect()
     }
@@ -106,7 +113,8 @@ impl Shared {
             None => format!(r#"<span class="cover none">{}</span>"#, icon("music")),
         };
         let watch = |id: &str| format!("https://www.youtube.com/watch?v={id}");
-        if self.kind == "song" {
+        if self.kind == "song" || self.video.is_some() {
+            let what = if self.screen() { "the trailer of " } else { "" };
             let known = match (&self.video, &self.find) {
                 (Some(id), _) => format!(r#" href="{}" data-video="{}""#, watch(id), esc(id)),
                 (None, Some(find)) => format!(r#" hidden data-find="{}""#, esc(find)),
@@ -115,15 +123,16 @@ impl Shared {
             if !known.is_empty() {
                 write!(
                     art,
-                    r#"<a class="play"{known} target="_blank" rel="noopener" aria-label="Play {title}">{}</a>"#,
+                    r#"<a class="play"{known} target="_blank" rel="noopener" aria-label="Play {what}{title}">{}</a>"#,
                     icon("play")
                 )
                 .unwrap();
             }
         }
         let backdrop = self
-            .cover
+            .backdrop
             .as_ref()
+            .or(self.cover.as_ref())
             .map(|url| {
                 format!(
                     r#"<img class="backdrop" src="{}" alt="" aria-hidden="true">"#,
@@ -132,7 +141,8 @@ impl Shared {
             })
             .unwrap_or_default();
         let mut out = format!(
-            r#"{backdrop}<main class="card" data-kind="{}"><div class="art">{art}</div><div class="text"><h1 dir="auto">{title}</h1>"#,
+            r#"{backdrop}<main class="card {}" data-kind="{}"><div class="art">{art}</div><div class="text"><h1 dir="auto">{title}</h1>"#,
+            self.shape.name(),
             self.kind
         );
         if !self.by.is_empty() {
@@ -147,18 +157,69 @@ impl Shared {
             write!(out, r#"<p class="facts">{}</p>"#, facts.join("")).unwrap();
         }
         out.push_str(r#"<p class="said" role="status"></p>"#);
+        if let Some(about) = &self.about {
+            // Whoever gets an episode sent may not have seen the ones before.
+            let spoils = matches!(self.kind, "episode" | "season");
+            let about = format!(r#"<p dir="auto">{}</p>"#, esc(about));
+            if spoils {
+                write!(
+                    out,
+                    r#"<details class="about"><summary>What happens</summary>{about}</details>"#
+                )
+                .unwrap();
+            } else {
+                write!(out, r#"<div class="about">{about}</div>"#).unwrap();
+            }
+        }
+        if !self.offers.is_empty() {
+            out.push_str(r#"<h2>Where to watch</h2><ul class="outlets watch">"#);
+            for offer in &self.offers {
+                let how = match offer.kind {
+                    "free" => "free",
+                    "ads" => "with ads",
+                    "rent" => "rent",
+                    "buy" => "buy",
+                    _ => "",
+                };
+                let logo = offer.logo.as_ref().map(|url| {
+                    format!(
+                        r#"<img src="{}" alt="" width="26" height="26" loading="lazy">"#,
+                        esc(url)
+                    )
+                });
+                write!(
+                    out,
+                    r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{}<span>{} <small>{how}</small></span></a></li>"#,
+                    esc(&offer.url),
+                    logo.unwrap_or_default(),
+                    esc(&offer.name)
+                )
+                .unwrap();
+            }
+            out.push_str(r#"</ul><p class="credit">By <a href="https://www.justwatch.com/" target="_blank" rel="noopener noreferrer">JustWatch</a></p>"#);
+        }
         let video = self
             .video
             .as_deref()
+            .filter(|_| !self.screen())
             .and_then(|id| outlets::web(&watch(id)))
             .map(|url| (url, false));
         let listen: Vec<(Url, bool)> = self.listen.iter().cloned().chain(video).collect();
-        if !listen.is_empty() {
+        let search = if self.screen() {
+            Vec::new()
+        } else {
+            self.search(&listen)
+        };
+        let buttons: Vec<(&Url, &str)> = listen
+            .iter()
+            .map(|(url, album)| (url, if *album { " <small>album</small>" } else { "" }))
+            .chain(search.iter().map(|url| (url, " <small>search</small>")))
+            .collect();
+        if !buttons.is_empty() {
             out.push_str(r#"<h2>Open in</h2><ul class="outlets">"#);
-            for (url, album) in &listen {
+            for (url, what) in buttons {
                 let (mark, name) = sites::mark(url);
                 let name = name.unwrap_or_else(|| url.host_str().unwrap_or_default());
-                let what = if *album { " <small>album</small>" } else { "" };
                 write!(
                     out,
                     r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{mark}<span>{}{what}</span></a></li>"#,
@@ -168,19 +229,6 @@ impl Shared {
                 .unwrap();
             }
             out.push_str("</ul>");
-        }
-        let search = self.search(&listen);
-        if !search.is_empty() {
-            let links: Vec<String> = search
-                .iter()
-                .map(|(name, url)| {
-                    format!(
-                        r#"<a href="{}" target="_blank" rel="noopener noreferrer">{name}</a>"#,
-                        esc(url.as_str())
-                    )
-                })
-                .collect();
-            write!(out, r#"<p class="search">Search on {}</p>"#, links.join("")).unwrap();
         }
         out.push_str("</div>");
         if !self.more.is_empty() {
@@ -218,18 +266,25 @@ impl Shared {
         let about = match self.kind {
             "song" => "Listen to the song.",
             "album" => "Listen to the album.",
+            "film" | "series" | "season" | "episode" if self.video.is_some() => {
+                "Watch the trailer."
+            }
+            "film" | "series" | "season" | "episode" => "",
             _ => "Listen to the music.",
         };
         let facts = esc(&self
             .facts
             .iter()
             .cloned()
-            .chain([about.into()])
+            .chain((!about.is_empty()).then(|| about.into()))
             .collect::<Vec<_>>()
             .join(" · "));
         let kind = match self.kind {
             "song" => "music.song",
             "album" => "music.album",
+            "film" => "video.movie",
+            "series" | "season" => "video.tv_show",
+            "episode" => "video.episode",
             _ => "profile",
         };
         format!(
@@ -308,14 +363,19 @@ pub(super) async fn page(
     if found.uuid != requested {
         return Ok(Redirect::permanent(&format!("/share/{}", found.uuid)).into_response());
     }
+    let region = outlets::region(req.headers());
     let found = record::fetched(&pool, found, &who, may_ask).await?;
-    if !matches!(found.kind.as_str(), "song" | "album" | "release" | "artist") {
+    if !matches!(
+        found.kind.as_str(),
+        "song" | "album" | "release" | "artist" | "movie" | "show" | "season" | "episode"
+    ) {
         return Ok(Redirect::temporary(&format!("/catalog/{}", found.uuid)).into_response());
     }
-    Ok(match gather(&pool, &found, true).await? {
+    Ok(match gather(&pool, &found, &region, true).await? {
         Some(shared) => {
-            if !found.published || shared.find.is_some() {
-                // More of it is being looked up, so nobody should keep it like this.
+            if !found.published || shared.find.is_some() || !shared.offers.is_empty() {
+                // More of it is being looked up, or it is for one country. Nobody
+                // should keep it like this.
                 changing();
             }
             shared.page().into_response()
@@ -334,11 +394,14 @@ pub(super) async fn preview(
         Some(bytes) => bytes,
         None => {
             let found = find(&pool, id).await?.ok_or_else(missing)?;
-            let shared = gather(&pool, &found, false).await?.ok_or_else(missing)?;
-            let cover = match &shared.cover {
+            let shared = gather(&pool, &found, "US", false)
+                .await?
+                .ok_or_else(missing)?;
+            let fetch = async |url: &Option<String>| match url {
                 Some(url) => cache::picture(url).await,
                 None => None,
             };
+            let (cover, behind) = tokio::join!(fetch(&shared.cover), fetch(&shared.backdrop));
             // Without its cover it is made anew the next time.
             let whole = cover.is_some() || shared.cover.is_none();
             picture::draw(
@@ -348,7 +411,11 @@ pub(super) async fn preview(
                     by: shared.by,
                     facts: shared.facts.join("  ·  "),
                 },
-                cover,
+                picture::Art {
+                    cover,
+                    behind,
+                    shape: shared.shape,
+                },
                 whole,
             )
             .await

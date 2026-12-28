@@ -1,4 +1,5 @@
 //! The preview picture of a shared link: the cover and the words, 1200 by 630.
+use super::read::Shape;
 use anyhow::{Context, Result as Done};
 use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,15 +18,30 @@ use uuid::Uuid;
 
 pub(super) const WIDTH: u32 = 1200;
 pub(super) const HEIGHT: u32 = 630;
-/// Where the words begin, and how wide they may be.
-const LEFT: f32 = 624.0;
-const ROOM: f32 = 516.0;
+/// The words end this far before the edge.
+const EDGE: f32 = 60.0;
 const KEPT: Duration = Duration::from_secs(3600);
 
 pub(super) struct Words {
     pub title: String,
     pub by: String,
     pub facts: String,
+}
+
+pub(super) struct Art {
+    pub cover: Option<Bytes>,
+    /// A wide picture to stand behind it.
+    pub behind: Option<Bytes>,
+    pub shape: Shape,
+}
+
+/// Where the cover stands, how wide and high it is.
+fn frame(shape: Shape) -> (u32, u32, u32, u32) {
+    match shape {
+        Shape::Square => (80, 75, 480, 480),
+        Shape::Poster => (80, 54, 348, 522),
+        Shape::Wide => (64, 161, 548, 308),
+    }
 }
 
 static MADE: LazyLock<Mutex<LruCache<Uuid, (Instant, Bytes)>>> =
@@ -66,12 +82,12 @@ pub(super) fn kept(id: Uuid) -> Option<Bytes> {
         .map(|(_, bytes)| bytes.clone())
 }
 
-pub(super) async fn draw(id: Uuid, words: Words, cover: Option<Bytes>, keep: bool) -> Done<Bytes> {
+pub(super) async fn draw(id: Uuid, words: Words, art: Art, keep: bool) -> Done<Bytes> {
     let _slot = SLOTS.acquire().await?;
     if let Some(bytes) = kept(id) {
         return Ok(bytes);
     }
-    let bytes = tokio::task::spawn_blocking(move || render(&words, cover.as_deref())).await??;
+    let bytes = tokio::task::spawn_blocking(move || render(&words, &art)).await??;
     let bytes = Bytes::from(bytes);
     if keep {
         MADE.lock()
@@ -113,11 +129,11 @@ fn pieces(words: &str) -> Vec<String> {
     out
 }
 
-fn lines(words: &str, size: f32, weight: u16) -> Vec<String> {
+fn lines(words: &str, size: f32, weight: u16, room: f32) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for piece in pieces(words) {
         match out.last_mut() {
-            Some(line) if wide(format!("{line}{piece}").trim_end(), size, weight) <= ROOM => {
+            Some(line) if wide(format!("{line}{piece}").trim_end(), size, weight) <= room => {
                 line.push_str(&piece);
             }
             _ => out.push(piece),
@@ -126,18 +142,18 @@ fn lines(words: &str, size: f32, weight: u16) -> Vec<String> {
     out.iter().map(|l| l.trim_end().to_owned()).collect()
 }
 
-fn shorten(line: &str, size: f32, weight: u16) -> String {
+fn shorten(line: &str, size: f32, weight: u16, room: f32) -> String {
     let mut line = line.trim_end().to_owned();
-    while wide(&format!("{line}…"), size, weight) > ROOM && line.pop().is_some() {}
+    while wide(&format!("{line}…"), size, weight) > room && line.pop().is_some() {}
     format!("{}…", line.trim_end())
 }
 
 /// The largest size at which the words fit into so many lines.
-fn fit(words: &str, sizes: &[f32], weight: u16, most: usize) -> (f32, Vec<String>) {
+fn fit(words: &str, sizes: &[f32], weight: u16, most: usize, room: f32) -> (f32, Vec<String>) {
     let mut last = (sizes[0], Vec::new());
     for &size in sizes {
-        let lines = lines(words, size, weight);
-        let fits = lines.len() <= most && lines.iter().all(|l| wide(l, size, weight) <= ROOM);
+        let lines = lines(words, size, weight, room);
+        let fits = lines.len() <= most && lines.iter().all(|l| wide(l, size, weight) <= room);
         last = (size, lines);
         if fits {
             return last;
@@ -148,8 +164,8 @@ fn fit(words: &str, sizes: &[f32], weight: u16, most: usize) -> (f32, Vec<String
     lines.truncate(most);
     let end = lines.len().saturating_sub(1);
     for (i, line) in lines.iter_mut().enumerate() {
-        if (cut && i == end) || wide(line, size, weight) > ROOM {
-            *line = shorten(line, size, weight);
+        if (cut && i == end) || wide(line, size, weight) > room {
+            *line = shorten(line, size, weight, room);
         }
     }
     (size, lines)
@@ -165,54 +181,84 @@ fn link(image: &DynamicImage, format: ImageFormat) -> Done<String> {
     ))
 }
 
-fn render(words: &Words, cover: Option<&[u8]>) -> Done<Vec<u8>> {
-    let cover = cover.and_then(|bytes| image::load_from_memory(bytes).ok());
-    let mut out = String::from(
-        r##"<defs><clipPath id="c"><rect x="80" y="75" width="480" height="480" rx="26"/></clipPath><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a2a31"/><stop offset="1" stop-color="#14151b"/></linearGradient></defs>"##,
+fn render(words: &Words, art: &Art) -> Done<Vec<u8>> {
+    let read = |bytes: &Option<Bytes>| image::load_from_memory(bytes.as_deref()?).ok();
+    let (cover, behind) = (read(&art.cover), read(&art.behind));
+    let (x, y, w, h) = frame(art.shape);
+    let left = (x + w) as f32 + 60.0;
+    let room = WIDTH as f32 - left - EDGE;
+    let mut out = format!(
+        r##"<defs><clipPath id="c"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="26"/></clipPath><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a2a31"/><stop offset="1" stop-color="#14151b"/></linearGradient><linearGradient id="v" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0c0d12" stop-opacity=".5"/><stop offset=".5" stop-color="#0c0d12" stop-opacity=".8"/><stop offset="1" stop-color="#0c0d12" stop-opacity=".62"/></linearGradient></defs>"##,
     );
-    if let Some(cover) = &cover {
+    if let Some(behind) = &behind {
+        let whole = behind
+            .resize_to_fill(WIDTH, HEIGHT, FilterType::Triangle)
+            .into_rgb8();
+        write!(
+            out,
+            r##"<image width="{WIDTH}" height="{HEIGHT}" xlink:href="{}"/><rect width="{WIDTH}" height="{HEIGHT}" fill="url(#v)"/>"##,
+            link(&whole.into(), ImageFormat::Jpeg)?
+        )?;
+    } else if let Some(cover) = &cover {
         // A handful of points, drawn large, is the cover out of focus.
         let few = cover
             .resize_to_fill(12, 7, FilterType::Triangle)
             .resize_exact(WIDTH, HEIGHT, FilterType::CatmullRom)
-            .into_rgb8();
-        let sharp = cover
-            .resize_to_fill(480, 480, FilterType::Lanczos3)
             .into_rgb8();
         write!(
             out,
             r##"<image width="{WIDTH}" height="{HEIGHT}" xlink:href="{}"/><rect width="{WIDTH}" height="{HEIGHT}" fill="#0c0d12" fill-opacity=".58"/>"##,
             link(&few.into(), ImageFormat::Jpeg)?
         )?;
+    } else {
+        write!(
+            out,
+            r##"<rect width="{WIDTH}" height="{HEIGHT}" fill="url(#g)"/>"##
+        )?;
+    }
+    if let Some(cover) = &cover {
+        let sharp = cover.resize_to_fill(w, h, FilterType::Lanczos3).into_rgb8();
         for (grow, shade) in [(26, ".05"), (18, ".07"), (11, ".09"), (5, ".12")] {
             write!(
                 out,
-                r##"<rect x="{}" y="{}" width="{2}" height="{2}" rx="{3}" fill="#000" fill-opacity="{shade}"/>"##,
-                80 - grow,
-                85 - grow,
-                480 + 2 * grow,
+                r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="#000" fill-opacity="{shade}"/>"##,
+                x - grow,
+                y + 10 - grow,
+                w + 2 * grow,
+                h + 2 * grow,
                 26 + grow
             )?;
         }
         write!(
             out,
-            r##"<image x="80" y="75" width="480" height="480" clip-path="url(#c)" xlink:href="{}"/>"##,
+            r##"<image x="{x}" y="{y}" width="{w}" height="{h}" clip-path="url(#c)" xlink:href="{}"/>"##,
             link(&sharp.into(), ImageFormat::Png)?
         )?;
     } else {
+        let paths = if art.shape == Shape::Square {
+            r##"<circle cx="5.5" cy="18.5" r="3"/><circle cx="17.5" cy="16.5" r="3"/><path d="M8.5 18V5l12-2v13m-12-7 12-2"/>"##
+        } else {
+            r##"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>"##
+        };
         write!(
             out,
-            r##"<rect width="{WIDTH}" height="{HEIGHT}" fill="url(#g)"/><rect x="80" y="75" width="480" height="480" rx="26" fill="#fff" fill-opacity=".07"/><g transform="translate(224 219) scale(8)" fill="none" stroke="#fff" opacity=".5" stroke-width="1.6"><circle cx="5.5" cy="18.5" r="3"/><circle cx="17.5" cy="16.5" r="3"/><path d="M8.5 18V5l12-2v13m-12-7 12-2"/></g>"##
+            r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="26" fill="#fff" fill-opacity=".07"/><g transform="translate({} {}) scale(8)" fill="none" stroke="#fff" opacity=".5" stroke-width="1.6">{paths}</g>"##,
+            x + w / 2 - 96,
+            y + h / 2 - 96
         )?;
     }
-    let (size, title) = fit(&words.title, &[78.0, 66.0, 56.0, 48.0], 800, 3);
-    let (small, by) = fit(&words.by, &[40.0, 34.0], 500, 2);
-    let (tiny, facts) = fit(&words.facts, &[27.0, 24.0], 500, 2);
-    let parts = [
-        (size, 1.14, 800, "#ffffff", title),
-        (small, 1.25, 500, "#f1eff2", by),
-        (tiny, 1.35, 500, "#c9c6cf", facts),
-    ];
+    let (size, title) = fit(&words.title, &[78.0, 66.0, 56.0, 48.0], 800, 3, room);
+    let (small, by) = fit(&words.by, &[40.0, 34.0], 500, 2, room);
+    let (tiny, facts) = fit(&words.facts, &[27.0, 24.0], 500, 2, room);
+    let by = (small, 1.25, 500, "#f1eff2", by);
+    let title = (size, 1.14, 800, "#ffffff", title);
+    let facts = (tiny, 1.35, 500, "#c9c6cf", facts);
+    // The series stands before the name of its episode.
+    let parts = if art.shape == Shape::Square {
+        [title, by, facts]
+    } else {
+        [by, title, facts]
+    };
     let gap = 20.0;
     let tall: f32 = parts
         .iter()
@@ -228,7 +274,7 @@ fn render(words: &Words, cover: Option<&[u8]>) -> Done<Vec<u8>> {
         for line in lines {
             y += size * high;
             out.push_str(&text(
-                LEFT,
+                left,
                 y - size * (high - 0.86),
                 size,
                 weight,
@@ -289,11 +335,17 @@ mod tests {
                 facts: "An Album  ·  2024  ·  3:42".into(),
             };
             for size in [78.0, 48.0] {
-                let (size, lines) = fit(&words.title, &[size, 48.0], 800, 3);
+                let (size, lines) = fit(&words.title, &[size, 48.0], 800, 3, 516.0);
                 assert!(lines.len() <= 3);
-                assert!(lines.iter().all(|l| wide(l, size, 800) <= ROOM + 1.0), "{lines:?}");
+                assert!(lines.iter().all(|l| wide(l, size, 800) <= 517.0), "{lines:?}");
             }
-            let made = render(&words, with.then_some(&png[..])).unwrap();
+            let shape = [Shape::Square, Shape::Poster, Shape::Wide][n % 3];
+            let art = Art {
+                cover: with.then(|| png.clone().into()),
+                behind: (shape == Shape::Poster).then(|| png.clone().into()),
+                shape,
+            };
+            let made = render(&words, &art).unwrap();
             assert!(made.len() < 250_000, "{}", made.len());
             if let Some(dir) = std::env::var_os("HEYA_METADATA_SHOW_PICTURES") {
                 std::fs::write(std::path::Path::new(&dir).join(format!("{n}.jpg")), made).unwrap();

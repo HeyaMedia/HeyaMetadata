@@ -254,7 +254,7 @@ impl Provider {
                         ("type", "video"),
                         ("videoEmbeddable", "true"),
                         ("videoSyndicated", "true"),
-                        ("maxResults", "8"),
+                        ("maxResults", "25"),
                         ("fields", "items(id/videoId)"),
                         ("q", &query),
                     ])

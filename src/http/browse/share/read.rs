@@ -8,6 +8,24 @@ use crate::movies::video::valid_id;
 /// So many other albums stand below the card.
 const MORE: usize = 4;
 
+/// The form of the picture.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shape {
+    Square,
+    Poster,
+    Wide,
+}
+
+impl Shape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::Poster => "poster",
+            Self::Wide => "wide",
+        }
+    }
+}
+
 pub(super) struct Shared {
     pub id: Uuid,
     pub kind: &'static str,
@@ -16,6 +34,12 @@ pub(super) struct Shared {
     /// Such as the album, the year and the length.
     pub facts: Vec<String>,
     pub cover: Option<String>,
+    pub shape: Shape,
+    /// What stands behind the card, when it is not the cover.
+    pub backdrop: Option<String>,
+    /// The story of a film or a series.
+    pub about: Option<String>,
+    pub offers: Vec<availability::Offer>,
     /// Where to listen to it, and whether that is its album.
     pub listen: Vec<(Url, bool)>,
     /// The ID of the video on YouTube, or where to ask for it.
@@ -99,7 +123,8 @@ macro_rules! same {
       WHERE n.artist_credit_id=s.artist_credit_id AND n.artist_id=me.artist)
   UNION SELECT id FROM me
 ), on_album AS (
-  SELECT DISTINCT coalesce(r.album_id,r.item_id) AS id,r.album_id IS NULL AS is_release,coalesce(al.artist_credit_id,r.artist_credit_id) AS credit,
+  SELECT DISTINCT coalesce(r.album_id,r.item_id) AS id,r.album_id IS NULL AS is_release,
+             coalesce(r.status_id IN (SELECT id FROM terms WHERE name IN ('Bootleg','Withdrawn','Cancelled')),false) AS odd,coalesce(al.artist_credit_id,r.artist_credit_id) AS credit,
     coalesce(cardinality(al.other_type_ids),0)>0 AS other
   FROM same JOIN tracks t ON t.song_id=same.id JOIN releases r ON r.item_id=t.release_id
   LEFT JOIN albums al ON al.item_id=r.album_id
@@ -124,7 +149,7 @@ struct Song {
 }
 
 /// The song, with the earliest album or single of its own artist before any
-/// sampler.
+/// sampler, and a bootleg last.
 async fn song(pool: &PgPool, id: Uuid) -> Result<Option<Song>, ApiError> {
     sqlx::query_as(concat!(
         same!(),
@@ -133,7 +158,7 @@ async fn song(pool: &PgPool, id: Uuid) -> Result<Option<Song>, ApiError> {
         art!(),
         " FROM on_album o JOIN items i ON i.id=o.id",
         picture!(),
-        "ORDER BY EXISTS(SELECT FROM me JOIN artist_credit_names n ON n.artist_id=me.artist
+        "ORDER BY o.odd,EXISTS(SELECT FROM me JOIN artist_credit_names n ON n.artist_id=me.artist
                WHERE n.artist_credit_id=o.credit) DESC,o.other,
              a.url IS NULL AND NOT EXISTS(SELECT FROM releases r
                WHERE r.has_front AND (r.item_id=i.id OR r.album_id=i.id)),
@@ -222,17 +247,19 @@ async fn video(pool: &PgPool, songs: &[i32], pages: &[Url]) -> Result<Option<Str
 pub(super) async fn gather(
     pool: &PgPool,
     found: &catalog::lookup::Item,
+    region: &str,
     whole: bool,
 ) -> Result<Option<Shared>, ApiError> {
     match found.kind.as_str() {
         "song" => of_song(pool, found.uuid, whole).await,
         "album" | "release" => of_album(pool, found, whole).await,
         "artist" => of_artist(pool, found, whole).await,
+        "movie" | "show" | "season" | "episode" => screen::gather(pool, found, region, whole).await,
         _ => Ok(None),
     }
 }
 
-fn year(date: Option<String>) -> Option<String> {
+pub(super) fn year(date: Option<String>) -> Option<String> {
     date.map(|d| d.chars().take(4).collect())
 }
 
@@ -255,6 +282,10 @@ async fn of_song(pool: &PgPool, id: Uuid, whole: bool) -> Result<Option<Shared>,
             .collect(),
         title: s.title,
         by: s.by,
+        shape: Shape::Square,
+        backdrop: None,
+        about: None,
+        offers: Vec::new(),
         listen: Vec::new(),
         video: None,
         find: None,
@@ -361,6 +392,10 @@ async fn of_album(
         by: a.by,
         facts: a.category.into_iter().chain(year(a.date)).collect(),
         cover: a.art.url(path),
+        shape: Shape::Square,
+        backdrop: None,
+        about: None,
+        offers: Vec::new(),
         listen: whole_links(listen),
         video: None,
         find: None,
@@ -416,6 +451,10 @@ async fn of_artist(
         by: String::new(),
         facts: a.area.into_iter().collect(),
         cover: a.art.url("artist"),
+        shape: Shape::Square,
+        backdrop: None,
+        about: None,
+        offers: Vec::new(),
         listen: whole_links(listen),
         video: None,
         find: None,
@@ -423,28 +462,29 @@ async fn of_artist(
     }))
 }
 
-/// Other albums by the artist, the newest first.
+/// Other albums by the artist, then singles, the newest first.
 async fn more(pool: &PgPool, artist: Uuid, except: Option<Uuid>) -> Result<Vec<Tile>, ApiError> {
     if artist == catalog::music::VARIOUS_ARTISTS {
         return Ok(Vec::new());
     }
     let mut tiles: Vec<Tile> = sqlx::query_as(concat!(
         "WITH newest AS (
-           SELECT i.* FROM artist_credit_names n
+           SELECT i.*,array_position(ARRAY['Album','EP','Single'],k.name) AS place
+           FROM artist_credit_names n
            JOIN albums al USING(artist_credit_id)
            JOIN items i ON i.id=al.item_id
+           JOIN terms k ON k.id=al.type_id AND k.name IN ('Album','EP','Single')
            WHERE n.artist_id=(SELECT id FROM items WHERE uuid=$1)
-             AND al.type_id IN (SELECT id FROM terms WHERE name='Album')
              AND coalesce(cardinality(al.other_type_ids),0)=0
              AND i.uuid IS DISTINCT FROM $2
              AND NOT EXISTS (SELECT FROM releases r JOIN items o ON o.id=r.item_id
                WHERE r.album_id=al.item_id AND o.uuid=$2)
-           ORDER BY i.date DESC NULLS LAST,i.id LIMIT $3)
+           ORDER BY place,i.date DESC NULLS LAST,i.id LIMIT $3)
          SELECT i.uuid AS id,i.title,",
         art!(),
         " FROM newest i",
         picture!(),
-        "ORDER BY i.date DESC NULLS LAST,i.id"
+        "ORDER BY i.place,i.date DESC NULLS LAST,i.id"
     ))
     .bind(artist)
     .bind(except)

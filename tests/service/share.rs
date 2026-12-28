@@ -50,7 +50,22 @@ async fn a_shared_song_has_a_card_and_a_picture() {
            (5,'aaaaaaaa-0000-4000-8000-000000000005','movie','One Film','2020-01-01'),
            (6,'aaaaaaaa-0000-4000-8000-000000000006','artist','Various',NULL),
            (7,'aaaaaaaa-0000-4000-8000-000000000007','release','Summer Sampler','2020-01-01'),
-           (8,'aaaaaaaa-0000-4000-8000-000000000008','song','Harbour <Lights>','2020-01-01');
+           (8,'aaaaaaaa-0000-4000-8000-000000000008','song','Harbour <Lights>','2020-01-01'),
+           (9,'aaaaaaaa-0000-4000-8000-000000000009','person','Some One',NULL),
+           (10,'aaaaaaaa-0000-4000-8000-000000000010','show','The Long Pier','2022-02-01'),
+           (11,'aaaaaaaa-0000-4000-8000-000000000011','season','Season 4','2024-02-01'),
+           (12,'aaaaaaaa-0000-4000-8000-000000000012','episode','High Water','2024-03-01');
+         INSERT INTO movies(item_id,runtime_minutes) VALUES(5,123);
+         INSERT INTO shows(item_id,anime,season_count) VALUES(10,false,4);
+         INSERT INTO seasons(item_id,show_id,number,episode_count) VALUES(11,10,4,8);
+         INSERT INTO episodes(item_id,season_id,number,runtime_minutes) VALUES(12,11,7,48);
+         INSERT INTO descriptions(id,item_id,provider,type,text) OVERRIDING SYSTEM VALUE
+           VALUES(1,12,'tmdb','overview','The captain did it.'),
+             (2,5,'tmdb','overview','A boat leaves.');
+         UPDATE items SET overview_id=1 WHERE id=12;
+         UPDATE items SET overview_id=2 WHERE id=5;
+         INSERT INTO videos(item_id,provider,site,key,type,title)
+           VALUES(10,'tmdb','youtube','trailer0010','Trailer','Official Trailer');
          INSERT INTO musicbrainz_records(item_id,sequence)
            SELECT id,1 FROM items WHERE id IN (1,2,3);
          INSERT INTO artists(item_id) VALUES(1),(6);
@@ -126,7 +141,27 @@ async fn a_shared_song_has_a_card_and_a_picture() {
         .sql("SELECT item_id FROM heya.sources WHERE section='track_video'")
         .await;
     assert_eq!(owner.trim(), "4");
-    // An album and an artist have a card too, a film has its page.
+    // A film tells its story. An episode names its place in the series, plays
+    // the trailer, and tells what happens only after a press.
+    let card = async |id: &str| {
+        let path = format!("/share/aaaaaaaa-0000-4000-8000-0000000000{id}");
+        api.get(&path, 200).await
+    };
+    let film = card("05").await;
+    let film = film.text();
+    assert!(film.contains("2 h 3 min") && film.contains("A boat leaves."));
+    assert!(film.contains(r#"og:type" content="video.movie""#));
+    let episode = card("12").await;
+    let episode = episode.text();
+    assert!(episode.contains(r#"og:title" content="The Long Pier · S04E07 · High Water""#));
+    assert!(episode.contains(r#"data-video="trailer0010""#));
+    let (head, body) = episode.split_once("<body>").unwrap();
+    assert!(!head.contains("The captain") && body.contains("<details"));
+    assert!(!episode.contains("<small>search</small>"));
+    for (id, name) in [("10", "4 seasons"), ("11", "8 episodes")] {
+        assert!(card(id).await.text().contains(name), "{name}");
+    }
+    // An album and an artist have a card too, and a person has a page.
     for id in [1, 2] {
         let path = format!("/share/aaaaaaaa-0000-4000-8000-00000000000{id}");
         assert!(api.get(&path, 200).await.text().contains("og:image"));
@@ -147,8 +182,8 @@ async fn a_shared_song_has_a_card_and_a_picture() {
             format!("/share/{PLAIN}"),
         ),
         (
-            "aaaaaaaa-0000-4000-8000-000000000005",
-            "/catalog/aaaaaaaa-0000-4000-8000-000000000005".to_owned(),
+            "aaaaaaaa-0000-4000-8000-000000000009",
+            "/catalog/aaaaaaaa-0000-4000-8000-000000000009".to_owned(),
         ),
     ] {
         let page = api.get(&format!("/share/{from}"), 200).await;

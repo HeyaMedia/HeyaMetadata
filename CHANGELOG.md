@@ -10,6 +10,13 @@ A release moves them under its version.
 - TheAudioDB can be read as a source of moods, styles, texts and pictures of artists, albums and songs. It is on trial: only a worker with `HEYA_METADATA_ONLY=audiodb` asks it, and nothing of it shows yet.
 - A source whose answers change closes itself and says so on the status page. What we had stays. A daily check compares a few well-known records.
 - `heya-metadata sources` asks, checks, reads again and removes such a source.
+- Films, series, seasons and episodes have a card to share too: poster or still, trailer, and where to watch in the visitor's country. What happens in an episode or a season only shows after a press.
+
+### Changed
+
+- The search for a song's video looks at more results, so that it also finds the plain upload of a rare song.
+- A shared song does not name a bootleg when it is on an official album.
+- The search at a service is a button like the others. The row below the card goes on with singles when the artist has few albums.
 
 ## 0.1.50 (2026-12-28)
 

@@ -8,6 +8,8 @@ body::before{content:"";position:fixed;inset:0;z-index:-1;background:var(--veil)
 .backdrop{position:fixed;inset:-12%;z-index:-2;width:124%;height:124%;object-fit:cover;filter:blur(70px) saturate(1.5)}
 .card{width:100%;max-width:440px;margin:auto 0;padding:20px;border:1px solid var(--line);border-radius:30px;background:var(--card);-webkit-backdrop-filter:blur(30px);backdrop-filter:blur(30px);box-shadow:0 30px 80px rgb(0 0 0/.28)}
 .art{position:relative;aspect-ratio:1;border-radius:18px;overflow:hidden;box-shadow:0 12px 34px rgb(0 0 0/.28);background:var(--press)}
+.poster .art{aspect-ratio:2/3;width:64%;margin:0 auto}
+.wide .art,.playing .art{aspect-ratio:16/9;width:100%}
 .cover{display:block;width:100%;height:100%;object-fit:cover}
 .none{display:grid;place-items:center;color:var(--soft)}
 .icon{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -35,8 +37,13 @@ a{color:inherit;text-decoration:none}
 .outlets a{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 15px 0 12px;border:1px solid var(--line);border-radius:22px;font-size:14.5px;font-weight:650;transition:background .15s}
 .outlets a:hover{background:var(--press)}
 .outlets small{color:var(--soft);font-size:12px;font-weight:500}
-.search{color:var(--soft);font-size:13.5px;margin-top:14px}
-.search a{color:inherit;margin-left:10px;text-decoration:underline;text-underline-offset:3px}
+.watch img{border-radius:7px}
+.watch a{padding-left:9px}
+.about{margin-top:14px;color:var(--soft);font-size:15px;text-align:start}
+div.about p{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;overflow:hidden}
+.about summary{min-height:44px;padding:11px 0;color:var(--ink);font-weight:650;cursor:pointer}
+.credit{color:var(--soft);font-size:13.5px;margin-top:14px}
+.credit a{color:inherit;margin-left:10px;text-decoration:underline;text-underline-offset:3px}
 .site,.site svg{display:block;width:20px;height:20px;fill:currentColor}
 .more{margin-top:20px;border-top:1px solid var(--line)}
 .more h2{margin-top:16px;padding:0 4px}
@@ -52,6 +59,8 @@ footer b{color:var(--ink)}
 .lost .art{max-width:200px;margin:10px auto 0}
 @media (min-width:860px){
  .card{max-width:900px;padding:28px;display:grid;grid-template-columns:400px 1fr;column-gap:36px;align-items:center}
+ .card.poster{grid-template-columns:300px 1fr}
+ .poster .art{width:100%}
  .text{padding:0;text-align:left}
  h1{font-size:44px}
  .by{font-size:21px}
@@ -60,7 +69,7 @@ footer b{color:var(--ink)}
  .more ul{grid-template-columns:repeat(4,1fr);gap:18px}
  .more a{display:flex;align-items:center;gap:12px;font-size:14px}
  .more img{width:60px;margin:0}
- .card.playing{grid-template-columns:1fr}
+ .card.playing,.card.poster.playing{grid-template-columns:1fr}
  .playing .art{aspect-ratio:16/9}
  .playing .text{padding-top:22px;text-align:center}
  .playing .outlets{justify-content:center}
