@@ -31,6 +31,8 @@ pub enum Command {
     /// Import and query a private MusicBrainz mirror.
     #[command(subcommand)]
     Musicbrainz(crate::musicbrainz::Command),
+    /// More sources of music facts, such as TheAudioDB.
+    Sources(crate::catalog::more::commands::Sources),
     /// Discover, inspect and correct shared metadata.
     Catalog(crate::catalog::commands::Catalog),
     /// Serve the API, its documentation and the catalogue website.

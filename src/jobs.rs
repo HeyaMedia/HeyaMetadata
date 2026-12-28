@@ -32,7 +32,14 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     if !only.is_empty() {
         // The queue, the lists and the sweep are with the other worker.
         tracing::info!(providers = only.join(","), "worker started for these only");
-        return crate::movies::run(pool, provider, stop).await;
+        let more = tokio::spawn(crate::catalog::more::keep(
+            pool.clone(),
+            provider.clone(),
+            stop.clone(),
+        ));
+        crate::movies::run(pool, provider, stop).await?;
+        more.await?;
+        return Ok(());
     }
     let mut workers = Workers::new();
     workers.add_fn(probe)?;
@@ -56,6 +63,11 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     // Fetching runs beside the queue: the rows of `sources` are its own.
     let listeners = tokio::spawn(provider.clone().keep_listeners(pool.clone(), stop.clone()));
     let charts = tokio::spawn(provider.clone().keep_charts(pool.clone(), stop.clone()));
+    let more = tokio::spawn(crate::catalog::more::keep(
+        pool.clone(),
+        provider.clone(),
+        stop.clone(),
+    ));
     let fetch = tokio::spawn(crate::movies::run(pool.clone(), provider, stop.clone()));
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
     let stopped = run.wait();
@@ -73,5 +85,6 @@ pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Re
     fetch.await??;
     listeners.await?;
     charts.await?;
+    more.await?;
     Ok(())
 }

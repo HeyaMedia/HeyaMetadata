@@ -733,7 +733,9 @@
           el.classList.add('bump');
         };
         // Mirrors state() in page.rs.
+        const CLOSED = {answers_changed:'answers changed', fields_empty:'records too empty', robot_check:'robot check'};
         const state = p => p.paused ? ['paused', 'Paused'] :
+          p.reason in CLOSED ? ['cooldown', 'Closed · ' + CLOSED[p.reason]] :
           p.cooldown_seconds > 0 ? ['cooldown', 'Cooldown · ' + p.cooldown_seconds + 's'] :
           p.pending > 0 ? ['active', 'Active'] : ['idle', 'Idle'];
         const ago = at => {

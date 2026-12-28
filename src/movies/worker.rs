@@ -19,6 +19,7 @@ use crate::{
     catalog::{
         enrichment, flows,
         model::{Facts, Link},
+        more,
     },
     items,
     sources::{self, Finish},
@@ -122,7 +123,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Wait for the provider's next start and take it, for a request that no claim
 /// covers. False when it is paused, off, or resting for longer than `patience`.
-pub(super) async fn turn(pool: &PgPool, provider: &str, patience: Duration) -> sqlx::Result<bool> {
+pub(crate) async fn turn(pool: &PgPool, provider: &str, patience: Duration) -> sqlx::Result<bool> {
     let started = Instant::now();
     loop {
         let taken = sqlx::query(
@@ -258,6 +259,22 @@ fn backoff(provider: &str, bans: i32) -> i64 {
 }
 
 async fn execute(pool: &PgPool, provider: &Provider, claim: Claim) {
+    if more::reader(&claim.provider).is_some() {
+        let job = more::Job {
+            source: claim.id,
+            attempts: claim.attempts,
+            provider: claim.provider,
+            section: claim.section,
+            key: claim.key,
+        };
+        let work = more::work(pool, provider, &job);
+        let done = tokio::time::timeout(Duration::from_secs(90), work).await;
+        if let Err(error) = done.map_err(anyhow::Error::from).and_then(|r| r) {
+            tracing::warn!(provider = %job.provider, source = job.source,
+                "could not save a provider answer: {error:#}");
+        }
+        return;
+    }
     let key = claim.address();
     let result = tokio::time::timeout(Duration::from_secs(45), async {
         let mut reply = provider.load(pool, &key, None, claim.attempts.into()).await;

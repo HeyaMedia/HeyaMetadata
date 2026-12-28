@@ -10,7 +10,10 @@ mod requests;
 mod screen;
 
 use super::{Movie, SourceKey, login};
-use crate::{catalog::model::Facts, response_body};
+use crate::{
+    catalog::{model::Facts, more},
+    response_body,
+};
 pub(crate) use config::only;
 use normalize::parse;
 use requests::Prepared;
@@ -152,6 +155,37 @@ pub(crate) fn answered(body: &[u8], key: &SourceKey) -> Outcome {
 }
 
 impl Provider {
+    pub(crate) fn fixture(&self) -> bool {
+        self.fixture
+    }
+
+    /// Send one request of a source in `catalog/more`. None: no whole answer.
+    /// Errors are not logged, since an address can hold the key.
+    pub(crate) async fn fetch(&self, request: &more::Request) -> Option<more::Answer> {
+        let mut builder = self
+            .client
+            .get(format!("{}{}", self.base(request.host), request.path))
+            .query(&request.query);
+        let secret = |value: &str| {
+            let mut value = HeaderValue::from_str(value).ok()?;
+            value.set_sensitive(true);
+            Some(value)
+        };
+        if let Some(token) = &request.bearer {
+            builder = builder.header("Authorization", secret(&format!("Bearer {token}"))?);
+        }
+        if let Some((name, value)) = &request.header {
+            builder = builder.header(*name, secret(value)?);
+        }
+        let response = builder.send().await.ok()?;
+        let after = response.headers().get(RETRY_AFTER);
+        Some(more::Answer {
+            wait: after.is_some().then(|| retry_after(after)),
+            status: response.status().as_u16(),
+            body: response_body::read(response, 8 * MIB).await.ok()?,
+        })
+    }
+
     pub(super) async fn load(
         &self,
         pool: &sqlx::PgPool,

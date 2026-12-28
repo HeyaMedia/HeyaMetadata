@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- TheAudioDB can be read as a source of moods, styles, texts and pictures of artists, albums and songs. It is on trial: only a worker with `HEYA_METADATA_ONLY=audiodb` asks it, and nothing of it shows yet.
+- A source whose answers change closes itself and says so on the status page. What we had stays. A daily check compares a few well-known records.
+- `heya-metadata sources` asks, checks, reads again and removes such a source.
+
 ## 0.1.50 (2026-12-28)
 
 ### Changed

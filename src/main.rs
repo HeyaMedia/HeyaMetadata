@@ -70,6 +70,7 @@ async fn start() -> Result<()> {
             println!("{source} · allowance set to {limit}");
         }
         Command::Catalog(args) => args.run(&pool).await?,
+        Command::Sources(args) => args.run(&pool).await?,
         Command::Musicbrainz(command) => command.run(&pool).await?,
         Command::Serve {
             listen,

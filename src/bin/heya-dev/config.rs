@@ -496,6 +496,12 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
     );
     if let Some(names) = only {
         println!("Serving metadata locally with shared storage, and asking only {names}.");
+        // Keys that only this Mac has, until the service gets them too.
+        for key in ["HEYA_METADATA_AUDIODB_KEY", "HEYA_METADATA_GENIUS_TOKEN"] {
+            if let Ok(value) = place(key) {
+                config.insert(key.into(), value.into());
+            }
+        }
         config.insert(ONLY.into(), names.into());
     } else if run_jobs {
         worker_settings(config).await?;

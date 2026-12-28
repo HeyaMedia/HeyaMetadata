@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub use crate::sources::SourceKey;
 pub use provider::Provider;
 pub(crate) use provider::{Outcome, answered, only};
+pub(crate) use worker::turn;
 pub use worker::{
     announce_release_types, park_abandoned, picture_votes, queue_artist_lists, reapply,
     release_types, reparse, run, shop_dates,

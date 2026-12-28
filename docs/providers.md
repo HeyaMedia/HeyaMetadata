@@ -50,6 +50,8 @@ The stores are searched only if MusicBrainz leaves no candidates:
 
 A new source starts on trial. The worker of the service leaves its requests alone until `HEYA_METADATA_ENABLED` lists it. A second worker with `HEYA_METADATA_ONLY=audiodb` asks only the listed sources. It works beside the first one and touches no other source, queue or schedule.
 
+[More sources of music facts](#more-sources-of-music-facts) have rules of their own.
+
 An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops the lookup.
 
 | Evidence | Agreement |
@@ -216,3 +218,49 @@ ListenBrainz, Apple Music catalog views and Trakt start at 1,100 ms with one req
 ## Provider slots and publication
 
 A request holds its provider's slot until the worker has saved its answer. Starts keep the provider's own spacing. A request whose worker stopped is queued again, within its attempts.
+
+## More sources of music facts
+
+These sources share one base in `src/catalog/more/`. Each has a reader that says how it is asked and what an answer contains. The rest is the same for all.
+
+| Source | Asked by | Pace | Kept | Terms |
+| --- | --- | --- | --- | --- |
+| TheAudioDB (`audiodb`) | MusicBrainz ID only | One request in 2.5 seconds. The free key allows 30 a minute. | For good. Asked again after 30 days at the earliest. | Its content may be copied and changed. Name it as the source and link to it wherever its facts or pictures show. Leave its logos as they are, and do not sell the data. The free key is for development. An app or a public service needs a paid key, set as `HEYA_METADATA_AUDIODB_KEY`. |
+
+### An answer that changed
+
+A reader checks each answer against a contract: which fields must be there, their form and sensible bounds. An answer that breaks it is refused as a whole. What we had stays, and the refused answer is kept for a look.
+
+A source closes itself in these cases:
+
+| Case | Reason on the status page | Next try |
+| --- | --- | --- |
+| Five of the last 20 answers were refused | Answers changed | After 6 hours |
+| Records are less than half as full as they were | Records too empty | After 6 hours |
+| It asks to prove that we are human | Robot check | After 24 hours |
+
+Three good tries in a row open it again. Nobody works around a robot check.
+
+Every day the worker reads a few well-known records of each source and compares them with what we expect. A difference shows in the log and on the status page. It stops nothing and changes no record.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `heya-metadata sources ask audiodb items.txt` | Queue the items in a file, one public ID a line |
+| `heya-metadata sources check audiodb` | Compare its well-known records now |
+| `heya-metadata sources refused audiodb` | Print the refused answers |
+| `heya-metadata sources read audiodb` | Read the kept answers again after a change of the reader, without a request |
+| `heya-metadata sources read audiodb --show` | Print what the kept answers say, and write nothing |
+| `heya-metadata sources open audiodb` | Ask a source again that closed itself |
+| `heya-metadata sources remove audiodb` | Delete everything that came from a source |
+
+### Lyrics
+
+This service never keeps lyrics. A reader removes them from an answer before it is stored, and only notes that the source has some.
+
+### Add a source
+
+1. Write its reader in `src/catalog/more/`, with made-up samples: a good answer, no record, a missing field and another record.
+2. Add it to `READERS` and, for its key, to `live_metadata` in `src/bin/heya-dev/config.rs`.
+3. Read its terms and add it to the table above. Set `keep_days` where the terms limit how long its data may be kept.

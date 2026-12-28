@@ -111,9 +111,21 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
 }
 
 /// The state key and label shown on a provider card. The live script mirrors this.
+/// Why a source closed itself, in words. The script of the page has the same.
+fn closed(p: &Provider) -> Option<&'static str> {
+    match p.reason.as_deref()? {
+        "answers_changed" => Some("answers changed"),
+        "fields_empty" => Some("records too empty"),
+        "robot_check" => Some("robot check"),
+        _ => None,
+    }
+}
+
 fn state(p: &Provider) -> (&'static str, String) {
     if p.paused {
         ("paused", "Paused".into())
+    } else if let Some(why) = closed(p) {
+        ("cooldown", format!("Closed · {why}"))
     } else if p.cooldown_seconds > 0 {
         ("cooldown", format!("Cooldown · {}s", p.cooldown_seconds))
     } else if p.pending > 0 {
@@ -147,6 +159,14 @@ fn queue_card(p: &Provider) -> String {
             out,
             r#"<div class="quota"><svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="4" rx="2"/><rect data-field="quota-bar" width="{share}" height="4" rx="2"/></svg><small data-field="quota-text">{used} of {limit} this {}</small></div>"#,
             esc(period)
+        )
+        .unwrap();
+    }
+    if let Some(complaint) = &p.complaint {
+        write!(
+            out,
+            r#"<p class="q-complaint">Daily check: {}</p>"#,
+            esc(complaint)
         )
         .unwrap();
     }

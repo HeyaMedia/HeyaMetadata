@@ -29,6 +29,7 @@ pub mod guests;
 mod kind;
 pub mod lookup;
 pub mod model;
+pub(crate) mod more;
 pub(crate) mod move_albums;
 /// The proof is not yet read by the matching: the lookup comes next.
 #[allow(dead_code)]

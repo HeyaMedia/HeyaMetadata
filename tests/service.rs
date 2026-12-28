@@ -28,6 +28,8 @@ mod limits;
 mod lookups;
 #[path = "service/mirror.rs"]
 mod mirror;
+#[path = "service/more_sources.rs"]
+mod more_sources;
 #[path = "service/musicbrainz_api.rs"]
 mod musicbrainz_api;
 #[path = "service/numbers.rs"]

@@ -329,6 +329,10 @@ pub fn role(provider: &str) -> &'static str {
         "coverart" => "Album covers",
         "fanart" => "Artwork",
         "openopus" => "Classical works",
+        "audiodb" => "Pictures and texts",
+        "genius" => "Stories of songs",
+        "setlistfm" | "ticketmaster" => "Concerts",
+        "music_news" => "News",
         "book_catalog" => "Reviewed book editions",
         _ => "Source",
     }
@@ -337,6 +341,11 @@ pub fn provider(name: &str) -> &str {
     match name {
         "anidb" => "AniDB",
         "anilist" => "AniList",
+        "audiodb" => "TheAudioDB",
+        "genius" => "Genius",
+        "setlistfm" => "setlist.fm",
+        "ticketmaster" => "Ticketmaster",
+        "music_news" => "Music news",
         "anime_lists" => "Anime Lists",
         "apple" | "apple_music" => "Apple Music",
         "listenbrainz" => "ListenBrainz",

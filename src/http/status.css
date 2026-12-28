@@ -503,6 +503,7 @@ pre { margin:0; padding:1.4rem; background:var(--surface); color:var(--ink); bor
 .q-name { min-width:0; }
 .q-name b { display:block; font:720 .98rem/1.2 var(--heading); letter-spacing:-.015em; }
 .q-name small { display:block; margin-top:.1rem; font-size:.75rem; }
+.q-complaint { grid-column:1/-1; margin:0; font-size:.8rem; color:var(--quiet); }
 .pill { --pill:var(--quiet); display:inline-flex; align-items:center; gap:.35rem; padding:.22rem .58rem; border-radius:2rem; color:var(--pill); background:color-mix(in srgb,var(--pill) 13%,transparent); font-size:.74rem; font-weight:680; white-space:nowrap; }
 .pill::before { content:""; width:.42rem; height:.42rem; border-radius:50%; background:currentColor; }
 [data-state=active] { --pill:#3ccf7a; }

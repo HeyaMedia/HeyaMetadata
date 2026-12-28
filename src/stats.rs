@@ -60,8 +60,8 @@ pub struct Provider {
     pub provider: String,
     pub paused: bool,
     /// Why it is not asked now: `key_rejected`, `operator`, `requests_refused`,
-    /// `rate_limited`, `provider_quota`, `mapping_unavailable` or `banned`. Null
-    /// while it is asked.
+    /// `rate_limited`, `provider_quota`, `mapping_unavailable`, `banned`,
+    /// `answers_changed`, `fields_empty` or `robot_check`. Null while it is asked.
     pub reason: Option<String>,
     /// When this stop began, in RFC 3339.
     pub since: Option<String>,
@@ -78,6 +78,8 @@ pub struct Provider {
     pub quota_used: Option<i64>,
     pub quota_remaining: Option<i64>,
     pub next_credit_seconds: Option<i64>,
+    /// What is not as expected in the daily check of its well-known records.
+    pub complaint: Option<String>,
 }
 
 /// Whether the provider `p` is not asked now. The gap between two ordinary
@@ -172,7 +174,9 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
            q.period AS quota_period,q.allowance AS quota_limit,q.used::bigint AS quota_used,
            q.remaining::bigint AS quota_remaining,
            ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
-           s.pending,s.deferred,s.failed
+           s.pending,s.deferred,s.failed,
+           (SELECT string_agg(name||': '||difference,'; ' ORDER BY name) FROM source_canaries
+             WHERE provider=p.provider AND difference IS NOT NULL) AS complaint
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
          CROSS JOIN LATERAL ({STOP}) stop
          CROSS JOIN LATERAL (SELECT

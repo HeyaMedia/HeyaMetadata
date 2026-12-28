@@ -185,7 +185,10 @@ impl Provider {
                 *available = enabled(name);
             }
         }
-        all.extend(TRIAL.map(|name| (name, true)));
+        all.extend(TRIAL.map(|name| {
+            let reader = crate::catalog::more::reader(name);
+            (name, reader.is_some_and(|r| r.secret().is_some()))
+        }));
         all.retain(|(name, _)| {
             (self.only.is_empty() || only(name))
                 && (!TRIAL.contains(name) || enabled(name) || only(name))
@@ -209,6 +212,7 @@ impl Provider {
             .filter(|(_, available)| *available)
             .map(|(name, _)| *name)
             .collect();
+        crate::catalog::more::register(pool, &all).await?;
         // A provider that no worker can ask must not leave a page pending. One
         // without a row would count as usable.
         sqlx::query(

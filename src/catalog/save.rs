@@ -41,6 +41,9 @@ pub(super) const TRUST: &[&str] = &[
 ];
 
 /// Kinds of picture, the one that stands for an item first.
+/// Sources that only fill a gap. Their text or picture never leads a record
+/// that has one from elsewhere, whatever its language or kind.
+const BEHIND: &[&str] = &["audiodb", "genius"];
 pub(super) const PICTURES: &[&str] = &[
     "poster",
     "cover",
@@ -2838,11 +2841,11 @@ pub(crate) async fn choose(tx: &mut Tx<'_>, ids: &[i32]) -> Result<()> {
            SELECT i.id,
              (SELECT d.id FROM descriptions d LEFT JOIN terms l ON l.id=d.language_id
               WHERE d.item_id=i.id AND d.type IN ('overview','biography')
-              ORDER BY coalesce(l.code='en' OR l.code LIKE 'en-%',true) DESC,
+              ORDER BY d.provider=ANY($4),coalesce(l.code='en' OR l.code LIKE 'en-%',true) DESC,
                 array_position($2,d.provider),d.id LIMIT 1) AS overview,
              (SELECT a.id FROM artwork a LEFT JOIN terms l ON l.id=a.language_id
               WHERE a.item_id=i.id
-              ORDER BY array_position($3,a.type),array_position($2,a.provider),
+              ORDER BY a.provider=ANY($4),array_position($3,a.type),array_position($2,a.provider),
                 coalesce(l.code='en' OR l.code LIKE 'en-%',true) DESC,a.likes DESC NULLS LAST,
                 coalesce(a.width,0)::bigint*coalesce(a.height,0) DESC,a.position,a.id
               LIMIT 1) AS image,
@@ -2863,6 +2866,7 @@ pub(crate) async fn choose(tx: &mut Tx<'_>, ids: &[i32]) -> Result<()> {
     .bind(ids)
     .bind(TRUST)
     .bind(PICTURES)
+    .bind(BEHIND)
     .execute(&mut **tx)
     .await?;
     Ok(())
