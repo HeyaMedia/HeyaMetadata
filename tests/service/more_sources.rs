@@ -364,7 +364,7 @@ async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
 }
 
 /// A paper's feed is read ahead, and a story shows with an artist only when
-/// nobody else has the name.
+/// nobody else of the name has albums.
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn news_show_with_the_only_artist_of_a_name() {
@@ -383,9 +383,11 @@ async fn news_show_with_the_only_artist_of_a_name() {
             )
         };
         format!(
-            "<rss><channel>{}{}</channel></rss>",
+            "<rss><channel>{}{}{}{}</channel></rss>",
             item(1, "Paper Boats Share A Song", "Paper Boats"),
-            item(2, "Low Harbour Announce A Tour", "Low Harbour")
+            item(2, "Low Harbour Announce A Tour", "Low Harbour"),
+            item(4, "Night Ferry Are Back", "Night Ferry"),
+            item(6, "Who Plays At Small Fest", "Small Fest")
         )
         .into_response()
     });
@@ -397,11 +399,25 @@ async fn news_show_with_the_only_artist_of_a_name() {
         service.settings.insert(key, value);
     }
     service.cli(&["migrate"]).await;
-    for (n, name) in [(1, "Paper Boats"), (2, "Low Harbour"), (3, "Low Harbour")] {
+    // The albums that each has.
+    for (n, name, albums) in [
+        (1, "Paper Boats", 2),
+        (2, "Low Harbour", 10),
+        (3, "Low Harbour", 1),
+        (4, "Night Ferry", 10),
+        (5, "Night Ferry", 0),
+        (6, "Small Fest", 1),
+    ] {
         db.sql(&format!(
             "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{}','artist','{name}') RETURNING id),
-             a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i)
-             INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i",
+             a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i RETURNING item_id),
+             m AS (INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i),
+             c AS (INSERT INTO heya.artist_credits SELECT FROM i RETURNING id),
+             n AS (INSERT INTO heya.artist_credit_names(artist_credit_id,artist_id,position,name)
+               SELECT c.id,a.item_id,0,'{name}' FROM c,a),
+             b AS (INSERT INTO heya.items(uuid,kind,title)
+               SELECT gen_random_uuid(),'album','Album '||g FROM generate_series(1,{albums}) g RETURNING id)
+             INSERT INTO heya.albums(item_id,artist_credit_id) SELECT b.id,c.id FROM b,c",
             uuid(n)
         ))
         .await;
@@ -410,7 +426,7 @@ async fn news_show_with_the_only_artist_of_a_name() {
     let server = service.start("serve").await;
     let api = server.api();
     eventually("the news", async || {
-        (db.sql("SELECT count(*) FROM heya.source_news").await == "2").then_some(())
+        (db.sql("SELECT count(*) FROM heya.source_news").await == "4").then_some(())
     })
     .await;
     let path = |n| format!("/v1/artists/{}/news", uuid(n));
@@ -426,8 +442,12 @@ async fn news_show_with_the_only_artist_of_a_name() {
     let read = api.authenticated(&token, &path(1), 200).await;
     assert_eq!(read["stories"][0]["title"], "Paper Boats Share A Song");
     assert_eq!(read["stories"][0]["paper"], "Stereogum");
-    let namesake = api.authenticated(&token, &path(2), 200).await;
-    assert_eq!(namesake["stories"], json!([]));
+    let known = api.authenticated(&token, &path(4), 200).await;
+    assert_eq!(known["stories"][0]["title"], "Night Ferry Are Back");
+    for unclear in [2, 3, 5, 6] {
+        let none = api.authenticated(&token, &path(unclear), 200).await;
+        assert_eq!(none["stories"], json!([]), "{unclear}");
+    }
     worker.stop().await;
     server.stop().await;
 }

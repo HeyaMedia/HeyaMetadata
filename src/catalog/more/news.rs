@@ -45,6 +45,9 @@ const EVERY_HOURS: i32 = 3;
 const STORIES: usize = 100;
 /// A tag on so many of the stories names a part of the paper, not an artist.
 const SECTION: usize = 4;
+/// Albums of the only artist of a name, and of one with namesakes.
+const ALONE: i64 = 2;
+const AMONG: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Story {
@@ -292,7 +295,11 @@ pub(super) async fn round(pool: &PgPool, provider: &Provider) -> Result<()> {
     Ok(())
 }
 
-/// An artist gets a story only as the only one of the name.
+/// An artist gets a story when only one of the name has albums. A tag can also
+/// name a festival, a place or a film, and somebody small often has that name.
+/// So one album alone proves nothing, and with a namesake it takes more.
+/// Without them the news of the best known are lost, as most have a namesake
+/// that is only a name. (Judged by eye on 128 stories, 28 December 2026.)
 async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Result<()> {
     sqlx::query(
         "INSERT INTO source_news(source_id,published_at,url,title)
@@ -314,8 +321,13 @@ async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Resul
     sqlx::query(
         "WITH named AS (SELECT DISTINCT url,name FROM unnest($2::text[],$3::text[]) w(url,name)),
          one AS (
-           SELECT n.name,(SELECT CASE WHEN count(*)=1 THEN min(i.id) END FROM items i
-              WHERE i.kind='artist' AND fold(i.title)=fold(n.name)) AS item_id
+           SELECT n.name,(SELECT min(id) FILTER(WHERE albums>0) FROM (
+               SELECT i.id,(SELECT count(DISTINCT a.item_id) FROM artist_credit_names c
+                   JOIN albums a ON a.artist_credit_id=c.artist_credit_id
+                   WHERE c.artist_id=i.id) AS albums
+               FROM items i WHERE i.kind='artist' AND fold(i.title)=fold(n.name)) s
+             HAVING count(*) FILTER(WHERE albums>0)=1
+               AND max(albums)>=CASE WHEN count(*)=1 THEN $4 ELSE $5 END) AS item_id
            FROM (SELECT DISTINCT name FROM named) n)
          INSERT INTO source_news_items(news_id,item_id)
          SELECT s.id,o.item_id FROM named n JOIN one o ON o.name=n.name AND o.item_id IS NOT NULL
@@ -325,6 +337,8 @@ async fn save(tx: &mut sqlx::PgConnection, source: i32, news: &[Story]) -> Resul
     .bind(source)
     .bind(urls)
     .bind(names)
+    .bind(ALONE)
+    .bind(AMONG)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

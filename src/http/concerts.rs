@@ -39,7 +39,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             shared::open("Music", op)
                 .id("artistNews")
                 .summary("Read titles of music papers about an artist")
-                .description("Stories of the last 30 days whose title and tags name the artist, the newest first, up to 20. Only the title and the link: name the paper beside it. An artist with a namesake has none. Reads saved data only.")
+                .description("Stories of the last 30 days whose title and tags name the artist, the newest first, up to 20. Only the title and the link: name the paper beside it. An artist has none when somebody else of the name has albums too. Reads saved data only.")
                 .response::<200, Json<ArtistNews>>()
         }),
     )
