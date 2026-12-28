@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- A series no longer takes the name and the seasons of another one because its TMDB number is cut short at TheTVDB, such as 9217 for 92172.
+
 ## 0.1.54 (2026-12-28)
 
 ### Changed

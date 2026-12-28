@@ -281,16 +281,22 @@ async fn external_ids(tx: &mut Tx<'_>, item: &Subject<'_>, ids: &Claims) -> Resu
     if ids.is_empty() {
         return Ok(0);
     }
-    // An ID that another item of this kind holds stays there.
+    // An ID that another item of this kind holds stays there. A film or series
+    // has one number at TMDB, and only TMDB itself names another: in the other
+    // databases people type it by hand.
     Ok(sqlx::query(
         "INSERT INTO external_ids(item_id,kind,provider,value)
          SELECT $1,$2::item_kind,w.p,w.v FROM unnest($3::text[],$4::text[]) w(p,v)
+         WHERE w.p<>'tmdb' OR $5='tmdb' OR $2::item_kind NOT IN ('movie','show')
+            OR NOT EXISTS (SELECT FROM external_ids x
+                WHERE x.item_id=$1 AND x.kind=$2::item_kind AND x.provider='tmdb')
          ON CONFLICT DO NOTHING",
     )
     .bind(item.id)
     .bind(&item.kind)
     .bind(ids.keys().collect::<Vec<_>>())
     .bind(ids.values().collect::<Vec<_>>())
+    .bind(item.provider)
     .execute(&mut **tx)
     .await?
     .rows_affected())

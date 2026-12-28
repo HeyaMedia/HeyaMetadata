@@ -34,6 +34,8 @@ mod more_sources;
 mod musicbrainz_api;
 #[path = "service/numbers.rs"]
 mod numbers;
+#[path = "service/numbers_by_hand.rs"]
+mod numbers_by_hand;
 #[path = "service/open_identity.rs"]
 mod open_identity;
 #[path = "service/open_limits.rs"]

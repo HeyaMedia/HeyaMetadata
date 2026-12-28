@@ -285,7 +285,15 @@ pub fn tvdb(key: &SourceKey, data: &Value) -> Option<Facts> {
                 f.ids.insert("imdb".into(), id);
             }
             "TheMovieDB.com" | "TheMovieDB" if super::lookup::positive(&id) => {
-                f.ids.insert("tmdb".into(), id);
+                // People type these by hand. 9217 beside 92172 is the same
+                // number without its end, and belongs to another title.
+                let cut = f
+                    .ids
+                    .get("tmdb")
+                    .is_some_and(|known| known.starts_with(&id));
+                if !cut {
+                    f.ids.insert("tmdb".into(), id);
+                }
             }
             _ => {}
         }
