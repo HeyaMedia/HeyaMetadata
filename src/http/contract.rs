@@ -162,6 +162,7 @@ fn document(path: &str, op: &mut Operation) {
             "catalogBulk" => Some(json!({"ids":[ID],"language":"en-US","depth":1})),
             "catalogNames" => Some(json!({"ids":[ID]})),
             "albumSeries" => Some(json!({"albums":[ID]})),
+            "animeRelations" => Some(json!({"ids":[ID]})),
             "catalogGenres" => Some(json!({"ids":[ID]})),
             "reach" => {
                 Some(json!({"port":3070,"secret":"ab".repeat(32),"name":"heya.example.com"}))
@@ -929,6 +930,9 @@ fn example(id: &str, status: u16) -> Option<Value> {
         "catalogNames" => {
             json!([{"id":ID,"names":[{"name":"Heavy Rotation","language":"ja","source":"release"}]}])
         }
+        "animeRelations" => json!([{"id":ID,"related":[
+            {"id":RELEASE,"relation":"Sequel","kind":"show","format":"TV Series",
+             "title":"Harbor Nights 2","date":"2027-01-09"}]}]),
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
         "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false,
             "leads_here":true,"secure":true}),
@@ -1108,6 +1112,7 @@ mod tests {
                         "array" if id == "requestStatusBatch" => validate!(Vec<uuid::Uuid>),
                         "array" if id == "catalogNames" => validate!(Vec<ItemNames>),
                         "array" if id == "albumSeries" => validate!(Vec<AlbumSeries>),
+                        "array" if id == "animeRelations" => validate!(Vec<AnimeRelations>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
                         "ReachRequest" => validate!(crate::http::reach::Ask),
                         "Reach" => validate!(crate::http::reach::Reach),
