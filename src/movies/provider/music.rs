@@ -125,6 +125,7 @@ impl Provider {
                 let path = match key.kind.as_str() {
                     "artist" => "artist",
                     "recording" => "track",
+                    "isrc" => "track/isrc:",
                     "release" | "release_group" | "album_preview" => "album",
                     _ => return Err(Outcome::invalid("kind the provider does not serve")),
                 };
@@ -137,8 +138,9 @@ impl Provider {
                 } else {
                     self.client
                         .get(format!(
-                            "{}/{path}/{}",
+                            "{}/{path}{}{}",
                             self.base("api.deezer.com"),
+                            if path.ends_with(':') { "" } else { "/" },
                             key.external
                         ))
                         .query(&[("limit", "100")])

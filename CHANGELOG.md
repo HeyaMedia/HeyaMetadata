@@ -5,6 +5,20 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- **Genius** is a new source on trial, asked over its official interface: the story of a song, who made it, and the songs that it samples, covers or remixes. Nothing of it is public until its terms are read.
+
+### Fixed
+
+- A new version of the shared page no longer meets the style of the one before, which cut posters to a square.
+
+### Changed
+
+- **Where to watch** on a shared page follows the country of the visitor, and has a menu for another one.
+- A shared song leads to the song itself at Deezer when its recording code (ISRC) is known there, not only to its album.
+- The card of a series does not count its specials as a season.
+
 ## 0.1.51 (2026-12-28)
 
 ### Added

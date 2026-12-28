@@ -440,7 +440,10 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
     let retry = |code: &'static str, secs: u64| {
         // A player only waits once.
         if claim.attempts < ATTEMPTS
-            && !matches!(claim.section.as_str(), "album_preview" | "track_video")
+            && !matches!(
+                claim.section.as_str(),
+                "album_preview" | "isrc" | "track_video"
+            )
         {
             Finish::Retry(code, secs)
         } else {
@@ -483,7 +486,10 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
         // Several requests can be under way when the quota is used up.
         Outcome::Limited(_)
             if claim.provider == "deezer"
-                && !matches!(claim.section.as_str(), "album_preview" | "track_video") =>
+                && !matches!(
+                    claim.section.as_str(),
+                    "album_preview" | "isrc" | "track_video"
+                ) =>
         {
             Finish::Refused("rate_limited")
         }
@@ -746,7 +752,7 @@ const PASSES: [&str; 4] = [
         AND NOT starts_with(s.section,'search_')",
     "s.provider IN ('tvmaze','tvdb','musicbrainz','anime_lists','anidb')
         AND NOT starts_with(s.section,'search_')",
-    "s.provider NOT IN ('tmdb','tvmaze','tvdb','musicbrainz','anime_lists','anidb','lrclib','youtube') AND NOT starts_with(s.section,'search_') AND s.section<>'album_preview'",
+    "s.provider NOT IN ('tmdb','tvmaze','tvdb','musicbrainz','anime_lists','anidb','lrclib','youtube') AND NOT starts_with(s.section,'search_') AND s.section NOT IN ('album_preview','isrc')",
 ];
 
 /// The Deezer ID that an artist's MusicBrainz web addresses name.

@@ -224,6 +224,9 @@ pub(super) fn parse(body: &[u8], key: &SourceKey) -> Outcome {
     if key.provider == "deezer" && key.kind == "album_preview" {
         return crate::movies::clips::parse(&key.external, &data);
     }
+    if key.provider == "deezer" && key.kind == "isrc" {
+        return crate::movies::clips::coded(&key.external, &data);
+    }
     if key.provider == "thexem"
         && data["result"] == "failure"
         && data["data"].as_array().is_some_and(Vec::is_empty)

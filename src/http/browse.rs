@@ -433,6 +433,7 @@ pub fn routes() -> Router<PgPool> {
         .route_layer(middleware::from_fn(page_headers))
         // A picture says itself how long it holds.
         .route("/share/{id}/preview.jpg", get(share::preview))
+        .route("/share/{id}/deezer", axum::routing::post(share::deezer))
 }
 
 pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::uri::Authority> {
@@ -560,7 +561,7 @@ async fn actions(req: Request, next: Next) -> Result<Response, StatusCode> {
         "youtube"
     } else if path.ends_with("/queue") {
         "queue"
-    } else if path.contains("/preview/") {
+    } else if path.contains("/preview/") || path.ends_with("/deezer") {
         "preview"
     } else {
         "lookup"

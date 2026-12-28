@@ -115,6 +115,24 @@ pub(super) async fn watch(pool: &PgPool, id: Uuid, region: &str) -> Result<Vec<O
     Ok(offers)
 }
 
+/// The countries with a known offer.
+pub(super) async fn markets(pool: &PgPool, id: Uuid) -> Result<Vec<String>, ApiError> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "{SUBJECTS}, nearest AS (
+           SELECT id FROM subjects s
+           WHERE EXISTS(SELECT FROM watch_offers o WHERE o.item_id=s.id)
+           ORDER BY priority LIMIT 1)
+         SELECT DISTINCT country.code FROM nearest n
+         JOIN watch_offers o ON o.item_id=n.id
+         JOIN terms country ON country.id=o.country_id
+         WHERE country.code IS NOT NULL ORDER BY 1"
+    )))
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)
+}
+
 /// An episode or season trailer takes precedence over a show-wide one.
 /// Ignore teasers, recaps, clips, openings and unvalidated video IDs.
 pub(super) async fn trailer(pool: &PgPool, id: Uuid) -> Result<Option<(String, String)>, ApiError> {

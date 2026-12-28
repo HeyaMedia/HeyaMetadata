@@ -141,6 +141,25 @@ async fn a_shared_song_has_a_card_and_a_picture() {
         .sql("SELECT item_id FROM heya.sources WHERE section='track_video'")
         .await;
     assert_eq!(owner.trim(), "4");
+    // The recording code leads to the song at Deezer, if the length agrees.
+    db.sql("UPDATE heya.songs SET isrcs=ARRAY['XXABC2600001'] WHERE item_id=4")
+        .await;
+    let address = format!("/share/{PLAIN}/deezer");
+    let ask = |status| {
+        let request = api
+            .request(reqwest::Method::POST, &address, None)
+            .header("X-Heya-Local", "preview")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Origin", api.origin());
+        api.send(request, status)
+    };
+    let page = api.get(&format!("/share/{PLAIN}"), 200).await;
+    assert!(page.text().contains(&format!("data-ask=\"{address}\"")));
+    assert_eq!(ask(200).await.json()["state"], "pending");
+    let asked = db
+        .sql("SELECT provider||' '||key FROM heya.sources WHERE section='isrc'")
+        .await;
+    assert_eq!(asked.trim(), "deezer XXABC2600001");
     // A film tells its story. An episode names its place in the series, plays
     // the trailer, and tells what happens only after a press.
     let card = async |id: &str| {
@@ -151,6 +170,7 @@ async fn a_shared_song_has_a_card_and_a_picture() {
     let film = film.text();
     assert!(film.contains("2 h 3 min") && film.contains("A boat leaves."));
     assert!(film.contains(r#"og:type" content="video.movie""#));
+    assert!(film.contains("/share.css?v=") && film.contains("/share.js?v="));
     let episode = card("12").await;
     let episode = episode.text();
     assert!(episode.contains(r#"og:title" content="The Long Pier · S04E07 · High Water""#));
@@ -158,7 +178,7 @@ async fn a_shared_song_has_a_card_and_a_picture() {
     let (head, body) = episode.split_once("<body>").unwrap();
     assert!(!head.contains("The captain") && body.contains("<details"));
     assert!(!episode.contains("<small>search</small>"));
-    for (id, name) in [("10", "4 seasons"), ("11", "8 episodes")] {
+    for (id, name) in [("10", ">1 season<"), ("11", "8 episodes")] {
         assert!(card(id).await.text().contains(name), "{name}");
     }
     // An album and an artist have a card too, and a person has a page.

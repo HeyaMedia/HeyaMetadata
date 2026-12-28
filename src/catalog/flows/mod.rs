@@ -1199,7 +1199,7 @@ pub(crate) async fn receipt(
     let id = id_for(actor, format!("source:{source}").as_bytes());
     let section = key.kind.trim_start_matches("search_");
     let kind = match items::kind(section) {
-        "track_video" => "song",
+        "track_video" | "isrc" => "song",
         "album_preview" => "release",
         "artist_url" => "artist",
         kind => kind,

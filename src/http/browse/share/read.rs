@@ -45,6 +45,11 @@ pub(super) struct Shared {
     /// The ID of the video on YouTube, or where to ask for it.
     pub video: Option<String>,
     pub find: Option<String>,
+    /// The visitor's country, and those that have offers.
+    pub region: String,
+    pub markets: Vec<String>,
+    /// Where to ask for the song at Deezer, while only its code is known.
+    pub ask: Option<String>,
     pub more: Vec<Tile>,
 }
 
@@ -133,11 +138,13 @@ macro_rules! same {
 }
 
 #[derive(sqlx::FromRow)]
-struct Song {
+pub(super) struct Song {
     title: String,
     by: String,
     artist: Option<Uuid>,
-    length_ms: Option<i32>,
+    pub length_ms: Option<i32>,
+    /// Its recording codes, those of this very recording first.
+    pub codes: Vec<String>,
     /// All of its recordings, itself first.
     same: Vec<i32>,
     date: Option<String>,
@@ -150,7 +157,7 @@ struct Song {
 
 /// The song, with the earliest album or single of its own artist before any
 /// sampler, and a bootleg last.
-async fn song(pool: &PgPool, id: Uuid) -> Result<Option<Song>, ApiError> {
+pub(super) async fn song(pool: &PgPool, id: Uuid) -> Result<Option<Song>, ApiError> {
     sqlx::query_as(concat!(
         same!(),
         ", best AS (
@@ -167,6 +174,9 @@ async fn song(pool: &PgPool, id: Uuid) -> Result<Option<Song>, ApiError> {
            coalesce((SELECT string_agg(n.name||coalesce(n.join_phrase,''),'' ORDER BY n.position)
              FROM artist_credit_names n WHERE n.artist_credit_id=me.credit),'') AS by,
            (SELECT uuid FROM items WHERE id=me.artist) AS artist,
+           ARRAY(SELECT c.code FROM same JOIN songs s ON s.item_id=same.id,
+             unnest(s.isrcs) WITH ORDINALITY AS c(code,at)
+             GROUP BY c.code ORDER BY bool_or(same.id=me.id) DESC,min(c.at),c.code LIMIT 3) AS codes,
            ARRAY(SELECT id FROM same ORDER BY id=me.id DESC,id) AS same,
            best.uuid AS album,best.title AS album_title,best.is_release,
            best.url,best.thumbnail_url,best.archive
@@ -289,6 +299,9 @@ async fn of_song(pool: &PgPool, id: Uuid, whole: bool) -> Result<Option<Shared>,
         listen: Vec::new(),
         video: None,
         find: None,
+        region: String::new(),
+        markets: Vec::new(),
+        ask: None,
         more: Vec::new(),
     };
     if !whole {
@@ -311,6 +324,13 @@ async fn of_song(pool: &PgPool, id: Uuid, whole: bool) -> Result<Option<Shared>,
         .map(|url| (url, false))
         .collect();
     let name = |url: &Url| sites::mark(url).1;
+    // The recording code proves the song at Deezer. That goes before its album.
+    if !shared.listen.iter().any(|(u, _)| name(u) == Some("Deezer")) && !s.codes.is_empty() {
+        match super::deezer::known(pool, &s.codes, s.length_ms).await? {
+            Some(url) => shared.listen.push((url, false)),
+            None => shared.ask = Some(format!("/share/{id}/deezer")),
+        }
+    }
     for url in outlets::services(albums) {
         let known = shared.listen.iter().any(|(u, _)| name(u) == name(&url));
         // A list on YouTube is no video, and the video has its own link.
@@ -399,6 +419,9 @@ async fn of_album(
         listen: whole_links(listen),
         video: None,
         find: None,
+        region: String::new(),
+        markets: Vec::new(),
+        ask: None,
         more: below,
     }))
 }
@@ -458,6 +481,9 @@ async fn of_artist(
         listen: whole_links(listen),
         video: None,
         find: None,
+        region: String::new(),
+        markets: Vec::new(),
+        ask: None,
         more: below,
     }))
 }

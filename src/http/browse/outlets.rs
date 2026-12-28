@@ -175,6 +175,16 @@ pub(super) fn region(headers: &axum::http::HeaderMap) -> String {
         .map_or_else(|| "US".to_owned(), |(_, r)| r.clone())
 }
 
+/// The viewer's country as Cloudflare names it, or from the language. Only for
+/// a page that no proxy keeps.
+pub(super) fn country(headers: &axum::http::HeaderMap) -> String {
+    let named = headers.get("cf-ipcountry").and_then(|v| v.to_str().ok());
+    // XX is an address without a country, and Tor has a number in its code.
+    chosen(named)
+        .filter(|code| code != "XX")
+        .unwrap_or_else(|| region(headers))
+}
+
 /// A country the viewer picked, when it is a valid two-letter code.
 pub(super) fn chosen(region: Option<&str>) -> Option<String> {
     region
@@ -261,6 +271,10 @@ mod tests {
     fn region_comes_from_the_first_tag_with_a_country() {
         let mut headers = axum::http::HeaderMap::new();
         assert_eq!(region(&headers), "US");
+        for (named, country) in [("DK", "DK"), ("XX", "US"), ("T1", "US")] {
+            headers.insert("cf-ipcountry", named.parse().unwrap());
+            assert_eq!(super::country(&headers), country);
+        }
         headers.insert(
             "accept-language",
             "da, en-gb;q=0.8, en;q=0.7".parse().unwrap(),

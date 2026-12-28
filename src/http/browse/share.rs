@@ -2,12 +2,14 @@
 //! name and the ways to listen. It is made for a phone and for people who do
 //! not know Heya. Music, films and series have a card; other records lead to
 //! their page in the catalogue. Nothing on it tells who shared the link.
+mod deezer;
 mod picture;
 mod read;
 mod screen;
 
 use super::*;
 use axum::response::{IntoResponse, Redirect};
+pub(super) use deezer::request as deezer;
 use read::{Shape, Shared, gather};
 use reqwest::Url;
 
@@ -171,8 +173,25 @@ impl Shared {
                 write!(out, r#"<div class="about">{about}</div>"#).unwrap();
             }
         }
+        if !self.markets.is_empty() {
+            // The script gives the countries their names.
+            out.push_str(r#"<form class="where"><h2><label for="region">Where to watch in</label></h2><select id="region" name="region">"#);
+            let here = Some(&self.region).filter(|r| !self.markets.contains(r));
+            for code in here.into_iter().chain(&self.markets) {
+                let chosen = if *code == self.region {
+                    " selected"
+                } else {
+                    ""
+                };
+                write!(out, "<option{chosen}>{}</option>", esc(code)).unwrap();
+            }
+            out.push_str("</select><noscript><button>Show</button></noscript></form>");
+            if self.offers.is_empty() {
+                out.push_str(r#"<p class="credit">We know no service that has it there.</p>"#);
+            }
+        }
         if !self.offers.is_empty() {
-            out.push_str(r#"<h2>Where to watch</h2><ul class="outlets watch">"#);
+            out.push_str(r#"<ul class="outlets watch">"#);
             for offer in &self.offers {
                 let how = match offer.kind {
                     "free" => "free",
@@ -216,7 +235,11 @@ impl Shared {
             .chain(search.iter().map(|url| (url, " <small>search</small>")))
             .collect();
         if !buttons.is_empty() {
-            out.push_str(r#"<h2>Open in</h2><ul class="outlets">"#);
+            let ask = match &self.ask {
+                Some(ask) => format!(r#" data-ask="{}""#, esc(ask)),
+                None => String::new(),
+            };
+            write!(out, r#"<h2>Open in</h2><ul class="outlets"{ask}>"#).unwrap();
             for (url, what) in buttons {
                 let (mark, name) = sites::mark(url);
                 let name = name.unwrap_or_else(|| url.host_str().unwrap_or_default());
@@ -310,6 +333,19 @@ impl Shared {
     }
 }
 
+/// The style and the script belong to one version of the page, but caches keep
+/// them for hours. So their addresses change with their content.
+const fn version(bytes: &[u8]) -> u64 {
+    let (mut hash, mut i) = (0xcbf2_9ce4_8422_2325_u64, 0);
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+const STYLE: u64 = version(include_bytes!("../share.css"));
+const SCRIPT: u64 = version(include_bytes!("../share.js"));
+
 /// `noindex` stands in the page, so that a proxy may still hold it.
 fn layout(title: &str, head: &str, content: &str) -> Html<String> {
     Html(format!(
@@ -322,8 +358,8 @@ fn layout(title: &str, head: &str, content: &str) -> Html<String> {
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="light dark">
 {head}<link rel="icon" href="/mark.svg">
-<link rel="stylesheet" href="/share.css">
-<script src="/share.js" defer></script>
+<link rel="stylesheet" href="/share.css?v={STYLE:x}">
+<script src="/share.js?v={SCRIPT:x}" defer></script>
 </head>
 <body>
 {content}
@@ -363,7 +399,11 @@ pub(super) async fn page(
     if found.uuid != requested {
         return Ok(Redirect::permanent(&format!("/share/{}", found.uuid)).into_response());
     }
-    let region = outlets::region(req.headers());
+    let region =
+        axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|query| outlets::chosen(query.get("region").map(String::as_str)))
+            .unwrap_or_else(|| outlets::country(req.headers()));
     let found = record::fetched(&pool, found, &who, may_ask).await?;
     if !matches!(
         found.kind.as_str(),
@@ -373,7 +413,7 @@ pub(super) async fn page(
     }
     Ok(match gather(&pool, &found, &region, true).await? {
         Some(shared) => {
-            if !found.published || shared.find.is_some() || !shared.offers.is_empty() {
+            if !found.published || shared.find.is_some() || !shared.markets.is_empty() {
                 // More of it is being looked up, or it is for one country. Nobody
                 // should keep it like this.
                 changing();

@@ -25,7 +25,9 @@ async fn title(pool: &PgPool, item: i32) -> Result<Option<Title>, ApiError> {
     sqlx::query_as(
         "SELECT i.title,i.date,coalesce(m.runtime_minutes,e.runtime_minutes,
              CASE WHEN i.kind='show' THEN sh.runtime_minutes END) AS minutes,
-           sh.season_count AS seasons,s.episode_count AS episodes,
+           -- Specials are no season.
+           coalesce((SELECT nullif(count(*),0)::int FROM seasons n WHERE n.show_id=i.id AND n.number>0),
+             sh.season_count) AS seasons,s.episode_count AS episodes,
            coalesce(s.number,es.number) AS season,e.number AS episode,series.title AS series,
            d.text AS about,coalesce(m.adult,false) AS adult,
            array_remove(ARRAY[i.id,e.season_id,series.id],NULL) AS family
@@ -106,11 +108,12 @@ pub(super) async fn gather(
         let (poster, behind) = tokio::try_join!(art(pool, &t.family, POSTER, "w500"), behind)?;
         (poster, Shape::Poster, behind)
     };
-    let (mut offers, mut trailer) = (Vec::new(), None);
+    let (mut offers, mut trailer, mut markets) = (Vec::new(), None, Vec::new());
     if whole {
-        (offers, trailer) = tokio::try_join!(
+        (offers, trailer, markets) = tokio::try_join!(
             availability::watch(pool, found.uuid, region),
             availability::trailer(pool, found.uuid),
+            availability::markets(pool, found.uuid),
         )?;
         offers.truncate(8);
     }
@@ -155,6 +158,9 @@ pub(super) async fn gather(
         listen: Vec::new(),
         video: trailer.map(|(id, _)| id),
         find: None,
+        region: region.to_owned(),
+        markets,
+        ask: None,
         more: Vec::new(),
     }))
 }

@@ -43,6 +43,7 @@ impl SourceKey {
 macro_rules! fresh {
     () => {
         "coalesce(s.checked_at > now() - CASE
+            WHEN s.section='isrc' THEN interval '30 days'
             WHEN s.state='missing' THEN interval '1 day'
             WHEN starts_with(s.section,'search_') THEN
                 interval '7 days'

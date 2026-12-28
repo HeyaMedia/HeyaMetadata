@@ -40,6 +40,31 @@ pub(super) fn parse(album: &str, data: &Value) -> Outcome {
     Outcome::Previews
 }
 
+/// Deezer's answer about one recording code. A page that needs it reads the
+/// stored answer; it is no record of the catalogue.
+pub(super) fn coded(code: &str, data: &Value) -> Outcome {
+    if data["error"]["code"] == 800 {
+        return Outcome::Missing;
+    }
+    if track(code, None, data).is_none() {
+        return Outcome::invalid("the track has another recording code");
+    }
+    Outcome::Previews
+}
+
+/// The Deezer track of this code, if it is about as long as the song.
+pub(crate) fn track(code: &str, length_ms: Option<i32>, data: &Value) -> Option<u64> {
+    let same = data["isrc"]
+        .as_str()
+        .is_some_and(|c| c.eq_ignore_ascii_case(code));
+    let long = length_ms.is_none_or(|ms| {
+        data["duration"]
+            .as_i64()
+            .is_some_and(|s| (s * 1000 - i64::from(ms)).abs() <= i64::from(ms) / 10)
+    });
+    data["id"].as_u64().filter(|id| *id > 0 && same && long)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

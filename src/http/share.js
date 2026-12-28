@@ -2,6 +2,44 @@
 // Nothing of YouTube is loaded before somebody presses it.
 (() => {
   const YOUTUBE = 'https://www.youtube-nocookie.com';
+  // The countries by name, in the visitor's language. Choosing one shows its services.
+  const country = document.querySelector('#region');
+  if (country) {
+    try {
+      const names = new Intl.DisplayNames([...navigator.languages, 'en'], {type: 'region'});
+      const options = [...country.options], chosen = country.value;
+      for (const option of options) {
+        option.value = option.text;
+        option.text = names.of(option.value) || option.value;
+      }
+      options.sort((a, b) => a.text.localeCompare(b.text));
+      country.append(...options);
+      country.value = chosen;
+    } catch { /* The codes stay. */ }
+    country.addEventListener('change', () => country.form.submit());
+  }
+
+  // The song at Deezer instead of its album or a search there.
+  const exact = async list => {
+    for (let i = 0; i < 12; i++) {
+      if (i) await new Promise(done => setTimeout(done, 2000));
+      const answer = await fetch(list.dataset.ask, {
+        method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin',
+        headers: {'X-Heya-Local': 'preview'}, signal: AbortSignal.timeout(10000),
+      });
+      if (!answer.ok) return;
+      const data = await answer.json();
+      if (data.state === 'ready' && /^https:\/\/www\.deezer\.com\/track\/\d+$/.test(data.url || '')) {
+        const link = list.querySelector('a[href^="https://www.deezer.com/"]');
+        if (!link) return;
+        link.href = data.url;
+        link.querySelector('small')?.remove();
+      }
+      if (data.state !== 'pending') return;
+    }
+  };
+  const list = document.querySelector('.outlets[data-ask]');
+  if (list) exact(list).catch(() => {});
   const button = document.querySelector('.play');
   if (!button) return;
   const card = document.querySelector('.card');
