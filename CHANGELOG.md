@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.65 (2026-12-29)
+
 ### Changed
 
 - Servers can ask for metadata without registering or sending a token. Save the lookup IDs and ask for up to 64 results together. Older servers can still read their completion feed.
