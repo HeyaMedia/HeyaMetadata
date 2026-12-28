@@ -31,7 +31,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 shared::open("Catalog", op)
                     .id("chart")
                     .summary("Read a chart")
-                    .description("The titles of one list in their order: movies or shows with trending, popular or upcoming, albums with new, upcoming or popular, artists with popular. An id is there when the title has a record. Follow next as offset.")
+                    .description("The titles of one list in their order: movies or shows with trending, popular or upcoming, anime with airing, popular, upcoming, best or movies, albums with new, upcoming or popular, artists with popular. An id is there when the title has a record. Follow next as offset.")
                     .response::<200, Json<Chart>>()
             }),
         )
@@ -155,13 +155,18 @@ struct Row {
     genres: Vec<String>,
 }
 
-const FRONT: [&str; 10] = [
+const FRONT: [&str; 15] = [
     "movies/trending",
     "movies/popular",
     "movies/upcoming",
     "shows/trending",
     "shows/popular",
     "shows/upcoming",
+    "anime/airing",
+    "anime/popular",
+    "anime/upcoming",
+    "anime/best",
+    "anime/movies",
     "albums/new",
     "albums/upcoming",
     "albums/popular",

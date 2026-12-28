@@ -170,6 +170,8 @@ struct Count {
 
 /// The days that the lists of coming titles start and end with.
 struct Days {
+    /// Two weeks ago.
+    before: String,
     today: String,
     tomorrow: String,
     later: String,
@@ -228,6 +230,56 @@ fn charts(movies: &[Genre], shows: &[Genre], days: &Days) -> Vec<Chart> {
             ]),
         ),
     ];
+    // TMDB has no genre of anime: these are animation from Japan.
+    let anime = |path: &str, kind, query: Vec<(&'static str, String)>| {
+        let from = [
+            ("with_genres", "16".to_owned()),
+            ("with_original_language", "ja".to_owned()),
+        ];
+        let address = format!("discover/{}", if kind == "movie" { "movie" } else { "tv" });
+        front(
+            path,
+            kind,
+            &address,
+            from.into_iter().chain(query).collect(),
+        )
+    };
+    all.extend([
+        anime(
+            "anime/airing",
+            "show",
+            ranked(vec![
+                ("air_date.gte", days.before.clone()),
+                ("air_date.lte", days.today.clone()),
+            ]),
+        ),
+        anime(
+            "anime/popular",
+            "show",
+            ranked(vec![("vote_count.gte", "100".into())]),
+        ),
+        anime(
+            "anime/upcoming",
+            "show",
+            ranked(vec![
+                ("first_air_date.gte", days.tomorrow.clone()),
+                ("first_air_date.lte", days.later.clone()),
+            ]),
+        ),
+        anime(
+            "anime/best",
+            "show",
+            vec![
+                ("vote_count.gte", "300".into()),
+                ("sort_by", "vote_average.desc".into()),
+            ],
+        ),
+        anime(
+            "anime/movies",
+            "movie",
+            ranked(vec![("vote_count.gte", "100".into())]),
+        ),
+    ]);
     for (path, kind, source) in [
         ("albums/new", "album", Source::Released { coming: false }),
         (
@@ -334,13 +386,14 @@ impl Provider {
         if known > 0 && due == 0 {
             return Ok(());
         }
-        let (today, tomorrow, later) = sqlx::query_as(
-            "SELECT to_char(d,'YYYY-MM-DD'),to_char(d+1,'YYYY-MM-DD'),to_char(d+180,'YYYY-MM-DD')
+        let (before, today, tomorrow, later) = sqlx::query_as(
+            "SELECT to_char(d-14,'YYYY-MM-DD'),to_char(d,'YYYY-MM-DD'),to_char(d+1,'YYYY-MM-DD'),to_char(d+180,'YYYY-MM-DD')
              FROM (SELECT current_date AS d) t",
         )
         .fetch_one(pool)
         .await?;
         let days = Days {
+            before,
             today,
             tomorrow,
             later,
