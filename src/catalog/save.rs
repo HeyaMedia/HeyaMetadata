@@ -2048,7 +2048,7 @@ pub(super) async fn episodes(
 
 /// What a listing says about its seasons or episodes. The name of an item that
 /// has an answer of its own is left as it is.
-async fn named<'a>(
+pub(super) async fn named<'a>(
     tx: &mut Tx<'_>,
     provider: &str,
     mentioned: impl Iterator<Item = (i32, &'a Link)>,

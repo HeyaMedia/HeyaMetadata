@@ -544,7 +544,8 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
     .await;
     let all = "0/1 Der Film tvdb77, 0/2 TMDB Special tmdb503, 1/1 One tmdb500+tvdb71, \
                1/2 Two tmdb501, 1/3 Three tmdb502+tvdb75, 1/4 Vier tvdb73, 1/5 Fuenf tvdb74, \
-               1/6 Eins (2) tvdb81, 3/1 Five tmdb504, 3/2 Six tmdb505, - Short 1 anidb900";
+               1/6 Eins (2) tvdb81, 1/8 TBA tvdb79, 3/1 Five tmdb504, 3/2 Six tmdb505, \
+               - Short 1 anidb900";
     assert_eq!(read().await, all);
     let heard = "SELECT string_agg(i.title,', ' ORDER BY i.id) FROM items i
          WHERE i.id<6 AND i.changed_at>'2020-01-01'";
@@ -586,6 +587,66 @@ async fn an_episode_that_only_tvdb_has_fills_its_place() {
          FROM episode_numbers WHERE provider='tvdb' AND episode_id IN (11,15)";
     assert_eq!(db.sql(numbers).await, "15 1/7");
     assert_eq!(db.sql(heard).await, "A Show");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_announced_episode_follows_tvdb_until_it_airs() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "ALTER TABLE items ALTER COLUMN id RESTART WITH 100;
+         INSERT INTO items(id,kind,title,date) OVERRIDING SYSTEM VALUE VALUES
+           (1,'show','A Show',NULL),(2,'season','Season 1',NULL),(3,'season','Specials',NULL),
+           (10,'episode','One','2020-01-01'),(11,'episode','Old','2020-01-08');
+         INSERT INTO shows(item_id,anime) VALUES(1,false);
+         INSERT INTO seasons(item_id,show_id,number) VALUES(2,1,1),(3,1,0);
+         INSERT INTO episodes(item_id,season_id,number) VALUES(10,2,1),(11,2,2);
+         INSERT INTO external_ids(item_id,kind,provider,value) VALUES
+           (1,'show','tvdb','7'),(2,'season','tmdb','52'),(3,'season','tmdb','53'),
+            (10,'episode','tmdb','500'),(10,'episode','tvdb','71'),
+           (11,'episode','tvdb','72')",
+    )
+    .await;
+    let read = async |list: &[(i32, i32, i32, &str, &str)]| {
+        let episodes: Vec<_> = list
+            .iter()
+            .map(|(id, season, number, date, name)| {
+                json!({"id": id, "seriesId": 7, "seasonNumber": season, "number": number,
+                    "aired": date, "name": name})
+            })
+            .collect();
+        let body = json!({"data": {"id": 7, "name": "A Show", "episodes": episodes}});
+        db.sql("DELETE FROM sources WHERE provider='tvdb'").await;
+        answer(&db, "tvdb", "7", &body.to_string()).await;
+        service.cli(&["reparse", "--provider", "tvdb"]).await;
+        db.sql(
+            "SELECT string_agg(s.number||'/'||e.number||' '||i.title||' '||i.date,', '
+                   ORDER BY s.number,e.number)
+             FROM items i JOIN episodes e ON e.item_id=i.id JOIN seasons s ON s.item_id=e.season_id",
+        )
+        .await
+    };
+    let one = (71, 1, 1, "2020-01-01", "One");
+    let held = "1/1 One 2020-01-01, 1/2 Old 2020-01-08";
+    let list = [
+        one,
+        (73, 1, 3, "2999-01-01", "Three"),
+        (74, 0, 1, "2999-02-01", "Making of"),
+    ];
+    // TVDB has no 72 any more, but that one has long aired.
+    let three = format!("{held}, 1/3 Three 2999-01-01");
+    assert_eq!(read(&list).await, three);
+    // Another day and name, and then another number.
+    let list = [one, (73, 1, 3, "2999-01-08", "The Third")];
+    let third = format!("{held}, 1/3 The Third 2999-01-08");
+    assert_eq!(read(&list).await, third);
+    let list = [one, (73, 1, 4, "2999-01-08", "The Third")];
+    let fourth = format!("{held}, 1/4 The Third 2999-01-08");
+    assert_eq!(read(&list).await, fourth);
+    assert_eq!(read(&[one]).await, held, "taken back");
 }
 
 /// AniDB's episode holds the place, and TMDB's stands beside the season. As one

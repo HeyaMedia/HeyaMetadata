@@ -85,20 +85,27 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         .filter_map(|mut link| {
             let place = link.placements.iter().find(|p| p.scheme == "tvdb")?;
             link.position = Some(place.episode.parse().ok()?);
-            // A date that is to come can change, and so can the number.
             let aired = day(link.date.as_deref()?)?;
-            (link.relation == "placement" && aired <= today).then_some(link)
+            // A special that is only announced has no number to rely on.
+            (link.relation == "placement" && (aired <= today || place.season > 0)).then_some(link)
         })
         .collect();
     if listed.is_empty() {
         return Ok(0);
     }
+    let corrected = announced(tx, show, &listed, today).await?;
     let pages = pages(tx, show, &series).await?;
     let english = english(&pages);
-    let agreed = super::agreed::identify(tx, show, &listed, &all, &english).await?;
+    // A day that is to come proves no episode of another provider.
+    let past: Vec<Link> = listed
+        .iter()
+        .filter(|link| link.date.as_deref().and_then(day) <= Some(today))
+        .cloned()
+        .collect();
+    let agreed = super::agreed::identify(tx, show, &past, &all, &english).await?;
     let (free, ask) = free(tx, show, &listed, &english).await?;
     enrichment::episodes(tx, &ask).await?;
-    let mut filled = agreed;
+    let mut filled = corrected + agreed;
     let mut seasons: Vec<i32> = free.iter().map(|f| f.season).collect();
     seasons.dedup();
     for special in free.iter().filter_map(|f| f.special) {
@@ -121,6 +128,55 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         filled += translated(tx, &pages).await?;
     }
     Ok(filled)
+}
+
+/// How long after its day an announced episode can still be corrected. TVDB is
+/// asked again within this time.
+const SETTLED: i64 = 60;
+
+/// Before an episode airs, its number, day and name can change. What TVDB alone
+/// announced follows its present answer, and goes when that has it no more.
+async fn announced(tx: &mut Tx<'_>, show: i32, listed: &[Link], today: i64) -> Result<u64> {
+    let held: Vec<(i32, i32, i32, i32, Option<String>, String)> = sqlx::query_as(
+        "SELECT i.id,s.item_id,s.number,e.number,i.date,x.value
+         FROM seasons s JOIN episodes e ON e.season_id=s.item_id JOIN items i ON i.id=e.item_id
+         JOIN external_ids x ON x.item_id=i.id AND x.provider='tvdb'
+         WHERE s.show_id=$1 AND s.number>0 AND NOT EXISTS (SELECT FROM external_ids o
+           WHERE o.item_id=i.id AND o.provider<>'tvdb')",
+    )
+    .bind(show)
+    .fetch_all(&mut **tx)
+    .await?;
+    let now: HashMap<&str, &Link> = listed
+        .iter()
+        .filter_map(|link| Some((link.target.as_ref()?.value.as_str(), link)))
+        .collect();
+    let (mut stay, mut gone, mut seasons) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for (id, season, number, episode, date, tvdb) in &held {
+        let recent = date.as_deref().and_then(day);
+        if recent.is_none_or(|day| day < today - SETTLED) {
+            continue;
+        }
+        let place = |link: &Link| Some((link.placements.first()?.season, link.position?));
+        match now.get(tvdb.as_str()) {
+            Some(link) if place(link) == Some((*number, *episode)) => stay.push((*id, *link)),
+            _ => {
+                gone.push(*id);
+                seasons.insert(*season);
+            }
+        }
+    }
+    let changed = save::named(tx, "tvdb", stay.into_iter()).await?;
+    if !gone.is_empty() {
+        sqlx::query("DELETE FROM items WHERE id=ANY($1)")
+            .bind(&gone)
+            .execute(&mut **tx)
+            .await?;
+        seasons.insert(show);
+        let seasons: Vec<i32> = seasons.into_iter().collect();
+        items::changed_many(tx, &seasons).await?;
+    }
+    Ok(changed + gone.len() as u64)
 }
 
 /// TMDB just said which TVDB episode this one is. Give it the number that TVDB
