@@ -790,8 +790,6 @@ fn genre_lists(found: Vec<GenreRow>, passed_over: bool) -> (Vec<String>, Vec<Str
     (genres, keywords)
 }
 
-/// Only the genres of many items, as their records have them. An unknown ID is
-/// left out.
 /// Those of these items that are songs a shop calls explicit.
 pub(crate) async fn explicit(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
@@ -803,6 +801,8 @@ pub(crate) async fn explicit(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>> {
     .await?)
 }
 
+/// Only the genres of many items, as their records have them. An unknown ID is
+/// left out.
 pub(crate) async fn genres(
     pool: &PgPool,
     ids: &[Uuid],
