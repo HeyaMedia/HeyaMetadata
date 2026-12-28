@@ -11,6 +11,8 @@ pub(crate) struct Song {
     pub title: String,
     pub artist: String,
     duration_ms: Option<i64>,
+    /// Each artist by itself: a song of two is on the channel of one.
+    names: Vec<String>,
     channels: Vec<String>,
 }
 
@@ -46,11 +48,12 @@ pub(crate) async fn lookup(pool: &PgPool, key: &SourceKey) -> sqlx::Result<Optio
                       WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)),
                      CASE WHEN p.kind='artist' THEN p.title END,'') AS artist,
             nullif(coalesce(t.length_ms,s.length_ms),-1)::bigint AS duration_ms,
+            ARRAY(SELECT n.name FROM artist_credit_names n
+              WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)
+              ORDER BY n.position) AS names,
             ARRAY(SELECT split_part(split_part(w.url,'/channel/',2),'/',1) FROM websites w
-              WHERE w.item_id=CASE WHEN p.kind='artist' THEN p.id ELSE
-                    (SELECT n.artist_id FROM artist_credit_names n
-                     WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)
-                     ORDER BY n.position LIMIT 1) END
+              WHERE w.item_id=ANY(ARRAY(SELECT n.artist_id FROM artist_credit_names n
+                     WHERE n.artist_credit_id=coalesce(t.artist_credit_id,s.artist_credit_id)))
                 AND w.url ~ '^https://(www[.]|music[.])?youtube[.]com/channel/[a-zA-Z0-9_-]+/?$')
               AS channels
          FROM items p
@@ -102,6 +105,64 @@ fn phrase(text: &str, expected: &str) -> bool {
     !needle.is_empty() && words(text).windows(needle.len()).any(|w| w == needle)
 }
 
+/// The names of a song: the whole title, and its Japanese, Chinese or Korean
+/// half alone when the other half only says the same in English.
+fn forms(title: &str) -> Vec<&str> {
+    let eastern = |s: &str| {
+        s.chars()
+            .filter(|c| matches!(*c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}'))
+            .count()
+    };
+    let mut all = vec![title];
+    for (between, end) in [(" - ", ""), (" / ", ""), (" (", ")"), ("（", "）")] {
+        let Some((first, second)) = title.split_once(between) else {
+            continue;
+        };
+        let Some(second) = second.strip_suffix(end) else {
+            continue;
+        };
+        for (own, other) in [(first, second), (second, first)] {
+            let translated = other.is_ascii() && !named_version(other);
+            if eastern(own) >= 2 && translated {
+                all.push(own.trim());
+            }
+        }
+    }
+    all
+}
+
+/// A half that names another version is no translation.
+fn named_version(text: &str) -> bool {
+    let words = text.to_lowercase();
+    words.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "ver"
+                | "version"
+                | "mix"
+                | "remix"
+                | "live"
+                | "instrumental"
+                | "acoustic"
+                | "edit"
+                | "cover"
+                | "karaoke"
+                | "feat"
+                | "ft"
+                | "remaster"
+                | "remastered"
+                | "demo"
+                | "inst"
+                | "tv"
+                | "size"
+                | "short"
+                | "piano"
+                | "english"
+                | "japanese"
+        )
+    })
+}
+
 impl Song {
     pub fn query(&self) -> Option<String> {
         if self.artist.trim().is_empty()
@@ -112,7 +173,8 @@ impl Song {
         }
         Some(format!(
             "{} {} official music video",
-            self.artist, self.title
+            self.artist,
+            forms(&self.title).last()?
         ))
     }
     fn score(&self, v: &Value) -> Option<(u8, Video)> {
@@ -139,12 +201,16 @@ impl Song {
             return None;
         }
         let artist = name_key(&self.artist);
-        let wanted = name_key(&self.title);
         let candidate = name_key(title);
-        if artist.is_empty() || wanted.is_empty() || !candidate.contains(&wanted) {
+        if artist.is_empty() {
             return None;
         }
+        let (form, wanted) = forms(&self.title)
+            .into_iter()
+            .map(|form| (form, name_key(form)))
+            .find(|(_, key)| !key.is_empty() && candidate.contains(key))?;
         let channel_key = name_key(channel);
+        let artists = || std::iter::once(&self.artist).chain(&self.names);
         let trusted = self.channels.iter().any(|id| snippet["channelId"] == *id);
         let artist_channel = [
             "",
@@ -155,7 +221,11 @@ impl Song {
             "officialyoutubechannel",
         ]
         .iter()
-        .any(|s| channel_key.strip_prefix(&artist) == Some(*s));
+        .any(|s| {
+            artists()
+                .map(|name| name_key(name))
+                .any(|name| !name.is_empty() && channel_key.strip_prefix(&name) == Some(*s))
+        });
         let words = title.to_lowercase();
         let other_version = [
             "cover",
@@ -193,11 +263,13 @@ impl Song {
         let exact = stripped == wanted || candidate == wanted;
         if !trusted
             && !artist_channel
-            && !(explicit && phrase(title, &self.artist) && diff.is_some_and(|d| d <= 8))
+            && !(explicit
+                && artists().any(|name| phrase(title, name))
+                && diff.is_some_and(|d| d <= 8))
         {
             return None;
         }
-        if !exact && !phrase(title, &self.title) {
+        if !exact && !phrase(title, form) {
             return None;
         }
         let score = if trusted {
@@ -253,11 +325,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn a_translated_title_counts_by_its_own_half() {
+        assert_eq!(forms("海の歌 - Song of the Sea").last(), Some(&"海の歌"));
+        assert_eq!(forms("Song of the Sea (海の歌)").last(), Some(&"海の歌"));
+        for whole in [
+            "海の歌 (piano ver.)",
+            "Low - High",
+            "海の歌",
+            "海の歌 - Live",
+        ] {
+            assert_eq!(forms(whole), [whole]);
+        }
+    }
+    #[test]
     fn studio_songs_require_the_right_artist_version_and_playable_duration() {
         let song = Song {
             title: "Show".into(),
             artist: "Ado".into(),
             duration_ms: Some(192000),
+            names: vec!["Ado".into(), "Second Name".into()],
             channels: vec!["trusted".into()],
         };
         let verified = json!({"id":"abcdefghij0","status":{"embeddable":true,"privacyStatus":"public"},
@@ -277,6 +363,9 @@ mod tests {
             assert!(song.score(&item).is_none(), "{title}");
         }
         let mut other = verified.clone();
+        other["snippet"] =
+            json!({"title":"Show", "channelTitle":"Second Name - Topic", "channelId":"x"});
+        assert!(song.score(&other).is_some());
         other["snippet"] = json!({"title":"Show", "channelTitle":"Other", "channelId":"unknown"});
         assert!(song.score(&other).is_none());
         for (key, field, value) in [

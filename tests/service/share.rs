@@ -47,24 +47,29 @@ async fn a_shared_song_has_a_card_and_a_picture() {
            (2,'aaaaaaaa-0000-4000-8000-000000000002','release','Evening Tide','2024-05-03'),
            (3,'aaaaaaaa-0000-4000-8000-000000000003','song','Harbour <Lights>','2024-05-03'),
            (4,'aaaaaaaa-0000-4000-8000-000000000004','song','Low Water','2024-05-03'),
-           (5,'aaaaaaaa-0000-4000-8000-000000000005','movie','One Film','2020-01-01');
+           (5,'aaaaaaaa-0000-4000-8000-000000000005','movie','One Film','2020-01-01'),
+           (6,'aaaaaaaa-0000-4000-8000-000000000006','artist','Various',NULL),
+           (7,'aaaaaaaa-0000-4000-8000-000000000007','release','Summer Sampler','2020-01-01'),
+           (8,'aaaaaaaa-0000-4000-8000-000000000008','song','Harbour <Lights>','2020-01-01');
          INSERT INTO musicbrainz_records(item_id,sequence)
            SELECT id,1 FROM items WHERE id IN (1,2,3);
-         INSERT INTO artists(item_id) VALUES(1);
-         INSERT INTO artist_credits(id) OVERRIDING SYSTEM VALUE VALUES(1);
+         INSERT INTO artists(item_id) VALUES(1),(6);
+         INSERT INTO artist_credits(id) OVERRIDING SYSTEM VALUE VALUES(1),(2);
          INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
-           VALUES(1,1,0,'The Paper Boats');
-         INSERT INTO releases(item_id,artist_credit_id) VALUES(2,1);
-         INSERT INTO songs(item_id,artist_credit_id,length_ms) VALUES(3,1,222000),(4,1,180000);
+           VALUES(1,1,0,'The Paper Boats'),(2,6,0,'Various');
+         INSERT INTO releases(item_id,artist_credit_id) VALUES(2,1),(7,2);
+         INSERT INTO songs(item_id,artist_credit_id,length_ms)
+           VALUES(3,1,222000),(4,1,180000),(8,1,221000);
          INSERT INTO discs(id,release_id,position,track_count) OVERRIDING SYSTEM VALUE
-           VALUES(1,2,1,2);
-         INSERT INTO tracks(release_id,disc_id,song_id,position) VALUES(2,1,3,1),(2,1,4,2);
+           VALUES(1,2,1,2),(2,7,1,1);
+         INSERT INTO tracks(release_id,disc_id,song_id,position) VALUES(2,1,3,1),(2,1,4,2),(7,2,8,1);
          INSERT INTO artwork(item_id,provider,type,url)
            VALUES(2,'deezer','front','https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg');
          INSERT INTO websites(item_id,provider,type,url) VALUES
            (3,'musicbrainz','free streaming','https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'),
            (3,'musicbrainz','free streaming','https://music.apple.com/us/song/1440857781'),
            (3,'musicbrainz','free streaming','https://tidal.com/track/77646168'),
+           (2,'musicbrainz','free streaming','https://www.deezer.com/album/42'),
            (3,'musicbrainz','free streaming','https://www.youtube.com/watch?v=abcdefghij0');
          INSERT INTO external_ids(item_id,kind,provider,value)
            VALUES(4,'song','musicbrainz','bbbbbbbb-0000-4000-8000-000000000004');
@@ -93,9 +98,34 @@ async fn a_shared_song_has_a_card_and_a_picture() {
     assert!(!text.contains("<Lights>"));
     let picture = api.get(&format!("/share/{SONG}/preview.jpg"), 200).await;
     assert_eq!(picture.headers[header::CONTENT_TYPE], "image/jpeg");
+    // The recording of the sampler is the same song: its own album, its links.
+    let same = api
+        .get("/share/aaaaaaaa-0000-4000-8000-000000000008", 200)
+        .await;
+    let same = same.text();
+    assert!(same.contains("Evening Tide") && !same.contains("Summer Sampler"));
+    assert!(same.contains("open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"));
+    assert!(same.contains(r#"href="https://www.deezer.com/album/42""#));
+    // Only the service without a link is searched.
+    assert!(same.contains("music.youtube.com/search?q=The+Paper+Boats"));
+    assert!(!same.contains("open.spotify.com/search"));
     // Without a video the page says where to ask for one.
     let plain = api.get(&format!("/share/{PLAIN}"), 200).await;
     assert!(plain.text().contains("data-find=\"/catalog/"));
+    // The search belongs to the song, or its answer has no place.
+    let text = plain.text();
+    let ask = text.split("data-find=\"").nth(1).unwrap();
+    let ask = ask.split('"').next().unwrap();
+    let request = api
+        .request(reqwest::Method::POST, ask, None)
+        .header("X-Heya-Local", "youtube")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Origin", api.origin());
+    assert_eq!(api.send(request, 200).await.json()["state"], "pending");
+    let owner = db
+        .sql("SELECT item_id FROM heya.sources WHERE section='track_video'")
+        .await;
+    assert_eq!(owner.trim(), "4");
     // An album and an artist have a card too, a film has its page.
     for id in [1, 2] {
         let path = format!("/share/aaaaaaaa-0000-4000-8000-00000000000{id}");

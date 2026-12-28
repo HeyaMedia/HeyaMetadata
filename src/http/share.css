@@ -34,6 +34,9 @@ a{color:inherit;text-decoration:none}
 .outlets{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
 .outlets a{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 15px 0 12px;border:1px solid var(--line);border-radius:22px;font-size:14.5px;font-weight:650;transition:background .15s}
 .outlets a:hover{background:var(--press)}
+.outlets small{color:var(--soft);font-size:12px;font-weight:500}
+.search{color:var(--soft);font-size:13.5px;margin-top:14px}
+.search a{color:inherit;margin-left:10px;text-decoration:underline;text-underline-offset:3px}
 .site,.site svg{display:block;width:20px;height:20px;fill:currentColor}
 .more{margin-top:20px;border-top:1px solid var(--line)}
 .more h2{margin-top:16px;padding:0 4px}

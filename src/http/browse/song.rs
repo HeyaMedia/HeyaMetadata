@@ -59,33 +59,12 @@ async fn saved(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Saved>, ApiError> {
         .collect())
 }
 
-/// An album in a row of a few.
-pub(super) struct Tile {
-    pub id: Uuid,
-    pub title: String,
-    pub cover: Option<String>,
-}
-
-/// These albums, in this order.
-pub(super) async fn tiles(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Tile>, ApiError> {
-    let saved = saved(pool, ids).await?;
-    Ok(ids
-        .iter()
-        .filter_map(|id| saved.iter().find(|s| s.id == *id))
-        .map(|s| Tile {
-            id: s.id,
-            title: s.record.title.clone(),
-            cover: album_cover(s),
-        })
-        .collect())
-}
-
 fn album_cover(album: &Saved) -> Option<String> {
     front(&album.record, &album.kind)
 }
 
 /// An album's own cover, or its front cover from the Cover Art Archive.
-pub(super) fn front(album: &Record, kind: &str) -> Option<String> {
+fn front(album: &Record, kind: &str) -> Option<String> {
     cover(&album.artwork).or_else(|| {
         let path = match kind {
             "release" => "release",

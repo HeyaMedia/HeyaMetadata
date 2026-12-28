@@ -5,6 +5,16 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- A shared link opens at once, also the first time and for a famous artist. It reads only what the card shows.
+- The card of a song names the earliest album or single of the artist, not a sampler.
+- The card has links to the services that carry the song, and to its album where only that is known. For the others it offers a search.
+
+### Fixed
+
+- The search for a song's video never kept its result, so no video came and the page waited for it. It does now, also for a song by several artists.
+
 ## 0.1.49 (2026-12-28)
 
 ### Added

@@ -72,7 +72,7 @@ pub(super) async fn request(
 ) -> Result<Json<Match>, ApiError> {
     let key = checked(&pool, parent, id).await?;
     Ok(
-        match movies::admit(&pool, Uuid::nil(), &key, None, false)
+        match movies::admit(&pool, Uuid::nil(), &key, Some(id), false)
             .await
             .map_err(ApiError::unavailable)?
         {

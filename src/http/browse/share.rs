@@ -3,29 +3,12 @@
 //! not know Heya. Songs, albums and artists have a card; other records lead to
 //! their page in the catalogue. Nothing on it tells who shared the link.
 mod picture;
+mod read;
 
 use super::*;
-use crate::catalog::model::Link;
 use axum::response::{IntoResponse, Redirect};
+use read::{Shared, gather};
 use reqwest::Url;
-
-/// So many other albums stand below the card.
-const MORE: usize = 4;
-
-struct Shared {
-    id: Uuid,
-    kind: &'static str,
-    title: String,
-    by: String,
-    /// Such as the album, the year and the length.
-    facts: Vec<String>,
-    cover: Option<String>,
-    listen: Vec<Url>,
-    /// The ID of the video on YouTube, or where to ask for it.
-    video: Option<String>,
-    find: Option<String>,
-    more: Vec<song::Tile>,
-}
 
 /// The record of this ID: ours, the one it became part of, or the song, album
 /// or artist that has it at MusicBrainz.
@@ -55,151 +38,6 @@ async fn find(pool: &PgPool, id: Uuid) -> Result<Option<catalog::lookup::Item>, 
     }
 }
 
-async fn gather(pool: &PgPool, found: &catalog::lookup::Item) -> Result<Option<Shared>, ApiError> {
-    let wanted = [found.id];
-    let (records, nodes) = tokio::try_join!(
-        catalog::read::records(pool, &wanted, "en-US"),
-        data::family(pool, found.uuid, None),
-    )
-    .map_err(ApiError::unavailable)?;
-    let Some(stored) = records.into_iter().next() else {
-        return Ok(None);
-    };
-    let (r, links, id) = (&stored.record, &stored.links, found.uuid);
-    let year = |date: &Option<String>| date.as_ref().map(|d| d.chars().take(4).collect::<String>());
-    let urls = || {
-        links
-            .iter()
-            .filter(|l| l.relation == "url")
-            .filter_map(|l| outlets::web(&l.title))
-    };
-    let credited = |links: &[Link]| {
-        links
-            .iter()
-            .filter(|l| l.relation == "artist_credit")
-            .map(|l| (l.title.clone(), l.entity_id))
-            .collect::<Vec<_>>()
-    };
-    let names = |of: &[(String, Option<Uuid>)]| {
-        let names: Vec<&str> = of.iter().map(|(name, _)| name.as_str()).collect();
-        names.join(", ")
-    };
-    let mut album = None;
-    let (artist, mut shared) = match &r.detail {
-        Detail::Recording(_) => {
-            let s = song::gather(pool, id, None, &nodes, r).await?;
-            album = s.album.as_ref().map(|(id, _)| *id);
-            let mut facts: Vec<String> = s.album.iter().map(|(_, title)| title.clone()).collect();
-            facts.extend(year(&s.date));
-            facts.extend(s.duration_ms.map(duration));
-            let video = s.youtube.as_deref().and_then(video_id);
-            (
-                s.artists.iter().find_map(|(_, id)| *id),
-                Shared {
-                    id,
-                    kind: "song",
-                    by: names(&s.artists),
-                    facts,
-                    find: s.play.filter(|_| video.is_none()).map(|p| p.youtube),
-                    video,
-                    title: s.title,
-                    cover: s.cover,
-                    listen: s.elsewhere,
-                    more: Vec::new(),
-                },
-            )
-        }
-        Detail::Release(_) | Detail::ReleaseGroup(_) => {
-            album = Some(id);
-            let by = credited(links);
-            let kind = if matches!(r.detail, Detail::Release(_)) {
-                "release"
-            } else {
-                "release_group"
-            };
-            let editions = outlets::editions(pool, &nodes, id).await?;
-            (
-                by.iter().find_map(|(_, id)| *id),
-                Shared {
-                    id,
-                    kind: "album",
-                    title: r.title.clone(),
-                    by: names(&by),
-                    facts: year(&r.date)
-                        .into_iter()
-                        .chain(summary(&r.detail))
-                        .collect(),
-                    cover: song::front(r, kind),
-                    listen: outlets::services(
-                        urls()
-                            .chain(outlets::from_ids(kind, r.ids.iter()))
-                            .chain(editions),
-                    ),
-                    video: None,
-                    find: None,
-                    more: Vec::new(),
-                },
-            )
-        }
-        Detail::Artist(_) => (
-            Some(id),
-            Shared {
-                id,
-                kind: "artist",
-                title: r.title.clone(),
-                by: String::new(),
-                facts: summary(&r.detail)
-                    .into_iter()
-                    .chain(r.genres.iter().take(2).cloned())
-                    .collect(),
-                cover: cover(&r.artwork),
-                listen: outlets::services(urls().chain(outlets::from_ids("artist", r.ids.iter()))),
-                video: None,
-                find: None,
-                more: Vec::new(),
-            },
-        ),
-        _ => return Ok(None),
-    };
-    if let Some(artist) = artist.filter(|a| *a != catalog::music::VARIOUS_ARTISTS) {
-        shared.more = more(pool, artist, album).await?;
-    }
-    Ok(Some(shared))
-}
-
-/// Other albums by the artist, the newest first.
-async fn more(
-    pool: &PgPool,
-    artist: Uuid,
-    except: Option<Uuid>,
-) -> Result<Vec<song::Tile>, ApiError> {
-    let Some(all) = catalog::discography::read(pool, artist)
-        .await
-        .map_err(ApiError::unavailable)?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut ids = Vec::new();
-    // Albums first, then what else there is.
-    for whole in [true, false] {
-        for item in &all.items {
-            let own = |l: &Link| l.entity_id.is_some() && l.entity_id == except;
-            if (item.category == "album") == whole
-                && !item.versions.iter().any(own)
-                && let Some(id) = item.versions.iter().find_map(|l| l.entity_id)
-                && ids.len() < MORE * 2
-            {
-                ids.push(id);
-            }
-        }
-    }
-    let mut tiles = song::tiles(pool, &ids).await?;
-    // One without a cover would only leave a hole.
-    tiles.retain(|t| t.cover.is_some());
-    tiles.truncate(MORE);
-    Ok(tiles)
-}
-
 /// The video in an address of YouTube.
 fn video_id(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
@@ -221,6 +59,41 @@ impl Shared {
         } else {
             format!("{} – {}", self.title, self.by)
         }
+    }
+
+    /// Where to look for it at the services that we have no link for.
+    fn search(&self, listen: &[(Url, bool)]) -> Vec<(&'static str, Url)> {
+        let words = format!("{} {}", self.by, self.title);
+        [
+            ("Spotify", "https://open.spotify.com/search/"),
+            ("Apple Music", "https://music.apple.com/search?term="),
+            ("YouTube Music", "https://music.youtube.com/search?q="),
+            ("Deezer", "https://www.deezer.com/search/"),
+            ("TIDAL", "https://tidal.com/search?q="),
+        ]
+        .into_iter()
+        .filter(|(name, _)| {
+            !listen
+                .iter()
+                .any(|(url, _)| sites::mark(url).1 == Some(*name))
+        })
+        .filter_map(|(name, start)| {
+            let mut url = Url::parse(start).ok()?;
+            if url.query().is_some() {
+                let key = url.query_pairs().next()?.0.into_owned();
+                url.query_pairs_mut()
+                    .clear()
+                    .append_pair(&key, words.trim());
+            } else {
+                // A name may contain a slash or a question mark.
+                url.path_segments_mut()
+                    .ok()?
+                    .pop_if_empty()
+                    .push(words.trim());
+            }
+            Some((name, url))
+        })
+        .collect()
     }
 
     fn page(&self) -> Html<String> {
@@ -274,28 +147,40 @@ impl Shared {
             write!(out, r#"<p class="facts">{}</p>"#, facts.join("")).unwrap();
         }
         out.push_str(r#"<p class="said" role="status"></p>"#);
-        let mut listen: Vec<Url> = self.listen.clone();
-        if let Some(url) = self
+        let video = self
             .video
             .as_deref()
             .and_then(|id| outlets::web(&watch(id)))
-        {
-            listen.push(url);
-        }
+            .map(|url| (url, false));
+        let listen: Vec<(Url, bool)> = self.listen.iter().cloned().chain(video).collect();
         if !listen.is_empty() {
             out.push_str(r#"<h2>Open in</h2><ul class="outlets">"#);
-            for url in &listen {
+            for (url, album) in &listen {
                 let (mark, name) = sites::mark(url);
                 let name = name.unwrap_or_else(|| url.host_str().unwrap_or_default());
+                let what = if *album { " <small>album</small>" } else { "" };
                 write!(
                     out,
-                    r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{mark}{}</a></li>"#,
+                    r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{mark}<span>{}{what}</span></a></li>"#,
                     esc(url.as_str()),
                     esc(name)
                 )
                 .unwrap();
             }
             out.push_str("</ul>");
+        }
+        let search = self.search(&listen);
+        if !search.is_empty() {
+            let links: Vec<String> = search
+                .iter()
+                .map(|(name, url)| {
+                    format!(
+                        r#"<a href="{}" target="_blank" rel="noopener noreferrer">{name}</a>"#,
+                        esc(url.as_str())
+                    )
+                })
+                .collect();
+            write!(out, r#"<p class="search">Search on {}</p>"#, links.join("")).unwrap();
         }
         out.push_str("</div>");
         if !self.more.is_empty() {
@@ -315,7 +200,7 @@ impl Shared {
                     out,
                     r#"<li><a href="/share/{}"><img src="{}" alt="" loading="lazy" width="256" height="256"><span dir="auto">{}</span></a></li>"#,
                     t.id,
-                    esc(t.cover.as_deref().unwrap_or_default()),
+                    esc(&t.cover().unwrap_or_default()),
                     esc(&t.title)
                 )
                 .unwrap();
@@ -427,12 +312,14 @@ pub(super) async fn page(
     if !matches!(found.kind.as_str(), "song" | "album" | "release" | "artist") {
         return Ok(Redirect::temporary(&format!("/catalog/{}", found.uuid)).into_response());
     }
-    if !found.published {
-        // It is still being looked up, and nobody should keep it like this.
-        changing();
-    }
-    Ok(match gather(&pool, &found).await? {
-        Some(shared) => shared.page().into_response(),
+    Ok(match gather(&pool, &found, true).await? {
+        Some(shared) => {
+            if !found.published || shared.find.is_some() {
+                // More of it is being looked up, so nobody should keep it like this.
+                changing();
+            }
+            shared.page().into_response()
+        }
         None => unknown(),
     })
 }
@@ -447,7 +334,7 @@ pub(super) async fn preview(
         Some(bytes) => bytes,
         None => {
             let found = find(&pool, id).await?.ok_or_else(missing)?;
-            let shared = gather(&pool, &found).await?.ok_or_else(missing)?;
+            let shared = gather(&pool, &found, false).await?.ok_or_else(missing)?;
             let cover = match &shared.cover {
                 Some(url) => cache::picture(url).await,
                 None => None,

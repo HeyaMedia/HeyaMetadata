@@ -287,6 +287,19 @@ async fn execute(pool: &PgPool, provider: &Provider, claim: Claim) {
         // The lease runs out, and the sweep asks again.
         tracing::warn!(provider = %key.provider, section = %key.kind, key = %key.external,
             "could not save a provider answer: {error:#}");
+        // Few video searches are allowed in a day, and a visitor waits for this
+        // one. Say that it failed rather than search again.
+        if key.provider == "youtube"
+            && let Err(error) = sqlx::query(
+                "UPDATE sources SET state='failed',error='not_saved',checked_at=now(),
+                    retry_at=NULL,lease_until=NULL WHERE id=$1 AND state='running'",
+            )
+            .bind(claim.id)
+            .execute(pool)
+            .await
+        {
+            tracing::warn!("could not end a video search: {error:#}");
+        }
     }
 }
 

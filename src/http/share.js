@@ -55,15 +55,17 @@
   };
 
   button.addEventListener('click', event => {
-    if ('away' in button.dataset || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (!button.dataset.video || 'away' in button.dataset || event.metaKey || event.ctrlKey || event.shiftKey) return;
     event.preventDefault();
     play();
   });
 
   // Not known yet: ask, and show the button once it is there.
   const find = async () => {
-    for (let i = 0; i < 20; i++) {
-      if (i) await new Promise(done => setTimeout(done, 1000));
+    said.textContent = 'Looking for the video…';
+    // A search takes some seconds, and longer when others wait before it.
+    for (let i = 0; i < 50; i++) {
+      if (i) await new Promise(done => setTimeout(done, i < 15 ? 1000 : 3000));
       const answer = await fetch(button.dataset.find, {
         method: i ? 'GET' : 'POST', mode: 'same-origin', referrerPolicy: 'same-origin',
         headers: {'X-Heya-Local': 'youtube'}, signal: AbortSignal.timeout(10000),
@@ -74,5 +76,5 @@
       if (data.state !== 'pending') return;
     }
   };
-  if (button.dataset.find) find().catch(() => {});
+  if (button.dataset.find) find().catch(() => {}).then(() => { said.textContent = ''; });
 })();
