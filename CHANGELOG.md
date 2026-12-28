@@ -9,6 +9,8 @@ A release moves them under its version.
 
 - `GET /v1/items/{id}/facts` gives what links an item to others. The **soundtracks** of a film or a series and the films of an album are from MusicBrainz.
 - The same answer can have the **prizes** of a film, a series or a person, the **book** or game behind a title, and its **places**. They are from Wikidata and stay hidden until `heya-metadata sources show wikidata_facts`.
+- The facts of a film or series now include its franchise and position when TMDB has no collection. Books can carry an Open Library work ID.
+- A person's awards include those that a title attributes to them by ID.
 - `POST /v1/catalog/song-families` gives the **covers, the original, the remixes and the samples** of a song, from the local MusicBrainz copy.
 - Music credits also say **where a song was recorded and mixed**, which **labels** a release has, and whether a song is a **cover**.
 

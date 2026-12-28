@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use heya_metadata_api::{Award, Awards, FactItem, FactSource, ItemFacts};
+use heya_metadata_api::{Award, Awards, FactItem, FactOrder, FactSource, ItemFacts};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::{PgPool, types::Json as Columns};
@@ -101,7 +101,9 @@ const FAMILIES: [(&str, &[i64]); 14] = [
     ("peabody", &[838121]),
 ];
 /// What a work is, by the same.
-const WORKS: [(&str, &[i64]); 3] = [
+const WORKS: [(&str, &[i64]); 5] = [
+    ("movie", &[11424]),
+    ("show", &[5398426]),
     (
         "comic",
         &[1004, 21198342, 1760610, 14406742, 74262765, 838795, 725377],
@@ -130,6 +132,7 @@ struct FactRow {
     year: Option<i16>,
     work: Option<i64>,
     people: Vec<i64>,
+    number: Option<String>,
 }
 
 /// An entity with its record here, if one has its number.
@@ -138,6 +141,7 @@ struct Named {
     id: i64,
     name: Option<String>,
     groups: Vec<i64>,
+    openlibrary_work: Option<String>,
     uuid: Option<Uuid>,
     kind: Option<String>,
     title: Option<String>,
@@ -146,25 +150,25 @@ struct Named {
 
 /// What Wikidata says of this item, once it may show.
 async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
-    let subject: Option<i64> = sqlx::query_scalar(
-        "SELECT w.id FROM source_rules r, external_ids e JOIN wiki_entities w
+    let subject: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT min(w.id),bool_or(e.kind='person') FROM source_rules r, external_ids e JOIN wiki_entities w
            ON e.provider='wikidata' AND e.value='Q'||w.id
               AND w.id=substring(e.value from '^Q([0-9]{1,15})$')::bigint
              OR e.provider='tmdb' AND e.kind='person'
               AND w.tmdb_person=substring(e.value from '^[0-9]{1,9}$')::int
-         WHERE r.provider=$2 AND r.public AND e.item_id=$1 ORDER BY w.id LIMIT 1",
+         WHERE r.provider=$2 AND r.public AND e.item_id=$1 HAVING min(w.id)=max(w.id)",
     )
     .bind(item)
     .bind(FACTS)
     .fetch_optional(pool)
     .await?;
-    let Some(subject) = subject else {
+    let Some((subject, person)) = subject else {
         return Ok(());
     };
-    let rows: Vec<FactRow> = sqlx::query_as(
+    let mut rows: Vec<FactRow> = sqlx::query_as(
         "WITH own AS (SELECT * FROM wiki_facts WHERE subject=$1)
-         SELECT subject,type AS kind,object,year,work,people,position FROM own
-         UNION ALL SELECT a.subject,a.type,a.object,a.year,a.work,a.people,a.position
+         SELECT subject,type AS kind,object,year,work,people,number,position FROM own
+         UNION ALL SELECT a.subject,a.type,a.object,a.year,a.work,a.people,a.number,a.position
            FROM wiki_facts a WHERE a.type='author'
              AND a.subject IN(SELECT object FROM own WHERE type='based_on')
          ORDER BY subject,position",
@@ -172,9 +176,64 @@ async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
     .bind(subject)
     .fetch_all(pool)
     .await?;
+    // A title can name a recipient or nominee whose own record omits the
+    // award or its year. Never infer a recipient from a crew credit.
+    if person {
+        let mentions: Vec<FactRow> = sqlx::query_as(
+            "SELECT $1::bigint AS subject,type AS kind,object,year,subject AS work,
+                    '{}'::bigint[] AS people,NULL::text AS number
+             FROM wiki_facts WHERE people @> ARRAY[$1::bigint] AND type IN ('won','nominated')
+               AND subject<>$1 ORDER BY subject,position",
+        )
+        .bind(subject)
+        .fetch_all(pool)
+        .await?;
+        for mention in mentions {
+            if let Some(prize) = rows.iter_mut().find(|row| {
+                row.kind == mention.kind
+                    && row.object == mention.object
+                    && row.work == mention.work
+                    && (row.year == mention.year || row.year.is_none() || mention.year.is_none())
+            }) {
+                prize.year = prize.year.or(mention.year);
+            } else {
+                rows.push(mention);
+            }
+        }
+    }
     if rows.is_empty() {
         return Ok(());
     }
+    // Only explicit consecutive ordinals are neighbors. Our cache can hold
+    // part of a series, so its size is not the number of installments.
+    let mut series: Vec<(i64, Option<u32>)> = rows
+        .iter()
+        .filter(|r| r.subject == subject && r.kind == "part_of" && r.object != subject)
+        .map(|r| (r.object, ordinal(r.number.as_deref())))
+        .collect();
+    if !series.is_empty()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM relations r JOIN items i ON i.id=r.item_id
+            WHERE r.other_id=$1 AND r.type='member' AND r.provider='tmdb' AND i.kind='collection')",
+        )
+        .bind(item)
+        .fetch_one(pool)
+        .await?
+    {
+        series.clear();
+    }
+    let members: Vec<(i64, i64, String)> = if series.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT object,subject,number FROM wiki_facts
+             WHERE type='part_of' AND object=ANY($1) AND number IS NOT NULL AND subject<>$2",
+        )
+        .bind(series.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .bind(subject)
+        .fetch_all(pool)
+        .await?
+    };
     let mut ids: Vec<i64> = rows
         .iter()
         .flat_map(|row| {
@@ -185,15 +244,18 @@ async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
                 .chain(row.work)
         })
         .collect();
+    ids.extend(members.iter().map(|(_, id, _)| *id));
     ids.sort_unstable();
     ids.dedup();
     let named: Vec<Named> = sqlx::query_as(
-        "SELECT w.id,w.name,w.groups,i.uuid,i.kind::text AS kind,i.title,i.date
+        "SELECT w.id,w.name,w.groups,w.openlibrary_work,i.uuid,i.kind::text AS kind,i.title,i.date
          FROM wiki_entities w LEFT JOIN LATERAL (
-           SELECT i.* FROM external_ids e JOIN items i ON i.id=e.item_id
-           WHERE e.provider='wikidata' AND e.kind IN('movie','show') AND e.value='Q'||w.id
+           SELECT min(e.item_id) AS id FROM external_ids e
+           WHERE e.provider='wikidata' AND e.kind IN('movie','show','person','book') AND e.value='Q'||w.id
              OR e.provider='tmdb' AND e.kind='person' AND e.value=w.tmdb_person::text
-           ORDER BY i.id LIMIT 1) i ON true
+             OR e.provider='openlibrary_work' AND e.kind='book' AND e.value=w.openlibrary_work
+           HAVING min(e.item_id)=max(e.item_id)) found ON true
+         LEFT JOIN items i ON i.id=found.id
          WHERE w.id=ANY($1)",
     )
     .bind(&ids)
@@ -205,6 +267,7 @@ async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
         let row = named.get(&id)?;
         Some(FactItem {
             id: row.uuid,
+            openlibrary_work: row.openlibrary_work.clone(),
             kind: row
                 .kind
                 .clone()
@@ -234,6 +297,27 @@ async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
     out.filmed_in = list("filmed_in", "place");
     out.set_in = list("set_in", "place");
     out.set_in.extend(list("period", "time"));
+    out.orders = series
+        .into_iter()
+        .filter_map(|(id, position)| {
+            let neighbor = |n: u32| {
+                let mut candidates = members.iter().filter(|(series, _, number)| {
+                    *series == id && ordinal(Some(number)) == Some(n)
+                });
+                let (_, other, _) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                thing(*other, "other")
+            };
+            Some(FactOrder {
+                franchise: thing(id, "collection")?,
+                position,
+                previous: position.and_then(|n| n.checked_sub(1)).and_then(neighbor),
+                next: position.and_then(|n| n.checked_add(1)).and_then(neighbor),
+            })
+        })
+        .collect();
     out.awards = awards(subject, &rows, &named, thing);
     out.sources.push(FactSource {
         facts: "wikidata".into(),
@@ -242,6 +326,10 @@ async fn wikidata(pool: &PgPool, item: i32, out: &mut ItemFacts) -> Result<()> {
         license: "CC0".into(),
     });
     Ok(())
+}
+
+fn ordinal(number: Option<&str>) -> Option<u32> {
+    number?.parse().ok().filter(|n| *n > 0)
 }
 
 fn awards(
@@ -362,6 +450,7 @@ mod tests {
             year,
             work: None,
             people: people.into(),
+            number: None,
         };
         let rows = [
             row("won", 10, Some(2011), &[5]),
@@ -375,6 +464,7 @@ mod tests {
             id,
             name: name.map(Into::into),
             groups: groups.into(),
+            openlibrary_work: None,
             uuid: None,
             kind: None,
             title: None,

@@ -78,12 +78,13 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
                 let (name, claims) = match id {
                     "Q10" => ("Academy Award for Best Sound", json!({"P31": [{"mainsnak": thing(19020)}]})),
                     "Q11" => ("The Harbour Book", json!({"P31": [{"mainsnak": thing(571)}],
-                        "P50": [{"mainsnak": thing(13), "rank": "normal"}]})),
+                        "P648": [{"mainsnak":{"datavalue":{"value":"OL123W"}}}], "P50": [{"mainsnak": thing(13), "rank": "normal"}]})),
                     "Q12" => ("Somebody Else", json!({"P4985": [{"mainsnak": {"datavalue": {"value": "77"}}, "rank": "normal"}],
                         "P166": [{"mainsnak": thing(10), "rank": "normal", "qualifiers": {"P1686": [thing(1)]}}]})),
                     "Q13" => ("Nobody Special", json!({})),
                     "Q1" => ("The Paper Harbour", json!({})),
-                    _ => ("Lowestoft", json!({})),
+                    "Q15" => ("Tide Cycle", json!({})),
+                    _ => ("Port Island", json!({})),
                 };
                 (id.to_owned(), json!({"id": id, "labels": {"en": {"value": name}}, "claims": claims}))
             })
@@ -103,6 +104,9 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
             "P585": [{"datavalue": {"value": {"time": "+2021-04-01T00:00:00Z"}}}], "P1346": [thing(12)]}}],
         "P1411": [{"mainsnak": thing(10), "rank": "normal", "qualifiers": {"P2453": [thing(12)]}}],
         "P144": [{"mainsnak": thing(11), "rank": "normal"}],
+        "P179": [{"mainsnak": thing(15), "qualifiers":{"P1545":[{"datavalue":{"value":"2"}}]}}],
+        "P840": [{"mainsnak": thing(14)}],
+        "P2408": [{"mainsnak": thing(16)}],
         "P915": [{"mainsnak": thing(14), "rank": "normal"}]}}}});
     let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     packed.write_all(kept.to_string().as_bytes()).unwrap();
@@ -133,7 +137,7 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
     eventually("all names", async || {
         let left =
             "SELECT count(*) FILTER(WHERE asked_at IS NULL)||'/'||count(*) FROM heya.wiki_entities";
-        (db.sql(left).await == "0/6").then_some(())
+        (db.sql(left).await == "0/8").then_some(())
     })
     .await;
     let token = format!("open_{}", "ab".repeat(32));
@@ -145,6 +149,8 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
     );
     db.sql("UPDATE heya.source_rules SET public=true WHERE provider='wikidata_facts'")
         .await;
+    db.sql("INSERT INTO heya.wiki_entities(id,name,asked_at) VALUES (17,'First Tide',now()),(18,'Last Tide',now());
+            INSERT INTO heya.wiki_facts(subject,object,type,position,number) VALUES (17,15,'part_of',0,'1'),(18,15,'part_of',0,'3')").await;
     let film = api.authenticated(&token, &path(1), 200).await;
     let awards = &film["awards"];
     assert_eq!(
@@ -157,13 +163,33 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
     assert_eq!(awards["list"][0]["people"][0]["id"], uuid(2));
     assert_eq!(film["based_on"][0]["kind"], "book");
     assert_eq!(film["based_on"][0]["people"][0]["title"], "Nobody Special");
-    assert_eq!(film["filmed_in"][0]["title"], "Lowestoft");
+    assert_eq!(film["filmed_in"][0]["title"], "Port Island");
+    assert_eq!(film["based_on"][0]["openlibrary_work"], "OL123W");
+    assert_eq!(film["set_in"][0]["kind"], "place");
+    assert_eq!(film["set_in"][1]["kind"], "time");
+    assert_eq!(film["orders"][0]["franchise"]["title"], "Tide Cycle");
+    assert_eq!(film["orders"][0]["position"], 2);
+    assert_eq!(film["orders"][0]["previous"]["title"], "First Tide");
+    assert_eq!(film["orders"][0]["next"]["title"], "Last Tide");
     let person = api.authenticated(&token, &path(2), 200).await;
+    assert_eq!(person["awards"]["won"], 1);
+    assert_eq!(person["awards"]["nominated"], 1);
+    assert_eq!(person["awards"]["list"][0]["year"], 2021);
     assert_eq!(
         person["awards"]["list"][0]["work"]["id"],
         uuid(1),
         "{person}"
     );
+    db.sql("INSERT INTO heya.wiki_facts(subject,object,type,position,number) VALUES (19,15,'part_of',0,'3')").await;
+    let ambiguous = api.authenticated(&token, &path(1), 200).await;
+    assert!(ambiguous["orders"][0].get("next").is_none());
+    db.sql(&format!(
+        "WITH c AS (INSERT INTO heya.items(uuid,kind,title) VALUES ('{}','collection','Tide Box') RETURNING id)
+         INSERT INTO heya.relations(item_id,other_id,provider,type)
+           SELECT c.id,i.id,'tmdb','member' FROM c,heya.items i WHERE i.uuid='{}'",uuid(3),uuid(1)
+    )).await;
+    let collection = api.authenticated(&token, &path(1), 200).await;
+    assert!(collection.get("orders").is_none());
     worker.stop().await;
     server.stop().await;
 }

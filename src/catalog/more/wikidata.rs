@@ -16,7 +16,7 @@ use crate::movies::{self, Provider};
 pub(crate) const FACTS: &str = "wikidata_facts";
 
 /// Raise it to read all kept answers again.
-const VERSION: i16 = 1;
+const VERSION: i16 = 2;
 /// Wikidata allows 50. Whole entities are large.
 const NAMES: i64 = 50;
 const WHOLE: i64 = 10;
@@ -29,6 +29,7 @@ const AGAIN_AFTER_DAYS: i32 = 90;
 pub(crate) struct Entity {
     pub id: i64,
     pub name: Option<String>,
+    pub openlibrary_work: Option<String>,
     pub tmdb_person: Option<i32>,
     pub groups: Vec<i64>,
     pub facts: Vec<Fact>,
@@ -218,7 +219,19 @@ fn entity_of(id: i64, entity: &Value) -> Entity {
             }
         }
     }
-    let tmdb = statements(entity, "P4985").next();
+    let unique = |property| {
+        let mut ids = statements(entity, property)
+            .filter_map(|row| row["mainsnak"]["datavalue"]["value"].as_str());
+        let id = ids.next()?;
+        ids.all(|other| other == id).then_some(id)
+    };
+    let openlibrary_work = unique("P648").filter(|key| {
+        key.strip_prefix("OL")
+            .and_then(|s| s.strip_suffix('W'))
+            .is_some_and(|n| {
+                !n.is_empty() && n.len() <= 15 && n.bytes().all(|b| b.is_ascii_digit())
+            })
+    });
     // With `formatversion=2` or without, and with a fallback language.
     let name = entity["labels"]["en"]["value"].as_str().or_else(|| {
         let labels = entity["labels"].as_object()?;
@@ -230,9 +243,10 @@ fn entity_of(id: i64, entity: &Value) -> Entity {
         name: name
             .map(|name| name.trim().chars().take(500).collect::<String>())
             .filter(|name| !name.is_empty()),
-        tmdb_person: tmdb
-            .and_then(|row| row["mainsnak"]["datavalue"]["value"].as_str())
-            .and_then(|id| id.parse().ok()),
+        openlibrary_work: openlibrary_work.map(str::to_owned),
+        tmdb_person: unique("P4985")
+            .and_then(|id| id.parse().ok())
+            .filter(|n| *n > 0),
         groups,
         facts,
     }
@@ -241,13 +255,10 @@ fn entity_of(id: i64, entity: &Value) -> Entity {
 /// Read new kept answers, then ask for what they mention.
 pub(super) async fn round(pool: &PgPool, provider: &Provider) -> Result<()> {
     while kept(pool).await? > 0 {}
-    want(pool).await?;
     for _ in 0..REQUESTS {
         if !ask(pool, provider).await? {
             break;
         }
-        // A person's prizes name others.
-        want(pool).await?;
     }
     Ok(())
 }
@@ -293,24 +304,6 @@ async fn kept(pool: &PgPool) -> Result<usize> {
     .await?;
     tx.commit().await?;
     Ok(rows.len())
-}
-
-/// Note what the facts mention and nobody asked for yet. Prizes, works behind a
-/// title and people are wanted whole: for their groups, authors and TMDB number.
-async fn want(pool: &PgPool) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO wiki_entities(id,whole)
-         SELECT id,bool_or(whole) FROM (
-             SELECT object AS id,type IN('won','nominated','based_on') AS whole FROM wiki_facts
-             UNION SELECT work,false FROM wiki_facts WHERE work IS NOT NULL
-             UNION SELECT unnest(people),true FROM wiki_facts WHERE people<>'{}') w
-         GROUP BY id
-         ON CONFLICT(id) DO UPDATE SET whole=true,asked_at=NULL
-           WHERE excluded.whole AND NOT wiki_entities.whole",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Send one request. False when there is nothing to ask, or the source rests.
@@ -383,11 +376,12 @@ async fn save(tx: &mut sqlx::PgConnection, all: &[Entity], whole: bool) -> Resul
         )
     };
     sqlx::query(
-        "INSERT INTO wiki_entities(id,name,tmdb_person,groups,whole,asked_at)
-         SELECT id,name,tmdb,groups::bigint[],$5,now()
-         FROM unnest($1::bigint[],$2::text[],$3::int[],$4::text[]) w(id,name,tmdb,groups)
+        "INSERT INTO wiki_entities(id,name,tmdb_person,groups,whole,asked_at,openlibrary_work)
+         SELECT id,name,tmdb,groups::bigint[],$5,now(),work
+         FROM unnest($1::bigint[],$2::text[],$3::int[],$4::text[],$6::text[]) w(id,name,tmdb,groups,work)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,asked_at=now(),
            whole=wiki_entities.whole OR excluded.whole,
+           openlibrary_work=CASE WHEN $5 THEN excluded.openlibrary_work ELSE wiki_entities.openlibrary_work END,
            tmdb_person=CASE WHEN $5 THEN excluded.tmdb_person ELSE wiki_entities.tmdb_person END,
            groups=CASE WHEN $5 THEN excluded.groups ELSE wiki_entities.groups END",
     )
@@ -396,15 +390,21 @@ async fn save(tx: &mut sqlx::PgConnection, all: &[Entity], whole: bool) -> Resul
     .bind(all.values().map(|e| e.tmdb_person).collect::<Vec<_>>())
     .bind(all.values().map(|e| groups(&e.groups)).collect::<Vec<_>>())
     .bind(whole)
+    .bind(all.values().map(|e| &e.openlibrary_work).collect::<Vec<_>>())
     .execute(&mut *tx)
     .await?;
     if !whole {
         return Ok(());
     }
-    sqlx::query("DELETE FROM wiki_facts WHERE subject=ANY($1)")
-        .bind(all.keys().copied().collect::<Vec<_>>())
-        .execute(&mut *tx)
-        .await?;
+    // A changed statement keeps its position. Remove only trailing rows and
+    // positions whose type changed.
+    sqlx::query(
+        "DELETE FROM wiki_facts f USING unnest($1::bigint[],$2::text[]) w(id,kinds)
+         WHERE f.subject=w.id AND f.type IS DISTINCT FROM (string_to_array(w.kinds,','))[f.position+1]",
+    )
+    .bind(all.keys().copied().collect::<Vec<_>>())
+    .bind(all.values().map(|e| e.facts.iter().map(|f| f.kind).collect::<Vec<_>>().join(",")).collect::<Vec<_>>())
+    .execute(&mut *tx).await?;
     let rows: Vec<(i64, i16, &Fact)> = all
         .values()
         .flat_map(|e| (0i16..).zip(&e.facts).map(|(n, fact)| (e.id, n, fact)))
@@ -412,7 +412,11 @@ async fn save(tx: &mut sqlx::PgConnection, all: &[Entity], whole: bool) -> Resul
     sqlx::query(
         "INSERT INTO wiki_facts(subject,position,type,object,year,work,number,people)
          SELECT s,p,t,o,y,w,n,people::bigint[] FROM unnest($1::bigint[],$2::smallint[],$3::text[],
-           $4::bigint[],$5::smallint[],$6::bigint[],$7::text[],$8::text[]) f(s,p,t,o,y,w,n,people)",
+           $4::bigint[],$5::smallint[],$6::bigint[],$7::text[],$8::text[]) f(s,p,t,o,y,w,n,people)
+         ON CONFLICT(subject,type,position) DO UPDATE SET object=excluded.object,
+           year=excluded.year,work=excluded.work,number=excluded.number,people=excluded.people
+         WHERE (wiki_facts.object,wiki_facts.year,wiki_facts.work,wiki_facts.number,wiki_facts.people)
+           IS DISTINCT FROM (excluded.object,excluded.year,excluded.work,excluded.number,excluded.people)",
     )
     .bind(rows.iter().map(|row| row.0).collect::<Vec<_>>())
     .bind(rows.iter().map(|row| row.1).collect::<Vec<_>>())
@@ -426,6 +430,21 @@ async fn save(tx: &mut sqlx::PgConnection, all: &[Entity], whole: bool) -> Resul
             .map(|row| groups(&row.2.people))
             .collect::<Vec<_>>(),
     )
+    .execute(&mut *tx)
+    .await?;
+    // Only expand the batch we just read, including a person's awards.
+    sqlx::query(
+        "WITH batch AS (SELECT * FROM wiki_facts WHERE subject=ANY($1))
+         INSERT INTO wiki_entities(id,whole)
+         SELECT id,bool_or(whole) FROM (
+             SELECT object AS id,type IN('won','nominated','based_on','author') AS whole FROM batch
+             UNION ALL SELECT work,false FROM batch WHERE work IS NOT NULL
+             UNION ALL SELECT unnest(people),true FROM batch) w
+         GROUP BY id ORDER BY id
+         ON CONFLICT(id) DO UPDATE SET whole=true,asked_at=NULL
+           WHERE excluded.whole AND NOT wiki_entities.whole",
+    )
+    .bind(all.keys().copied().collect::<Vec<_>>())
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -463,6 +482,20 @@ mod tests {
             ("based_on", 12)
         );
         assert_eq!(found.facts[2].number.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn edition_ids_and_conflicting_ids_are_not_work_or_person_links() {
+        let id = |value: &str| json!({"mainsnak":{"datavalue":{"value":value}}});
+        for ids in [
+            vec![id("OL12M")],
+            vec![id("OL1W"), id("OL2W")],
+            vec![id("OLW")],
+        ] {
+            let item = entity_of(1, &json!({"claims":{"P648":ids,"P4985":[id("1"),id("2")]}}));
+            assert!(item.openlibrary_work.is_none());
+            assert!(item.tmdb_person.is_none());
+        }
     }
 
     #[test]
