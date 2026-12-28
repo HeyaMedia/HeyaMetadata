@@ -34,7 +34,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct Artist {
+struct ConcertsOf {
     id: Uuid,
 }
 
@@ -66,7 +66,7 @@ type SongRow = (
 async fn read(
     reader: Reader,
     State(pool): State<PgPool>,
-    Path(artist): Path<Artist>,
+    Path(artist): Path<ConcertsOf>,
 ) -> Result<Json<ArtistConcerts>, ApiError> {
     concerts(&reader, &pool, artist.id)
         .await

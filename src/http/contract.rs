@@ -880,6 +880,13 @@ fn example(id: &str, status: u16) -> Option<Value> {
         "artistMoveProof" => wire::<heya_metadata_api::MoveProof>(
             json!({"artist_id":ID,"credited":false,"page_proven":true,"page_disputed":false}),
         ),
+        "artistConcerts" => {
+            wire::<heya_metadata_api::ArtistConcerts>(json!({"artist_id":ID,"reading":false,
+                "sources":[{"provider":"setlistfm","name":"setlist.fm","url":"https://www.setlist.fm/setlists/example.html","read_at":"2026-12-28T12:00:00Z"}],
+                "coming":[],
+                "past":[{"provider":"setlistfm","day":"2026-11-20","status":"over","tour":"Example Tour","venue":"Example Hall","city":"Copenhagen","country":"DK",
+                    "url":"https://www.setlist.fm/setlist/example.html","songs":[{"title":"Example Song","part":"Encore","tape":false}]}]}))
+        }
         "artistVideos" => wire::<heya_metadata_api::ArtistVideos>(
             json!({"artist_id":ID,"videos":[{"youtube":"abcdefghijk","title":"Harbor","recording":ID,
             "featured":false}]}),
@@ -1076,7 +1083,8 @@ mod tests {
                     "lookupCompletions",
                 ];
                 let token = serde_json::json!({"serverToken":[]});
-                if id == "exchange" {
+                // Anybody may read these, and a server says who it is to have them asked.
+                if ["exchange", "artistConcerts"].contains(&id) {
                     assert_eq!(op["security"], serde_json::json!([token, {}]));
                 } else if own.contains(&id) {
                     assert_eq!(op["security"], serde_json::json!([token]), "{id}");
@@ -1147,6 +1155,7 @@ mod tests {
                         "EditionsSearch" => validate!(EditionsSearch),
                         "ArtistMemberships" => validate!(ArtistMemberships),
                         "ArtistVideos" => validate!(ArtistVideos),
+                        "ArtistConcerts" => validate!(ArtistConcerts),
                         "MoveProof" => validate!(MoveProof),
                         "ArtistGuests" => validate!(ArtistGuests),
                         "Snapshot" => validate!(Snapshot),
