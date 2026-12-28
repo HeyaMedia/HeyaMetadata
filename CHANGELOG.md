@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.50 (2026-12-28)
+
 ### Changed
 
 - A shared link opens at once, also the first time and for a famous artist. It reads only what the card shows.
