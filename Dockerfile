@@ -33,7 +33,9 @@ RUN cargo build --locked --release --bin heya-metadata \
     && install -m 0755 target/release/heya-metadata /usr/local/bin/heya-metadata
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# The fonts are for names in other scripts on the preview pictures of shared links.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates gpgv liblzma5 \
+        fonts-noto-cjk fonts-noto-ui-core fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 heya \
     && useradd --uid 10001 --gid heya --create-home --shell /usr/sbin/nologin heya

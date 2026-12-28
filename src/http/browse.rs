@@ -23,6 +23,7 @@ mod record;
 mod schema;
 mod search;
 mod sections;
+mod share;
 mod sites;
 mod song;
 mod studios;
@@ -398,6 +399,7 @@ pub fn routes() -> Router<PgPool> {
         .route("/music/brainz/{kind}/{id}", get(musicbrainz::page))
         .route("/catalog/{id}/graph", get(graph::page))
         .route("/catalog/{id}/graph.json", get(graph::data))
+        .route("/share/{id}", get(share::page))
         .route("/providers", get(providers))
         .route("/genres", get(genres::screen))
         .route("/genres/{name}", get(genres::screen_genre))
@@ -429,6 +431,8 @@ pub fn routes() -> Router<PgPool> {
     pages
         .merge(actions)
         .route_layer(middleware::from_fn(page_headers))
+        // A picture says itself how long it holds.
+        .route("/share/{id}/preview.jpg", get(share::preview))
 }
 
 pub(super) fn local_host(headers: &axum::http::HeaderMap) -> Option<axum::http::uri::Authority> {

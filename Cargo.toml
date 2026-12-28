@@ -37,6 +37,7 @@ publish.workspace = true
 heya-metadata-api = { path = "crates/api", features = ["server"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 webp = { version = "0.3", default-features = false }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 lru = "0.18"
 sha2 = "0.11"
 hex = "0.4"

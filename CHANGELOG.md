@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `/share/{id}` is a page to send to somebody: a song, an album or an artist on one card, with the ways to listen. It plays the video of a song without leaving the page. It takes the ID of our record or the one at MusicBrainz.
+- Chats show such a link with a picture that has the cover, the name and the artist.
+
 ## 0.1.48 (2026-12-28)
 
 This version has the content of 0.1.47, which got no image.

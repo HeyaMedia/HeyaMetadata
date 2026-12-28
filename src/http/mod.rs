@@ -256,6 +256,11 @@ pub fn router(pool: PgPool, musicbrainz: Option<PgPool>) -> anyhow::Result<Route
             "/fonts/manrope.woff2",
             asset!("fonts/manrope.woff2", "font/woff2"),
         )
+        .route("/share.css", asset!("share.css", "text/css; charset=utf-8"))
+        .route(
+            "/share.js",
+            asset!("share.js", "text/javascript; charset=utf-8"),
+        )
         .route(
             "/status.css",
             asset!("status.css", "text/css; charset=utf-8"),

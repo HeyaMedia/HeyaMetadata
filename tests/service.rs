@@ -56,6 +56,8 @@ mod release_kinds;
 mod scheduler;
 #[path = "service/season_order.rs"]
 mod season_order;
+#[path = "service/share.rs"]
+mod share;
 #[path = "service/shop_pages.rs"]
 mod shop_pages;
 #[path = "service/store_search.rs"]

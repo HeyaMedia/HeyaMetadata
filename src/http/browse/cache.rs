@@ -103,6 +103,14 @@ pub(super) fn display(url: String) -> String {
         .unwrap_or(url)
 }
 
+/// The picture behind an address that `display` gave.
+pub(super) async fn picture(path: &str) -> Option<Bytes> {
+    let key = path.strip_prefix("/images/v1/")?.strip_suffix(".webp")?;
+    let cache = CURRENT.try_with(Arc::clone).ok()?;
+    let found = tokio::time::timeout(Duration::from_secs(8), cache.resolve(key)).await;
+    Some(found.ok()??.0)
+}
+
 const DEEZER: &str = "https://api.deezer.com/artist/";
 
 pub(super) fn artist_portrait(id: u64) -> Option<String> {

@@ -871,6 +871,40 @@ async fn item(pool: &PgPool, id: Uuid) -> Result<catalog::lookup::Item, ApiError
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))
 }
 
+/// The record, fetched when it is only a name so far and the visitor may ask.
+pub(super) async fn fetched(
+    pool: &PgPool,
+    mut found: catalog::lookup::Item,
+    who: &str,
+    may_ask: bool,
+) -> Result<catalog::lookup::Item, ApiError> {
+    // Seasons and episodes come whole with the answer for their series.
+    let asks = !matches!(found.kind.as_str(), "season" | "episode" | "collection");
+    if !found.published && asks && may_ask && (operator() || limits::allow(who, "queue")) {
+        let decision = catalog::lookup::select(pool, Uuid::nil(), found.uuid)
+            .await
+            .map_err(ApiError::unavailable)?;
+        // A name without a record. Give its first fetch a moment.
+        for _ in 0..16 {
+            if found.published || decision.state != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            found = item(pool, found.uuid).await?;
+        }
+    }
+    Ok(found)
+}
+
+/// Crawlers start no work.
+pub(super) fn may_ask(headers: &axum::http::HeaderMap) -> bool {
+    let agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    operator() || !limits::crawler(agent)
+}
+
 pub(super) async fn detail(
     State(pool): State<PgPool>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -886,32 +920,13 @@ pub(super) async fn detail(
     if view.offset < 0 || (view.offset > 100_000 && requested != catalog::music::VARIOUS_ARTISTS) {
         return Err(invalid());
     }
-    let agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let may_ask = operator() || !limits::crawler(agent);
-    let mut found = item(&pool, requested).await?;
+    let (who, may_ask) = (visitor(&req), may_ask(&headers));
+    let found = item(&pool, requested).await?;
     if found.uuid != requested {
         return Ok(moved(found.uuid, &uri).into_response());
     }
     let id = requested;
-    // Seasons and episodes come whole with the answer for their series.
-    let asks = !matches!(found.kind.as_str(), "season" | "episode" | "collection");
-    if !found.published && asks && may_ask && (operator() || limits::allow(&visitor(&req), "queue"))
-    {
-        let decision = catalog::lookup::select(&pool, Uuid::nil(), id)
-            .await
-            .map_err(ApiError::unavailable)?;
-        // A name without a record. Give its first fetch a moment.
-        for _ in 0..16 {
-            if found.published || decision.state != "pending" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            found = item(&pool, id).await?;
-        }
-    }
+    let found = fetched(&pool, found, &who, may_ask).await?;
     // A visitor has a small allowance. Beyond it the page is shown as it is.
     if may_ask && found.published && (operator() || limits::allow(&visitor(&req), "parts")) {
         catalog::enrichment::on_read_item(&pool, found.id);
