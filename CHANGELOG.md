@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/artists/{id}/concerts` gives an artist's **coming concerts** from Ticketmaster and **what was played** at past ones from setlist.fm. They are asked only when somebody opens the artist, and what they say is deleted after 7 days. Both are on trial until their keys are set and they are shown.
+
 ## 0.1.56 (2026-12-28)
 
 ### Changed

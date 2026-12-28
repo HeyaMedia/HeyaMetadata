@@ -15,7 +15,9 @@ mod genius;
 mod moods;
 mod public;
 mod run;
+mod setlistfm;
 mod store;
+mod ticketmaster;
 mod wikipedia;
 
 use anyhow::Result;
@@ -27,7 +29,13 @@ pub(crate) use canary::keep;
 pub(crate) use run::{Answer, Job, work};
 pub(crate) use store::register;
 
-const READERS: &[&dyn Reader] = &[&audiodb::AudioDb, &genius::Genius, &wikipedia::Wikipedia];
+const READERS: &[&dyn Reader] = &[
+    &audiodb::AudioDb,
+    &genius::Genius,
+    &setlistfm::SetlistFm,
+    &ticketmaster::Ticketmaster,
+    &wikipedia::Wikipedia,
+];
 
 pub(crate) fn reader(provider: &str) -> Option<&'static dyn Reader> {
     READERS.iter().copied().find(|r| r.provider() == provider)
@@ -324,6 +332,10 @@ pub(crate) async fn ask(pool: &PgPool, reader: &dyn Reader, items: &[Uuid]) -> R
     .rows_affected())
 }
 
+/// They may be kept only for days, so nobody but `/v1/artists/{id}/concerts`
+/// asks them.
+pub(crate) const CONCERTS: [&str; 2] = ["setlistfm", "ticketmaster"];
+
 /// Last.fm allows about 50,000 requests a month, and others need it too.
 const LASTFM_A_DAY: i64 = 1000;
 
@@ -334,7 +346,8 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
         sqlx::query_scalar("SELECT provider FROM source_rules WHERE public ORDER BY 1")
             .fetch_all(&mut **tx)
             .await?;
-    for reader in public.iter().filter_map(|name| reader(name)) {
+    let kept = |name: &&String| !CONCERTS.contains(&name.as_str());
+    for reader in public.iter().filter(kept).filter_map(|name| reader(name)) {
         // An article only fills a gap, so it is not asked for beside a text.
         let gap = reader.provider() == "wikipedia";
         sqlx::query(

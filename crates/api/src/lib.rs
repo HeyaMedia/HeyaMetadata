@@ -839,6 +839,64 @@ pub struct MusicVideo {
     pub featured: bool,
 }
 
+/// The concerts of an artist, as the sources that may be shown name them.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistConcerts {
+    pub artist_id: Uuid,
+    /// A source is being asked now. Ask again in a few seconds.
+    pub reading: bool,
+    /// Name each one with its link wherever its concerts show. Leave the link
+    /// open to search engines, so without `nofollow`.
+    pub sources: Vec<ConcertSource>,
+    /// From today on, the next one first.
+    pub coming: Vec<Concert>,
+    /// Before today, the last one first.
+    pub past: Vec<Concert>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ConcertSource {
+    pub provider: String,
+    pub name: String,
+    /// The artist's page there.
+    pub url: Option<String>,
+    /// When it was read, in RFC 3339.
+    pub read_at: String,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct Concert {
+    pub provider: String,
+    /// The date at the place, as `2026-12-28`.
+    pub day: String,
+    /// The moment it starts, in RFC 3339.
+    pub starts_at: Option<String>,
+    /// `planned`, `moved`, `postponed`, `cancelled` or `over`.
+    pub status: String,
+    pub title: Option<String>,
+    pub tour: Option<String>,
+    pub venue: Option<String>,
+    pub city: Option<String>,
+    /// Two capital letters.
+    pub country: Option<String>,
+    /// Its page there. A concert is not shown without it.
+    pub url: Option<String>,
+    /// What was played, in order. Empty when nobody wrote it down.
+    pub songs: Vec<ConcertSong>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ConcertSong {
+    pub title: String,
+    /// Such as an encore.
+    pub part: Option<String>,
+    /// Of a cover.
+    pub original_artist: Option<String>,
+    pub note: Option<String>,
+    /// Played from a tape, not by them.
+    pub tape: bool,
+}
+
 /// What says that an album record is the artist's, among several of one name.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct MoveProof {

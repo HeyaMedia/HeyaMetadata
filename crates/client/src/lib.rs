@@ -488,6 +488,15 @@ impl Client {
         .await
     }
     /// Official videos of one artist, from the mirror.
+    /// Ask only when somebody opens the artist. See `ArtistConcerts::reading`.
+    pub async fn concerts(&self, artist: Uuid) -> Result<ArtistConcerts> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/concerts"))),
+        )
+        .await
+    }
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(
             self,

@@ -1,0 +1,185 @@
+//! The concerts of an artist. Their sources allow only a short while of keeping,
+//! so they are asked when somebody opens the artist, and never ahead.
+use aide::axum::{ApiRouter, routing::get_with};
+use anyhow::Result;
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use heya_metadata_api::{ArtistConcerts, Concert, ConcertSong, ConcertSource};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    ApiError,
+    shared::{self, Reader},
+    ui,
+};
+use crate::catalog::{access, more};
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new().api_route(
+        "/v1/artists/{id}/concerts",
+        get_with(read, |op| {
+            shared::optional("Music", op)
+                .id("artistConcerts")
+                .summary("Read an artist's concerts")
+                .description("Coming concerts and what was played at past ones. Ask when somebody opens the artist, and not ahead: this asks the sources again when what they said is old, and says so in `reading`. What is there comes at once. Do not keep it for longer than a day.")
+                .response::<200, Json<ArtistConcerts>>()
+        }),
+    )
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Artist {
+    id: Uuid,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: i32,
+    provider: String,
+    day: String,
+    starts_at: Option<String>,
+    status: String,
+    title: Option<String>,
+    tour: Option<String>,
+    venue: Option<String>,
+    city: Option<String>,
+    country: Option<String>,
+    url: Option<String>,
+    coming: bool,
+}
+
+type SongRow = (
+    i32,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
+async fn read(
+    reader: Reader,
+    State(pool): State<PgPool>,
+    Path(artist): Path<Artist>,
+) -> Result<Json<ArtistConcerts>, ApiError> {
+    concerts(&reader, &pool, artist.id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))
+}
+
+async fn concerts(reader: &Reader, pool: &PgPool, id: Uuid) -> Result<Option<ArtistConcerts>> {
+    let id = access::open_id(pool, id).await?;
+    let item: Option<i32> =
+        sqlx::query_scalar("SELECT id FROM items WHERE uuid=$1 AND kind='artist'")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let shown: Vec<String> = sqlx::query_scalar(
+        "SELECT provider FROM source_rules WHERE public AND provider=ANY($1) ORDER BY 1",
+    )
+    .bind(more::CONCERTS)
+    .fetch_all(pool)
+    .await?;
+    if !shown.is_empty() && reader.may_ask("concerts") {
+        for source in shown.iter().filter_map(|name| more::reader(name)) {
+            more::ask(pool, source, &[id]).await?;
+        }
+    }
+    let reading = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM sources WHERE provider=ANY($1) AND section='artist'
+           AND key=$2 AND state IN ('waiting','running') AND attempts<3)",
+    )
+    .bind(&shown)
+    .bind(id.to_string())
+    .fetch_one(pool)
+    .await?;
+    // A row past its end may still wait to be deleted. It does not show.
+    let sources: Vec<(i32, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT r.source_id,r.provider,r.url,
+             to_char(r.read_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM source_records r JOIN source_rules k ON k.provider=r.provider
+         WHERE r.item_id=$1 AND r.provider=ANY($2)
+           AND (k.keep_days IS NULL OR r.read_at>now()-make_interval(days=>k.keep_days))
+         ORDER BY r.provider",
+    )
+    .bind(item)
+    .bind(&shown)
+    .fetch_all(pool)
+    .await?;
+    let from: Vec<i32> = sources.iter().map(|source| source.0).collect();
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.id,r.provider,c.day::text AS day,
+             to_char(c.starts_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS starts_at,
+             c.status,c.title,c.tour,c.venue,c.city,c.country,c.url,
+             c.day>=current_date AND c.status<>'over' AS coming
+         FROM source_concerts c JOIN source_records r ON r.source_id=c.source_id
+         WHERE c.source_id=ANY($1) AND c.url IS NOT NULL ORDER BY c.day,c.starts_at,c.id",
+    )
+    .bind(&from)
+    .fetch_all(pool)
+    .await?;
+    let ids: Vec<i32> = rows.iter().map(|row| row.id).collect();
+    let songs: Vec<SongRow> = sqlx::query_as(
+        "SELECT concert_id,title,part,original_artist,note,tape FROM source_concert_songs
+         WHERE concert_id=ANY($1) ORDER BY concert_id,position",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut answer = ArtistConcerts {
+        artist_id: id,
+        reading,
+        sources: sources
+            .into_iter()
+            .map(|(_, provider, url, read_at)| ConcertSource {
+                name: ui::provider(&provider).to_owned(),
+                provider,
+                url,
+                read_at,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for row in rows {
+        let played = songs.iter().filter(|song| song.0 == row.id);
+        let concert = Concert {
+            provider: row.provider,
+            day: row.day,
+            starts_at: row.starts_at,
+            status: row.status,
+            title: row.title,
+            tour: row.tour,
+            venue: row.venue,
+            city: row.city,
+            country: row.country,
+            url: row.url,
+            songs: played
+                .map(|song| ConcertSong {
+                    title: song.1.clone(),
+                    part: song.2.clone(),
+                    original_artist: song.3.clone(),
+                    note: song.4.clone(),
+                    tape: song.5,
+                })
+                .collect(),
+        };
+        if row.coming {
+            answer.coming.push(concert);
+        } else {
+            answer.past.push(concert);
+        }
+    }
+    answer.past.reverse();
+    Ok(Some(answer))
+}

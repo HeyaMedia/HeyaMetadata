@@ -271,3 +271,79 @@ async fn an_artist_that_musicbrainz_links_to_discogs_is_asked_for_there() {
         "SELECT count(*)||' '||bool_or(key LIKE '%1') FROM heya.sources WHERE provider='lastfm'";
     assert_eq!(db.sql(last).await, "2 false");
 }
+
+/// setlist.fm allows a short while of keeping. So it is asked when somebody
+/// opens the artist, and what it said shows only as long as its rule allows.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let id = uuid(1);
+    let page: &'static str = format!("/rest/1.0/artist/{id}/setlists").leak();
+    let concert = |key: &str, day: &str| {
+        json!({"id":key,"eventDate":day,
+            "artist":{"mbid":uuid(1),"name":"The Paper Boats",
+                "url":"https://www.setlist.fm/setlists/the-paper-boats-1.html"},
+            "venue":{"name":"Harbour Hall","city":{"name":"Aarhus",
+                "country":{"code":"DK","name":"Denmark"}}},
+            "sets":{"set":[{"song":[{"name":"Low Water"}]}]},
+            "url":format!("https://www.setlist.fm/setlist/the-paper-boats/2024/{key}.html")})
+    };
+    let answer = json!({"type":"setlists","itemsPerPage":20,"page":1,"total":2,
+        "setlist":[concert("63de4613","22-08-2024"),concert("63de4614","23-08-2024")]});
+    fixture.request_route(page, move |_, _| Json(answer.clone()).into_response());
+    let mut service = Service::metadata(db.url());
+    for (key, value) in [
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_ONLY", "setlistfm".into()),
+        ("HEYA_METADATA_SETLISTFM_KEY", "made-up".into()),
+    ] {
+        service.settings.insert(key, value);
+    }
+    service.cli(&["migrate"]).await;
+    db.sql(&format!(
+        "WITH i AS (INSERT INTO heya.items(uuid,kind,title) VALUES('{id}','artist','The Paper Boats') RETURNING id),
+         a AS (INSERT INTO heya.artists(item_id) SELECT id FROM i)
+         INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i",
+    ))
+    .await;
+    let worker = service.start("worker").await;
+    let server = service.start("serve").await;
+    let api = server.api();
+    let token = format!("open_{}", "ab".repeat(32));
+    let path = format!("/v1/artists/{id}/concerts");
+
+    // Nobody has said that it may show, so nobody asks it.
+    let nothing = api.authenticated(&token, &path, 200).await;
+    assert_eq!(nothing["reading"], false);
+    assert_eq!(fixture.count(page), 0);
+
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider='setlistfm'")
+        .await;
+    let first = api.authenticated(&token, &path, 200).await;
+    assert_eq!(first["reading"], true, "{first}");
+    let read = eventually("the concerts", async || {
+        let now = api.authenticated(&token, &path, 200).await;
+        (now["reading"] == false).then_some(now)
+    })
+    .await;
+    assert_eq!(read["sources"][0]["name"], "setlist.fm");
+    assert_eq!(read["past"][0]["day"], "2024-08-23", "{read}");
+    assert_eq!(read["past"][1]["songs"][0]["title"], "Low Water");
+    assert_eq!(read["coming"], json!([]));
+    assert_eq!(fixture.count(page), 1, "it is not asked again so soon");
+
+    // A shorter period counts at once.
+    db.sql(
+        "UPDATE heya.source_rules SET keep_days=2 WHERE provider='setlistfm';
+         UPDATE heya.source_records SET read_at=now()-interval '50 hours'",
+    )
+    .await;
+    let late = api.authenticated(&token, &path, 200).await;
+    assert_eq!(late["past"], json!([]));
+    assert_eq!(late["sources"], json!([]));
+    worker.stop().await;
+    server.stop().await;
+}

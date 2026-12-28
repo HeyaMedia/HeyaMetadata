@@ -2,6 +2,7 @@ mod activity;
 pub(crate) mod browse;
 mod catalog;
 mod charts;
+mod concerts;
 mod contract;
 mod directory;
 mod error;
@@ -95,6 +96,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(exchange::routes())
         .merge(orders::routes())
         .merge(reach::routes())
+        .merge(concerts::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
                 "serverToken",
