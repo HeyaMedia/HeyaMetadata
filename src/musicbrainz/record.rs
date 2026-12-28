@@ -20,7 +20,7 @@ pub(super) struct Link {
     begin: String,
     end: String,
     ended: bool,
-    attributes: Texts,
+    pub(super) attributes: Texts,
     attribute_ids: Texts,
     value_names: Texts,
     value_texts: Texts,

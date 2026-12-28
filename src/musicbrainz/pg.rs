@@ -980,17 +980,17 @@ impl Mirror {
                     .push(record::role(link));
             }
         }
-        let mut performed: Vec<(Uuid, Uuid, String)> = Vec::new();
+        let mut performed: Vec<(Uuid, Uuid, String, Vec<String>)> = Vec::new();
         for link in recording_links {
             let source = link.source;
             if link.target_kind == "artist" {
                 let entry: &mut RecordingCredits = page.recordings.entry(source).or_default();
                 entry.credits.push(record::role(link));
             } else if link.r#type == "performance" {
-                performed.push((source, link.target, link.target_name));
+                performed.push((source, link.target, link.target_name, link.attributes));
             }
         }
-        let works: BTreeSet<Uuid> = performed.iter().map(|(_, work, _)| *work).collect();
+        let works: BTreeSet<Uuid> = performed.iter().map(|(_, work, ..)| *work).collect();
         let works: Vec<Uuid> = works.into_iter().collect();
         let mut writers: HashMap<Uuid, Vec<ArtistRole>> = HashMap::new();
         for link in self.credit_links("work", &works).await? {
@@ -1001,16 +1001,19 @@ impl Mirror {
                     .push(record::role(link));
             }
         }
-        for (recording, id, title) in performed {
+        for (recording, id, title, marks) in performed {
             let entry = page.recordings.entry(recording).or_default();
             if !entry.works.iter().any(|work| work.id == id) {
                 entry.works.push(PerformedWork {
                     id,
                     title,
                     credits: writers.get(&id).cloned().unwrap_or_default(),
+                    marks,
                 });
             }
         }
+        self.places_and_labels(recordings, releases, &mut page)
+            .await?;
         Ok(page)
     }
 

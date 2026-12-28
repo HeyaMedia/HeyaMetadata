@@ -66,6 +66,8 @@ mod season_order;
 mod share;
 #[path = "service/shop_pages.rs"]
 mod shop_pages;
+#[path = "service/song_families.rs"]
+mod song_families;
 #[path = "service/store_search.rs"]
 mod store_search;
 #[path = "service/support.rs"]

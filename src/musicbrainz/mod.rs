@@ -1,6 +1,7 @@
 //! MusicBrainz records in the music tables: reading, searching and updating.
 pub(crate) mod api;
 mod archive;
+mod family;
 mod find;
 mod kinds;
 mod lookups;

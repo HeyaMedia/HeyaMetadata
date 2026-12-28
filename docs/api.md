@@ -530,8 +530,26 @@ Each credit has a `role`, `attributes`, a `name` and an `artist` ID.
 `role` is the MusicBrainz relationship type. `attributes` holds instruments, voices and qualifiers.
 `name` is the name as credited.
 
+A performed work has `marks` such as `cover`, `live` or `instrumental`.
+`places` of a recording and `release_places` say where it was recorded, mixed or mastered, with the `city` of a studio.
+`labels` holds the labels of each release, with the catalog number.
+
 The service reads only its local MusicBrainz copy.
 It returns `503` until that copy is published.
+
+### Versions, remixes and samples
+
+Send 1 to 8 recording IDs as `recordings` to `POST /v1/catalog/song-families`.
+The response maps each ID with its family. A recording without one is absent.
+
+| Field | Content |
+| --- | --- |
+| `works` | For each work that the recording performs: `items`, one recording for each other artist, and `total` |
+| `works[].cover` | MusicBrainz marks the recording itself as a cover |
+| `works[].original` | The first recording. It is null unless a recording by somebody else is marked as a cover and the earliest dated one has one artist only |
+| `links` | Recordings by `kind`: `samples`, `sampled_by`, `remix_of`, `remixes`, `mashes_up` and `mashed_up_in` |
+
+A list holds up to 50 recordings, the most released one first. `year` is that of the first dated release.
 
 ### MusicBrainz release groups
 

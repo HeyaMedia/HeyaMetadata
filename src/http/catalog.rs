@@ -22,14 +22,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use heya_metadata_api::{
-    AnimeTitle, BarcodeReleases, CreditPage, CreditRequest, EditionsSearch, LinkPage, LinkQuery,
-    RecordingMatch, RecordingVersions, ReleaseEditions, Search, Selection,
+    AnimeTitle, BarcodeReleases, CreditPage, CreditRequest, EditionsSearch, FamilyRequest,
+    LinkPage, LinkQuery, RecordingMatch, RecordingVersions, ReleaseEditions, Search, Selection,
+    SongFamily,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 pub fn routes() -> ApiRouter<PgPool> {
@@ -202,6 +203,14 @@ pub fn routes() -> ApiRouter<PgPool> {
                 open(op).id("musicCredits").summary("Read music credits")
                     .description("Send up to 500 MusicBrainz recording IDs and 16 release IDs. Returns artist relationships of each, and the writers of each performed work, from the local MusicBrainz copy. Returns 503 until that copy is published.")
                     .response::<200, Json<CreditPage>>()
+            }),
+        )
+        .api_route(
+            "/v1/catalog/song-families",
+            post_with(song_families, |op| {
+                open(op).id("songFamilies").summary("Read versions, remixes and samples")
+                    .description("Send up to 8 MusicBrainz recording IDs. Returns the recordings of the same works by other artists, and those linked as a remix, a sample or a mashup, from the local MusicBrainz copy. Returns 503 until that copy is published.")
+                    .response::<200, Json<BTreeMap<Uuid, SongFamily>>>()
             }),
         )
         .api_route(
@@ -573,13 +582,33 @@ async fn credits(
     if count == 0 || input.recordings.len() > 500 || input.releases.len() > 16 {
         return Err(invalid());
     }
-    let mirror = crate::musicbrainz::Mirror::published(&pool)
+    songs(&pool)
+        .await?
+        .credits(&input.recordings, &input.releases)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
+}
+
+/// The copy of MusicBrainz, once it has songs and works.
+async fn songs(pool: &PgPool) -> Result<crate::musicbrainz::Mirror, ApiError> {
+    crate::musicbrainz::Mirror::published(pool)
         .await
         .map_err(ApiError::unavailable)?
         .filter(|m| m.has("recording") && m.has("release") && m.has("work"))
-        .ok_or_else(|| ApiError::unavailable(anyhow::anyhow!("MusicBrainz is not published")))?;
-    mirror
-        .credits(&input.recordings, &input.releases)
+        .ok_or_else(|| ApiError::unavailable(anyhow::anyhow!("MusicBrainz is not published")))
+}
+
+async fn song_families(
+    State(pool): State<PgPool>,
+    Json(input): Json<FamilyRequest>,
+) -> Result<Json<BTreeMap<Uuid, SongFamily>>, ApiError> {
+    if !(1..=8).contains(&input.recordings.len()) {
+        return Err(invalid());
+    }
+    songs(&pool)
+        .await?
+        .families(&input.recordings)
         .await
         .map(Json)
         .map_err(ApiError::unavailable)

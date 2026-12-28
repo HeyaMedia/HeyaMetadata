@@ -101,6 +101,7 @@ fn document(path: &str, op: &mut Operation) {
         media.example = match id {
             "exchange" => Some(json!({"receipts":[RECEIPT]})),
             "musicCredits" => Some(json!({"recordings":[ID],"releases":[]})),
+            "songFamilies" => Some(json!({"recordings":[ID]})),
             "discover" => {
                 for item in kind_examples() {
                     named(media, item.kind, item.title, item.discovery());
@@ -921,6 +922,11 @@ fn example(id: &str, status: u16) -> Option<Value> {
             json!({"recordings":{(ID):{"credits":[{"role":"producer","attributes":[],"name":"Nobody Special",
             "artist":RELEASE}],"works":[]}},"releases":{}}),
         ),
+        "songFamilies" => {
+            json!({(ID):{"works":[{"id":RELEASE,"title":"Harbor","cover":false,"original":null,
+            "total":1,"items":[{"id":RELEASE,"title":"Harbor","artists":[{"id":ID,"name":"Nobody Special"}],
+            "year":1995,"releases":2,"marks":["cover"]}]}],"links":[]}})
+        }
         "exchange" => wire::<heya_metadata_api::ExchangePage>(json!({})),
         "stoppedProviders" => json!([]),
         "viewingOrders" => json!({"collections":[]}),
@@ -1137,6 +1143,9 @@ mod tests {
                         "array" if id == "albumSeries" => validate!(Vec<AlbumSeries>),
                         "array" if id == "animeRelations" => validate!(Vec<AnimeRelations>),
                         "array" if id == "catalogGenres" => validate!(Vec<ItemGenres>),
+                        "array" if id == "songFamilies" => {
+                            validate!(std::collections::BTreeMap<uuid::Uuid, SongFamily>)
+                        }
                         "array" if id == "catalogExplicit" => validate!(Vec<uuid::Uuid>),
                         "ReachRequest" => validate!(crate::http::reach::Ask),
                         "Reach" => validate!(crate::http::reach::Reach),
@@ -1159,6 +1168,7 @@ mod tests {
                         "Exchange" => validate!(Exchange),
                         "ExchangePage" => validate!(ExchangePage),
                         "CreditRequest" => validate!(CreditRequest),
+                        "FamilyRequest" => validate!(FamilyRequest),
                         "SeriesRequest" => validate!(SeriesRequest),
                         "CreditPage" => validate!(CreditPage),
                         "BarcodeReleases" => validate!(BarcodeReleases),
