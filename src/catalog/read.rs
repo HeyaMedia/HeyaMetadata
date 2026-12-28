@@ -214,6 +214,7 @@ struct Head {
     countries: Vec<String>,
     languages: Vec<String>,
     listed: bool,
+    filling: bool,
 }
 
 /// The last and the next episode of a show. It reads every episode.
@@ -277,7 +278,10 @@ SELECT i.id,i.uuid,i.kind::text AS kind,i.title,i.sort_title,i.disambiguation,i.
   (i.kind::text NOT IN ('season','episode','collection') AND mr.item_id IS NULL
     AND NOT EXISTS(SELECT FROM sources s WHERE s.item_id=i.id AND ",
     crate::sources::has_answer!("s"),
-    ")) AS listed
+    ")) AS listed,
+  (sh.item_id IS NOT NULL AND EXISTS(SELECT FROM seasons n JOIN sources s ON s.item_id=n.item_id
+    WHERE n.show_id=i.id AND s.section IN ('season','anime_season')
+      AND s.state IN ('waiting','running') AND s.checked_at IS NULL)) AS filling
 FROM items i
 LEFT JOIN musicbrainz_records mr ON mr.item_id=i.id
 LEFT JOIN movies m ON m.item_id=i.id
@@ -1916,6 +1920,7 @@ async fn read(
             evidence,
             policy: 1,
             listed: head.listed,
+            filling: head.filling,
             ids,
         };
         built.insert(

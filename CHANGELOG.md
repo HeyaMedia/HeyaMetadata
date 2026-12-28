@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- A series says `filling` while the first answers about its seasons are on their way. Until then its episodes are missing, which looked like a series without episodes.
+
 ## 0.1.40 (2026-12-27)
 
 ### Fixed

@@ -255,6 +255,22 @@ async fn every_season_that_a_series_names_is_queued() {
             "7/0 anime_season 0 waiting, 7/1 anime_season 1 waiting, 7/2 anime_season 2 waiting"
         );
     }
+
+    // The record says so until each season has an answer, also an empty one.
+    let token = service.cli(&["client", "add", "lists"]).await;
+    let running = service.start("serve").await;
+    let path = format!("/v1/catalog/{show}");
+    let filling = async || {
+        let page = running.api().authenticated(&token, &path, 200).await;
+        page["record"]["filling"].clone()
+    };
+    assert_eq!(filling().await, true);
+    db.sql("UPDATE sources SET state='ready',checked_at=now() WHERE key IN ('7/0','7/1')")
+        .await;
+    assert_eq!(filling().await, true);
+    db.sql("UPDATE sources SET state='missing',checked_at=now() WHERE key='7/2'")
+        .await;
+    assert_eq!(filling().await, serde_json::Value::Null);
 }
 
 /// Day and title together, one to one in the whole show, give an episode of TMDB

@@ -256,6 +256,12 @@ pub struct Record {
     /// fuller record keeps that one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
+    /// The first answers about seasons of this series are still on their way,
+    /// so episodes are missing. It takes seconds for each season. Read the
+    /// record again later, without a tag. It says nothing about a season that
+    /// no provider has episodes of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filling: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
