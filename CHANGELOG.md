@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.64 (2026-12-28)
+
 ### Added
 
 - The worker queues up to 500 artists a day for a Wikipedia biography when Wikidata identifies them and they have no biography.
