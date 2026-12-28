@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.44 (2026-12-28)
+
 ### Added
 
 - Five charts of anime: `anime/airing`, `anime/popular`, `anime/upcoming`, `anime/best` and `anime/movies`.
