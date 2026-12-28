@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.45 (2026-12-28)
+
+### Fixed
+
+- The API document has an example for `POST /v1/catalog/anime-relations`. Version 0.1.44 has no image because of it, so its changes arrive with this version.
+
 ## 0.1.44 (2026-12-28)
 
 ### Added
