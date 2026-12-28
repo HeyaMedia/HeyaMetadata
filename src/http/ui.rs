@@ -334,6 +334,7 @@ pub fn role(provider: &str) -> &'static str {
         "wikipedia" => "Articles",
         "setlistfm" | "ticketmaster" => "Concerts",
         "music_news" => "News",
+        "wikidata_facts" => "Prizes and places",
         "book_catalog" => "Reviewed book editions",
         _ => "Source",
     }
@@ -348,6 +349,7 @@ pub fn provider(name: &str) -> &str {
         "setlistfm" => "setlist.fm",
         "ticketmaster" => "Ticketmaster",
         "music_news" => "Music news",
+        "wikidata_facts" => "Wikidata's facts",
         "anime_lists" => "Anime Lists",
         "apple" | "apple_music" => "Apple Music",
         "listenbrainz" => "ListenBrainz",

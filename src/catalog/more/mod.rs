@@ -19,6 +19,7 @@ mod run;
 mod setlistfm;
 mod store;
 mod ticketmaster;
+pub(crate) mod wikidata;
 mod wikipedia;
 
 use anyhow::Result;
@@ -36,6 +37,7 @@ const READERS: &[&dyn Reader] = &[
     &news::News,
     &setlistfm::SetlistFm,
     &ticketmaster::Ticketmaster,
+    &wikidata::WikidataFacts,
     &wikipedia::Wikipedia,
 ];
 
@@ -200,6 +202,8 @@ pub(crate) struct Record {
     pub concerts: Vec<Concert>,
     /// Of a feed, which has no other facts.
     pub news: Vec<news::Story>,
+    /// Of Wikidata, which has no other facts here.
+    pub entities: Vec<wikidata::Entity>,
     /// How many fields such a record usually fills, and how many it did.
     pub expected: i16,
     pub filled: i16,
@@ -233,6 +237,7 @@ impl Record {
             credits: Vec::new(),
             relations: Vec::new(),
             concerts: Vec::new(),
+            entities: Vec::new(),
             news: Vec::new(),
             expected: 0,
             filled: 0,

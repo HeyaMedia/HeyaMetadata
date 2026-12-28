@@ -16,6 +16,8 @@ mod charts;
 mod document_fields;
 #[path = "service/edition_songs.rs"]
 mod edition_songs;
+#[path = "service/facts.rs"]
+mod facts;
 #[path = "service/fixtures.rs"]
 mod fixtures;
 #[path = "service/gates.rs"]

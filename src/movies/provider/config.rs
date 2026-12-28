@@ -190,6 +190,7 @@ impl Provider {
         }));
         all.push(("audiodb", true));
         all.push(("music_news", true));
+        all.push(("wikidata_facts", true));
         // Without a paid key this worker has no say about TheAudioDB. Closing it
         // here would close it for a worker that is started to try it.
         let paid = !self.fixture && crate::catalog::more::audiodb::own_key().is_some();
@@ -197,7 +198,7 @@ impl Provider {
             let on = match *name {
                 "audiodb" => paid,
                 // Read without anybody asking, which a test would have to expect.
-                "music_news" => !self.fixture,
+                "music_news" | "wikidata_facts" => !self.fixture,
                 name => !TRIAL.contains(&name),
             };
             (self.only.is_empty() || only(name)) && (on || enabled(name) || only(name))

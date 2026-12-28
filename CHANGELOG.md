@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/items/{id}/facts` gives what links an item to others. The **soundtracks** of a film or a series and the films of an album are from MusicBrainz.
+- The same answer can have the **prizes** of a film, a series or a person, the **book** or game behind a title, and its **places**. They are from Wikidata and stay hidden until `heya-metadata sources show wikidata_facts`.
+
 ## 0.1.62 (2026-12-28)
 
 ### Fixed

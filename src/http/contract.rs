@@ -887,6 +887,14 @@ fn example(id: &str, status: u16) -> Option<Value> {
                 "past":[{"provider":"setlistfm","id":"63de4613","day":"2026-11-20","status":"over","tour":"Example Tour","venue":"Example Hall","city":"Copenhagen","country":"DK",
                     "url":"https://www.setlist.fm/setlist/example.html","songs":[{"title":"Example Song","part":"Encore","tape":false}]}]}))
         }
+        "itemFacts" => wire::<heya_metadata_api::ItemFacts>(
+            json!({"item_id":ID,"soundtracks":[{"id":RELEASE,"kind":"album","title":"Example Film: The Score",
+            "date":"2026-12-28","people":[{"id":ID,"kind":"artist","title":"Example Artist"}]}],
+            "awards":{"won":1,"nominated":1,"list":[{"name":"Example Award for Best Film","won":true,"year":2026,
+                "people":[{"id":ID,"kind":"person","title":"Nobody Special"}]}]},
+            "based_on":[{"kind":"book","title":"Example Book","people":[{"kind":"person","title":"Example Author"}]}],
+            "sources":[{"facts":"soundtracks","name":"MusicBrainz","url":"https://musicbrainz.org/","license":"CC0"}]}),
+        ),
         "artistNews" => wire::<heya_metadata_api::ArtistNews>(
             json!({"artist_id":ID,"stories":[{"title":"Example Artist Announces A Tour","url":"https://stereogum.com/1/example/",
             "published_at":"2026-12-28T12:00:00Z","paper":"Stereogum","paper_url":"https://stereogum.com/"}]}),
@@ -1161,6 +1169,7 @@ mod tests {
                         "ArtistVideos" => validate!(ArtistVideos),
                         "ArtistConcerts" => validate!(ArtistConcerts),
                         "ArtistNews" => validate!(ArtistNews),
+                        "ItemFacts" => validate!(ItemFacts),
                         "MoveProof" => validate!(MoveProof),
                         "ArtistGuests" => validate!(ArtistGuests),
                         "Snapshot" => validate!(Snapshot),

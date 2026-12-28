@@ -7,6 +7,7 @@ mod contract;
 mod directory;
 mod error;
 mod exchange;
+mod facts;
 mod flows;
 mod health;
 mod keep;
@@ -97,6 +98,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(orders::routes())
         .merge(reach::routes())
         .merge(concerts::routes())
+        .merge(facts::routes())
         .finish_api_with(&mut spec, |api| {
             api.security_scheme(
                 "serverToken",

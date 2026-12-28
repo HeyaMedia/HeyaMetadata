@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::{Canary, READERS, Reader, news, run, store};
+use super::{Canary, READERS, Reader, news, run, store, wikidata};
 use crate::movies::{self, Provider};
 use anyhow::Result;
 
@@ -34,6 +34,15 @@ pub(crate) async fn keep(pool: PgPool, provider: Provider, stop: CancellationTok
             };
             if let Err(error) = read {
                 tracing::warn!("could not read the music news: {error:#}");
+            }
+        }
+        if served.contains(&(wikidata::FACTS, true)) {
+            let read = tokio::select! {
+                () = stop.cancelled() => return,
+                read = wikidata::round(&pool, &provider) => read,
+            };
+            if let Err(error) = read {
+                tracing::warn!("could not read the facts of Wikidata: {error:#}");
             }
         }
         if provider.fixture() {
