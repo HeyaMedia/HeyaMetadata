@@ -932,7 +932,8 @@ fn example(id: &str, status: u16) -> Option<Value> {
         }
         "animeRelations" => json!([{"id":ID,"related":[
             {"id":RELEASE,"relation":"Sequel","kind":"show","format":"TV Series",
-             "title":"Harbor Nights 2","date":"2027-01-09"}]}]),
+             "title":"Harbor Nights 2","date":"2027-01-09",
+             "record":{"id":ID,"kind":"show","title":"Harbor Nights","season":2}}]}]),
         "catalogGenres" => json!([{"id":ID,"genres":["Rock","Alternative Rock"]}]),
         "reach" => json!({"address":"203.0.113.7","open":true,"same_address":false,
             "leads_here":true,"secure":true}),

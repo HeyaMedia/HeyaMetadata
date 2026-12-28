@@ -67,7 +67,7 @@ impl Lists {
             .map(|e| e.anilist)
     }
 
-    fn parse(body: &[u8]) -> Result<Self> {
+    pub(super) fn parse(body: &[u8]) -> Result<Self> {
         let rows: Vec<Value> = serde_json::from_slice(body).context("invalid Anime Lists file")?;
         let number = |v: &Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
         let mut lists = Self::default();

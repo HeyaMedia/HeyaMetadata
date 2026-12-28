@@ -662,6 +662,23 @@ pub struct RelatedAnime {
     pub date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
+    /// The film or the series that this anime is, if Anime Lists names exactly one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<AnimeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnimeRecord {
+    pub id: Uuid,
+    /// `movie` or `show`.
+    pub kind: String,
+    pub title: String,
+    /// The season of the series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<i32>,
+    /// Of the season if it has one, else of the series or the film.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

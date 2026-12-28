@@ -106,6 +106,15 @@ async fn an_entry_keeps_the_relations_of_the_others() {
              SELECT item_id,other_id,'anilist',type FROM relations WHERE type='related:Summary'",
     )
     .await;
+    // One of them is a film of the catalogue, another the second season of a show.
+    db.sql(
+        "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE VALUES(9001,'movie','A Film');
+         INSERT INTO relations(item_id,other_id,provider,type,position)
+             SELECT id,9001,'anime_lists','entry_of',NULL FROM items WHERE title='Title 31';
+         INSERT INTO relations(item_id,other_id,provider,type,position)
+             SELECT id,1,'anime_lists','entry_of',2 FROM items WHERE title='Title 30'",
+    )
+    .await;
     let running = service.start("serve").await;
     let show = db.sql("SELECT uuid FROM items WHERE id=1").await;
     let found = running
@@ -134,6 +143,13 @@ async fn an_entry_keeps_the_relations_of_the_others() {
         })
         .collect();
     said.sort();
+    let record = |title: &str| {
+        let all = found[0]["related"].as_array().unwrap();
+        all.iter().find(|r| r["title"] == title).unwrap()["record"].clone()
+    };
+    assert_eq!(record("Title 31")["title"], "A Film");
+    assert_eq!(record("Title 30")["season"], 2);
+    assert!(record("Title 41").is_null());
     assert_eq!(
         said,
         ["Sequel Title 30", "Sequel Title 41", "Summary Title 31"]

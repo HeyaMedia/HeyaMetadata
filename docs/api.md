@@ -494,6 +494,7 @@ The service reads saved data only.
 Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/anime-relations` to read which anime belong to them.
 The response is a list with the `id` and the `related` anime of each item that has any, oldest first.
 A related anime has an `id`, a `relation` such as `Sequel` or `Side Story`, a `kind` and a `title`. The `format`, the first day as `date` and the `poster` are there if they are known.
+The `record` is the film or the series that the anime is, with its `id`, `kind`, `title`, `season` and `poster`. It is there if Anime Lists names exactly one and the service has it.
 The service reads saved data only.
 
 ### Series of albums

@@ -5,6 +5,7 @@ mod chain;
 mod lists;
 mod media;
 mod place;
+mod records;
 
 use crate::{
     catalog::viewing_orders::{self, NotRead, Written},
@@ -272,7 +273,7 @@ pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
     };
     let seeds = seeds(pool, &lists).await?;
     let (media, complete) = media::read(pool, &seeds).await?;
-    let related = media::relate(pool, &media).await?;
+    let related = media::relate(pool, &media).await? + records::link(pool, &lists).await?;
     if !complete {
         // Short chains would give wrong collections.
         tracing::info!(related, "anime collections wait for the rest of AniList");
