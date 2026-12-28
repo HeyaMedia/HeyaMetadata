@@ -345,6 +345,7 @@ async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
     .await;
     assert_eq!(read["sources"][0]["name"], "setlist.fm");
     assert_eq!(read["past"][0]["day"], "2024-08-23", "{read}");
+    assert_eq!(read["past"][0]["id"], "63de4614");
     assert_eq!(read["past"][1]["songs"][0]["title"], "Low Water");
     assert_eq!(read["coming"], json!([]));
     assert_eq!(fixture.count(page), 1, "it is not asked again so soon");

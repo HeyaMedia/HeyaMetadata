@@ -157,6 +157,7 @@ fn concert(data: &Value) -> Checked<Concert> {
         external_id: f.needed("id", 40)?,
         day: day(&f.needed("eventDate", 10)?)?,
         starts_at: None,
+        local_time: None,
         status: "over",
         title: None,
         tour,

@@ -867,10 +867,16 @@ pub struct ConcertSource {
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct Concert {
     pub provider: String,
+    /// Its own ID at the source, the same in every answer.
+    #[serde(default)]
+    pub id: String,
     /// The date at the place, as `2026-12-28`.
     pub day: String,
     /// The moment it starts, in RFC 3339.
     pub starts_at: Option<String>,
+    /// The same on the clocks of the place, as `20:00`.
+    #[serde(default)]
+    pub local_time: Option<String>,
     /// `planned`, `moved`, `postponed`, `cancelled` or `over`.
     pub status: String,
     pub title: Option<String>,

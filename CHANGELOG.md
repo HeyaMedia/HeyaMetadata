@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- A **concert** has an `id` that stays the same, and `local_time`, the time on the clocks of its place.
+
 ## 0.1.58 (2026-12-28)
 
 ### Fixed

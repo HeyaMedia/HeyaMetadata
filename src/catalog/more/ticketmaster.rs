@@ -3,7 +3,10 @@
 //! name and taken only when a link there leads to the same artist.
 use super::contract::{Checked, Fields};
 use super::*;
-use riverqueue::jiff::{Timestamp, civil::Date};
+use riverqueue::jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use serde_json::Value;
 
 pub(super) struct Ticketmaster;
@@ -196,6 +199,15 @@ fn concert(data: &Value) -> Checked<Option<Concert>> {
         ),
         None => None,
     };
+    let local_time = match start.maybe("localTime", 8)? {
+        Some(at) => Some(
+            Time::strptime("%H:%M:%S", &at)
+                .map_err(|_| "the field localTime is no time")?
+                .strftime("%H:%M")
+                .to_string(),
+        ),
+        None => None,
+    };
     let status = match data["dates"]["status"]["code"].as_str() {
         Some("onsale" | "offsale") => "planned",
         Some("rescheduled") => "moved",
@@ -222,6 +234,7 @@ fn concert(data: &Value) -> Checked<Option<Concert>> {
         external_id: f.needed("id", 60)?,
         day: day.to_string(),
         starts_at,
+        local_time,
         status,
         title: f.text("name", NAME)?,
         tour: None,
@@ -292,7 +305,7 @@ mod tests {
     fn event() -> Value {
         json!({"id":"E1","name":"The Paper Boats: Slow Tide","test":false,
             "url":"https://www.ticketmaster.example/event/E1",
-            "dates":{"start":{"localDate":"2027-05-04","dateTime":"2027-05-04T18:00:00Z"},
+            "dates":{"start":{"localDate":"2027-05-04","localTime":"20:00:00","dateTime":"2027-05-04T18:00:00Z"},
                 "status":{"code":"onsale"}},
             "_embedded":{"venues":[{"name":"Harbour Hall","city":{"name":"Aarhus"},
                 "country":{"countryCode":"DK"}}]}})
@@ -315,6 +328,7 @@ mod tests {
         assert_eq!(states, ["planned", "postponed"]);
         let first = &record.concerts[0];
         assert_eq!(first.day, "2027-05-04");
+        assert_eq!(first.local_time.as_deref(), Some("20:00"));
         assert_eq!(first.city.as_deref(), Some("Aarhus"));
         assert_eq!(first.country.as_deref(), Some("DK"));
         let request = Ticketmaster.ask(&target(), Some("id K1"), "s").unwrap();
@@ -325,6 +339,7 @@ mod tests {
     fn a_changed_answer_is_refused_whole() {
         for (place, value) in [
             ("/dates/start/localDate", json!("4 May")),
+            ("/dates/start/localTime", json!("8 pm")),
             ("/dates/status/code", json!("sold")),
             ("/dates/start", json!(null)),
             ("/url", json!("javascript:1")),

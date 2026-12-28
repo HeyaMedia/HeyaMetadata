@@ -281,6 +281,8 @@ pub(crate) struct Concert {
     pub day: String,
     /// The moment it starts, in RFC 3339.
     pub starts_at: Option<String>,
+    /// The same on the clocks of the place, as `20:00`.
+    pub local_time: Option<String>,
     /// `planned`, `moved`, `postponed`, `cancelled` or `over`.
     pub status: &'static str,
     pub title: Option<String>,

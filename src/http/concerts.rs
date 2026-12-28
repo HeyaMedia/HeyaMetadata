@@ -43,7 +43,9 @@ struct Row {
     id: i32,
     provider: String,
     day: String,
+    external_id: String,
     starts_at: Option<String>,
+    local_time: Option<String>,
     status: String,
     title: Option<String>,
     tour: Option<String>,
@@ -121,6 +123,7 @@ async fn concerts(reader: &Reader, pool: &PgPool, id: Uuid) -> Result<Option<Art
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT c.id,r.provider,c.day::text AS day,
              to_char(c.starts_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS starts_at,
+             c.external_id,to_char(c.local_time,'HH24:MI') AS local_time,
              c.status,c.title,c.tour,c.venue,c.city,c.country,c.url,
              c.day>=current_date AND c.status<>'over' AS coming
          FROM source_concerts c JOIN source_records r ON r.source_id=c.source_id
@@ -156,7 +159,9 @@ async fn concerts(reader: &Reader, pool: &PgPool, id: Uuid) -> Result<Option<Art
         let concert = Concert {
             provider: row.provider,
             day: row.day,
+            id: row.external_id,
             starts_at: row.starts_at,
+            local_time: row.local_time,
             status: row.status,
             title: row.title,
             tour: row.tour,

@@ -884,7 +884,7 @@ fn example(id: &str, status: u16) -> Option<Value> {
             wire::<heya_metadata_api::ArtistConcerts>(json!({"artist_id":ID,"reading":false,
                 "sources":[{"provider":"setlistfm","name":"setlist.fm","url":"https://www.setlist.fm/setlists/example.html","read_at":"2026-12-28T12:00:00Z"}],
                 "coming":[],
-                "past":[{"provider":"setlistfm","day":"2026-11-20","status":"over","tour":"Example Tour","venue":"Example Hall","city":"Copenhagen","country":"DK",
+                "past":[{"provider":"setlistfm","id":"63de4613","day":"2026-11-20","status":"over","tour":"Example Tour","venue":"Example Hall","city":"Copenhagen","country":"DK",
                     "url":"https://www.setlist.fm/setlist/example.html","songs":[{"title":"Example Song","part":"Encore","tape":false}]}]}))
         }
         "artistVideos" => wire::<heya_metadata_api::ArtistVideos>(

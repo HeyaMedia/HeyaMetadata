@@ -112,8 +112,8 @@ pub(super) async fn record(
     for concert in &record.concerts {
         let id: Option<i32> = sqlx::query_scalar(
             "INSERT INTO source_concerts(source_id,external_id,day,starts_at,status,title,tour,
-                 venue,city,country,url)
-             VALUES($1,$2,$3::text::date,$4::text::timestamptz,$5,$6,$7,$8,$9,$10,$11)
+                 venue,city,country,url,local_time)
+             VALUES($1,$2,$3::text::date,$4::text::timestamptz,$5,$6,$7,$8,$9,$10,$11,$12::text::time)
              ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(source)
@@ -127,6 +127,7 @@ pub(super) async fn record(
         .bind(&concert.city)
         .bind(&concert.country)
         .bind(&concert.url)
+        .bind(&concert.local_time)
         .fetch_optional(&mut **tx)
         .await?;
         let songs = &concert.songs;
