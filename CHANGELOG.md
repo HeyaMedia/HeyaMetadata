@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.43 (2026-12-28)
+
 ### Fixed
 
 - An announced episode also appears when only a newer episode list of TVDB has it, and not days later with the series itself.
