@@ -9,6 +9,10 @@ A release moves them under its version.
 
 - `POST /v1/catalog/explicit` tells which of up to 500 songs are explicit. A media server can hide them from the accounts of children with it.
 
+### Fixed
+
+- The releases, songs and labels of a MusicBrainz record name MusicBrainz as their source again.
+
 ## 0.1.46 (2026-12-28)
 
 ### Added

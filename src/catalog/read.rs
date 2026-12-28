@@ -1805,6 +1805,15 @@ async fn read(
                     .copied()
             })
             .flatten();
+            // The lists of a MusicBrainz record come from its own rows, which
+            // name no provider.
+            let listed = matches!(
+                edge.relation.as_str(),
+                "release_group" | "release" | "track" | "label" | "artist_credit"
+            )
+            .then(|| pointed.as_ref().filter(|p| p.scheme == "musicbrainz"))
+            .flatten()
+            .map(|p| p.scheme.clone());
             links.push(Link {
                 explicit,
                 title: match part {
@@ -1828,7 +1837,7 @@ async fn read(
                 image_thumbnail: target.thumbnail_url.clone(),
                 image_source,
                 image_likes: target.likes.and_then(|v| u32::try_from(v).ok()),
-                source: edge.provider,
+                source: edge.provider.or(listed),
                 relation: edge.relation,
                 ..Default::default()
             });

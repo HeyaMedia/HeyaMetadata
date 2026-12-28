@@ -235,6 +235,9 @@ async fn an_entry_that_stands_for_no_one_lists_no_releases() {
             expected,
             "{artist}"
         );
+        for link in page["links"].as_array().unwrap() {
+            assert_eq!(link["source"], "musicbrainz", "{link}");
+        }
     }
 }
 
