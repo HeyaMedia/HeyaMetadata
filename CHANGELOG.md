@@ -10,6 +10,10 @@ A release moves them under its version.
 - The facts of a film or series now include its franchise and position when TMDB has no collection. Books can carry an Open Library work ID.
 - A person's awards include those that a title attributes to them by ID.
 
+### Fixed
+
+- Song families leave the original blank when the earliest recording has more than one artist or the work exceeds the lookup limit.
+
 ## 0.1.63 (2026-12-28)
 
 ### Added

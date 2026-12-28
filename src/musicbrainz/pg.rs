@@ -1003,7 +1003,11 @@ impl Mirror {
         }
         for (recording, id, title, marks) in performed {
             let entry = page.recordings.entry(recording).or_default();
-            if !entry.works.iter().any(|work| work.id == id) {
+            if let Some(work) = entry.works.iter_mut().find(|work| work.id == id) {
+                work.marks.extend(marks);
+                work.marks.sort_unstable();
+                work.marks.dedup();
+            } else {
                 entry.works.push(PerformedWork {
                     id,
                     title,

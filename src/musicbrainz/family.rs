@@ -88,8 +88,10 @@ fn original(all: &[&Found]) -> Option<SongVersion> {
         .collect();
     earliest.sort_by_key(|v| (std::cmp::Reverse(v.releases), v.uuid));
     let found = earliest.first()?;
-    let lead = found.artists.first()?;
-    let alone = earliest.iter().all(|v| v.artists.contains(lead));
+    let [lead] = found.artists.as_slice() else {
+        return None;
+    };
+    let alone = earliest.iter().all(|v| v.artists.as_slice() == [*lead]);
     let covered = covers.iter().any(|v| !v.artists.contains(lead));
     // A cover from before that year says that the first recording has no date.
     let before = covers
@@ -99,7 +101,7 @@ fn original(all: &[&Found]) -> Option<SongVersion> {
     (alone && covered && !before).then(|| found.version())
 }
 
-/// The best known recording of each artist who shares no name with `own`.
+/// The most released recording of each lead artist outside the asked credit.
 fn by_others(all: &[&Found], own: &HashSet<Uuid>) -> Vec<SongVersion> {
     let mut found: Vec<&&Found> = all
         .iter()
@@ -148,7 +150,10 @@ fn family(asked: Uuid, found: &[Found]) -> SongFamily {
             id,
             title: all[0].work_title.clone().unwrap_or_default(),
             cover: own.is_some_and(|v| v.marked("cover")),
-            original: original(&all),
+            // A truncated work cannot establish which recording came first.
+            original: (all.len() < READ as usize)
+                .then(|| original(&all))
+                .flatten(),
             total,
             items,
         });
@@ -169,15 +174,17 @@ impl Mirror {
         let works = format!(
             "SELECT s.uuid AS asked,w.uuid AS work,w.title AS work_title,NULL::text AS link,
                     true AS forward,i.uuid,i.title,p.artists,p.names,n.date,n.releases,
-                    coalesce((SELECT array_agg(t.name ORDER BY t.name) FROM link_details d
-                        JOIN terms t ON t.id=ANY(d.attribute_ids) WHERE d.link_id=v.id),'{{}}') AS marks
+                    coalesce((SELECT array_agg(DISTINCT t.name ORDER BY t.name) FROM link_details d
+                        JOIN terms t ON t.id=ANY(d.attribute_ids) WHERE d.link_id=ANY(v.ids)),'{{}}') AS marks
              FROM items s
              JOIN LATERAL (SELECT DISTINCT l.to_id,l.type_id FROM links l
                  JOIN link_types y ON y.id=l.type_id
-                 WHERE l.from_id=s.id AND y.name='performance' AND y.to_kind='work' LIMIT 8) o ON true
+                 WHERE l.from_id=s.id AND y.name='performance' AND y.to_kind='work'
+                 ORDER BY l.to_id,l.type_id LIMIT 8) o ON true
              JOIN items w ON w.id=o.to_id
-             JOIN LATERAL (SELECT DISTINCT ON (l.from_id) l.id,l.from_id FROM links l
-                 WHERE l.to_id=o.to_id AND l.type_id=o.type_id ORDER BY l.from_id,l.id LIMIT $2) v ON true
+             JOIN LATERAL (SELECT l.from_id,array_agg(l.id) AS ids FROM links l
+                 WHERE l.to_id=o.to_id AND l.type_id=o.type_id GROUP BY l.from_id
+                 ORDER BY (l.from_id=s.id) DESC,l.from_id LIMIT $2) v ON true
              JOIN items i ON i.id=v.from_id {VERSION}
              WHERE s.uuid=ANY($1) AND s.kind='song'"
         );
@@ -320,6 +327,14 @@ mod tests {
             found(3, 11, "1995", &["cover"]),
         ];
         assert_eq!(first(&undated), None);
+    }
+
+    #[test]
+    fn a_collaboration_does_not_establish_an_original() {
+        let mut duet = found(1, 10, "1971", &[]);
+        duet.artists.push(Uuid::from_u128(12));
+        let cover = found(3, 11, "1995", &["cover"]);
+        assert_eq!(original(&[&duet, &cover]), None);
     }
 
     #[test]
