@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.51 (2026-12-28)
+
 ### Added
 
 - TheAudioDB can be read as a source of moods, styles, texts and pictures of artists, albums and songs. It is on trial: only a worker with `HEYA_METADATA_ONLY=audiodb` asks it, and nothing of it shows yet.
