@@ -174,10 +174,45 @@ fn edition(answer: &Value, entity: &str) -> Checked<Read> {
     Ok(Read::Missing)
 }
 
+/// How a line says that it is about the article and not about the artist.
+const NOTICES: [&str; 17] = [
+    "denne artikel",
+    "for alternative betydninger, se",
+    "this article",
+    "diesem artikel",
+    "dieser artikel",
+    "cet article",
+    "este artículo",
+    "este artigo",
+    "questa voce",
+    "dit artikel",
+    "denna artikel",
+    "den här artikeln",
+    "denne artikkelen",
+    "tämä artikkeli",
+    "ten artykuł",
+    "эта статья",
+    "ця стаття",
+];
+
+/// The text without the boxes above it, such as the one about missing sources.
+/// Most editions keep them out of what they send, but not the Danish one.
+fn without_notices(text: &str) -> &str {
+    let mut rest = text.trim();
+    while let Some((line, after)) = rest.split_once('\n') {
+        let line = line.to_lowercase();
+        if !NOTICES.iter().any(|sign| line.contains(sign)) {
+            break;
+        }
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// Wikipedia leaves out how a name is spoken and written, but not the marks around
 /// it: "Ada ( ; born 1980)".
 fn tidy(text: &str) -> String {
-    let mut parts = text.trim().split('(');
+    let mut parts = without_notices(text).split('(');
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         let rest = part.trim_start_matches([' ', '\u{a0}', ';', ',']);
@@ -281,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_around_a_name_that_was_left_out_go_too() {
+    fn only_the_text_about_the_artist_is_left() {
         for (said, shown) in [
             ("Ada ( ; born 1980) sings.", "Ada (born 1980) sings."),
             (
@@ -293,6 +328,10 @@ mod tests {
                 "Ada (born 1980), a singer.\n\nShe sings.",
             ),
             ("Ada ().", "Ada."),
+            (
+                "Der er for få kildehenvisninger i denne artikel.\n For alternative betydninger, se Ada.\n\nAda er en sanger.\nHun synger.",
+                "Ada er en sanger.\nHun synger.",
+            ),
         ] {
             assert_eq!(tidy(said), shown);
         }

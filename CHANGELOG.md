@@ -8,6 +8,7 @@ A release moves them under its version.
 ### Fixed
 
 - **Texts from MusicBrainz** show without their wiki markup: links read as their name, and bold and italics lose their signs.
+- Danish biographies from Wikipedia no longer begin with a **notice about the article**.
 
 ## 0.1.61 (2026-12-28)
 
