@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.46 (2026-12-28)
+
 ### Added
 
 - A related anime names the film, or the series and season, that it is, with title and poster. The link comes from Anime Lists by ID.
