@@ -25,6 +25,16 @@ pub enum Service {
     Heyarr,
 }
 
+impl Service {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Service::Backend => "backend",
+            Service::Metadata | Service::MetadataOnce | Service::MetadataRun => "metadata",
+            Service::Heyarr => "heyarr",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(about = "Build and reload a Heya development service")]
 pub struct Args {
@@ -196,9 +206,19 @@ impl Launch {
         command
     }
 
+    pub fn tag(&self) -> &'static str {
+        self.service.tag()
+    }
+
     pub fn cleanup(&self) -> Command {
         let mut command = self.build_command("make");
-        for key in ["HEYA_TARGET_GIB", "HEYA_CACHE_AGE_MINUTES"] {
+        for key in [
+            "HEYA_TARGET_GIB",
+            "HEYA_PRODUCTION_TARGET_GIB",
+            "HEYA_NSH_TARGET_GIB",
+            "HEYA_COPIES_GIB",
+            "HEYA_CACHE_AGE_MINUTES",
+        ] {
             if let Some(value) = self.app_env.get(std::ffi::OsStr::new(key)) {
                 command.env(key, value);
             }

@@ -161,7 +161,11 @@ async fn ready(launch: &Launch, binary: &Path) -> bool {
 
 /// Bring the database of the service up to date.
 async fn migrate(launch: &Launch, binary: &Path) -> Result<()> {
-    println!("[dev] Applying pending migrations of {}", launch.name);
+    println!(
+        "[{}] Applying pending migrations of {}",
+        launch.tag(),
+        launch.name
+    );
     let mut command = launch.command(binary);
     if launch.committed()
         && let Some(last) = launch.last_migration()
@@ -176,8 +180,25 @@ async fn migrate(launch: &Launch, binary: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn run_cleanup(launch: &Launch) {
+    if !launch.auto_cleanup {
+        return;
+    }
+    let result = launch.cleanup().status().await;
+    if !matches!(result, Ok(status) if status.success()) {
+        eprintln!(
+            "[{}] Automatic build cache maintenance failed.",
+            launch.tag()
+        );
+    }
+}
+
 pub async fn build(launch: &Launch) -> Result<bool> {
-    println!("[dev] Building {}", launch.name);
+    build_with_running(launch, None).await
+}
+
+async fn build_with_running(launch: &Launch, previous_pid: Option<libc::pid_t>) -> Result<bool> {
+    println!("[{}] Building {}", launch.tag(), launch.name);
     let mut cargo = launch.cargo("build");
     cargo.args(["-p", launch.name, "--bin", launch.name]);
     if launch.optimized() {
@@ -189,12 +210,19 @@ pub async fn build(launch: &Launch) -> Result<bool> {
         .await?
         .success();
     if !built {
-        println!("[dev] Build failed. Waiting for the next edit.");
-    } else if launch.auto_cleanup {
-        let result = launch.cleanup().status().await;
-        if !matches!(result, Ok(status) if status.success()) {
-            eprintln!("[dev] Automatic build cache maintenance failed.");
+        if let Some(pid) = previous_pid {
+            println!(
+                "[{}] Build failed; keeping previous process (PID {pid}). Waiting for the next edit.",
+                launch.tag()
+            );
+        } else {
+            println!(
+                "[{}] Build failed. Waiting for the next edit.",
+                launch.tag()
+            );
         }
+    } else {
+        run_cleanup(launch).await;
     }
     Ok(built)
 }
@@ -205,7 +233,8 @@ pub async fn keep(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>
         let child =
             ManagedChild::spawn(&mut launch.application(binary)).context("start service")?;
         println!(
-            "[dev] {:.0} Started the fixed {} (PID {})",
+            "[{}] {:.0} Started the fixed {} (PID {})",
+            launch.tag(),
             Timestamp::now(),
             launch.name,
             child.group
@@ -219,14 +248,28 @@ pub async fn keep(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>
         };
         *app = None;
         println!(
-            "[dev] {:.0} Server exited ({status}). Starting it again in 5 seconds.",
+            "[{}] {:.0} Server exited ({status}). Starting it again in 5 seconds.",
+            launch.tag(),
             Timestamp::now()
         );
         sleep(Duration::from_secs(5)).await;
     }
 }
 
+async fn wait_until_quiet(launch: &Launch, mut current: Snapshot) -> io::Result<Snapshot> {
+    let cap = Instant::now() + Duration::from_secs(10);
+    loop {
+        sleep(Duration::from_millis(350)).await;
+        let next = snapshot(launch)?;
+        if next == current || Instant::now() >= cap {
+            return Ok(next);
+        }
+        current = next;
+    }
+}
+
 pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild>) -> Result<()> {
+    run_cleanup(launch).await;
     let mut seen = None;
     let mut readiness = None;
     // Only the start applies migrations. One that is still being written must
@@ -237,10 +280,17 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
     loop {
         let current = snapshot(launch)?;
         if seen.as_ref() != Some(&current) {
-            sleep(Duration::from_millis(350)).await;
+            let settled = if seen.is_none() {
+                current
+            } else {
+                wait_until_quiet(launch, current).await?
+            };
             // Edits during compilation must trigger another build.
-            seen = Some(snapshot(launch)?);
-            readiness = build(launch).await?.then_some((Instant::now(), true));
+            seen = Some(settled);
+            let previous_pid = app.as_ref().map(|child| child.group);
+            readiness = build_with_running(launch, previous_pid)
+                .await?
+                .then_some((Instant::now(), true));
         }
         if let Some((check_at, first_check)) = readiness
             && Instant::now() >= check_at
@@ -251,7 +301,7 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
                 && !ready(launch, binary).await
                 && let Err(error) = migrate(launch, binary).await
             {
-                println!("[dev] {error:#}");
+                println!("[{}] {error:#}", launch.tag());
             }
             if ready(launch, binary).await {
                 readiness = None;
@@ -260,12 +310,18 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
                 }
                 let child = ManagedChild::spawn(&mut launch.application(binary))
                     .context("start service")?;
-                println!("[dev] Started {} (PID {})", launch.name, child.group);
+                println!(
+                    "[{}] Started {} (PID {})",
+                    launch.tag(),
+                    launch.name,
+                    child.group
+                );
                 *app = Some(child);
             } else {
                 if first_check {
                     println!(
-                        "[dev] The database is not ready for this build of {}. {} {}",
+                        "[{}] The database is not ready for this build of {}. {} {}",
+                        launch.tag(),
                         launch.name,
                         if app.is_some() {
                             "The previous one keeps running."
@@ -289,10 +345,14 @@ pub async fn watch(launch: &Launch, binary: &Path, app: &mut Option<ManagedChild
         {
             *app = None;
             if status.success() {
-                println!("[dev] Server exited ({status}). Waiting for the next edit.");
+                println!(
+                    "[{}] Server exited ({status}). Waiting for the next edit.",
+                    launch.tag()
+                );
             } else {
                 println!(
-                    "[dev] {:.0} Server exited ({status}). Starting it again in 10 seconds.",
+                    "[{}] {:.0} Server exited ({status}). Starting it again in 10 seconds.",
+                    launch.tag(),
                     Timestamp::now()
                 );
                 readiness = Some((Instant::now() + Duration::from_secs(10), false));

@@ -78,8 +78,8 @@ impl Launcher {
         panic!("Timed out waiting for {label}\n{}", self.log());
     }
 
-    fn builds(&self) -> usize {
-        self.log().matches("[dev] Building").count()
+    fn builds(&self, tag: &str) -> usize {
+        self.log().matches(&format!("[{tag}] Building")).count()
     }
 
     fn stop(&mut self) {
@@ -268,7 +268,7 @@ fn exercise(service: &str, mode: &str, worker: bool) {
             "{}",
             launcher.log()
         );
-        assert_eq!(launcher.builds(), 1);
+        assert_eq!(launcher.builds(service), 1);
         return;
     }
 
@@ -276,11 +276,16 @@ fn exercise(service: &str, mode: &str, worker: bool) {
     fs::write(target.join("ignored.rs"), "ignored").unwrap();
     sleep(Duration::from_millis(1600));
     assert_eq!(launcher.pid(), Some(first));
-    assert_eq!(launcher.builds(), 1);
+    assert_eq!(launcher.builds(service), 1);
 
     fs::write(&source, "invalid Rust").unwrap();
     launcher.wait("failed build", || {
-        launcher.log().contains("[dev] Build failed").then_some(())
+        launcher
+            .log()
+            .contains(&format!(
+                "[{service}] Build failed; keeping previous process"
+            ))
+            .then_some(())
     });
     assert_eq!(launcher.pid(), Some(first));
     assert!(alive(first));
@@ -290,7 +295,7 @@ fn exercise(service: &str, mode: &str, worker: bool) {
         launcher.pid().filter(|pid| *pid != first)
     });
     sleep(Duration::from_millis(1600));
-    assert_eq!(launcher.builds(), 3);
+    assert_eq!(launcher.builds(service), 3);
     assert!(!alive(first));
     assert!(alive(last));
 
@@ -310,7 +315,7 @@ fn exercise(service: &str, mode: &str, worker: bool) {
         last = launcher.wait("database ready", || {
             launcher.pid().filter(|pid| *pid != last)
         });
-        assert_eq!(launcher.builds(), 4);
+        assert_eq!(launcher.builds(service), 4);
     }
 
     let shared = if service == "backend" {

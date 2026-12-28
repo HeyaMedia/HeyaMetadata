@@ -9,15 +9,19 @@ override TARGET = $(shell cargo metadata --format-version 1 --no-deps --locked |
 override METADATA = $(LOCAL) "$(TARGET)/debug/heya-metadata"
 
 .PHONY: hooks secrets audit fmt
-.PHONY: help build setup dev worker cron all-in-one meta seed check acceptance down
+.PHONY: help metadata metadata-once metadata-check cleanup build setup dev worker cron all-in-one meta seed check acceptance down
 help:
+	@echo "make metadata         Run the local catalogue and scheduler with reload"
+	@echo "make metadata-once    Run metadata once without a watcher"
+	@echo "make metadata-check   Check formatting, lint and run Rust tests"
+	@echo "make cleanup          Prune stale build caches (from the Heya workspace)"
 	@echo "make hooks            Enable repository hooks in this clone"
 	@echo "make fmt              Format the Rust workspace"
 	@echo "make secrets          Scan tracked content and Git history"
 	@echo "make audit            Check dependencies against RustSec"
 	@echo "make build            Build the server, API types and Rust client"
 	@echo "make setup            Start local PostgreSQL and initialize it"
-	@echo "make dev              Run the local catalogue and scheduler with reload"
+	@echo "make dev              Alias for make metadata"
 	@echo "make worker           Run the provider worker with reload"
 	@echo "make cron             Run a separate scheduler"
 	@echo "make all-in-one       Run the local catalogue, scheduler and worker"
@@ -36,6 +40,18 @@ setup: build
 
 # The launcher shares the combined target when this checkout is inside Heya.
 DEV_TARGET := $(if $(and $(wildcard ../backend/Cargo.toml),$(wildcard ../.cargo/config.toml)),$(abspath ../target),$(CURDIR)/target)
+
+metadata: dev
+metadata-once: build
+	@$(METADATA) serve
+metadata-check: check
+
+cleanup:
+	@if [ -f ../dev/cleanup.rs ]; then \
+		$(MAKE) --no-print-directory -C .. cleanup DRY_RUN="$(DRY_RUN)" ARGS="$(or $(ARGS),metadata)"; \
+	else \
+		echo "Workspace cleanup is only available inside the Heya workspace." >&2; \
+	fi
 
 dev worker:
 	@$(LOCAL) sh scripts/dev "$(CURDIR)/Cargo.toml" "$(DEV_TARGET)" $(if $(filter worker,$@),--worker)
