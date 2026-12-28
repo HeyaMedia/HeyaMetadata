@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.60 (2026-12-28)
+
 ### Changed
 
 - **Music news** find more artists and fewer wrong ones: a story shows with the one artist of a name who has albums. The papers are read by themselves, and nothing shows until `sources show music_news`.
