@@ -111,6 +111,19 @@ async fn a_shared_song_has_a_card_and_a_picture() {
     }
     assert!(!text.contains("youtube-nocookie"), "loaded before a press");
     assert!(!text.contains("<Lights>"));
+    // The artist and the album lead to their pages.
+    for (id, name) in [("1", "The Paper Boats"), ("2", "Evening Tide")] {
+        let link =
+            format!(r#"<a href="/catalog/aaaaaaaa-0000-4000-8000-00000000000{id}">{name}</a>"#);
+        assert!(text.contains(&link), "{link} is missing in {text}");
+    }
+    let style = api.get(&format!("/share/{SONG}/colors.css"), 200).await;
+    assert!(
+        style.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
     let picture = api.get(&format!("/share/{SONG}/preview.jpg"), 200).await;
     assert_eq!(picture.headers[header::CONTENT_TYPE], "image/jpeg");
     // The recording of the sampler is the same song: its own album, its links.
@@ -175,6 +188,7 @@ async fn a_shared_song_has_a_card_and_a_picture() {
     let episode = episode.text();
     assert!(episode.contains(r#"og:title" content="The Long Pier · S04E07 · High Water""#));
     assert!(episode.contains(r#"data-video="trailer0010""#));
+    assert!(episode.contains(">The Long Pier</a> · <a href=") && episode.contains(">S04E07</a>"));
     let (head, body) = episode.split_once("<body>").unwrap();
     assert!(!head.contains("The captain") && body.contains("<details"));
     assert!(!episode.contains("<small>search</small>"));

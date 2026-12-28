@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- On a shared page the **artist, the album, the series and the season lead to their own pages**.
+- The buttons of a shared page take the **colours of the picture**. A grey picture keeps the plain look.
+- The card of a series counts only seasons with episodes, and no specials.
+
 ## 0.1.55 (2026-12-28)
 
 ### Fixed

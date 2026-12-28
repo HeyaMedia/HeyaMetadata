@@ -433,6 +433,7 @@ pub fn routes() -> Router<PgPool> {
         .route_layer(middleware::from_fn(page_headers))
         // A picture says itself how long it holds.
         .route("/share/{id}/preview.jpg", get(share::preview))
+        .route("/share/{id}/colors.css", get(share::colors))
         .route("/share/{id}/deezer", axum::routing::post(share::deezer))
 }
 

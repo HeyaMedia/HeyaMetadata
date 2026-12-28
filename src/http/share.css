@@ -25,6 +25,7 @@ body::before{content:"";position:fixed;inset:0;z-index:-1;background:var(--veil)
 .text{padding:20px 4px 2px;text-align:center}
 h1{font-size:clamp(25px,7.4vw,32px);font-weight:800;line-height:1.14;letter-spacing:-.022em;overflow-wrap:anywhere;text-wrap:balance}
 .by{margin-top:6px;font-size:18px;overflow-wrap:anywhere}
+.by a:hover,.by a:focus-visible,.facts a:hover,.facts a:focus-visible{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
 .facts{margin-top:7px;color:var(--soft);font-size:14.5px}
 .facts span+span::before{content:"·";margin:0 .5em}
 .said{color:var(--soft);font-size:14px}

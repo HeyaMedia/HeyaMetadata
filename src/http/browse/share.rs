@@ -2,6 +2,7 @@
 //! name and the ways to listen. It is made for a phone and for people who do
 //! not know Heya. Music, films and series have a card; other records lead to
 //! their page in the catalogue. Nothing on it tells who shared the link.
+mod colors;
 mod deezer;
 mod picture;
 mod read;
@@ -9,9 +10,9 @@ mod screen;
 
 use super::*;
 use axum::response::{IntoResponse, Redirect};
-pub(super) use deezer::request as deezer;
 use read::{Shape, Shared, gather};
 use reqwest::Url;
+pub(super) use {colors::style as colors, deezer::request as deezer};
 
 /// The record of this ID: ours, the one it became part of, or the song, album
 /// or artist that has it at MusicBrainz.
@@ -53,6 +54,14 @@ fn video_id(url: &str) -> Option<String> {
             .into_owned()
     };
     crate::movies::video::valid_id(&id).then_some(id)
+}
+
+/// Words that lead to a record in the catalogue.
+fn leads(id: Option<Uuid>, words: &str) -> String {
+    match id {
+        Some(id) => format!(r#"<a href="/catalog/{id}">{words}</a>"#),
+        None => words.to_owned(),
+    }
 }
 
 impl Shared {
@@ -148,13 +157,25 @@ impl Shared {
             self.kind
         );
         if !self.by.is_empty() {
-            write!(out, r#"<p class="by" dir="auto">{}</p>"#, esc(&self.by)).unwrap();
+            let by = if self.names.is_empty() {
+                esc(&self.by)
+            } else {
+                self.names
+                    .iter()
+                    .map(|n| leads(n.id, &esc(&n.name)) + &esc(&n.join))
+                    .collect()
+            };
+            write!(out, r#"<p class="by" dir="auto">{by}</p>"#).unwrap();
         }
         if !self.facts.is_empty() {
             let facts: Vec<String> = self
                 .facts
                 .iter()
-                .map(|f| format!("<span dir=\"auto\">{}</span>", esc(f)))
+                .enumerate()
+                .map(|(i, f)| {
+                    let to = self.album.filter(|_| i == 0);
+                    format!("<span dir=\"auto\">{}</span>", leads(to, &esc(f)))
+                })
                 .collect();
             write!(out, r#"<p class="facts">{}</p>"#, facts.join("")).unwrap();
         }
@@ -278,7 +299,14 @@ impl Shared {
             }
             out.push_str("</ul></section>");
         }
-        out.push_str("</main>");
+        // At the end, so that nothing above waits for the picture to be read.
+        write!(
+            out,
+            r#"</main><link rel="stylesheet" href="/share/{}/colors.css?v={:x}">"#,
+            self.id,
+            colors::VERSION
+        )
+        .unwrap();
         layout(&self.heading(), &self.head(), &out)
     }
 

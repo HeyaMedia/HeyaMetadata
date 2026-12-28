@@ -40,6 +40,10 @@ pub(super) struct Shared {
     /// The story of a film or a series.
     pub about: Option<String>,
     pub offers: Vec<availability::Offer>,
+    /// The words of `by`, each with the record that it leads to.
+    pub names: Vec<Name>,
+    /// The album that the first of the facts names.
+    pub album: Option<Uuid>,
     /// Where to listen to it, and whether that is its album.
     pub listen: Vec<(Url, bool)>,
     /// The ID of the video on YouTube, or where to ask for it.
@@ -135,6 +139,33 @@ macro_rules! same {
   LEFT JOIN albums al ON al.item_id=r.album_id
 )"
     };
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Name {
+    pub name: String,
+    /// What stands between it and the next one.
+    pub join: String,
+    pub id: Option<Uuid>,
+}
+
+/// Each artist of a song, an album or an edition by itself.
+async fn names(pool: &PgPool, id: Uuid) -> Result<Vec<Name>, ApiError> {
+    sqlx::query_as(
+        "SELECT n.name,coalesce(n.join_phrase,'') AS join,a.uuid AS id
+         FROM items i
+         LEFT JOIN songs s ON s.item_id=i.id
+         LEFT JOIN albums al ON al.item_id=i.id
+         LEFT JOIN releases r ON r.item_id=i.id
+         JOIN artist_credit_names n ON n.artist_credit_id=
+           coalesce(s.artist_credit_id,al.artist_credit_id,r.artist_credit_id)
+         LEFT JOIN items a ON a.id=n.artist_id
+         WHERE i.uuid=$1 ORDER BY n.position",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(ApiError::unavailable)
 }
 
 #[derive(sqlx::FromRow)]
@@ -301,6 +332,8 @@ async fn of_song(pool: &PgPool, id: Uuid, whole: bool) -> Result<Option<Shared>,
         find: None,
         region: String::new(),
         markets: Vec::new(),
+        names: Vec::new(),
+        album: None,
         ask: None,
         more: Vec::new(),
     };
@@ -312,11 +345,13 @@ async fn of_song(pool: &PgPool, id: Uuid, whole: bool) -> Result<Option<Shared>,
         let releases = releases(pool, &s.same, artist, s.album).await?;
         pages(pool, "release", &releases).await
     };
-    let (own, albums, more) = tokio::try_join!(
+    let (own, albums, more, names) = tokio::try_join!(
         pages(pool, "recording", &s.same),
         on_albums,
         more(pool, artist, s.album),
+        names(pool, id),
     )?;
+    (shared.names, shared.album) = (names, s.album);
     shared.video = video(pool, &s.same, &own).await?;
     shared.listen = outlets::services(own)
         .into_iter()
@@ -398,11 +433,12 @@ async fn of_album(
     } else {
         "release-group"
     };
-    let (mut listen, mut below) = (Vec::new(), Vec::new());
+    let (mut listen, mut below, mut by) = (Vec::new(), Vec::new(), Vec::new());
     if whole {
-        (listen, below) = tokio::try_join!(
+        (listen, below, by) = tokio::try_join!(
             pages(pool, "release", &a.editions),
             more(pool, a.artist.unwrap_or_default(), Some(found.uuid)),
+            names(pool, found.uuid),
         )?;
     }
     Ok(Some(Shared {
@@ -421,6 +457,8 @@ async fn of_album(
         find: None,
         region: String::new(),
         markets: Vec::new(),
+        names: by,
+        album: None,
         ask: None,
         more: below,
     }))
@@ -483,6 +521,8 @@ async fn of_artist(
         find: None,
         region: String::new(),
         markets: Vec::new(),
+        names: Vec::new(),
+        album: None,
         ask: None,
         more: below,
     }))

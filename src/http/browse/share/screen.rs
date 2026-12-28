@@ -1,6 +1,6 @@
 //! The card of a film, a series, a season or an episode.
 use super::{
-    read::{Shape, Shared, year},
+    read::{Name, Shape, Shared, year},
     *,
 };
 use crate::http::browse::images;
@@ -15,6 +15,8 @@ struct Title {
     season: Option<i32>,
     episode: Option<i32>,
     series: Option<String>,
+    series_id: Option<Uuid>,
+    season_id: Option<Uuid>,
     about: Option<String>,
     adult: bool,
     /// Itself, then its season and its series.
@@ -25,10 +27,11 @@ async fn title(pool: &PgPool, item: i32) -> Result<Option<Title>, ApiError> {
     sqlx::query_as(
         "SELECT i.title,i.date,coalesce(m.runtime_minutes,e.runtime_minutes,
              CASE WHEN i.kind='show' THEN sh.runtime_minutes END) AS minutes,
-           -- Specials are no season.
-           coalesce((SELECT nullif(count(*),0)::int FROM seasons n WHERE n.show_id=i.id AND n.number>0),
+           -- Neither specials nor an announcement is a season.
+           coalesce((SELECT nullif(count(*),0)::int FROM seasons n WHERE n.show_id=i.id AND n.number>0 AND n.episode_count>0),
              sh.season_count) AS seasons,s.episode_count AS episodes,
            coalesce(s.number,es.number) AS season,e.number AS episode,series.title AS series,
+           series.uuid AS series_id,(SELECT uuid FROM items WHERE id=e.season_id) AS season_id,
            d.text AS about,coalesce(m.adult,false) AS adult,
            array_remove(ARRAY[i.id,e.season_id,series.id],NULL) AS family
          FROM items i
@@ -139,6 +142,19 @@ pub(super) async fn gather(
             _ => ("episode", series),
         },
     };
+    let name = |name: String, join: &str, id| Name {
+        name,
+        join: join.to_owned(),
+        id,
+    };
+    let names = match (kind, by.rsplit_once(" · ")) {
+        ("episode", Some((series, place))) => vec![
+            name(series.to_owned(), " · ", t.series_id),
+            name(place.to_owned(), "", t.season_id),
+        ],
+        ("season" | "episode", _) => vec![name(by.clone(), "", t.series_id)],
+        _ => Vec::new(),
+    };
     let facts = match kind {
         "series" => vec![year(t.date), count(t.seasons, "season")],
         "season" => vec![year(t.date), count(t.episodes, "episode")],
@@ -160,6 +176,8 @@ pub(super) async fn gather(
         find: None,
         region: region.to_owned(),
         markets,
+        names,
+        album: None,
         ask: None,
         more: Vec::new(),
     }))
