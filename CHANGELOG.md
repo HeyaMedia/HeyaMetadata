@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.56 (2026-12-28)
+
 ### Changed
 
 - On a shared page the **artist, the album, the series and the season lead to their own pages**.
