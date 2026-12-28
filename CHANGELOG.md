@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.47 (2026-12-28)
+
 ### Added
 
 - `POST /v1/catalog/explicit` tells which of up to 500 songs are explicit. A media server can hide them from the accounts of children with it.
