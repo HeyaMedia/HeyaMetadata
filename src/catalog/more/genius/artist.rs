@@ -66,7 +66,7 @@ pub(crate) fn read(answer: &[u8]) -> Result<Artist, Broken> {
             .iter()
             .map(|n| name(n))
             .collect::<Result<_, _>>()?,
-        story: (!matches!(story, "" | "?")).then(|| story.to_owned()),
+        story: super::song::tells(story).then(|| story.to_owned()),
         picture,
         header,
         spotify: raw

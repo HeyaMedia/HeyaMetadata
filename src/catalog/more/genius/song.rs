@@ -9,6 +9,12 @@ use serde::Deserialize;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Broken(pub(crate) &'static str);
 
+/// Whether a story says something. Genius writes a question mark where nobody has told it yet,
+/// and some people a lone full stop.
+pub(super) fn tells(story: &str) -> bool {
+    story.chars().filter(|c| c.is_alphabetic()).count() >= 10
+}
+
 /// Longer than any story seen; a longer one is a page of something else.
 pub(super) const STORY: usize = 40_000;
 const NAME: usize = 500;
@@ -269,8 +275,7 @@ pub(crate) fn read(answer: &[u8]) -> Result<Song, Broken> {
         title: name(&raw.title)?,
         language: raw.language.filter(|code| (2..=8).contains(&code.len())),
         released: raw.release_date.as_deref().map(date).transpose()?,
-        // Genius writes a question mark where nobody has told the story yet.
-        story: (!matches!(story, "" | "?")).then(|| story.to_owned()),
+        story: tells(story).then(|| story.to_owned()),
         // Its own placeholder is no picture of the song.
         picture: raw
             .song_art_image_url
@@ -340,7 +345,7 @@ mod tests {
     #[test]
     fn what_genius_does_not_know_is_absent() {
         let song = parsed(|song| {
-            song["description"]["plain"] = json!("?");
+            song["description"]["plain"] = json!(" . ");
             song["release_date"] = Value::Null;
             song["album"] = Value::Null;
             song["song_art_image_url"] = json!("https://assets.genius.com/default.png");
