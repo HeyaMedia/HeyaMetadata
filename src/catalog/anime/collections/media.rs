@@ -138,6 +138,72 @@ fn followed(relation: &str) -> bool {
     matches!(relation, "SEQUEL" | "PREQUEL" | "SIDE_STORY" | "PARENT")
 }
 
+/// The format in the words AniDB uses for it.
+fn format(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "TV" | "TV_SHORT" => "TV Series",
+        "MOVIE" => "Movie",
+        "OVA" => "OVA",
+        "ONA" => "Web",
+        "SPECIAL" => "TV Special",
+        "MUSIC" => "Music Video",
+        _ => return None,
+    })
+}
+
+/// Say what each anime is and when it began. Only for an entry without a
+/// record: the others know it from their own answers, and a series can hold
+/// several entries of AniList.
+async fn describe(
+    tx: &mut sqlx::PgConnection,
+    media: &BTreeMap<i64, Media>,
+    items: &BTreeMap<i64, i32>,
+) -> Result<Vec<i32>> {
+    let mut said: BTreeMap<i32, (Option<&str>, Option<String>)> = BTreeMap::new();
+    for anime in media.values() {
+        for edge in anime.anime() {
+            if let Some(item) = items.get(&edge.node.id) {
+                said.entry(*item).or_default().0 = edge.node.format.as_deref().and_then(format);
+            }
+        }
+    }
+    for anime in media.values() {
+        if let Some(item) = items.get(&anime.id) {
+            let own = anime.format.as_deref().and_then(format);
+            let known = said.entry(*item).or_default();
+            *known = (own.or(known.0), anime.start.day());
+        }
+    }
+    let mut terms = BTreeMap::new();
+    for name in said.values().filter_map(|s| s.0).collect::<BTreeSet<_>>() {
+        terms.insert(name, crate::terms::id(tx, "format", name, name).await?);
+    }
+    Ok(sqlx::query_scalar(
+        "WITH want AS MATERIALIZED (
+           SELECT w.* FROM unnest($1::int[],$2::int2[],$3::text[]) w(id,format,date)
+           WHERE NOT EXISTS (SELECT FROM sources s WHERE s.item_id=w.id)
+         ), formats AS (
+           UPDATE shows s SET format_id=w.format FROM want w
+           WHERE s.item_id=w.id AND w.format IS NOT NULL AND s.format_id IS DISTINCT FROM w.format
+           RETURNING s.item_id
+         ), days AS (
+           UPDATE items i SET date=w.date FROM want w
+           WHERE i.id=w.id AND i.date IS NULL AND w.date IS NOT NULL
+           RETURNING i.id
+         )
+         SELECT item_id FROM formats UNION SELECT id FROM days",
+    )
+    .bind(said.keys().copied().collect::<Vec<_>>())
+    .bind(
+        said.values()
+            .map(|s| s.0.map(|name| terms[name]))
+            .collect::<Vec<_>>(),
+    )
+    .bind(said.values().map(|s| s.1.clone()).collect::<Vec<_>>())
+    .fetch_all(tx)
+    .await?)
+}
+
 struct Kept {
     media: Option<Media>,
     days: i64,
@@ -409,7 +475,7 @@ pub(super) async fn relate(pool: &PgPool, media: &BTreeMap<i64, Media>) -> Resul
         .filter_map(|id| items_by_id.get(id).copied())
         .collect();
     let mut tx = pool.begin().await?;
-    let changed: Vec<i32> = sqlx::query_scalar(
+    let mut changed: Vec<i32> = sqlx::query_scalar(
         "WITH want AS MATERIALIZED (
            SELECT DISTINCT * FROM unnest($2::int[],$3::int[],$4::text[]) w(item_id,other_id,type)
          ), del AS (
@@ -431,9 +497,25 @@ pub(super) async fn relate(pool: &PgPool, media: &BTreeMap<i64, Media>) -> Resul
     .bind(rows.iter().map(|r| r.2).collect::<Vec<_>>())
     .fetch_all(&mut *tx)
     .await?;
+    changed.extend(describe(&mut tx, media, &items_by_id).await?);
+    changed.sort_unstable();
+    changed.dedup();
     if !changed.is_empty() {
         items::changed_many(&mut tx, &changed).await?;
     }
     tx.commit().await?;
     Ok(i64::try_from(changed.len())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format;
+
+    #[test]
+    fn a_film_and_an_ova_are_told_from_a_series() {
+        assert_eq!(format("MOVIE"), Some("Movie"));
+        assert_eq!(format("OVA"), Some("OVA"));
+        assert_eq!(format("TV_SHORT"), Some("TV Series"));
+        assert_eq!(format("MANGA"), None);
+    }
 }

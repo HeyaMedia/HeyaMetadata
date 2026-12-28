@@ -165,6 +165,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/catalog/anime-relations",
+            post_with(anime_relations, |op| {
+                open(op).id("animeRelations").summary("Read what belongs to anime")
+                    .description("Send 1 to 500 canonical IDs. Returns the sequels, prequels, side stories and other related anime of each. IDs without any are left out. Reads saved data only and triggers no enrichment.")
+                    .response::<200, Json<Vec<heya_metadata_api::AnimeRelations>>>()
+            }),
+        )
+        .api_route(
             "/v1/catalog/album-series",
             post_with(album_series, |op| {
                 open(op).id("albumSeries").summary("Read the series of albums")
@@ -505,6 +513,19 @@ async fn other_names(
         return Err(invalid());
     }
     catalog::other_names::read(&pool, &input.ids)
+        .await
+        .map_err(ApiError::unavailable)
+        .map(Json)
+}
+
+async fn anime_relations(
+    State(pool): State<PgPool>,
+    Json(input): Json<heya_metadata_api::GenreIds>,
+) -> Result<Json<Vec<heya_metadata_api::AnimeRelations>>, ApiError> {
+    if !(1..=500).contains(&input.ids.len()) {
+        return Err(invalid());
+    }
+    catalog::anime_relations::read(&pool, &input.ids)
         .await
         .map_err(ApiError::unavailable)
         .map(Json)

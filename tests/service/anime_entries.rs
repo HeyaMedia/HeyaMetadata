@@ -56,6 +56,7 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
+    let token = service.cli(&["client", "add", "relations"]).await;
     db.sql(
         "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE VALUES(1,'show','A Show');
          INSERT INTO external_ids(item_id,kind,provider,value) VALUES(1,'show','tvdb','7')",
@@ -97,6 +98,45 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     assert_eq!(
         read("anidb").await,
         "related:Sequel Title 30, related:Sequel Title 41, related:Summary Title 31"
+    );
+
+    // One answer has the relations of many shows, each relation once.
+    db.sql(
+        "INSERT INTO relations(item_id,other_id,provider,type)
+             SELECT item_id,other_id,'anilist',type FROM relations WHERE type='related:Summary'",
+    )
+    .await;
+    let running = service.start("serve").await;
+    let show = db.sql("SELECT uuid FROM items WHERE id=1").await;
+    let found = running
+        .api()
+        .post(
+            &token,
+            "/v1/catalog/anime-relations",
+            &json!({"ids": [show]}),
+            200,
+        )
+        .await;
+    running.stop().await;
+    db.sql("DELETE FROM relations WHERE provider='anilist' AND type='related:Summary'")
+        .await;
+    assert_eq!(found[0]["id"], show.as_str());
+    let mut said: Vec<_> = found[0]["related"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                r["relation"].as_str().unwrap(),
+                r["title"].as_str().unwrap()
+            )
+        })
+        .collect();
+    said.sort();
+    assert_eq!(
+        said,
+        ["Sequel Title 30", "Sequel Title 41", "Summary Title 31"]
     );
 
     // An entry that is withdrawn takes only what no other names.

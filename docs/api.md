@@ -489,6 +489,13 @@ Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/genres` to read only their 
 The response is a list with the `id` and the `genres` of each known item. The names and their order are those of the full record.
 The service reads saved data only.
 
+### Related anime
+
+Send 1 to 500 item IDs as `ids` to `POST /v1/catalog/anime-relations` to read which anime belong to them.
+The response is a list with the `id` and the `related` anime of each item that has any, oldest first.
+A related anime has an `id`, a `relation` such as `Sequel` or `Side Story`, a `kind` and a `title`. The `format`, the first day as `date` and the `poster` are there if they are known.
+The service reads saved data only.
+
 ### Series of albums
 
 Send 1 to 500 MusicBrainz IDs of release groups and releases as `albums` to `POST /v1/catalog/album-series`.

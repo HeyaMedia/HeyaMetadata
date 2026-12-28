@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- Five charts of anime: `anime/airing`, `anime/popular`, `anime/upcoming`, `anime/best` and `anime/movies`.
+- `POST /v1/catalog/anime-relations` reads the sequels, prequels, films and other related anime of up to 500 items.
+- A related anime has its format, such as film or OVA, and its first day from AniList.
+
 ## 0.1.43 (2026-12-28)
 
 ### Fixed

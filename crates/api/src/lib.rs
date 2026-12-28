@@ -640,6 +640,31 @@ pub enum NameSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnimeRelations {
+    /// One of the IDs that were sent.
+    pub id: Uuid,
+    /// Oldest first. Those without a day come last.
+    pub related: Vec<RelatedAnime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RelatedAnime {
+    pub id: Uuid,
+    /// As the source names it, such as `Sequel`, `Prequel` or `Side Story`.
+    pub relation: String,
+    pub kind: String,
+    /// Such as a series, a film or an OVA, if the record says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    pub title: String,
+    /// The first day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ItemGenres {
     pub id: Uuid,
     /// The same names in the same order as in the record of the item.
