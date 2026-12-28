@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- The API document describes the **concerts of an artist**. Without that, 0.1.57 was never published.
+
 ## 0.1.57 (2026-12-28)
 
 ### Added
