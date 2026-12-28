@@ -38,6 +38,7 @@ impl Provider {
             .split(',')
             .map(|s| s.trim().to_owned())
             .collect();
+        let only = only();
         let fixture = env::var_os("HEYA_METADATA_FIXTURE_ORIGIN").is_some();
         let origin = if let Ok(value) = env::var("HEYA_METADATA_FIXTURE_ORIGIN") {
             let url = Url::parse(&value)?;
@@ -103,19 +104,44 @@ impl Provider {
             lastfm,
             youtube,
             enabled,
+            only,
         })
     }
 }
 
+/// Providers on trial. A worker leaves their rows alone, and does not close
+/// them either, until `HEYA_METADATA_ENABLED` or `HEYA_METADATA_ONLY` names them.
+const TRIAL: [&str; 9] = [
+    "audiodb",
+    "bandcamp",
+    "beatport",
+    "genius",
+    "music_news",
+    "musicmap",
+    "qobuz",
+    "setlistfm",
+    "ticketmaster",
+];
+
+/// The providers of `HEYA_METADATA_ONLY`. A worker with it works beside the
+/// one that has the queue, and touches nothing but these.
+pub(crate) fn only() -> Vec<String> {
+    env::var("HEYA_METADATA_ONLY")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Provider {
-    /// All replicas of one worker deployment share the same credentials.
-    /// The API and scheduler only need the list of usable providers.
-    pub(crate) async fn register(&self, pool: &sqlx::PgPool) -> Result<()> {
+    /// The providers whose rows belong to this worker, and whether it can ask them.
+    pub(crate) fn served(&self) -> Vec<(&'static str, bool)> {
         let enabled = |name: &str| self.enabled.iter().any(|s| s == name);
+        let only = |name: &str| self.only.iter().any(|s| s == name);
         let configured = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
-        let mut providers = Vec::new();
-        let mut all = Vec::new();
-        for (name, available) in [
+        let mut all = vec![
             ("tmdb", self.token.is_some()),
             ("tvdb", self.tvdb_key.is_some() || self.tvdb.is_some()),
             ("fanart", self.fanart.is_some()),
@@ -153,17 +179,36 @@ impl Provider {
             ("openopus", enabled("openopus")),
             ("kitsu", enabled("kitsu")),
             ("anilist", enabled("anilist")),
-        ] {
-            let automatic = if self.fixture {
-                enabled(name)
-            } else {
-                available
-            };
-            all.push(name);
-            if automatic {
-                providers.push(name);
+        ];
+        if self.fixture {
+            for (name, available) in &mut all {
+                *available = enabled(name);
             }
         }
+        all.extend(TRIAL.map(|name| (name, true)));
+        all.retain(|(name, _)| {
+            (self.only.is_empty() || only(name))
+                && (!TRIAL.contains(name) || enabled(name) || only(name))
+        });
+        all
+    }
+
+    /// All replicas of one worker deployment share the same credentials.
+    /// The API and scheduler only need the list of usable providers.
+    pub(crate) async fn register(&self, pool: &sqlx::PgPool) -> Result<()> {
+        let served = self.served();
+        for name in &self.only {
+            ensure!(
+                served.iter().any(|(known, _)| known == name),
+                "HEYA_METADATA_ONLY names {name}, which is no provider"
+            );
+        }
+        let all: Vec<&str> = served.iter().map(|(name, _)| *name).collect();
+        let providers: Vec<&str> = served
+            .iter()
+            .filter(|(_, available)| *available)
+            .map(|(name, _)| *name)
+            .collect();
         // A provider that no worker can ask must not leave a page pending. One
         // without a row would count as usable.
         sqlx::query(
@@ -178,10 +223,11 @@ impl Provider {
         sqlx::query(
             "UPDATE providers SET blocked_until=
                 CASE WHEN provider=ANY($1) THEN NULL ELSE 'infinity'::timestamptz END
-             WHERE (provider=ANY($1) AND blocked_until='infinity')
-                OR (NOT provider=ANY($1) AND blocked_until IS DISTINCT FROM 'infinity')",
+             WHERE provider=ANY($2) AND ((provider=ANY($1) AND blocked_until='infinity')
+                OR (NOT provider=ANY($1) AND blocked_until IS DISTINCT FROM 'infinity'))",
         )
         .bind(&providers)
+        .bind(&all)
         .execute(pool)
         .await?;
         Ok(())

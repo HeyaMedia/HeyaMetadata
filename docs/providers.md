@@ -48,6 +48,8 @@ The stores are searched only if MusicBrainz leaves no candidates:
 3. Check a Deezer ISRC (International Standard Recording Code) once in MusicBrainz.
 4. Read the chosen track by its ID.
 
+A new source starts on trial. The worker of the service leaves its requests alone until `HEYA_METADATA_ENABLED` lists it. A second worker with `HEYA_METADATA_ONLY=audiodb` asks only the listed sources. It works beside the first one and touches no other source, queue or schedule.
+
 An adapter missing from `HEYA_METADATA_ENABLED` is skipped. A paused store stops the lookup.
 
 | Evidence | Agreement |

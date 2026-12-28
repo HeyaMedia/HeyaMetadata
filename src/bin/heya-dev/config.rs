@@ -462,6 +462,16 @@ async fn worker_settings(config: &mut Environment) -> Result<()> {
 
 async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
     const DATABASE: &str = "heya_catalog";
+    const ONLY: &str = "HEYA_METADATA_ONLY";
+    // With `ONLY=audiodb` the worker here takes these providers, and the one of
+    // the released service keeps its queue and its schedule.
+    let only = std::env::var(ONLY)
+        .ok()
+        .filter(|names| !names.trim().is_empty());
+    ensure!(
+        only.is_none() || !run_jobs,
+        "ONLY and WORK=1 do not go together"
+    );
     let host = place("DATABASE_HOST")?;
     let password = secret("heya-secrets", "APP_PASSWORD").await?;
     let pg = utf8_percent_encode(&password, NON_ALPHANUMERIC);
@@ -476,12 +486,18 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
                 format!("postgres://heya:{pg}@{host}:5432/{DATABASE}"),
             ),
             ("HEYA_METADATA_CRON", run_jobs.to_string()),
-            ("HEYA_METADATA_WORKER", run_jobs.to_string()),
+            (
+                "HEYA_METADATA_WORKER",
+                (run_jobs || only.is_some()).to_string(),
+            ),
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into())),
     );
-    if run_jobs {
+    if let Some(names) = only {
+        println!("Serving metadata locally with shared storage, and asking only {names}.");
+        config.insert(ONLY.into(), names.into());
+    } else if run_jobs {
         worker_settings(config).await?;
         println!("Running metadata API, workers and scheduler locally with shared storage.");
     } else {

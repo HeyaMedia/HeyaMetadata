@@ -181,15 +181,17 @@ pub(super) async fn rest(
     Ok(())
 }
 
-/// Providers with work that could start now.
-async fn due(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+/// Those of `served` with work that could start now. Another process may have
+/// the rest, or a version that knows more of them than this one.
+async fn due(pool: &PgPool, served: &[&str]) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT p.provider FROM providers p
-         WHERE NOT p.paused AND p.next_start_at<=now()
+         WHERE p.provider=ANY($1) AND NOT p.paused AND p.next_start_at<=now()
            AND (p.blocked_until IS NULL OR p.blocked_until<=now())
            AND EXISTS(SELECT FROM sources s WHERE s.provider=p.provider
                       AND s.state='waiting' AND s.retry_at<=now())",
     )
+    .bind(served)
     .fetch_all(pool)
     .await
 }
@@ -198,10 +200,15 @@ async fn due(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> Result<()> {
     let mut running = JoinSet::new();
     let mut turns = Turns::default();
+    let served: Vec<&str> = provider
+        .served()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     while !stop.is_cancelled() {
         while running.try_join_next().is_some() {}
         let mut started = false;
-        match due(&pool).await {
+        match due(&pool, &served).await {
             Ok(providers) => {
                 for name in providers {
                     if running.len() >= WORKERS {

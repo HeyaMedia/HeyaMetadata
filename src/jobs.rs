@@ -26,11 +26,17 @@ async fn probe(_: WorkContext, job: Job<Probe>) -> Result<WorkOutcome> {
 }
 
 pub async fn work(pool: PgPool, stop: tokio_util::sync::CancellationToken) -> Result<()> {
+    let provider = crate::movies::Provider::from_env()?;
+    provider.register(&pool).await?;
+    let only = crate::movies::only();
+    if !only.is_empty() {
+        // The queue, the lists and the sweep are with the other worker.
+        tracing::info!(providers = only.join(","), "worker started for these only");
+        return crate::movies::run(pool, provider, stop).await;
+    }
     let mut workers = Workers::new();
     workers.add_fn(probe)?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
-    let provider = crate::movies::Provider::from_env()?;
-    provider.register(&pool).await?;
     let client = Client::builder(pool.clone())
         .workers(workers)
         .queue("default", QueueConfig::new(4))

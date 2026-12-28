@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 /// The keys of the two locks: "HEYAMD" and the role.
 const WORKER: i64 = 0x4845_5941_4d44_0001;
 const CRON: i64 = 0x4845_5941_4d44_0002;
+/// For a worker of some providers only, beside the one of all others.
+const SOME: i64 = 0x4845_5941_4d44_0003;
 const RETRY: Duration = Duration::from_secs(2);
 /// A swap of processes is over by then: only a longer wait is told of.
 const TELL_AFTER: Duration = Duration::from_secs(5);
@@ -44,16 +46,19 @@ pub(crate) async fn run(
     worker: bool,
     cron: bool,
 ) -> Result<()> {
-    let keys: Vec<i64> = [(worker, WORKER), (cron, CRON)]
+    let some = worker && !crate::movies::only().is_empty();
+    let keys: Vec<i64> = [(worker && !some, WORKER), (some, SOME), (cron, CRON)]
         .into_iter()
         .filter_map(|(wanted, key)| wanted.then_some(key))
         .collect();
     while let Some(mut held) = take(&pool, &stop, &keys).await {
-        WORKS_HERE.store(worker, Ordering::Relaxed);
+        WORKS_HERE.store(worker && !some, Ordering::Relaxed);
         let turn = stop.child_token();
         let mut tasks = JoinSet::<Result<()>>::new();
         if worker {
             tasks.spawn(crate::jobs::work(pool.clone(), turn.clone()));
+        }
+        if worker && !some {
             tasks.spawn(crate::edge::work(pool.clone(), turn.clone()));
         }
         if cron {

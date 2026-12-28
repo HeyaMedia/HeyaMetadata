@@ -11,6 +11,7 @@ mod screen;
 
 use super::{Movie, SourceKey, login};
 use crate::{catalog::model::Facts, response_body};
+pub(crate) use config::only;
 use normalize::parse;
 use requests::Prepared;
 use reqwest::{
@@ -45,6 +46,8 @@ pub struct Provider {
     lastfm: Option<String>,
     youtube: Option<String>,
     enabled: Vec<String>,
+    /// The only providers that this process may ask. Empty: all that it knows.
+    only: Vec<String>,
 }
 
 pub struct Payload {

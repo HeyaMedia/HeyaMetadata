@@ -71,6 +71,67 @@ async fn one_worker_at_a_time() {
     second.stop().await;
 }
 
+/// A source on trial is asked from one machine while the released worker goes
+/// on. Neither takes the other's requests, nor opens or closes its providers.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_worker_of_some_providers_works_beside_the_other() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO providers(provider,interval_ms,slots) VALUES('audiodb',1,1),('later',1,1)
+         ON CONFLICT DO NOTHING;
+         INSERT INTO sources(provider,section,key,state,retry_at) VALUES
+           ('audiodb','artist','1','waiting',now()),('later','artist','1','waiting',now())",
+    )
+    .await;
+    let gates = async || {
+        db.sql(
+            "SELECT string_agg(provider||' '||coalesce(blocked_until::text,'open'),',' ORDER BY provider)
+             FROM providers",
+        )
+        .await
+    };
+    let state = async |provider: &str| {
+        db.sql(&format!(
+            "SELECT state FROM sources WHERE provider='{provider}'"
+        ))
+        .await
+    };
+
+    let released = service.start("worker").await;
+    service.cli(&["queue-ping"]).await;
+    eventually("the queue", async || {
+        (db.sql("SELECT count(*) FROM river_job WHERE kind='probe' AND state='completed'")
+            .await
+            == "1")
+            .then_some(())
+    })
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    let before = gates().await;
+    assert!(before.contains("audiodb open") && before.contains("later open"));
+    assert_eq!(
+        (state("audiodb").await, state("later").await),
+        ("waiting".into(), "waiting".into())
+    );
+
+    let mut some = Service::metadata(db.url());
+    some.settings.insert("HEYA_METADATA_ONLY", "audiodb".into());
+    let trial = some.start("worker").await;
+    eventually("the trial takes its source", async || {
+        (state("audiodb").await != "waiting").then_some(())
+    })
+    .await;
+    assert_eq!(state("later").await, "waiting");
+    assert_eq!(gates().await, before);
+    assert!(!trial.log().contains("another process holds"));
+    trial.stop().await;
+    released.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_worker_that_is_still_ending_keeps_its_lock() {
