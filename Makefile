@@ -104,7 +104,7 @@ audit:
 check:
 	@cargo fmt --all --check
 	@cargo clippy --locked --workspace --all-targets -- -D warnings
-	@cargo test --locked --workspace
+	@HEYA_TEST_LOOPBACK=1 cargo test --locked --workspace
 
 acceptance: build
 	@cargo test --locked -p heya-metadata --test service -- --ignored --test-threads=1 --skip opt_in::
