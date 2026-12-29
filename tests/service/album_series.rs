@@ -10,7 +10,6 @@ async fn an_album_names_its_series_and_no_chart() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "series"]).await;
     // Three volumes, one of them a release, a special edition without a number
     // and a chart that holds the first volume and three other albums.
     db.sql(
@@ -39,12 +38,7 @@ async fn an_album_names_its_series_and_no_chart() {
     let ask = async |albums: Value| {
         running
             .api()
-            .post(
-                &token,
-                "/v1/catalog/album-series",
-                &json!({"albums":albums}),
-                200,
-            )
+            .post("/v1/catalog/album-series", &json!({"albums":albums}), 200)
             .await
     };
     let found = ask(json!([id(3)])).await;

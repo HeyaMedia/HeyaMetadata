@@ -39,22 +39,21 @@ async fn a_film_and_its_soundtrack_lead_to_each_other() {
     .await;
     let server = service.start("serve").await;
     let api = server.api();
-    let token = format!("open_{}", "ab".repeat(32));
     let path = |n| format!("/v1/items/{}/facts", uuid(n));
-    let film = api.authenticated(&token, &path(1), 200).await;
+    let film = api.read_json(&path(1), 200).await;
     let albums = film["soundtracks"].as_array().unwrap();
     assert_eq!(albums.len(), 1, "a single is no soundtrack: {film}");
     assert_eq!(albums[0]["id"], uuid(2));
     assert_eq!(albums[0]["people"][0]["id"], uuid(4));
     assert_eq!(film["sources"][0]["name"], "MusicBrainz");
-    let album = api.authenticated(&token, &path(2), 200).await;
+    let album = api.read_json(&path(2), 200).await;
     assert_eq!(album["soundtrack_of"][0]["id"], uuid(1));
     assert_eq!(album["soundtrack_of"].as_array().unwrap().len(), 1);
     for none in [3, 5] {
-        let none = api.authenticated(&token, &path(none), 200).await;
+        let none = api.read_json(&path(none), 200).await;
         assert!(none.get("sources").is_none(), "{none}");
     }
-    api.authenticated(&token, &path(9), 404).await;
+    api.read_json(&path(9), 404).await;
     server.stop().await;
 }
 
@@ -140,9 +139,8 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
         (db.sql(left).await == "0/8").then_some(())
     })
     .await;
-    let token = format!("open_{}", "ab".repeat(32));
     let path = |n| format!("/v1/items/{}/facts", uuid(n));
-    let hidden = api.authenticated(&token, &path(1), 200).await;
+    let hidden = api.read_json(&path(1), 200).await;
     assert!(
         hidden.get("awards").is_none(),
         "nobody has said that it may show"
@@ -151,7 +149,7 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
         .await;
     db.sql("INSERT INTO heya.wiki_entities(id,name,asked_at) VALUES (17,'First Tide',now()),(18,'Last Tide',now());
             INSERT INTO heya.wiki_facts(subject,object,type,position,number) VALUES (17,15,'part_of',0,'1'),(18,15,'part_of',0,'3')").await;
-    let film = api.authenticated(&token, &path(1), 200).await;
+    let film = api.read_json(&path(1), 200).await;
     let awards = &film["awards"];
     assert_eq!(
         (&awards["won"], &awards["nominated"]),
@@ -171,7 +169,7 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
     assert_eq!(film["orders"][0]["position"], 2);
     assert_eq!(film["orders"][0]["previous"]["title"], "First Tide");
     assert_eq!(film["orders"][0]["next"]["title"], "Last Tide");
-    let person = api.authenticated(&token, &path(2), 200).await;
+    let person = api.read_json(&path(2), 200).await;
     assert_eq!(person["awards"]["won"], 1);
     assert_eq!(person["awards"]["nominated"], 1);
     assert_eq!(person["awards"]["list"][0]["year"], 2021);
@@ -181,14 +179,14 @@ async fn wikidata_gives_a_film_its_prizes_and_the_book_behind_it() {
         "{person}"
     );
     db.sql("INSERT INTO heya.wiki_facts(subject,object,type,position,number) VALUES (19,15,'part_of',0,'3')").await;
-    let ambiguous = api.authenticated(&token, &path(1), 200).await;
+    let ambiguous = api.read_json(&path(1), 200).await;
     assert!(ambiguous["orders"][0].get("next").is_none());
     db.sql(&format!(
         "WITH c AS (INSERT INTO heya.items(uuid,kind,title) VALUES ('{}','collection','Tide Box') RETURNING id)
          INSERT INTO heya.relations(item_id,other_id,provider,type)
            SELECT c.id,i.id,'tmdb','member' FROM c,heya.items i WHERE i.uuid='{}'",uuid(3),uuid(1)
     )).await;
-    let collection = api.authenticated(&token, &path(1), 200).await;
+    let collection = api.read_json(&path(1), 200).await;
     assert!(collection.get("orders").is_none());
     worker.stop().await;
     server.stop().await;

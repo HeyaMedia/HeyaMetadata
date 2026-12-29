@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "service/access.rs"]
+mod access;
 #[path = "service/album_series.rs"]
 mod album_series;
 #[path = "service/anime_entries.rs"]
@@ -38,8 +40,6 @@ mod musicbrainz_api;
 mod numbers;
 #[path = "service/numbers_by_hand.rs"]
 mod numbers_by_hand;
-#[path = "service/open_identity.rs"]
-mod open_identity;
 #[path = "service/open_limits.rs"]
 mod open_limits;
 #[path = "service/idle.rs"]

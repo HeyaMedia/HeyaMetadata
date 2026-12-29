@@ -56,7 +56,7 @@ pub async fn request(
     let answer = |state, url| Ok(Json(Answer { state, url }));
     for code in &song.codes {
         let key = SourceKey::new("deezer", "isrc", code, "und");
-        match movies::admit(&pool, Uuid::nil(), &key, None, false)
+        match movies::admit(&pool, crate::movies::Ticket::Internal, &key, None, false)
             .await
             .map_err(ApiError::unavailable)?
         {

@@ -312,7 +312,7 @@ async fn queue(pool: &PgPool, key: &SourceKey) -> Result<Asked> {
     if !sources::enabled(&mut tx, &key.provider).await? {
         return Ok(Asked::Settled);
     }
-    let (open, _) = crate::limits::open(&mut tx, uuid::Uuid::nil()).await?;
+    let (open, _) = crate::limits::open(&mut tx).await?;
     if open >= crate::limits::ALL_QUEUE {
         return Ok(Asked::Settled);
     }

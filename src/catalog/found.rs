@@ -6,7 +6,6 @@ use crate::movies::{self, Admission, SourceKey};
 use anyhow::Result;
 use sqlx::PgPool;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// Kinds to ask for when a search names none.
 pub const GENERAL: [&str; 5] = ["movie", "tv", "person", "artist", "release_group"];
@@ -47,7 +46,7 @@ pub enum Progress {
 /// own copy, which the search itself already covers.
 pub async fn outside(
     pool: &PgPool,
-    actor: Uuid,
+    ticket: crate::movies::Ticket,
     ask: &Ask<'_>,
     wait: Duration,
 ) -> Result<Progress> {
@@ -59,7 +58,7 @@ pub async fn outside(
         else {
             continue;
         };
-        match movies::admit(pool, actor, &key, None, false).await? {
+        match movies::admit(pool, ticket, &key, None, false).await? {
             Admission::Pending(_) => waiting.push(key),
             Admission::Fresh | Admission::Missing => {}
             _ => progress = Progress::Unavailable,

@@ -97,7 +97,6 @@ async fn a_fetched_album_notes_its_page() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "scanner"]).await;
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     let api = running.api();
@@ -105,7 +104,7 @@ async fn a_fetched_album_notes_its_page() {
     let body = json!({"key":uuid::Uuid::new_v4(),"sections":[],"evidence":{
         "kind":"release","ids":{"deezer":"901"}}});
     api.send(
-        api.request(reqwest::Method::POST, "/v1/lookups", Some(&token))
+        api.request(reqwest::Method::POST, "/v1/lookups", None)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string()),
         202,
@@ -220,7 +219,6 @@ async fn musicbrainz_releases_say_whether_an_album_can_move() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "proof"]).await;
     let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     // Three names, each of two artists. The first of a name holds the shop page.
     let item = |n: u32, kind: &str, title: &str| format!("({n},'{}','{kind}','{title}')", id(n));
@@ -268,7 +266,7 @@ async fn musicbrainz_releases_say_whether_an_album_can_move() {
             id(artist),
             id(record)
         );
-        let found = api.authenticated(&token, &path, 200).await;
+        let found = api.read_json(&path, 200).await;
         (
             found["credited"].as_bool().unwrap(),
             found["page_proven"].as_bool().unwrap(),

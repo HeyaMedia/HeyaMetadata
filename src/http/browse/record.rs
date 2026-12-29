@@ -906,7 +906,7 @@ pub(super) async fn fetched(
     // Seasons and episodes come whole with the answer for their series.
     let asks = !matches!(found.kind.as_str(), "season" | "episode" | "collection");
     if !found.published && asks && may_ask && (operator() || limits::allow(who, "queue")) {
-        let decision = catalog::lookup::select(pool, Uuid::nil(), found.uuid)
+        let decision = catalog::lookup::select(pool, crate::movies::Ticket::Internal, found.uuid)
             .await
             .map_err(ApiError::unavailable)?;
         // A name without a record. Give its first fetch a moment.

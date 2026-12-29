@@ -227,7 +227,10 @@ impl Catalog {
                 let lang = lookup::locale(d.language.as_deref().or(Some(lang)))
                     .context("unsupported language")?;
                 let key = lookup::primary(&d.kind, &d.ids, lang).context("missing primary ID")?;
-                json(&lookup::request(pool, Uuid::nil(), &key, None, true).await?)
+                json(
+                    &lookup::request(pool, crate::movies::Ticket::Internal, &key, None, true)
+                        .await?,
+                )
             }
             Action::ResetStream => {
                 let id: Uuid =
@@ -308,19 +311,21 @@ impl Catalog {
                 json(&links)
             }
             Action::Select { candidate } => {
-                json(&lookup::select(pool, Uuid::nil(), candidate).await?)
+                json(&lookup::select(pool, crate::movies::Ticket::Internal, candidate).await?)
             }
             Action::Discover { evidence } => {
                 let mut d: lookup::Discovery = serde_json::from_str(&evidence)?;
                 d.language.get_or_insert(lang.into());
-                json(&lookup::discover(pool, Uuid::nil(), &d).await?)
+                json(&lookup::discover(pool, crate::movies::Ticket::Internal, &d).await?)
             }
             Action::Search { query, kind, year } => {
                 json(&lookup::search(pool, &query, kind.as_deref(), lang, year, 20, 0).await?)
             }
             Action::Get { id } => {
                 use super::access::Detail;
-                match super::access::detail(pool, Uuid::nil(), id, lang, false).await? {
+                match super::access::detail(pool, crate::movies::Ticket::Internal, id, lang, false)
+                    .await?
+                {
                     Detail::Saved(item) => json(&*item),
                     Detail::Lookup(decision) => json(&decision),
                     Detail::Retired(Some(next)) => anyhow::bail!("record moved to {next}"),
@@ -348,9 +353,17 @@ impl Catalog {
                         .context("unknown artist")?,
                 )
             }
-            Action::Ensure { id, section } | Action::Retry { id, section } => {
-                json(&lookup::ensure_section(pool, Uuid::nil(), id, lang, &section, retry).await?)
-            }
+            Action::Ensure { id, section } | Action::Retry { id, section } => json(
+                &lookup::ensure_section(
+                    pool,
+                    crate::movies::Ticket::Internal,
+                    id,
+                    lang,
+                    &section,
+                    retry,
+                )
+                .await?,
+            ),
         }
     }
 }

@@ -144,7 +144,6 @@ mod tests {
         for route in [
             "/v1/lookups/{request_id}",
             "/v1/limits",
-            "/v1/completions",
             "/v1/requests/{request_id}",
             "/v1/changes",
         ] {

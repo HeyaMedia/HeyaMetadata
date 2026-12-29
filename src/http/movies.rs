@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, Problem,
-    shared::{self, Actor, open},
+    shared::{self, open},
 };
 use crate::movies::{self, Admission, Key, Progress, Receipt, Snapshot};
 
@@ -118,13 +118,12 @@ async fn get_movie(
     shared::conditional(headers, tag, snapshot, fresh)
 }
 async fn ensure_movie(
-    Actor(caller): Actor,
     State(pool): State<PgPool>,
     Path(path): Path<MoviePath>,
     Query(query): Query<MovieOptions>,
 ) -> Result<Response, ApiError> {
     let key = query.key(path)?;
-    let result = movies::ensure(&pool, caller, &key, false)
+    let result = movies::ensure(&pool, movies::Ticket::Receipt, &key, false)
         .await
         .map_err(ApiError::unavailable)?;
     match result {

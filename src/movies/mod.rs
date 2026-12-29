@@ -3,7 +3,7 @@ pub use heya_metadata_api::{Movie, Progress, Receipt, Snapshot};
 pub(crate) mod clips;
 mod login;
 mod provider;
-mod turns;
+pub(crate) mod turns;
 pub(crate) mod video;
 mod worker;
 
@@ -145,15 +145,22 @@ pub enum Admission {
     NotFailed,
 }
 
-pub async fn ensure(pool: &PgPool, caller: Uuid, key: &Key, retry: bool) -> Result<Admission> {
-    admit(pool, caller, &key.source(), None, retry).await
+/// Website and maintenance work needs no lookup receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ticket {
+    Internal,
+    Receipt,
+}
+
+pub async fn ensure(pool: &PgPool, ticket: Ticket, key: &Key, retry: bool) -> Result<Admission> {
+    admit(pool, ticket, &key.source(), None, retry).await
 }
 
 /// Ask for one source. `owner` is the public ID of the item that it describes.
 /// An internal caller is the service itself and gets no receipt.
 pub async fn admit(
     pool: &PgPool,
-    caller: Uuid,
+    ticket: Ticket,
     key: &SourceKey,
     owner: Option<Uuid>,
     retry: bool,
@@ -188,7 +195,7 @@ pub async fn admit(
         if !sources::enabled(&mut tx, &key.provider).await? {
             return Ok(Admission::Paused);
         }
-        if crate::limits::full(crate::limits::open(&mut tx, caller).await?) {
+        if crate::limits::full(crate::limits::open(&mut tx).await?) {
             return Ok(Admission::Full);
         }
     }
@@ -214,10 +221,10 @@ pub async fn admit(
         .await?;
     }
     sources::urgent(&mut tx, source).await?;
-    let request_id = if caller.is_nil() {
+    let request_id = if ticket == Ticket::Internal {
         Uuid::nil()
     } else {
-        crate::catalog::flows::receipt(&mut tx, caller, key, source).await?
+        crate::catalog::flows::receipt(&mut tx, key, source).await?
     };
     tx.commit().await?;
     crate::limits::remember_pending(request_id);

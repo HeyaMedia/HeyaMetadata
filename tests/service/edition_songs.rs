@@ -37,13 +37,12 @@ async fn offered_release_groups_count_the_songs_of_their_editions() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "editions"]).await;
     db.sql(RECORDS).await;
     let lookup = Uuid::new_v4();
     db.sql(&format!(
         "SET search_path=heya,public;
-         INSERT INTO lookups(id,client_id,kind,checksum,state,finished_at)
-             SELECT '{lookup}',id,'album','\\x00','needs_selection',now() FROM clients;
+         INSERT INTO lookups(id,kind,checksum,state,finished_at)
+             SELECT '{lookup}','album','\\x00','needs_selection',now();
          INSERT INTO lookup_candidates(lookup_id,position,item_id)
              SELECT '{lookup}',row_number() OVER (ORDER BY uuid)-1,id FROM items WHERE kind='album';"
     ))
@@ -51,7 +50,7 @@ async fn offered_release_groups_count_the_songs_of_their_editions() {
     let running = service.start("serve").await;
     let answer = running
         .api()
-        .authenticated(&token, &format!("/v1/lookups/{lookup}"), 200)
+        .read_json(&format!("/v1/lookups/{lookup}"), 200)
         .await;
     let songs: Vec<(&str, &Value, &Value)> = answer["candidates"]
         .as_array()

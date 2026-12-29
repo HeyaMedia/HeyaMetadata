@@ -63,16 +63,15 @@ async fn a_full_record_of_each_kind_keeps_its_fields() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "fields"]).await;
     db.sql(include_str!("document_fields.sql")).await;
     let running = service.start("serve").await;
     let mut found = BTreeSet::new();
     for (kind, id) in KINDS {
         let path = format!("/v1/catalog/00000000-0000-4000-8000-00000000{id}");
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         names(&page["record"], kind, &mut found);
         let path = format!("{path}/links");
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         names(&page["links"], &format!("{kind} links"), &mut found);
     }
     let list = include_str!("document_fields.txt");

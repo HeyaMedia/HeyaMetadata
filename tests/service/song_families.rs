@@ -10,7 +10,6 @@ async fn a_song_names_its_original_its_covers_and_its_samples() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "families"]).await;
     // Harbor by Ann in 1971, covered by Ben in 1995 and sampled by Cid.
     db.sql(
         "INSERT INTO items(uuid,kind,title,date)
@@ -56,7 +55,7 @@ async fn a_song_names_its_original_its_covers_and_its_samples() {
     .await;
     let running = service.start("serve").await;
     let id = |n: u32| json!(format!("00000000-0000-4000-8000-0000000000{n}"));
-    let ask = async |path: &str, body: Value| running.api().post(&token, path, &body, 200).await;
+    let ask = async |path: &str, body: Value| running.api().post(path, &body, 200).await;
     let song = |n: u32, title: &str, artist: u32, name: &str, year: Value, marks: Value| {
         json!({"id":id(n),"title":title,"artists":[{"id":id(artist),"name":name}],"year":year,
             "releases":i32::from(!year.is_null()),"marks":marks})

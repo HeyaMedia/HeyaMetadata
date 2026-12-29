@@ -25,7 +25,6 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "lists"]).await;
     // A shop's chart of two songs, the second of them first.
     let chart = kept(&json!({"data":[
         {"id":902,"title":"Zephyr","duration":157,"artist":{"id":900,"name":"Someone"}},
@@ -77,15 +76,15 @@ async fn an_artist_lists_types_relationships_and_its_chart() {
     let running = service.start("serve").await;
     let list = async |relation: &str| -> Vec<Value> {
         let path = format!("/v1/catalog/{artist}/links?relation={relation}");
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         page["links"].as_array().unwrap().clone()
     };
     let path = format!("/v1/catalog/{artist}");
-    let page = running.api().authenticated(&token, &path, 200).await;
+    let page = running.api().read_json(&path, 200).await;
     assert_eq!(page["record"]["ids"]["apple"], "555", "{page}");
     assert_eq!(page["record"]["ids"]["deezer"], "900", "{page}");
     let path = "/v1/catalog/00000000-0000-4000-8000-000000000005/links?relation=release";
-    let page = running.api().authenticated(&token, path, 200).await;
+    let page = running.api().read_json(path, 200).await;
     assert_eq!(page["links"][0]["title"], "Tide", "{page}");
     let albums = list("release_group").await;
     assert_eq!(albums[0]["release_type"], "Album", "{albums:?}");
@@ -104,7 +103,6 @@ async fn a_show_says_where_and_when_it_is_broadcast() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "schedule"]).await;
     let show = "00000000-0000-4000-8000-000000000010";
     // A time zone that no one knows.
     let answer = kept(&json!({"id":7,"name":"Elsewhere",
@@ -139,12 +137,12 @@ async fn a_show_says_where_and_when_it_is_broadcast() {
     service.cli(&["reparse", "--provider", "tvmaze"]).await;
     let running = service.start("serve").await;
     let elsewhere = "/v1/catalog/00000000-0000-4000-8000-000000000015";
-    let page = running.api().authenticated(&token, elsewhere, 200).await;
+    let page = running.api().read_json(elsewhere, 200).await;
     let broadcast = &page["record"]["detail"]["data"]["broadcast"];
     assert_eq!(broadcast["time"], "19:00", "{page}");
     assert_eq!(broadcast["timezone"], Value::Null, "{page}");
     let path = format!("/v1/catalog/{show}");
-    let page = running.api().authenticated(&token, &path, 200).await;
+    let page = running.api().read_json(&path, 200).await;
     let series = &page["record"]["detail"]["data"];
     let broadcast = &series["broadcast"];
     assert_eq!(broadcast["web_channel"], "Netflix", "{page}");
@@ -211,7 +209,6 @@ async fn an_entry_that_stands_for_no_one_lists_no_releases() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "nobody"]).await;
     let nobody = "125ec42a-7229-4250-afc5-e057484327fe";
     let someone = "00000000-0000-4000-8000-000000000001";
     db.sql(&format!(
@@ -229,7 +226,7 @@ async fn an_entry_that_stands_for_no_one_lists_no_releases() {
     let running = service.start("serve").await;
     for (artist, expected) in [(someone, 1), (nobody, 0)] {
         let path = format!("/v1/catalog/{artist}/links?relation=release_group");
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         assert_eq!(
             page["links"].as_array().unwrap().len(),
             expected,
@@ -251,7 +248,6 @@ async fn a_placement_link_gives_the_tvdb_id_and_place() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "placements"]).await;
     let show = "01a2a3ab-b6a1-7b4d-bebe-43163314ebc3";
     // uuid, title, date, TMDb season and number, TMDb, TVDB, TVDB season, number, absolute
     let episodes = [
@@ -347,7 +343,7 @@ async fn a_placement_link_gives_the_tvdb_id_and_place() {
     db.sql(&sql).await;
     let running = service.start("serve").await;
     let path = format!("/v1/catalog/{show}/links?relation=placement");
-    let page = running.api().authenticated(&token, &path, 200).await;
+    let page = running.api().read_json(&path, 200).await;
     let links = page["links"].as_array().unwrap();
     assert_eq!(links.len(), 5, "{page}");
     for link in links {
@@ -407,12 +403,11 @@ async fn genres_count_their_titles_and_list_the_newest_first() {
     .await;
     db.sql("INSERT INTO songs(item_id,explicit) SELECT id,'explicit' FROM items WHERE kind='song'")
         .await;
-    let token = service.cli(&["client", "add", "lists"]).await;
     let running = service.start("serve").await;
     let api = running.api();
     let [album, song] = [5, 7].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
     let asked = json!({"ids":[album, song]});
-    let explicit = api.post(&token, "/v1/catalog/explicit", &asked, 200).await;
+    let explicit = api.post("/v1/catalog/explicit", &asked, 200).await;
     assert_eq!(explicit, json!([song]));
     let titles = async |path: &str| {
         let body = api.get(path, 200).await.json();

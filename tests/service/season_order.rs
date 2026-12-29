@@ -91,7 +91,6 @@ async fn thexem_orders_a_show_with_any_number_of_seasons() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "orders"]).await;
     show(&db, 1, true, &[(1, 23)]).await;
     show(&db, 2, false, &[(0, 1), (1, 3), (2, 4), (3, 2)]).await;
     db.sql("ALTER TABLE items ALTER COLUMN id RESTART WITH 9000")
@@ -106,7 +105,7 @@ async fn thexem_orders_a_show_with_any_number_of_seasons() {
     let api = running.api();
     let read = async |path: String| {
         let path = format!("/v1/catalog/{path}");
-        api.authenticated(&token, &path, 200).await
+        api.read_json(&path, 200).await
     };
     let id = |show: i32| format!("00000000-0000-4000-8000-00000000000{show}");
     // The seasons of a show and the episodes in each.

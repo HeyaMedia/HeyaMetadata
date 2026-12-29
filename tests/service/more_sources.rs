@@ -326,20 +326,19 @@ async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
     let worker = service.start("worker").await;
     let server = service.start("serve").await;
     let api = server.api();
-    let token = format!("open_{}", "ab".repeat(32));
     let path = format!("/v1/artists/{id}/concerts");
 
     // Nobody has said that it may show, so nobody asks it.
-    let nothing = api.authenticated(&token, &path, 200).await;
+    let nothing = api.read_json(&path, 200).await;
     assert_eq!(nothing["reading"], false);
     assert_eq!(fixture.count(page), 0);
 
     db.sql("UPDATE heya.source_rules SET public=true WHERE provider='setlistfm'")
         .await;
-    let first = api.authenticated(&token, &path, 200).await;
+    let first = api.read_json(&path, 200).await;
     assert_eq!(first["reading"], true, "{first}");
     let read = eventually("the concerts", async || {
-        let now = api.authenticated(&token, &path, 200).await;
+        let now = api.read_json(&path, 200).await;
         (now["reading"] == false).then_some(now)
     })
     .await;
@@ -356,7 +355,7 @@ async fn concerts_are_asked_for_when_somebody_opens_the_artist() {
          UPDATE heya.source_records SET read_at=now()-interval '50 hours'",
     )
     .await;
-    let late = api.authenticated(&token, &path, 200).await;
+    let late = api.read_json(&path, 200).await;
     assert_eq!(late["past"], json!([]));
     assert_eq!(late["sources"], json!([]));
     worker.stop().await;
@@ -440,8 +439,7 @@ async fn news_show_with_the_only_artist_of_a_name() {
     })
     .await;
     let path = |n| format!("/v1/artists/{}/news", uuid(n));
-    let token = format!("open_{}", "ab".repeat(32));
-    let hidden = api.authenticated(&token, &path(1), 200).await;
+    let hidden = api.read_json(&path(1), 200).await;
     assert_eq!(
         hidden["stories"],
         json!([]),
@@ -449,13 +447,13 @@ async fn news_show_with_the_only_artist_of_a_name() {
     );
     db.sql("UPDATE heya.source_rules SET public=true WHERE provider='music_news'")
         .await;
-    let read = api.authenticated(&token, &path(1), 200).await;
+    let read = api.read_json(&path(1), 200).await;
     assert_eq!(read["stories"][0]["title"], "Paper Boats Share A Song");
     assert_eq!(read["stories"][0]["paper"], "Stereogum");
-    let known = api.authenticated(&token, &path(4), 200).await;
+    let known = api.read_json(&path(4), 200).await;
     assert_eq!(known["stories"][0]["title"], "Night Ferry Are Back");
     for unclear in [2, 3, 5, 6, 7] {
-        let none = api.authenticated(&token, &path(unclear), 200).await;
+        let none = api.read_json(&path(unclear), 200).await;
         assert_eq!(none["stories"], json!([]), "{unclear}");
     }
     worker.stop().await;

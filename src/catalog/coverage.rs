@@ -225,6 +225,13 @@ impl Plan {
 impl Prepared {
     pub(super) async fn admit(&self, pool: &PgPool) -> Result<Decision> {
         let entry = &self.0;
-        lookup::request(pool, Uuid::nil(), &entry.source, Some(entry.id), false).await
+        lookup::request(
+            pool,
+            crate::movies::Ticket::Internal,
+            &entry.source,
+            Some(entry.id),
+            false,
+        )
+        .await
     }
 }

@@ -139,7 +139,6 @@ async fn a_release_without_a_kind_gets_one_until_a_source_says() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "kinds"]).await;
     let mut sql = String::from(
         "INSERT INTO terms(id,family,code,name) VALUES(30001,'test type','stated','Album');",
     );
@@ -173,7 +172,7 @@ async fn a_release_without_a_kind_gets_one_until_a_source_says() {
     let running = service.start("serve").await;
     let kind = async |release: usize| {
         let path = format!("/v1/catalog/00000000-0000-4000-8000-{release:012}");
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         page["record"]["detail"]["data"]["primary_type"].clone()
     };
     for (n, (title, _, _, expected)) in CASES.iter().enumerate() {

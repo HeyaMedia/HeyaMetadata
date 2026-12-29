@@ -1,6 +1,6 @@
 use super::{
     ApiError, Problem,
-    shared::{Actor, PendingDecision, open, pending_decision},
+    shared::{PendingDecision, open, pending_decision},
 };
 use crate::catalog::flows::{self, Submission};
 use aide::axum::{
@@ -9,13 +9,11 @@ use aide::axum::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use heya_metadata_api::{
-    ClientLimits, CompletionPage, Cursor, Lookup, LookupResult, LookupState, StoppedProvider,
-};
+use heya_metadata_api::{ClientLimits, Lookup, LookupResult, LookupState, StoppedProvider};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -41,10 +39,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("stoppedProviders").summary("Read the providers that are not asked now")
             .description("Empty while everything runs. Items that need a stopped provider wait and go on by themselves.")
             .response::<200,Json<Vec<StoppedProvider>>>()))
-        .api_route("/v1/completions",get_with(completions,|op|super::shared::legacy("Requests",op)
-            .id("lookupCompletions").summary("Read legacy lookup completions")
-            .description("Read lookups that finished after returning pending. Immediate outcomes remain available by ID. Use this installation's own stream_id and after=next. On 409, reconcile outstanding lookups by ID. Catalogue revisions use a separate cursor on /v1/changes.")
-            .response::<200,Json<CompletionPage>>().response::<409,Json<Problem>>()))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -53,7 +47,6 @@ struct LookupPath {
 }
 
 async fn submit(
-    Actor(client): Actor,
     State(pool): State<PgPool>,
     headers: HeaderMap,
     Json(input): Json<Lookup>,
@@ -61,8 +54,8 @@ async fn submit(
     let queue = headers.get("heya-queue").is_none_or(|v| v != "none");
     // The headers can be one behind, which saves the client a trip.
     let (answer, room) = tokio::join!(
-        flows::submit(&pool, client, input, queue),
-        crate::limits::queue(&pool, client),
+        flows::submit(&pool, input, queue),
+        crate::limits::queue(&pool),
     );
     Ok(with_queue(room, reply(answer)))
 }
@@ -86,11 +79,8 @@ pub(super) fn with_queue(
     response
 }
 
-async fn limits(
-    Actor(client): Actor,
-    State(pool): State<PgPool>,
-) -> Result<Json<ClientLimits>, ApiError> {
-    let (queue_open, queue_limit) = crate::limits::queue(&pool, client)
+async fn limits(State(pool): State<PgPool>) -> Result<Json<ClientLimits>, ApiError> {
+    let (queue_open, queue_limit) = crate::limits::queue(&pool)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(Json(ClientLimits {
@@ -136,31 +126,12 @@ fn reply(result: anyhow::Result<Submission>) -> Result<Response, ApiError> {
 }
 
 async fn status(
-    Actor(client): Actor,
     State(pool): State<PgPool>,
     Path(p): Path<LookupPath>,
 ) -> Result<Json<LookupResult>, ApiError> {
-    flows::status(&pool, client, p.request_id)
+    flows::status(&pool, p.request_id)
         .await
         .map_err(ApiError::unavailable)?
         .map(Json)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "request_not_found"))
-}
-
-async fn completions(
-    Actor(client): Actor,
-    State(pool): State<PgPool>,
-    Query(cursor): Query<Cursor>,
-) -> Result<Json<CompletionPage>, ApiError> {
-    if crate::clients::legacy(client).is_none() {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token"));
-    }
-    if !cursor.valid() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_parameters"));
-    }
-    flows::page(&pool, client, &cursor)
-        .await
-        .map_err(ApiError::unavailable)?
-        .map(Json)
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reset_cursor"))
 }

@@ -44,7 +44,6 @@ async fn preview_cache_and_activity_visibility() {
         ),
     ]);
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "cache-test"]).await;
     fixture.image(
         "/preview",
         STANDARD.decode(PNG).unwrap(),
@@ -54,7 +53,7 @@ async fn preview_cache_and_activity_visibility() {
     let server = service.start("serve").await;
     let api = server.api();
     let worker = service.start("worker").await;
-    let entity = api.discover(&token, "movie", "77").await;
+    let entity = api.discover("movie", "77").await;
     worker.stop().await;
     let reply = api.get("/stats/activity", 200).await;
     assert!(
@@ -89,9 +88,7 @@ async fn preview_cache_and_activity_visibility() {
         )
         .await;
     assert!(!public.text().contains("Private film"));
-    let record = api
-        .authenticated(&token, &format!("/v1/catalog/{entity}"), 200)
-        .await;
+    let record = api.read_json(&format!("/v1/catalog/{entity}"), 200).await;
     let artwork = record["record"]["artwork"]
         .as_array()
         .unwrap()

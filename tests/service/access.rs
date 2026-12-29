@@ -1,4 +1,4 @@
-//! Compatibility while existing servers still read their completion feed.
+//! Catalog reads remain open while receipts stay out of public caches.
 
 use reqwest::{Method, header};
 use serde_json::{Value, json};
@@ -9,23 +9,13 @@ use super::support::{Postgres, Service};
 const ADA: &str = "00000000-0000-4000-8000-0000000000a1";
 const BEA: &str = "00000000-0000-4000-8000-0000000000a2";
 
-fn identity(digit: char) -> String {
-    format!("open_{}", digit.to_string().repeat(64))
-}
-
-fn film(id: usize) -> Value {
-    json!({"key": Uuid::new_v4(), "evidence": {"kind":"movie","ids":{"tmdb": id.to_string()}}})
-}
-
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
-async fn existing_clients_keep_their_feed_without_registering_new_servers() {
+async fn public_reads_and_private_receipts_need_no_registration() {
     let pg = Postgres::start().await;
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let given = service.cli(&["client", "add", "own"]).await;
-    let given = given.trim();
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title) VALUES ('{ADA}','artist','Ada'),('{BEA}','artist','Bea');
          INSERT INTO musicbrainz_records(item_id,sequence) SELECT id,1 FROM items;"
@@ -60,7 +50,7 @@ async fn existing_clients_keep_their_feed_without_registering_new_servers() {
         "/v1/studios".into(),
         "/v1/viewing-orders".into(),
     ] {
-        for token in [None, Some("heya_made_up"), Some(given)] {
+        for token in [None, Some("ignored")] {
             let (status, keep, body) = ask(Method::GET, &path, token, None).await;
             assert_eq!(status, 200, "{path}: {body}");
             assert!(keep.starts_with("public, max-age=300"), "{path}: {keep}");
@@ -68,7 +58,7 @@ async fn existing_clients_keep_their_feed_without_registering_new_servers() {
     }
     // Nothing has filled the lists here, so no cache may hold them yet.
     for path in ["/v1/charts", "/v1/charts/movies/trending"] {
-        for token in [None, Some("heya_made_up"), Some(given)] {
+        for token in [None, Some("ignored")] {
             let (status, keep, body) = ask(Method::GET, path, token, None).await;
             assert_eq!((status, keep.as_str()), (200, "no-store"), "{path}: {body}");
         }
@@ -87,48 +77,9 @@ async fn existing_clients_keep_their_feed_without_registering_new_servers() {
     let records = json!({"records":[{"id":ADA}]});
     let (status, _, body) = ask(Method::POST, "/v1/exchange", None, Some(records)).await;
     assert_eq!(status, 200, "{body}");
-
-    assert_eq!(ask(Method::GET, "/v1/completions", None, None).await.0, 401);
     assert_eq!(
-        ask(Method::GET, "/v1/completions", Some(given), None)
-            .await
-            .0,
-        200
+        api.get("/v1/completions", 404).await.headers[header::CACHE_CONTROL],
+        "private, no-store"
     );
-    let (status, _, body) = ask(Method::POST, "/v1/lookups", Some(given), Some(film(603))).await;
-    assert_eq!(status, 202, "{body}");
-    let receipt: Value = serde_json::from_str(&body).unwrap();
-    let path = format!("/v1/lookups/{}", receipt["request_id"].as_str().unwrap());
-    assert_eq!(ask(Method::GET, &path, None, None).await.0, 200);
-    assert_eq!(ask(Method::GET, "/v1/limits", None, None).await.0, 200);
-    for id in 1..=8 {
-        let own = identity(char::from_digit(id, 16).unwrap());
-        assert_eq!(
-            ask(
-                Method::POST,
-                "/v1/lookups",
-                Some(&own),
-                Some(film(id as usize))
-            )
-            .await
-            .0,
-            202
-        );
-    }
-    assert_eq!(db.sql("SELECT count(*) FROM clients").await.trim(), "1");
-    db.sql(
-        "INSERT INTO lookups(kind,checksum,state)
-        SELECT 'movie','','pending' FROM generate_series(1,600)",
-    )
-    .await;
-    // Rotation of bearer text cannot buy another turn at the same address.
-    for token in [None, Some(given), Some(identity('e').as_str())] {
-        assert_eq!(
-            ask(Method::POST, "/v1/lookups", token, Some(film(43)))
-                .await
-                .0,
-            429
-        );
-    }
     running.stop().await;
 }

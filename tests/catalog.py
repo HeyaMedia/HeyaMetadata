@@ -59,16 +59,14 @@ class Stub:
 
 
 class Api:
-    def __init__(self, base, token):
+    def __init__(self, base):
         self.base = base
-        self.token = token
 
     def send(self, path, data=None, code=200, headers=None):
         req = request.Request(
             self.base + path,
             data=None if data is None else json.dumps(data).encode(),
             headers={
-                "Authorization": "Bearer " + self.token,
                 "Content-Type": "application/json",
                 **(headers or {}),
             },

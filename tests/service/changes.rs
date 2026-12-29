@@ -7,16 +7,15 @@ use serde_json::{Value, json};
 use super::fixtures::Movies;
 use super::support::{Api, Postgres, Service, eventually};
 
-async fn changes(api: &Api, token: &str, query: &str) -> Value {
-    api.authenticated(token, &format!("/v1/changes{query}"), 200)
-        .await
+async fn changes(api: &Api, query: &str) -> Value {
+    api.read_json(&format!("/v1/changes{query}"), 200).await
 }
 
 /// The document that now holds a record. A media server that already has the
 /// record sends its ETag, and then gets the newest.
-async fn document(api: &Api, token: &str, record: Value) -> Value {
+async fn document(api: &Api, record: Value) -> Value {
     let page = api
-        .post(token, "/v1/exchange", &json!({"records":[record]}), 200)
+        .post("/v1/exchange", &json!({"records":[record]}), 200)
         .await;
     assert_eq!(page["records"][0]["status"], 200, "{page}");
     page["records"][0]["document"].clone()
@@ -43,12 +42,11 @@ async fn an_item_keeps_its_answer_while_a_refresh_fails() {
         ("HEYA_METADATA_REFRESH_PROVIDERS", "tmdb".into()),
     ]);
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "reader"]).await;
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     let api = running.api();
     stub.reply(77, 200, json!({"title": "Kept title"}));
-    let film = api.discover(&token, "movie", "77").await;
+    let film = api.discover("movie", "77").await;
     eventually("every section of the film is answered", async || {
         (db.sql("SELECT count(*) FROM sources WHERE state IN ('waiting','running')")
             .await
@@ -63,7 +61,7 @@ async fn an_item_keeps_its_answer_while_a_refresh_fails() {
     )
     .await;
     assert_eq!(db.sql("SELECT count(*) FROM sources").await, "1");
-    let old = document(&api, &token, json!({"id": film})).await;
+    let old = document(&api, json!({"id": film})).await;
 
     stub.reply(77, 503, json!({}));
     db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
@@ -74,9 +72,9 @@ async fn an_item_keeps_its_answer_while_a_refresh_fails() {
     eventually("the refresh to give up", async || {
         let state = db.sql("SELECT state FROM sources").await;
         // Before, between and after the tries: the same document, and no wait.
-        let now = document(&api, &token, json!({"id": film})).await;
+        let now = document(&api, json!({"id": film})).await;
         assert_eq!(now["version"], old["version"], "{state}");
-        let found = api.post(&token, "/v1/discoveries", &lookup, 200).await;
+        let found = api.post("/v1/discoveries", &lookup, 200).await;
         assert_eq!(found["state"], "resolved", "{state}");
         seen.push(state.clone());
         // Do not sit out the pauses between the tries.
@@ -104,7 +102,6 @@ async fn changes_documents_merges_and_retirements() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "follower"]).await;
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     let api = running.api();
@@ -114,16 +111,16 @@ async fn changes_documents_merges_and_retirements() {
         json!({"title":"First title","translations":{"translations":[
             {"iso_639_1":"da","iso_3166_1":"DK","data":{"title":"Dansk titel"}}]}}),
     );
-    let first = api.discover(&token, "movie", "77").await;
-    let second = api.discover(&token, "movie", "78").await;
+    let first = api.discover("movie", "77").await;
+    let second = api.discover("movie", "78").await;
     let danish = api
-        .authenticated(&token, &format!("/v1/catalog/{first}?language=da-DK"), 200)
+        .read_json(&format!("/v1/catalog/{first}?language=da-DK"), 200)
         .await;
     assert_eq!(danish["record"]["title"], "Dansk titel", "{danish}");
 
     // The head shows the same, without what takes longer to read.
     let path = format!("/v1/catalog/{first}?language=da-DK&view=head");
-    let top = api.authenticated(&token, &path, 200).await;
+    let top = api.read_json(&path, 200).await;
     assert_eq!(top["revision"], danish["revision"]);
     for key in ["id", "title", "overview", "date", "genres", "ratings"] {
         assert_eq!(top["record"][key], danish["record"][key], "{key}: {top}");
@@ -138,11 +135,11 @@ async fn changes_documents_merges_and_retirements() {
     let mut once = kinds.clone();
     once.dedup();
     assert_eq!(kinds, once, "{top}");
-    api.authenticated(&token, &format!("/v1/catalog/{first}?view=other"), 400)
+    api.read_json(&format!("/v1/catalog/{first}?view=other"), 400)
         .await;
 
     // Read the whole feed one event at a time, as after a long absence.
-    let mut page = changes(&api, &token, "?limit=1").await;
+    let mut page = changes(&api, "?limit=1").await;
     let stream = page["stream_id"].as_str().unwrap().to_owned();
     let mut named = Vec::new();
     loop {
@@ -153,23 +150,15 @@ async fn changes_documents_merges_and_retirements() {
             break;
         }
         let after = page["next"].as_i64().unwrap();
-        page = changes(
-            &api,
-            &token,
-            &format!("?stream_id={stream}&after={after}&limit=1"),
-        )
-        .await;
+        page = changes(&api, &format!("?stream_id={stream}&after={after}&limit=1")).await;
     }
     assert!(named.contains(&json!(first)) && named.contains(&json!(second)));
     let since = |head: &Value| format!("?stream_id={stream}&after={head}");
     let head = page["head"].clone();
-    assert_eq!(
-        changes(&api, &token, &since(&head)).await["changes"],
-        json!([])
-    );
+    assert_eq!(changes(&api, &since(&head)).await["changes"], json!([]));
 
     // A document never changes at its address. New content has a new one.
-    let old = document(&api, &token, json!({"id":first})).await;
+    let old = document(&api, json!({"id":first})).await;
     let held = api.get(&address(&old), 200).await;
     assert!(held.text().contains("First title"));
     let etag = held.json()["items"][0]["etag"].clone();
@@ -178,21 +167,16 @@ async fn changes_documents_merges_and_retirements() {
     db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
         .await;
     let receipt = api
-        .post(
-            &token,
-            &format!("/v1/catalog/{first}/ensure"),
-            &json!({}),
-            202,
-        )
+        .post(&format!("/v1/catalog/{first}/ensure"), &json!({}), 202)
         .await;
-    api.wait_ready(&token, &receipt).await;
+    api.wait_ready(&receipt).await;
     let events = eventually("the change to be published", async || {
-        let page = changes(&api, &token, &since(&head)).await;
+        let page = changes(&api, &since(&head)).await;
         (!page["changes"].as_array().unwrap().is_empty()).then_some(page)
     })
     .await;
     assert_eq!(events["changes"][0]["entity_id"], json!(first), "{events}");
-    let new = document(&api, &token, json!({"id":first,"etag":etag})).await;
+    let new = document(&api, json!({"id":first,"etag":etag})).await;
     assert_ne!(new["version"], old["version"]);
     assert!(
         api.get(&address(&new), 200)
@@ -219,12 +203,12 @@ async fn changes_documents_merges_and_retirements() {
         .await;
     let redirected = api
         .send(
-            api.request(Method::GET, &format!("/v1/catalog/{second}"), Some(&token)),
+            api.request(Method::GET, &format!("/v1/catalog/{second}"), None),
             200,
         )
         .await;
     assert_eq!(redirected.json()["record"]["id"], json!(first));
-    let events = changes(&api, &token, &since(&head)).await;
+    let events = changes(&api, &since(&head)).await;
     let redirect = events["changes"]
         .as_array()
         .unwrap()
@@ -236,7 +220,7 @@ async fn changes_documents_merges_and_retirements() {
 
     service.cli(&["catalog", "correct", "retire", &first]).await;
     api.send(
-        api.request(Method::GET, &format!("/v1/catalog/{first}"), Some(&token)),
+        api.request(Method::GET, &format!("/v1/catalog/{first}"), None),
         410,
     )
     .await;
@@ -263,7 +247,6 @@ async fn an_item_has_one_row_and_a_reader_misses_nothing() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "reader"]).await;
     let running = service.start("serve").await;
     let api = running.api();
     let [a, b, c] = [
@@ -274,7 +257,7 @@ async fn an_item_has_one_row_and_a_reader_misses_nothing() {
     for item in [a, b, c] {
         db.sql(&format!("{PENDING} {}", commit(&[item]))).await;
     }
-    let first = changes(&api, &token, "?limit=1").await;
+    let first = changes(&api, "?limit=1").await;
     assert_eq!(first["changes"][0]["entity_id"], a, "{first}");
     let stream = first["stream_id"].as_str().unwrap();
     // The row that the reader would read next goes further on.
@@ -283,7 +266,7 @@ async fn an_item_has_one_row_and_a_reader_misses_nothing() {
     let mut seen = Vec::new();
     loop {
         let query = format!("?stream_id={stream}&after={after}&limit=1");
-        let page = changes(&api, &token, &query).await;
+        let page = changes(&api, &query).await;
         seen.extend(page["changes"].as_array().unwrap().iter().cloned());
         after = page["next"].as_i64().unwrap();
         if page["next"] == page["head"] {
@@ -329,7 +312,6 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "voter"]).await;
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     let api = running.api();
@@ -342,7 +324,7 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
         200,
         json!({"title":"Voted","images":{"posters":[picture("/liked.jpg",12),picture("/other.jpg",0)]}}),
     );
-    let film = api.discover(&token, "movie", "77").await;
+    let film = api.discover("movie", "77").await;
     let votes =
         "SELECT string_agg(url||'='||coalesce(votes::text,'-'),',' ORDER BY url) FROM artwork
                  WHERE url IN ('/liked.jpg','/other.jpg')";
@@ -350,7 +332,7 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
         (db.sql(votes).await == "/liked.jpg=12,/other.jpg=-").then_some(())
     })
     .await;
-    let before = document(&api, &token, json!({"id": film})).await;
+    let before = document(&api, json!({"id": film})).await;
     worker.stop().await;
 
     // As saved before votes were kept.
@@ -364,8 +346,8 @@ async fn pictures_carry_the_votes_of_the_kept_answer() {
     let at = db.sql(changes).await;
     service.cli(&["picture-votes"]).await;
     assert_eq!(db.sql(changes).await, at);
-    let after = document(&api, &token, json!({"id": film})).await;
-    let pictures = api.authenticated(&token, &address(&after), 200).await;
+    let after = document(&api, json!({"id": film})).await;
+    let pictures = api.read_json(&address(&after), 200).await;
     let text = pictures.to_string();
     assert!(
         text.contains("\"votes\":12") && text.contains("\"score\":6.5"),
@@ -396,11 +378,10 @@ async fn each_anime_entry_keeps_its_poster() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "viewer"]).await;
     let running = service.start("serve").await;
     let worker = service.start("worker").await;
     stub.reply(77, 200, json!({"title":"Two entries"}));
-    running.api().discover(&token, "movie", "77").await;
+    running.api().discover("movie", "77").await;
     worker.stop().await;
     db.sql("INSERT INTO terms(family,code,name) VALUES ('language','en-US','English') ON CONFLICT DO NOTHING")
         .await;

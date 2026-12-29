@@ -193,9 +193,6 @@ pub enum Command {
     },
     /// Enqueue one diagnostic job to verify a worker.
     QueuePing,
-    /// Provision or revoke a Heya installation.
-    #[command(subcommand)]
-    Client(ClientCommand),
     /// Read, request or inspect a movie by TMDB ID.
     Movie {
         #[arg(value_enum)]
@@ -256,14 +253,6 @@ mod tests {
     }
 }
 
-#[derive(Subcommand)]
-pub enum ClientCommand {
-    /// Generate a bearer token. Capture stdout securely.
-    Add { name: String },
-    /// Revoke the named token and its private receipts.
-    Revoke { name: String },
-}
-
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum MovieAction {
     /// Read the last successful snapshot.
@@ -301,7 +290,7 @@ pub async fn movie(
         ),
         MovieAction::Ensure | MovieAction::Retry => {
             let retry = matches!(action, MovieAction::Retry);
-            match movies::ensure(pool, uuid::Uuid::nil(), &key, retry).await? {
+            match movies::ensure(pool, crate::movies::Ticket::Internal, &key, retry).await? {
                 Admission::Fresh => json(&movies::get(pool, &key).await?.context("not cached")?.0),
                 Admission::Pending(_) => {
                     println!("Lookup pending for {id} ({})", key.language);

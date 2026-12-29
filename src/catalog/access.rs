@@ -21,7 +21,7 @@ pub enum Detail {
 /// uses the same reference on its protected POST after showing a preview.
 pub async fn detail(
     pool: &PgPool,
-    actor: Uuid,
+    ticket: crate::movies::Ticket,
     requested: Uuid,
     lang: &str,
     top: bool,
@@ -47,7 +47,7 @@ pub async fn detail(
     if item.published {
         enrichment::on_read_item(pool, item.id);
     } else if !matches!(item.kind.as_str(), "season" | "episode" | "collection") {
-        let decision = lookup::select(pool, actor, requested).await?;
+        let decision = lookup::select(pool, ticket, requested).await?;
         if matches!(
             decision.state.as_str(),
             "pending" | "failed" | "full" | "paused"

@@ -56,7 +56,6 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "relations"]).await;
     db.sql(
         "INSERT INTO items(id,kind,title) OVERRIDING SYSTEM VALUE VALUES(1,'show','A Show');
          INSERT INTO external_ids(item_id,kind,provider,value) VALUES(1,'show','tvdb','7')",
@@ -119,12 +118,7 @@ async fn an_entry_keeps_the_relations_of_the_others() {
     let show = db.sql("SELECT uuid FROM items WHERE id=1").await;
     let found = running
         .api()
-        .post(
-            &token,
-            "/v1/catalog/anime-relations",
-            &json!({"ids": [show]}),
-            200,
-        )
+        .post("/v1/catalog/anime-relations", &json!({"ids": [show]}), 200)
         .await;
     running.stop().await;
     db.sql("DELETE FROM relations WHERE provider='anilist' AND type='related:Summary'")
@@ -313,11 +307,10 @@ async fn every_season_that_a_series_names_is_queued() {
     }
 
     // The record says so until each season has an answer, also an empty one.
-    let token = service.cli(&["client", "add", "lists"]).await;
     let running = service.start("serve").await;
     let path = format!("/v1/catalog/{show}");
     let filling = async || {
-        let page = running.api().authenticated(&token, &path, 200).await;
+        let page = running.api().read_json(&path, 200).await;
         page["record"]["filling"].clone()
     };
     assert_eq!(filling().await, true);

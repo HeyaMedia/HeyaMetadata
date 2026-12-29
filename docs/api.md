@@ -191,7 +191,7 @@ heya worker
 
 The CLI accepts parsed evidence at the scan boundary. `enqueue`, `cached` and `select` work offline.
 
-Run `metadata select ITEM CHOICE_UUID` to queue a confirmation from the saved candidate list. A rescan with identical evidence preserves that decision. `enqueue --retry` starts a fresh intent. Parked provider failures still require an operator retry. The worker enables continuous sync only with a token. The separate metadata worker owns provider credentials.
+Run `metadata select ITEM CHOICE_UUID` to queue a confirmation from the saved candidate list. A rescan with identical evidence preserves that decision. `enqueue --retry` starts a fresh intent. Parked provider failures still require an operator retry. The worker follows pending receipts without a token. The separate metadata worker owns provider credentials.
 
 ## Discovery and enrichment
 

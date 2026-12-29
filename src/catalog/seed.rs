@@ -64,11 +64,11 @@ fn plan(groups: Vec<Group>, lang: &str) -> Result<VecDeque<Task>> {
 
 /// Ask once, or ask again about what was pending. Asking joins the same source.
 async fn ask(pool: &PgPool, lang: &str, task: &Task) -> Result<Decision> {
-    let actor = Uuid::nil();
+    let ticket = crate::movies::Ticket::Internal;
     match task {
-        Task::Discover(item, _) => lookup::discover(pool, actor, item).await,
+        Task::Discover(item, _) => lookup::discover(pool, ticket, item).await,
         Task::Section(id, section) => {
-            lookup::ensure_section(pool, actor, *id, lang, section, false).await
+            lookup::ensure_section(pool, ticket, *id, lang, section, false).await
         }
         Task::Backfill(entry) => entry.admit(pool).await,
     }

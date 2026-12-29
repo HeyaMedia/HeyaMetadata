@@ -485,12 +485,12 @@ pub fn positive(s: &str) -> bool {
 
 pub async fn request(
     pool: &PgPool,
-    actor: Uuid,
+    ticket: crate::movies::Ticket,
     key: &SourceKey,
     owner: Option<Uuid>,
     retry: bool,
 ) -> Result<Decision> {
-    let result = movies::admit(pool, actor, key, owner, retry).await?;
+    let result = movies::admit(pool, ticket, key, owner, retry).await?;
     decision(pool, key, result).await
 }
 pub async fn decision(pool: &PgPool, key: &SourceKey, result: Admission) -> Result<Decision> {
@@ -537,15 +537,19 @@ pub(super) fn valid_evidence(d: &Discovery) -> bool {
         && d.hints.as_ref().is_none_or(|h| h.valid())
 }
 
-pub async fn discover(pool: &PgPool, actor: Uuid, d: &Discovery) -> Result<Decision> {
+pub async fn discover(
+    pool: &PgPool,
+    ticket: crate::movies::Ticket,
+    d: &Discovery,
+) -> Result<Decision> {
     let Some(lang) = locale(d.language.as_deref()) else {
         return Ok(Decision::state("invalid"));
     };
     if !valid_evidence(d) {
         return Ok(Decision::state("invalid"));
     }
-    // A caller without an account keeps no lookup.
-    if actor.is_nil() {
+    // An internal request keeps no lookup.
+    if ticket == crate::movies::Ticket::Internal {
         let local = local_hits(pool, d, lang).await?;
         return Ok(
             match plan(&mut *pool.acquire().await?, d, lang, local).await? {
@@ -554,13 +558,13 @@ pub async fn discover(pool: &PgPool, actor: Uuid, d: &Discovery) -> Result<Decis
                     candidates,
                     ..Decision::state("needs_selection")
                 },
-                Plan::Fetch(key) => request(pool, actor, &key, None, false).await?,
+                Plan::Fetch(key) => request(pool, ticket, &key, None, false).await?,
                 Plan::Invalid => Decision::state("invalid"),
                 Plan::NoMatch => Decision::state("no_match"),
             },
         );
     }
-    answer(pool, flows::discovery(pool, actor, d, lang).await?).await
+    answer(pool, flows::discovery(pool, d, lang).await?).await
 }
 
 /// A lookup as the immediate endpoints answer it.
@@ -592,7 +596,7 @@ pub(super) async fn answer(pool: &PgPool, submission: flows::Submission) -> Resu
 }
 
 /// Take the candidate that a client picked. Its token is the item's ID.
-pub async fn select(pool: &PgPool, actor: Uuid, token: Uuid) -> Result<Decision> {
+pub async fn select(pool: &PgPool, ticket: crate::movies::Ticket, token: Uuid) -> Result<Decision> {
     let found = record(&mut *pool.acquire().await?, token).await?;
     let Some(found) = found else {
         return Ok(Decision::state("not_found"));
@@ -601,7 +605,7 @@ pub async fn select(pool: &PgPool, actor: Uuid, token: Uuid) -> Result<Decision>
         super::enrichment::on_read(pool, found.uuid).await;
         return Ok(Decision::matched(found.uuid));
     }
-    ensure_section(pool, actor, found.uuid, "en-US", "detail", false).await
+    ensure_section(pool, ticket, found.uuid, "en-US", "detail", false).await
 }
 
 /// The source for a scoped anime entry, from the series' kept mapping.
@@ -624,7 +628,7 @@ async fn scoped(conn: &mut PgConnection, item: &Item, section: &str) -> Result<O
 
 pub async fn ensure_section(
     pool: &PgPool,
-    actor: Uuid,
+    ticket: crate::movies::Ticket,
     id: Uuid,
     lang: &str,
     section: &str,
@@ -643,7 +647,7 @@ pub async fn ensure_section(
         }
         drop(conn);
         return Ok(match primary(kind, &item.ids, lang) {
-            Some(key) => request(pool, actor, &key, Some(id), false).await?,
+            Some(key) => request(pool, ticket, &key, Some(id), false).await?,
             None => Decision::state("not_found"),
         });
     }
@@ -658,14 +662,14 @@ pub async fn ensure_section(
         None => Ok(Decision::state("invalid")),
         // Our copy of MusicBrainz already has all that it can give.
         Some(key) if key.provider == "musicbrainz" => Ok(Decision::matched(id)),
-        Some(key) => request(pool, actor, &key, Some(id), retry).await,
+        Some(key) => request(pool, ticket, &key, Some(id), retry).await,
     }
 }
 
 /// Ask for the records of a bulk page that are only names so far.
 pub(crate) async fn enqueue_missing(
     pool: &PgPool,
-    actor: Uuid,
+    ticket: crate::movies::Ticket,
     roots: &[Uuid],
     page: &mut heya_metadata_api::CatalogBulkPage,
 ) -> Result<()> {
@@ -690,7 +694,7 @@ pub(crate) async fn enqueue_missing(
     .fetch_all(pool)
     .await?;
     for id in missing {
-        let decision = ensure_section(pool, actor, id, "en-US", "detail", false).await?;
+        let decision = ensure_section(pool, ticket, id, "en-US", "detail", false).await?;
         match (decision.state.as_str(), decision.request_id) {
             ("pending", Some(receipt)) => {
                 page.pending.insert(id, receipt);

@@ -78,7 +78,7 @@ Pass `worker` or `cron` in place of `serve` for separate processes, or use `serv
 - **Visitors** can play, preview and load details. Each visitor has an allowance for each minute, and crawlers cannot start these actions. The actions accept the origin of the requested host and that of `HEYA_METADATA_PUBLIC_URL`.
 - **Documents:** One address may have 3,000 new documents made a minute. Set `HEYA_METADATA_STRANGER_DOCUMENTS` to change that.
 - **Forwarding headers** count only from a proxy on a private network. The proxy must add the address that it sees to `x-forwarded-for`. `cf-connecting-ip` counts only when that address belongs to Cloudflare. `HEYA_METADATA_CLOUDFLARE_RANGES` replaces the published ranges.
-- **API:** [Lookups](api.md#access) need no token. The service remembers the address in memory for up to six minutes for limits and provider turns. Use `serve --worker` to share those turns with the worker. A worker on a separate host sees one queue in arrival order.
+- **API:** [Lookups](api.md#access) need no token. The service remembers the address in memory for up to six minutes for limits and provider turns. A separate worker asks HTTP which provider job comes next. Only the provider and job number pass between them. If HTTP is unavailable the worker follows arrival order.
 
 Give the process a writable `HEYA_METADATA_DATA_DIR` for preview images and MusicBrainz downloads. Visitors' pages are cacheable for five minutes and carry an ETag. The origin compresses responses with Brotli or gzip.
 
@@ -169,7 +169,7 @@ This procedure copies the database and restores it. The database holds the catal
 ### Procedure
 
 1. Run `pg_dump --format=custom --file=heya-metadata.dump "$DATABASE"`.
-2. Treat the dump as private. It holds provider answers and receipts. During the transition it also contains legacy token hashes.
+2. Treat the dump as private. It holds provider answers and receipts.
 3. Stop the API, workers and scheduler before a restore.
 4. Run `pg_restore --no-owner --exit-on-error --dbname="$TARGET" heya-metadata.dump`.
 5. Set `HEYA_METADATA_DATABASE_URL` to the target database.
@@ -223,7 +223,6 @@ Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for 
 | `migrate` | Apply the database and queue migrations |
 | `stats [--json]` | Show service and queue counts |
 | `queue-ping` | Queue a job to check a worker |
-| `client add NAME`, `client revoke NAME` | Manage legacy feed access during the transition |
 | `provider pause` or `resume`, with `--source NAME` | Stop or allow new provider requests |
 | `budget NAME LIMIT` | Set the AniDB, OMDb, Last.fm or YouTube allowance |
 | `sql FILE` | Run a file of SQL steps. Each step starts with `-- step: name` and commits by itself |

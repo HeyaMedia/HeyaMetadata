@@ -80,3 +80,37 @@ async fn a_full_queue_and_a_paused_or_busy_provider() {
     worker.stop().await;
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_separate_worker_takes_turns_across_addresses() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let stub = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    service.cli(&["migrate"]).await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    for id in 1..=16 {
+        stub.reply(id, 200, json!({"title":format!("Film {id}")}));
+        let address = if id == 16 { "192.0.2.2" } else { "192.0.2.1" };
+        let ask = api
+            .request(Method::POST, "/v1/lookups", None)
+            .header("x-forwarded-for", address)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(film(id as usize).to_string());
+        api.send(ask, 202).await;
+    }
+    let worker = service.start("worker").await;
+    eventually("the small queue", async || {
+        (stub.calls(16, "en-US") > 0).then_some(())
+    })
+    .await;
+    let before = (1..16).filter(|id| stub.calls(*id, "en-US") > 0).count();
+    assert!(before < 10, "{before} of the long queue went first");
+    worker.stop().await;
+    running.stop().await;
+}

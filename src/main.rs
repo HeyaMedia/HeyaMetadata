@@ -1,7 +1,6 @@
 mod budget;
 mod catalog;
 mod cli;
-mod clients;
 mod db;
 mod edge;
 mod http;
@@ -147,10 +146,6 @@ async fn start() -> Result<()> {
         Command::QueuePing => {
             let id = jobs::ping(pool.clone()).await?;
             println!("Queued probe {id}");
-        }
-        Command::Client(cli::ClientCommand::Add { name }) => clients::add(&pool, &name).await?,
-        Command::Client(cli::ClientCommand::Revoke { name }) => {
-            clients::revoke(&pool, &name).await?
         }
         Command::Movie {
             action,
@@ -351,6 +346,7 @@ async fn roles(
         tokio::spawn(http::warm(pool.clone()));
         tokio::spawn(http::follow_releases());
         tokio::spawn(limits::forget());
+        tokio::spawn(movies::turns::serve(pool.clone()));
         tracing::info!(address=%socket.local_addr()?,version=VERSION,"serving {TITLE}");
         let done = stop.clone();
         tasks.spawn(async move {

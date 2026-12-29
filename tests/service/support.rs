@@ -526,15 +526,15 @@ impl Api {
         self.send(self.request(Method::GET, path, None), code).await
     }
 
-    pub async fn authenticated(&self, token: &str, path: &str, code: u16) -> Value {
-        self.send(self.request(Method::GET, path, Some(token)), code)
+    pub async fn read_json(&self, path: &str, code: u16) -> Value {
+        self.send(self.request(Method::GET, path, None), code)
             .await
             .json()
     }
 
-    pub async fn post(&self, token: &str, path: &str, body: &Value, code: u16) -> Value {
+    pub async fn post(&self, path: &str, body: &Value, code: u16) -> Value {
         self.send(
-            self.request(Method::POST, path, Some(token))
+            self.request(Method::POST, path, None)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string()),
             code,
@@ -543,13 +543,13 @@ impl Api {
         .json()
     }
 
-    pub async fn wait_ready(&self, token: &str, receipt: &Value) {
+    pub async fn wait_ready(&self, receipt: &Value) {
         let path = format!(
             "/v1/requests/{}",
             receipt["request_id"].as_str().expect("request ID")
         );
         eventually("request to become ready", async || {
-            let progress = self.authenticated(token, &path, 200).await;
+            let progress = self.read_json(&path, 200).await;
             match progress["state"].as_str().unwrap() {
                 "running" | "queued" => None,
                 "ready" => Some(()),
@@ -559,16 +559,16 @@ impl Api {
         .await;
     }
 
-    pub async fn discover(&self, token: &str, kind: &str, id: &str) -> String {
-        self.discover_by(token, kind, "tmdb", id).await
+    pub async fn discover(&self, kind: &str, id: &str) -> String {
+        self.discover_by(kind, "tmdb", id).await
     }
 
-    pub async fn discover_by(&self, token: &str, kind: &str, scheme: &str, id: &str) -> String {
+    pub async fn discover_by(&self, kind: &str, scheme: &str, id: &str) -> String {
         let body = serde_json::json!({"kind": kind, "ids": { (scheme): id}, "language": "en-US"});
-        let receipt = self.post(token, "/v1/discoveries", &body, 202).await;
+        let receipt = self.post("/v1/discoveries", &body, 202).await;
         assert_eq!(receipt["state"], "pending");
-        self.wait_ready(token, &receipt).await;
-        let resolved = self.post(token, "/v1/discoveries", &body, 200).await;
+        self.wait_ready(&receipt).await;
+        let resolved = self.post("/v1/discoveries", &body, 200).await;
         assert_eq!(resolved["state"], "resolved");
         resolved["entity_id"].as_str().unwrap().to_owned()
     }

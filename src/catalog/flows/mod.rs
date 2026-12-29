@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use heya_metadata_api::{Completion, CompletionPage, Cursor, Hit, LookupState as State};
+use heya_metadata_api::{Hit, LookupState as State};
 pub use heya_metadata_api::{Lookup, LookupResult};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -34,20 +34,6 @@ pub enum Submission {
     /// The caller has no queue place, and this needs a new provider request.
     /// Nothing was recorded.
     NeedsPlace,
-}
-
-/// Only old clients still need a deterministic key. A new receipt is a capability.
-fn id_for(client: Uuid, key: &[u8]) -> Uuid {
-    if crate::clients::legacy(client).is_none() {
-        return Uuid::new_v4();
-    }
-    let digest = Sha256::new()
-        .chain_update(client.as_bytes())
-        .chain_update(key)
-        .finalize();
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 /// What a lookup is for.
@@ -81,17 +67,14 @@ fn valid(input: &Lookup) -> bool {
             .is_none_or(|id| !id.is_nil() && d.ids.is_empty() && d.query.is_none())
 }
 
-pub async fn submit(pool: &PgPool, actor: Uuid, input: Lookup, queue: bool) -> Result<Submission> {
+pub async fn submit(pool: &PgPool, input: Lookup, queue: bool) -> Result<Submission> {
     if !valid(&input) {
         return Ok(Submission::Invalid);
     }
     let mut input = input;
-    let id = id_for(actor, input.key.as_bytes());
-    // The local retry key is not evidence. Two servers may be asking the
-    // same question with different keys.
-    if crate::clients::legacy(actor).is_none() {
-        input.key = Uuid::nil();
-    }
+    let id = Uuid::new_v4();
+    // Two servers may be asking the same question with different retry keys.
+    input.key = Uuid::nil();
     let question = Question {
         id,
         checksum: Sha256::digest(serde_json::to_vec(&input)?).to_vec(),
@@ -101,35 +84,28 @@ pub async fn submit(pool: &PgPool, actor: Uuid, input: Lookup, queue: bool) -> R
         item: input.candidate.or(input.entity_id),
         evidence: input.evidence,
     };
-    open(pool, actor, question, queue, false).await
+    open(pool, question, queue).await
 }
 
 /// A discovery has no key of its own. The same one joins while it is pending
 /// and is judged again once it has ended.
 pub(super) async fn discovery(
     pool: &PgPool,
-    actor: Uuid,
     evidence: &lookup::Discovery,
     language: &str,
 ) -> Result<Submission> {
     let checksum = Sha256::digest(serde_json::to_vec(evidence)?).to_vec();
     let question = Question {
-        id: id_for(actor, &checksum),
+        id: Uuid::new_v4(),
         checksum,
         language: language.to_owned(),
         item: None,
         evidence: evidence.clone(),
     };
-    open(pool, actor, question, true, true).await
+    open(pool, question, true).await
 }
 
-async fn open(
-    pool: &PgPool,
-    actor: Uuid,
-    question: Question,
-    queue: bool,
-    reopen: bool,
-) -> Result<Submission> {
+async fn open(pool: &PgPool, question: Question, queue: bool) -> Result<Submission> {
     let Question {
         id,
         checksum,
@@ -138,37 +114,7 @@ async fn open(
         item,
     } = question;
     // Whatever our own records can answer is found before anything is locked.
-    let (previous, answer) = tokio::join!(
-        async {
-            if crate::clients::legacy(actor).is_none() {
-                return Ok::<_, sqlx::Error>(None);
-            }
-            sqlx::query_as::<_, (Vec<u8>, String)>(
-                "SELECT checksum,state FROM lookups WHERE id=$1 AND client_id=$2",
-            )
-            .bind(id)
-            .bind(actor)
-            .fetch_optional(pool)
-            .await
-        },
-        async { answer(pool, &mut d, &language, item).await }
-    );
-    let previous = previous?;
-    if let Some((old, state)) = &previous {
-        if *old != checksum {
-            return Ok(Submission::Conflict);
-        }
-        if !reopen || state == "pending" {
-            return Ok(match status(pool, actor, id).await? {
-                Some(result) => Submission::Result(result),
-                None => Submission::Expired,
-            });
-        }
-        sqlx::query("DELETE FROM lookups WHERE id=$1 AND state<>'pending'")
-            .bind(id)
-            .execute(pool)
-            .await?;
-    }
+    let answer = answer(pool, &mut d, &language, item).await?;
     let kind = items::kind(&d.kind).to_owned();
     let asked: String = d.ids.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     let text = if asked.is_empty() {
@@ -179,13 +125,12 @@ async fn open(
     let code = sources::language(&mut *pool.acquire().await?, &language).await?;
     let asked = Asked {
         id,
-        actor,
         code,
         kind: &kind,
         text: text.as_deref(),
         checksum: &checksum,
     };
-    let key = match answer? {
+    let key = match answer {
         Answer::Expired => return Ok(Submission::Expired),
         Answer::Invalid => return Ok(Submission::Invalid),
         Answer::Fetch(key) => key,
@@ -201,7 +146,7 @@ async fn open(
                 enrichment::on_read_item(pool, item.id);
                 return Ok(Submission::Result(result));
             }
-            return repeated(pool, actor, id).await;
+            return repeated(pool, id).await;
         }
         Answer::Offer(candidates, score) => {
             let ids: Vec<Uuid> = candidates.iter().filter_map(|hit| hit.id).collect();
@@ -223,22 +168,19 @@ async fn open(
                     error_code: None,
                 }));
             }
-            return repeated(pool, actor, id).await;
+            return repeated(pool, id).await;
         }
     };
     let mut tx = pool.begin().await?;
-    if crate::clients::legacy(actor).is_none()
-        && let Some(shared) = pending(&mut tx, &checksum).await?
-    {
+    if let Some(shared) = pending(&mut tx, &checksum).await? {
         tx.commit().await?;
-        return repeated(pool, actor, shared).await;
+        return repeated(pool, shared).await;
     }
     let inserted = sqlx::query(
-        "INSERT INTO lookups(id,client_id,language_id,kind,text,checksum,state)
-         VALUES($1,$2,$3,$4::item_kind,$5,$6,'pending') ON CONFLICT DO NOTHING",
+        "INSERT INTO lookups(id,language_id,kind,text,checksum,state)
+         VALUES($1,$2,$3::item_kind,$4,$5,'pending') ON CONFLICT DO NOTHING",
     )
     .bind(id)
-    .bind(crate::clients::legacy(actor))
     .bind(code)
     .bind(&kind)
     .bind(&text)
@@ -248,9 +190,9 @@ async fn open(
     .rows_affected();
     if inserted == 0 {
         tx.rollback().await?;
-        return repeated(pool, actor, id).await;
+        return repeated(pool, id).await;
     }
-    let asking = Asking { actor, queue };
+    let asking = Asking { queue };
     match step(&mut tx, &asking, key).await? {
         Step::Wait(source) => {
             wait(&mut tx, id, source).await?;
@@ -271,11 +213,11 @@ async fn open(
             if let Some(source) = source {
                 wait(&mut tx, id, source).await?;
             }
-            finish(&mut tx, id, actor, end, false).await?;
+            finish(&mut tx, id, end).await?;
         }
     }
     tx.commit().await?;
-    Ok(match status(pool, actor, id).await? {
+    Ok(match status(pool, id).await? {
         Some(result) => Submission::Result(result),
         None => Submission::Expired,
     })
@@ -289,12 +231,14 @@ async fn pending(tx: &mut Tx<'_>, checksum: &[u8]) -> sqlx::Result<Option<Uuid>>
         .bind(checksum)
         .execute(&mut **tx)
         .await?;
-    sqlx::query_scalar("SELECT id FROM lookups WHERE client_id IS NULL AND checksum=$1 AND state='pending' LIMIT 1")
-        .bind(checksum).fetch_optional(&mut **tx).await
+    sqlx::query_scalar("SELECT id FROM lookups WHERE checksum=$1 AND state='pending' LIMIT 1")
+        .bind(checksum)
+        .fetch_optional(&mut **tx)
+        .await
 }
 
-async fn repeated(pool: &PgPool, actor: Uuid, id: Uuid) -> Result<Submission> {
-    Ok(match status(pool, actor, id).await? {
+async fn repeated(pool: &PgPool, id: Uuid) -> Result<Submission> {
+    Ok(match status(pool, id).await? {
         Some(result) => Submission::Result(result),
         None => Submission::Conflict,
     })
@@ -303,7 +247,6 @@ async fn repeated(pool: &PgPool, actor: Uuid, id: Uuid) -> Result<Submission> {
 /// A lookup as it is stored.
 struct Asked<'a> {
     id: Uuid,
-    actor: Uuid,
     code: Option<i16>,
     kind: &'a str,
     text: Option<&'a str>,
@@ -322,18 +265,17 @@ impl Asked<'_> {
     ) -> Result<bool> {
         Ok(sqlx::query_scalar(
             "WITH l AS (
-                INSERT INTO lookups(id,client_id,language_id,kind,text,checksum,state,item_id,finished_at)
-                VALUES($1,$2,$3,$4::item_kind,$5,$6,$7,$8,clock_timestamp())
+                INSERT INTO lookups(id,language_id,kind,text,checksum,state,item_id,finished_at)
+                VALUES($1,$2,$3::item_kind,$4,$5,$6,$7,clock_timestamp())
                 ON CONFLICT DO NOTHING RETURNING id
              ), c AS (
                 INSERT INTO lookup_candidates(lookup_id,position,item_id,score)
-                SELECT l.id,x.n-1,i.id,$10 FROM l,unnest($9::uuid[]) WITH ORDINALITY x(uuid,n)
+                SELECT l.id,x.n-1,i.id,$9 FROM l,unnest($8::uuid[]) WITH ORDINALITY x(uuid,n)
                 JOIN items i ON i.uuid=x.uuid ON CONFLICT DO NOTHING
              )
              SELECT EXISTS(SELECT FROM l)",
         )
         .bind(self.id)
-        .bind(crate::clients::legacy(self.actor))
         .bind(self.code)
         .bind(self.kind)
         .bind(self.text)
@@ -477,7 +419,6 @@ async fn wait(tx: &mut Tx<'_>, lookup: Uuid, source: i32) -> Result<()> {
 }
 
 struct Asking {
-    actor: Uuid,
     queue: bool,
 }
 
@@ -577,7 +518,7 @@ async fn step(tx: &mut Tx<'_>, asking: &Asking, mut key: SourceKey) -> Result<St
         if !asking.queue {
             return Ok(Step::NeedsPlace);
         }
-        let (open, own) = crate::limits::open(tx, asking.actor).await?;
+        let (open, own) = crate::limits::open(tx).await?;
         // This transaction counts globally. The address is remembered after commit.
         if crate::limits::full((open - 1, own)) {
             return Ok(Step::Full);
@@ -1060,8 +1001,8 @@ async fn agrees(conn: &mut PgConnection, item: i32, asked: &str) -> Result<bool>
     .await?)
 }
 
-/// Record how a lookup ended. `notify` puts it in the client's results.
-async fn finish(tx: &mut Tx<'_>, id: Uuid, client: Uuid, end: End, notify: bool) -> Result<()> {
+/// Record how a lookup ended.
+async fn finish(tx: &mut Tx<'_>, id: Uuid, end: End) -> Result<()> {
     let (mut item, mut error) = (None, None);
     let mut candidates = Vec::new();
     let mut score = None;
@@ -1097,25 +1038,14 @@ async fn finish(tx: &mut Tx<'_>, id: Uuid, client: Uuid, end: End, notify: bool)
     } else {
         state
     };
-    let result: Option<i64> = if notify && crate::clients::legacy(client).is_some() {
-        sqlx::query_scalar(
-            "UPDATE clients SET last_result=last_result+1 WHERE id=$1 RETURNING last_result",
-        )
-        .bind(client)
-        .fetch_optional(&mut **tx)
-        .await?
-    } else {
-        None
-    };
     let updated = sqlx::query(
-        "UPDATE lookups SET state=$2,item_id=$3,error=$4,result=$5,finished_at=clock_timestamp()
+        "UPDATE lookups SET state=$2,item_id=$3,error=$4,finished_at=clock_timestamp()
          WHERE id=$1 AND state='pending'",
     )
     .bind(id)
     .bind(state)
     .bind(item)
     .bind(error)
-    .bind(result)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -1143,9 +1073,9 @@ async fn finish(tx: &mut Tx<'_>, id: Uuid, client: Uuid, end: End, notify: bool)
 /// Continue or end the lookups that wait for a source that has settled. It
 /// runs in the transaction that settles the source.
 pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
-    let waiting: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT l.id,coalesce(l.client_id,'00000000-0000-0000-0000-000000000000'::uuid) FROM lookup_sections w JOIN lookups l ON l.id=w.lookup_id
-         WHERE w.source_id=$1 AND l.state='pending' ORDER BY l.client_id,l.id FOR UPDATE OF l",
+    let waiting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT l.id FROM lookup_sections w JOIN lookups l ON l.id=w.lookup_id
+         WHERE w.source_id=$1 AND l.state='pending' ORDER BY l.id FOR UPDATE OF l",
     )
     .bind(source)
     .fetch_all(&mut **tx)
@@ -1183,11 +1113,8 @@ pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
     if matches!(state.as_str(), "waiting" | "running") {
         return Ok(());
     }
-    for (id, client) in waiting {
-        let asking = Asking {
-            actor: client,
-            queue: true,
-        };
+    for id in waiting {
+        let asking = Asking { queue: true };
         let search = key.kind.starts_with("search_");
         // What was just learned counts, however short it stays fresh.
         let next = match state.as_str() {
@@ -1212,11 +1139,11 @@ pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
         };
         match next {
             Step::Wait(source) => wait(tx, id, source).await?,
-            Step::End(end, _) => finish(tx, id, client, end, true).await?,
+            Step::End(end, _) => finish(tx, id, end).await?,
             // A pause is not a miss. Let the caller ask again.
             Step::Paused | Step::Full | Step::NeedsPlace => {
                 let end = End::Failed("service_unavailable".into());
-                finish(tx, id, client, end, true).await?;
+                finish(tx, id, end).await?;
             }
         }
     }
@@ -1224,20 +1151,13 @@ pub(crate) async fn settled(tx: &mut Tx<'_>, source: i32) -> Result<()> {
 }
 
 /// A receipt for a request that is not a lookup of its own.
-pub(crate) async fn receipt(
-    tx: &mut Tx<'_>,
-    actor: Uuid,
-    key: &SourceKey,
-    source: i32,
-) -> Result<Uuid> {
+pub(crate) async fn receipt(tx: &mut Tx<'_>, key: &SourceKey, source: i32) -> Result<Uuid> {
     let question = format!("source:{source}");
     let checksum = Sha256::digest(question.as_bytes()).to_vec();
-    if crate::clients::legacy(actor).is_none()
-        && let Some(shared) = pending(tx, &checksum).await?
-    {
+    if let Some(shared) = pending(tx, &checksum).await? {
         return Ok(shared);
     }
-    let id = id_for(actor, question.as_bytes());
+    let id = Uuid::new_v4();
     let section = key.kind.trim_start_matches("search_");
     let kind = match items::kind(section) {
         "track_video" | "isrc" => "song",
@@ -1246,12 +1166,9 @@ pub(crate) async fn receipt(
         kind => kind,
     };
     sqlx::query(
-        "INSERT INTO lookups(id,client_id,kind,checksum,state) VALUES($1,$2,$3::item_kind,$4,'pending')
-         ON CONFLICT(id) DO UPDATE SET state='pending',finished_at=NULL,error=NULL,result=NULL,
-            item_id=NULL,created_at=now()",
+        "INSERT INTO lookups(id,kind,checksum,state) VALUES($1,$2::item_kind,$3,'pending')",
     )
     .bind(id)
-    .bind(crate::clients::legacy(actor))
     .bind(kind)
     .bind(checksum)
     .execute(&mut **tx)
@@ -1263,7 +1180,6 @@ pub(crate) async fn receipt(
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
-    result: Option<i64>,
     state: String,
     error: Option<String>,
     entity: Option<Uuid>,
@@ -1385,10 +1301,10 @@ async fn candidates(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Hit>> {
     Ok(hits)
 }
 
-const ROW: &str = "SELECT l.id,l.result,l.state,l.error,i.uuid AS entity
+const ROW: &str = "SELECT l.id,l.state,l.error,i.uuid AS entity
     FROM lookups l LEFT JOIN items i ON i.id=l.item_id";
 
-pub async fn status(pool: &PgPool, _actor: Uuid, id: Uuid) -> Result<Option<LookupResult>> {
+pub async fn status(pool: &PgPool, id: Uuid) -> Result<Option<LookupResult>> {
     let mut conn = pool.acquire().await?;
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{ROW} WHERE l.id=$1")))
         .bind(id)
@@ -1398,50 +1314,6 @@ pub async fn status(pool: &PgPool, _actor: Uuid, id: Uuid) -> Result<Option<Look
         Some(row) => Ok(Some(result(&mut conn, row).await?)),
         None => Ok(None),
     }
-}
-
-/// The client's finished lookups after a cursor. Its stream is its own ID.
-pub async fn page(pool: &PgPool, client: Uuid, cursor: &Cursor) -> Result<Option<CompletionPage>> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .await?;
-    let (head, floor): (i64, i64) = sqlx::query_as(
-        "SELECT c.last_result,coalesce((SELECT min(result)-1 FROM lookups l
-            WHERE l.client_id=c.id AND l.result IS NOT NULL),c.last_result)
-         FROM clients c WHERE c.id=$1",
-    )
-    .bind(client)
-    .fetch_one(&mut *tx)
-    .await?;
-    let after = cursor.after.unwrap_or_default();
-    let start = match cursor.stream_id {
-        None if after == 0 => floor,
-        Some(id) if id == client && (floor..=head).contains(&after) => after,
-        _ => return Ok(None),
-    };
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{ROW} WHERE l.client_id=$1 AND l.result>$2 ORDER BY l.result LIMIT $3"
-    )))
-    .bind(client)
-    .bind(start)
-    .bind(cursor.page_size())
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut completions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let seq = row.result.unwrap_or_default();
-        completions.push(Completion {
-            seq,
-            result: result(&mut tx, row).await?,
-        });
-    }
-    tx.commit().await?;
-    Ok(Some(CompletionPage {
-        stream_id: client,
-        head,
-        next: completions.last().map_or(start, |c| c.seq),
-        completions,
-    }))
 }
 
 /// Continue lookups that a stopped worker left, and give up on old ones.
@@ -1461,32 +1333,31 @@ pub(crate) async fn expire(pool: &PgPool) -> Result<()> {
         settled(&mut tx, source).await?;
         tx.commit().await?;
     }
-    let old: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id,coalesce(client_id,'00000000-0000-0000-0000-000000000000'::uuid) FROM lookups l WHERE state='pending' AND created_at<now()-interval '1 hour'
+    let old: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM lookups l WHERE state='pending' AND created_at<now()-interval '1 hour'
            -- The line of a slow store can be some hours long.
            AND (created_at<now()-interval '12 hours' OR NOT EXISTS(
                SELECT FROM lookup_sections w JOIN sources s ON s.id=w.source_id
                JOIN providers p ON p.provider=s.provider
                WHERE w.lookup_id=l.id AND s.state IN ('waiting','running') AND p.interval_ms>=2000))
-         ORDER BY client_id,id LIMIT 100",
+         ORDER BY id LIMIT 100",
     )
     .fetch_all(pool)
     .await?;
-    for (id, client) in old {
+    for id in old {
         let mut tx = pool.begin().await?;
-        finish(&mut tx, id, client, End::Failed("expired".into()), true).await?;
+        finish(&mut tx, id, End::Failed("expired".into())).await?;
         tx.commit().await?;
     }
     Ok(())
 }
 
-/// Drop what has served: results after 30 days, changes after 90, and searches
+/// Drop what has served: results after one day, changes after 90, and searches
 /// that nobody repeated.
 pub(crate) async fn cleanup(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "DELETE FROM lookups WHERE id IN (SELECT id FROM lookups
-         WHERE finished_at<now()-interval '30 days'
-            OR (client_id IS NULL AND finished_at<now()-interval '24 hours') ORDER BY finished_at LIMIT 1000
+         WHERE finished_at<now()-interval '24 hours' ORDER BY finished_at LIMIT 1000
          FOR UPDATE SKIP LOCKED)",
     )
     .execute(pool)

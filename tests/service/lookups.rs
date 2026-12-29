@@ -17,7 +17,6 @@ async fn a_lookup_finds_offers_or_misses() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "lookups"]).await;
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title,disambiguation) VALUES
              ('{ADA}','artist','Ada',NULL),
@@ -35,14 +34,13 @@ async fn a_lookup_finds_offers_or_misses() {
         if let Some(choice) = choice {
             body["entity_id"] = choice.clone();
         }
-        api.post(&token, "/v1/lookups", &body, 200).await
+        api.post("/v1/lookups", &body, 200).await
     };
 
     let known = ask(json!({"kind":"artist","ids":{"musicbrainz":ADA}}), None).await;
     assert_eq!(known["state"], "ready", "{known}");
     let record = api
-        .authenticated(
-            &token,
+        .read_json(
             &format!("/v1/catalog/{}", known["entity_id"].as_str().unwrap()),
             200,
         )
@@ -82,7 +80,6 @@ async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "links"]).await;
     let release = "00000000-0000-4000-8000-0000000000c1";
     db.sql(&format!(
         "INSERT INTO artist_credits(id) VALUES (1000000);
@@ -109,8 +106,7 @@ async fn a_credit_names_a_musicbrainz_artist_by_its_mbid() {
     let running = service.start("serve").await;
     let page = running
         .api()
-        .authenticated(
-            &token,
+        .read_json(
             &format!("/v1/catalog/{release}/links?relation=artist_credit"),
             200,
         )
@@ -141,7 +137,6 @@ async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "guests"]).await;
     // Ada sang with the first Alex. The second one only shares an unused credit
     // with her, and one that a shop made.
     db.sql(&format!(
@@ -169,7 +164,7 @@ async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
     let api = running.api();
     let ask = async |artist: &str, name: &str| {
         let path = format!("/v1/artists/{artist}/guests?name={name}");
-        api.authenticated(&token, &path, 200).await["guests"].clone()
+        api.read_json(&path, 200).await["guests"].clone()
     };
     assert_eq!(ask(ADA, "alex").await, json!([FIRST_ALEX]));
     assert_eq!(
@@ -179,8 +174,7 @@ async fn a_shared_credit_says_which_artist_of_a_name_is_the_guest() {
     );
     assert_eq!(ask(ADA, "Nobody").await, json!([]));
     assert_eq!(ask(SECOND_ALEX, "Alex").await, json!([]));
-    api.authenticated(
-        &token,
+    api.read_json(
         "/v1/artists/00000000-0000-4000-8000-0000000000ff/guests?name=Alex",
         404,
     )
@@ -225,13 +219,8 @@ async fn receipt_ids_are_enough_to_read_results() {
     let answers = post("/v1/exchange", json!({"receipts":[id,Uuid::new_v4()]}), 200).await;
     assert_eq!(answers["receipts"][0]["result"]["state"], "pending");
     assert_eq!(answers["receipts"][1]["status"], 404);
-    assert_eq!(db.sql("SELECT count(*) FROM clients").await.trim(), "0");
-    assert_eq!(
-        db.sql("SELECT count(*) FROM lookups WHERE client_id IS NULL")
-            .await
-            .trim(),
-        "1"
-    );
+    assert_eq!(db.sql("SELECT count(*) FROM information_schema.columns WHERE table_schema='heya' AND (table_name='clients' OR column_name='client_id')").await.trim(), "0");
+    assert_eq!(db.sql("SELECT count(*) FROM lookups").await.trim(), "1");
     db.sql("UPDATE lookups SET state='no_match',finished_at=now()")
         .await;
     assert_eq!(

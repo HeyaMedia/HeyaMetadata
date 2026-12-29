@@ -199,7 +199,7 @@ pub(crate) async fn forget() {
 
 /// Open lookups: total pending across the service, and those queued by this
 /// caller's network address in memory.
-pub(crate) async fn open(conn: &mut PgConnection, _caller: Uuid) -> sqlx::Result<(i64, i64)> {
+pub(crate) async fn open(conn: &mut PgConnection) -> sqlx::Result<(i64, i64)> {
     // Fetch only public queue state. Even a database statement log must
     // never contain a list of the questions from one address.
     let waiting: Vec<(Uuid, bool)> = sqlx::query_as(
@@ -237,8 +237,8 @@ pub(crate) fn full((all, own): (i64, i64)) -> bool {
 }
 
 /// The queue places this caller's lookups use and may use.
-pub(crate) async fn queue(pool: &PgPool, _caller: Uuid) -> anyhow::Result<(u32, u32)> {
-    let (all, own) = open(&mut *pool.acquire().await?, _caller).await?;
+pub(crate) async fn queue(pool: &PgPool) -> anyhow::Result<(u32, u32)> {
+    let (all, own) = open(&mut *pool.acquire().await?).await?;
     let room = (CLIENT_QUEUE - own)
         .min((ALL_QUEUE - all).max(CLIENT_LEAST - own))
         .max(0);

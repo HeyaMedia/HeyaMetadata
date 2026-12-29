@@ -99,19 +99,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(reach::routes())
         .merge(concerts::routes())
         .merge(facts::routes())
-        .finish_api_with(&mut spec, |api| {
-            api.security_scheme(
-                "serverToken",
-                aide::openapi::SecurityScheme::Http {
-                    scheme: "bearer".into(),
-                    bearer_format: None,
-                    description: Some(
-                        "Only older clients reading their completion feed need a token.".into(),
-                    ),
-                    extensions: Default::default(),
-                },
-            )
-        });
+        .finish_api(&mut spec);
     contract::describe(&mut spec);
     (router, spec)
 }

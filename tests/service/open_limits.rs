@@ -25,7 +25,6 @@ async fn an_address_without_a_token_may_make_only_so_many_documents() {
     service.settings.insert("HEYA_DATA_DIR", data.clone());
     service.settings.insert("HEYA_METADATA_DATA_DIR", data);
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "media server"]).await;
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title) VALUES ('{ADA}','artist','Ada'),('{BEA}','artist','Bea');
          INSERT INTO musicbrainz_records(item_id,sequence) SELECT id,1 FROM items;"
@@ -71,22 +70,9 @@ async fn an_address_without_a_token_may_make_only_so_many_documents() {
     assert_eq!(forged.status(), 429);
     assert_eq!(forged.headers()[header::CACHE_CONTROL], "private, no-store");
 
-    // A media server with a token is not one of the strangers, a made-up
-    // token is.
-    let with = async |token: &str| {
-        api.request(Method::GET, &unmade(), Some(token))
-            .header("x-forwarded-for", "203.0.113.7")
-            .send()
-            .await
-            .unwrap()
-    };
-    let own = with(token.trim()).await;
-    assert_eq!(own.status(), 404);
-    assert_eq!(own.headers()[header::CACHE_CONTROL], "private, no-store");
-    assert_eq!(with("heya_made_up").await.status(), 429);
-    // A private answer to a token is stored nowhere either.
+    // A private answer is stored nowhere.
     let private = api
-        .request(Method::GET, "/v1/limits", Some(token.trim()))
+        .request(Method::GET, "/v1/limits", None)
         .send()
         .await
         .unwrap();

@@ -256,7 +256,7 @@ pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchStat
         return Ok(EditionsSearchState::Done);
     };
     let key = store_search::edition_search(&title, &artist)?;
-    match movies::admit(pool, Uuid::nil(), &key, None, false).await? {
+    match movies::admit(pool, crate::movies::Ticket::Internal, &key, None, false).await? {
         Admission::Pending(_) => return Ok(EditionsSearchState::Pending),
         Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
         Admission::Fresh => {}
@@ -273,7 +273,7 @@ pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchStat
     let found = choices.iter().filter_map(|c| c.ids.get("deezer"));
     for id in found.take(SEARCH_READS) {
         let record = store_search::album_record(id);
-        match movies::admit(pool, Uuid::nil(), &record, None, false).await? {
+        match movies::admit(pool, crate::movies::Ticket::Internal, &record, None, false).await? {
             Admission::Pending(_) => state = EditionsSearchState::Pending,
             Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
             _ => {}

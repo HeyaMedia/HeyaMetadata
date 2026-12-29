@@ -1,6 +1,6 @@
 use super::{
     ApiError, Problem,
-    shared::{self, Actor, Reader},
+    shared::{self, Reader},
 };
 use crate::catalog::{
     self,
@@ -312,12 +312,11 @@ fn reply(d: Decision) -> Result<Response, ApiError> {
 }
 
 async fn discover(
-    Actor(actor): Actor,
     State(pool): State<PgPool>,
     Json(d): Json<Discovery>,
 ) -> Result<Response, ApiError> {
     reply(
-        lookup::discover(&pool, actor, &d)
+        lookup::discover(&pool, crate::movies::Ticket::Receipt, &d)
             .await
             .map_err(ApiError::unavailable)?,
     )
@@ -403,9 +402,14 @@ pub(super) async fn find(
             year: q.year,
             language: lookup::locale(Some(lang)).unwrap_or("en-US"),
         };
-        let progress = found::outside(pool, reader.actor, &ask, Duration::from_secs(3))
-            .await
-            .map_err(ApiError::unavailable)?;
+        let progress = found::outside(
+            pool,
+            crate::movies::Ticket::Receipt,
+            &ask,
+            Duration::from_secs(3),
+        )
+        .await
+        .map_err(ApiError::unavailable)?;
         state = match progress {
             Progress::Complete => "complete",
             Progress::Running => "running",
@@ -429,7 +433,7 @@ async fn detail(
     if !may_read(&pool, &reader, p.id).await? {
         return Err(absent());
     }
-    let found = catalog::access::detail(&pool, reader.actor, p.id, lang, top)
+    let found = catalog::access::detail(&pool, crate::movies::Ticket::Receipt, p.id, lang, top)
         .await
         .map_err(ApiError::unavailable)?;
     let item = match found {
@@ -478,9 +482,6 @@ async fn detail(
 /// Whether a read may go on. That of a record which is only a name so far asks
 /// a provider for the rest.
 pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result<bool, ApiError> {
-    if crate::clients::legacy(reader.actor).is_some() {
-        return Ok(true);
-    }
     let found = catalog::access::find(pool, id, false)
         .await
         .map_err(ApiError::unavailable)?;
@@ -488,7 +489,6 @@ pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result
 }
 
 async fn bulk(
-    reader: Reader,
     State(pool): State<PgPool>,
     Json(input): Json<heya_metadata_api::CatalogBulk>,
 ) -> Result<Json<heya_metadata_api::CatalogBulkPage>, ApiError> {
@@ -502,7 +502,7 @@ async fn bulk(
         .await
         .map_err(ApiError::unavailable)?;
     if let Some(roots) = roots {
-        lookup::enqueue_missing(&pool, reader.actor, &roots, &mut page)
+        lookup::enqueue_missing(&pool, crate::movies::Ticket::Receipt, &roots, &mut page)
             .await
             .map_err(ApiError::unavailable)?;
     }
@@ -687,7 +687,6 @@ async fn sources(
     }))
 }
 async fn ensure(
-    Actor(actor): Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
     Query(opts): Query<EnsureOptions>,
@@ -695,7 +694,7 @@ async fn ensure(
     reply(
         lookup::ensure_section(
             &pool,
-            actor,
+            crate::movies::Ticket::Receipt,
             p.id,
             lookup::locale(opts.language.as_deref()).ok_or_else(invalid)?,
             opts.section.as_deref().unwrap_or("detail"),
@@ -707,12 +706,11 @@ async fn ensure(
 }
 
 async fn select(
-    Actor(actor): Actor,
     State(pool): State<PgPool>,
     Json(input): Json<Selection>,
 ) -> Result<Response, ApiError> {
     reply(
-        lookup::select(&pool, actor, input.candidate)
+        lookup::select(&pool, crate::movies::Ticket::Receipt, input.candidate)
             .await
             .map_err(ApiError::unavailable)?,
     )
@@ -721,12 +719,16 @@ async fn select(
 /// True if a link has a placement that agrees with every given filter.
 /// A release that something only mentioned has no tracks until it is read. A
 /// request for its tracks queues that read, at its provider's pace.
-async fn read_release(pool: &PgPool, actor: Uuid, id: Uuid) -> anyhow::Result<()> {
+async fn read_release(
+    pool: &PgPool,
+    ticket: crate::movies::Ticket,
+    id: Uuid,
+) -> anyhow::Result<()> {
     if let Some(item) = lookup::find(pool, id).await?
         && item.kind == "release"
         && !item.published
     {
-        lookup::select(pool, actor, id).await?;
+        lookup::select(pool, ticket, id).await?;
     }
     Ok(())
 }
@@ -764,7 +766,7 @@ async fn links(
     let unread = tracks && offset == 0 && links.is_empty();
     if unread
         && may_read(&pool, &reader, p.id).await?
-        && let Err(error) = read_release(&pool, reader.actor, p.id).await
+        && let Err(error) = read_release(&pool, crate::movies::Ticket::Receipt, p.id).await
     {
         tracing::warn!(id=%p.id, %error, "could not queue the read of a release");
     }
@@ -834,7 +836,6 @@ async fn barcode_releases(
 }
 
 async fn search_editions(
-    _: Actor,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
 ) -> Result<Json<EditionsSearch>, ApiError> {

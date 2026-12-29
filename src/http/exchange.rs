@@ -1,4 +1,4 @@
-//! Many questions of one installation in one request. A media server that
+//! Many questions in one request. A media server that
 //! matches a library asks for thousands of items, and one trip for each of
 //! them costs both sides more than the answers do.
 use super::{
@@ -100,7 +100,6 @@ async fn exchange(
     {
         return Err(catalog::invalid());
     }
-    let actor = reader.actor;
     let languages: Vec<String> = input
         .lookups
         .iter()
@@ -120,11 +119,11 @@ async fn exchange(
     let sought = input.store_searches.len();
     let (lookups, receipts, searches, records, found_editions, store_searches) = tokio::join!(
         stream::iter(input.lookups)
-            .map(|ask| submit(&pool, actor, ask))
+            .map(|ask| submit(&pool, ask))
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         stream::iter(input.receipts)
-            .map(|id| receipt(&pool, actor, id))
+            .map(|id| receipt(&pool, id))
             .buffered(AT_ONCE)
             .collect::<Vec<_>>(),
         stream::iter(input.searches)
@@ -207,7 +206,7 @@ async fn exchange(
     if !queued {
         return Ok(Json(page).into_response());
     }
-    let room = crate::limits::queue(&pool, actor).await;
+    let room = crate::limits::queue(&pool).await;
     Ok(lookups::with_queue(room, Ok(Json(page).into_response())))
 }
 
@@ -229,14 +228,14 @@ fn result(result: LookupResult) -> LookupAnswer {
     }
 }
 
-async fn submit(pool: &PgPool, actor: Uuid, ask: ExchangeLookup) -> LookupAnswer {
+async fn submit(pool: &PgPool, ask: ExchangeLookup) -> LookupAnswer {
     let refused = |status, code: &str| LookupAnswer {
         status,
         code: Some(code.to_owned()),
         result: None,
         document: None,
     };
-    match flows::submit(pool, actor, ask.lookup, !ask.known_only).await {
+    match flows::submit(pool, ask.lookup, !ask.known_only).await {
         Ok(Submission::Result(found)) => result(found),
         Ok(Submission::Invalid) => refused(400, "invalid_parameters"),
         Ok(Submission::Conflict) => refused(409, "idempotency_conflict"),
@@ -256,8 +255,8 @@ async fn submit(pool: &PgPool, actor: Uuid, ask: ExchangeLookup) -> LookupAnswer
     }
 }
 
-async fn receipt(pool: &PgPool, actor: Uuid, id: Uuid) -> LookupAnswer {
-    match flows::status(pool, actor, id).await {
+async fn receipt(pool: &PgPool, id: Uuid) -> LookupAnswer {
+    match flows::status(pool, id).await {
         Ok(Some(found)) => LookupAnswer {
             status: 200,
             ..result(found)
@@ -439,7 +438,7 @@ async fn single(
     if !catalog::may_read(pool, reader, ask.id).await? {
         return Ok(answer(404, Some("not_cached"), None));
     }
-    let detail = access::detail(pool, reader.actor, ask.id, lang, false)
+    let detail = access::detail(pool, crate::movies::Ticket::Receipt, ask.id, lang, false)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(match detail {
@@ -475,29 +474,8 @@ impl<S: Sync> FromRequestParts<S> for Peer {
     }
 }
 
-/// Documents that callers without a token have in the making at once. The
-/// rest of the places stay free for media servers, which have one.
+/// Bound concurrent document creation without giving callers identities.
 static STRANGERS: Semaphore = Semaphore::const_new(8);
-
-/// A caller that is neither the operator nor a client with a token.
-async fn stranger(pool: &PgPool, headers: &HeaderMap) -> Result<bool, ApiError> {
-    if crate::http::browse::operator() {
-        return Ok(false);
-    }
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
-    // Anybody can make up an identity.
-    let Some((_, token)) = token.filter(|(_, token)| !crate::clients::own_identity(token)) else {
-        return Ok(true);
-    };
-    Ok(crate::clients::identify(pool, token)
-        .await
-        .map_err(ApiError::unavailable)?
-        .is_none())
-}
 
 /// One of the strangers' turns to have something made. None after a wait that
 /// is too long: they queue up behind each other.
@@ -547,7 +525,7 @@ async fn current(
     // stranger takes a turn for that, and it counts as a making when the
     // document is not there either. Its making at the address that this leads
     // to counts once more.
-    let asks = !documents::planned(path.id).await && stranger(&pool, &headers).await?;
+    let asks = !documents::planned(path.id).await && !crate::http::browse::operator();
     let _turn = if asks {
         let Some(turn) = turn().await? else {
             return Ok(too_many_documents());
@@ -595,7 +573,7 @@ async fn document(
         version: path.version,
     };
     // A document that exists is never held back, only the making of one.
-    let asks = !documents::made(&address).await && stranger(&pool, &headers).await?;
+    let asks = !documents::made(&address).await && !crate::http::browse::operator();
     if asks && !crate::http::browse::stranger_may_make(&headers, peer) {
         return Ok(too_many_documents());
     }

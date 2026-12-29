@@ -90,7 +90,7 @@ pub(super) async fn request(
     let track = resolve(&pool, parent, id).await?;
     let key = SourceKey::new("deezer", "album_preview", &track.album, "und");
     Ok(
-        match movies::admit(&pool, Uuid::nil(), &key, None, false)
+        match movies::admit(&pool, crate::movies::Ticket::Internal, &key, None, false)
             .await
             .map_err(ApiError::unavailable)?
         {

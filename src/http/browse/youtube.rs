@@ -72,9 +72,15 @@ pub(super) async fn request(
 ) -> Result<Json<Match>, ApiError> {
     let key = checked(&pool, parent, id).await?;
     Ok(
-        match movies::admit(&pool, Uuid::nil(), &key, Some(id), false)
-            .await
-            .map_err(ApiError::unavailable)?
+        match movies::admit(
+            &pool,
+            crate::movies::Ticket::Internal,
+            &key,
+            Some(id),
+            false,
+        )
+        .await
+        .map_err(ApiError::unavailable)?
         {
             Admission::Fresh | Admission::Failed => return read(&pool, &key).await,
             Admission::Pending(_) => state("pending"),

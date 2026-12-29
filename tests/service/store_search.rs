@@ -76,7 +76,6 @@ async fn the_stores_answer_what_musicbrainz_does_not_know() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "scanner"]).await;
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title) VALUES
              ('{ARTIST}','artist','Store Artist'), ('{KNOWN}','song','Beta');
@@ -100,7 +99,7 @@ async fn the_stores_answer_what_musicbrainz_does_not_know() {
             "hints":{"artist":"Store Artist","duration_ms":200_000}}});
         let first = api
             .send(
-                api.request(reqwest::Method::POST, "/v1/lookups", Some(&token))
+                api.request(reqwest::Method::POST, "/v1/lookups", None)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body.to_string()),
                 if title == "Beta" { 200 } else { 202 },
@@ -112,7 +111,7 @@ async fn the_stores_answer_what_musicbrainz_does_not_know() {
         }
         let path = format!("/v1/lookups/{}", first["request_id"].as_str().unwrap());
         eventually("the stores to answer", async || {
-            let row = api.authenticated(&token, &path, 200).await;
+            let row = api.read_json(&path, 200).await;
             (row["state"] != "pending").then_some(row)
         })
         .await
@@ -121,7 +120,7 @@ async fn the_stores_answer_what_musicbrainz_does_not_know() {
         assert_eq!(outcome["state"], "ready", "{outcome}");
         let id = outcome["entity_id"].as_str().unwrap();
         let path = format!("/v1/catalog/{id}");
-        api.authenticated(&token, &path, 200).await["record"]["ids"].take()
+        api.read_json(&path, 200).await["record"]["ids"].take()
     };
     let asked = || ["/search/track", "/search"].map(|path| stub.count(path));
 

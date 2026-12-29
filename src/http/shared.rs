@@ -1,6 +1,5 @@
 //! HTTP behaviour shared by the catalog and legacy movie routes.
 use super::{ApiError, Problem};
-use crate::clients;
 use aide::OperationInput;
 use axum::{
     Json,
@@ -14,18 +13,6 @@ use sqlx::PgPool;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
-pub(super) fn legacy<'a>(
-    tag: &'static str,
-    op: aide::transform::TransformOperation<'a>,
-) -> aide::transform::TransformOperation<'a> {
-    op.tag(tag)
-        .security_requirement("serverToken")
-        .response::<400, Json<Problem>>()
-        .response::<401, Json<Problem>>()
-        .response::<404, Json<Problem>>()
-        .response::<503, Json<Problem>>()
-}
-
 /// A read for everybody. It takes no token.
 pub(super) fn open<'a>(
     tag: &'static str,
@@ -38,36 +25,18 @@ pub(super) fn open<'a>(
         .response::<503, Json<Problem>>()
 }
 
-/// The token of a request, if it has one.
-fn token(headers: &HeaderMap) -> Option<&str> {
-    let (scheme, token) = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then_some(token)
-}
-
 pub(super) struct Reader {
-    pub actor: Uuid,
     visitor: String,
 }
 impl OperationInput for Reader {}
 impl FromRequestParts<PgPool> for Reader {
     type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, ApiError> {
-        let actor = match token(&parts.headers) {
-            Some(token) => clients::identify(pool, token)
-                .await
-                .map_err(ApiError::unavailable)?,
-            None => None,
-        };
+    async fn from_request_parts(parts: &mut Parts, _pool: &PgPool) -> Result<Self, ApiError> {
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0.ip());
         Ok(Self {
-            actor: actor.unwrap_or(clients::ANONYMOUS),
             visitor: super::browse::caller(&parts.headers, peer),
         })
     }
@@ -76,25 +45,7 @@ impl Reader {
     /// Whether this read may ask a provider for what is missing. A caller
     /// without an identity may do as much as a visitor of the website.
     pub fn may_ask(&self, action: &'static str) -> bool {
-        clients::legacy(self.actor).is_some() || super::browse::visitor_may(&self.visitor, action)
-    }
-}
-
-/// The installation that asks for what belongs to it.
-pub(super) struct Actor(pub Uuid);
-impl OperationInput for Actor {}
-impl FromRequestParts<PgPool> for Actor {
-    type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, ApiError> {
-        let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token");
-        let Some(token) = token(&parts.headers) else {
-            return Ok(Self(clients::ANONYMOUS));
-        };
-        let client = clients::identify(pool, token)
-            .await
-            .map_err(ApiError::unavailable)?
-            .ok_or_else(unauthorized)?;
-        Ok(Self(client))
+        super::browse::visitor_may(&self.visitor, action)
     }
 }
 

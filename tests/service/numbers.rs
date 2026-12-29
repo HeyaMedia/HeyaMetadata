@@ -44,7 +44,6 @@ async fn numbers_from_the_files_lead_to_a_song() {
         .settings
         .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "scanner"]).await;
     db.sql(&format!(
         "INSERT INTO items(uuid,kind,title) VALUES
              ('{ARTIST}','artist','Store Artist'), ('{OTHER}','artist','Somebody Else'),
@@ -70,7 +69,7 @@ async fn numbers_from_the_files_lead_to_a_song() {
     let api = running.api();
     // An artist has the names in another script that releases use.
     let ask = json!({"ids": [ARTIST]});
-    let names = api.post(&token, "/v1/catalog/names", &ask, 200).await;
+    let names = api.post("/v1/catalog/names", &ask, 200).await;
     assert_eq!(
         names[0]["names"],
         json!([{"name": "ストア", "source": "release"}]),
@@ -86,7 +85,7 @@ async fn numbers_from_the_files_lead_to_a_song() {
         eventually("an answer", async || {
             let body = json!({"key":key,"sections":[],"evidence":evidence}).to_string();
             let request = api
-                .request(reqwest::Method::POST, "/v1/lookups", Some(&token))
+                .request(reqwest::Method::POST, "/v1/lookups", None)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
             let answer = request.send().await.unwrap().text().await.unwrap();
@@ -98,7 +97,7 @@ async fn numbers_from_the_files_lead_to_a_song() {
     let ids = async |outcome: Value| {
         assert_eq!(outcome["state"], "ready", "{outcome}");
         let path = format!("/v1/catalog/{}", outcome["entity_id"].as_str().unwrap());
-        api.authenticated(&token, &path, 200).await["record"]["ids"].take()
+        api.read_json(&path, 200).await["record"]["ids"].take()
     };
     let number = |id: u64| json!({"clue":{"deezer":id}});
     let code = |code: &str| json!({"isrc":code});

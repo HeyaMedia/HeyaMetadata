@@ -181,7 +181,6 @@ async fn scheduler_roles_and_refresh() {
         2
     );
 
-    let token = service.cli(&["client", "add", "scheduler"]).await;
     service.settings.extend([
         ("HEYA_METADATA_CRON", "true".into()),
         ("HEYA_METADATA_WORKER", "true".into()),
@@ -207,7 +206,7 @@ async fn scheduler_roles_and_refresh() {
     fixture.reply(77, 200, json!({"title": "Original"}));
     let discovery = api
         .send(
-            api.request(Method::POST, "/v1/discoveries", Some(&token))
+            api.request(Method::POST, "/v1/discoveries", None)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(json!({"kind": "movie", "ids": {"tmdb": "77"}}).to_string()),
             202,
@@ -218,7 +217,7 @@ async fn scheduler_roles_and_refresh() {
     let path = format!("/v1/requests/{}", discovery["request_id"].as_str().unwrap());
     eventually("fixture discovery", async || {
         let progress = api
-            .send(api.request(Method::GET, &path, Some(&token)), 200)
+            .send(api.request(Method::GET, &path, None), 200)
             .await
             .json();
         match progress["state"].as_str().unwrap() {
@@ -286,7 +285,6 @@ async fn a_running_season_is_read_again() {
     ] {
         service.cli(&["cron", "pause", task]).await;
     }
-    let token = service.cli(&["client", "add", "viewer"]).await;
     let server = service.start("serve").await;
     let worker = service.start("worker").await;
     let show = |id: u32, running: bool| {
@@ -312,7 +310,7 @@ async fn a_running_season_is_read_again() {
             &format!("/3/tv/{id}/season/1"),
             season(id, &[(1, "2031-01-01")]),
         );
-        server.api().discover(&token, "tv", &id.to_string()).await;
+        server.api().discover("tv", &id.to_string()).await;
     }
     // The record of a show asks for its seasons.
     let ready = "SELECT count(*) FROM sources WHERE section='season' AND state='ready'";

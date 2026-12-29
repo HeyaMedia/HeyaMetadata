@@ -1297,7 +1297,7 @@ async fn beyond(
         year: None,
         language: "en-US",
     };
-    let progress = found::outside(pool, Uuid::nil(), &ask, Duration::ZERO)
+    let progress = found::outside(pool, crate::movies::Ticket::Internal, &ask, Duration::ZERO)
         .await
         .map_err(ApiError::unavailable)?;
     changing();

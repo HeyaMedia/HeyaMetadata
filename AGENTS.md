@@ -21,7 +21,7 @@ These rules apply to people and AI agents who change the metadata service.
 
 - Never write tokens, keys or signed addresses to logs, fixtures or commits.
 - Accept no file paths, user names or listening history from a media server.
-- Do not count or show activity for single media servers.
+- Answer anonymously. Require no sign-up, token or server identity. Never keep a list or count of the servers that ask. Share turns and enforce limits by network address in memory only.
 
 ## Texts
 

@@ -227,12 +227,11 @@ echo "[GNUPG:] VALIDSIG $signer 2026-01-01 1 0 4 0 1 10 00 $signer"
 
 
 def paging(service):
-    token = service.cli("client", "add", "paging").strip()
     stub = Stub()
     with stub.serve() as origin:
         service.env.update(HEYA_METADATA_FIXTURE_ORIGIN=origin)
         with service.run("serve") as url, service.run("worker"):
-            api = Api(url, token)
+            api = Api(url)
             # Our copy holds every release group and edition, so nothing is
             # fetched in pages and MusicBrainz is never asked.
             record = api.get("/v1/catalog/" + uid(1000))["record"]

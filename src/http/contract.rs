@@ -236,7 +236,6 @@ fn document(path: &str, op: &mut Operation) {
                 | "discover"
                 | "catalogBatch"
                 | "catalogChanges"
-                | "lookupCompletions"
                 | "clientLimits"
         ) {
             responses.shift_remove(&StatusCode::Code(404));
@@ -322,13 +321,6 @@ fn document(path: &str, op: &mut Operation) {
                 json!(format!("/v1/catalog/{ID}?language=en-US")),
                 true,
             ),
-            401 => header(
-                res,
-                "WWW-Authenticate",
-                "Bearer authentication is required.",
-                json!("Bearer"),
-                true,
-            ),
             _ => {}
         }
         if id == "submitLookup" && matches!(n, 200 | 202 | 204 | 429) {
@@ -365,7 +357,6 @@ fn document(path: &str, op: &mut Operation) {
             304 => "The saved revision is unchanged. Freshness may have changed.",
             308 => "The identity was merged. Follow the local Location path.",
             400 => "Invalid parameters or JSON body.",
-            401 => "Missing, unknown or revoked token.",
             404 if id == "resolveCandidate" => "Candidate unknown or expired.",
             404 if id == "submitLookup" => "Candidate or selected catalog record is unavailable.",
             404 if matches!(id, "requestStatus" | "lookupStatus") => "Request unknown or expired.",
@@ -374,9 +365,6 @@ fn document(path: &str, op: &mut Operation) {
             }
             404 => "No saved record for this identifier and operation.",
             408 => "Request timed out.",
-            409 if id == "lookupCompletions" => {
-                "Private cursor invalid. Reconcile outstanding requests."
-            }
             409 if id == "submitLookup" => "The same key was used for different evidence.",
             409 if id == "catalogChanges" => {
                 "Stream changed or cursor is ahead. Reconcile cached IDs."
@@ -774,12 +762,11 @@ fn example(id: &str, status: u16) -> Option<Value> {
     if status >= 400 {
         let code = match status {
             400 => "invalid_parameters",
-            401 => "invalid_token",
             404 if matches!(id, "requestStatus" | "lookupStatus") => "request_not_found",
             404 if id == "submitLookup" => "candidate_not_found",
             404 => "not_cached",
             408 => "request_timeout",
-            409 if matches!(id, "catalogChanges" | "lookupCompletions") => "reset_cursor",
+            409 if id == "catalogChanges" => "reset_cursor",
             409 if id == "submitLookup" => "idempotency_conflict",
             409 => "operator_retry_required",
             410 => "retired",
@@ -841,9 +828,6 @@ fn example(id: &str, status: u16) -> Option<Value> {
         }
         "clientLimits" => {
             json!({"queue_open":12,"queue_limit":100,"requests_open":1,"request_limit":24})
-        }
-        "lookupCompletions" => {
-            json!({"stream_id":STREAM,"next":1,"head":1,"completions":[{"seq":1,"result":{"state":"ready","request_id":RECEIPT,"entity_id":ID}}]})
         }
         "recordingMatches" => {
             json!([{"id":ID,"title":"New Genesis","provider":"apple","duration_ms":226813,"confidence":80,"shared_isrc":false}])
@@ -1082,12 +1066,7 @@ mod tests {
             for op in methods.as_object().unwrap().values() {
                 let id = op["operationId"].as_str().unwrap();
                 assert!(operation_ids.insert(id), "{id}");
-                let token = serde_json::json!({"serverToken":[]});
-                if id == "lookupCompletions" {
-                    assert_eq!(op["security"], serde_json::json!([token]), "{id}");
-                } else {
-                    assert!(op["security"].is_null(), "{id}");
-                }
+                assert!(op["security"].is_null(), "{id}");
                 let params = op["parameters"].as_array();
                 assert_eq!(
                     params.is_some_and(|p| p.iter().any(|v| v["name"] == "section")),
@@ -1107,7 +1086,6 @@ mod tests {
                         "Discovery" => validate!(Discovery),
                         "Lookup" => validate!(Lookup),
                         "LookupResult" => validate!(LookupResult),
-                        "CompletionPage" => validate!(CompletionPage),
                         "Selection" => validate!(Selection),
                         "Batch" => validate!(Batch),
                         "CatalogBulk" => validate!(CatalogBulk),

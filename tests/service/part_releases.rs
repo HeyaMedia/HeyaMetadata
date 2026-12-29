@@ -102,7 +102,6 @@ async fn a_row_and_the_page_say_one_title() {
     let db = pg.database("metadata").await;
     let service = Service::metadata(db.url());
     service.cli(&["migrate"]).await;
-    let token = service.cli(&["client", "add", "rows"]).await;
     let release = "00000000-0000-4000-8000-000000000002";
     let artist = "00000000-0000-4000-8000-000000000003";
     db.sql(&format!(
@@ -121,16 +120,12 @@ async fn a_row_and_the_page_say_one_title() {
     let running = service.start("serve").await;
     let page = running
         .api()
-        .authenticated(&token, &format!("/v1/catalog/{release}"), 200)
+        .read_json(&format!("/v1/catalog/{release}"), 200)
         .await;
     assert_eq!(page["record"]["title"], "Tide (Deluxe)", "{page}");
     let rows = running
         .api()
-        .authenticated(
-            &token,
-            &format!("/v1/catalog/{artist}/links?relation=release"),
-            200,
-        )
+        .read_json(&format!("/v1/catalog/{artist}/links?relation=release"), 200)
         .await;
     assert_eq!(rows["links"][0]["title"], "Tide (Deluxe)", "{rows}");
 }
