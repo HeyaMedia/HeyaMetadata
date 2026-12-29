@@ -267,8 +267,7 @@ pub(crate) const LISTS_URL: &str =
 const LISTS_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 pub(crate) async fn download(url: &str) -> Result<Vec<u8>> {
-    let response = reqwest::Client::builder()
-        .no_proxy()
+    let response = crate::loopback::guard(reqwest::Client::builder().no_proxy())
         .user_agent("HeyaMetadata/0.1 (Anime Lists import)")
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

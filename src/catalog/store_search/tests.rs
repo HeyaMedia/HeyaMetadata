@@ -294,7 +294,9 @@ fn a_complete_search_quotes_and_escapes_its_fields() {
 
 #[test]
 fn a_search_sends_only_the_artist_and_title() {
-    let client = reqwest::Client::new();
+    let client = crate::loopback::guard(reqwest::Client::builder())
+        .build()
+        .unwrap();
     let url = |provider: &str| {
         let key = key(
             provider,

@@ -133,7 +133,8 @@ def guards(paths):
 def test(program, chosen):
     if not chosen:
         return
-    out = run(program, "--include-ignored", "--test-threads=6", "--exact", *sorted(chosen))
+    threads = os.environ.get("RUST_TEST_THREADS", "12")
+    out = run(program, "--include-ignored", f"--test-threads={threads}", "--exact", *sorted(chosen))
     ran = re.search(r"^test result: ok\. (\d+) passed", out, re.M)
     if not ran or int(ran[1]) != len(chosen):
         raise ValueError(f"{program} did not run all {len(chosen)} selected tests")
@@ -199,7 +200,7 @@ def main():
     args = parser.parse_args()
     os.chdir(ROOT)
     os.nice(max(0, 10 - os.nice(0)))
-    os.environ.update(CARGO_BUILD_JOBS="4", RUST_TEST_THREADS="6")
+    os.environ["HEYA_TEST_LOOPBACK"] = "1"
     start = time.monotonic()
     paths = changes()
     if not args.list:
@@ -214,7 +215,7 @@ def main():
             raise ValueError("Record from a clean checkout.")
         if args.record:
             run("cargo", "affected", "collect", "--", "--locked", "-p", "heya-metadata",
-                "--test", "service", "--run-ignored", "all", "--test-threads", "6",
+                "--test", "service", "--run-ignored", "all",
                 "--no-fail-fast", "-E", "not test(/^opt_in::/)")
         publish(args.publish or ROOT / "target/affected/coverage.db", MAP, service)
         print(f"Recorded {len(service)} service tests in {MAP} ({MAP.stat().st_size} bytes)")

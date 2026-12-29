@@ -129,7 +129,7 @@ pub(crate) async fn follow() {
         }
     }
     let Some(source) = source() else { return };
-    let client = match reqwest::Client::builder()
+    let client = match crate::loopback::guard(reqwest::Client::builder())
         .user_agent("heya-metadata")
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

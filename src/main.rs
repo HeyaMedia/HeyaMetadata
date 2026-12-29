@@ -8,6 +8,8 @@ mod items;
 mod jobs;
 mod lead;
 mod limits;
+#[path = "../crates/client/src/loopback.rs"]
+mod loopback;
 mod movies;
 mod musicbrainz;
 mod redact;

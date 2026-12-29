@@ -70,8 +70,7 @@ impl Provider {
         } else {
             "https://api.themoviedb.org".to_owned()
         };
-        let client = Client::builder()
-            .no_proxy()
+        let client = crate::loopback::guard(Client::builder().no_proxy())
             .user_agent(concat!(
                 "HeyaMetadata/",
                 env!("CARGO_PKG_VERSION"),

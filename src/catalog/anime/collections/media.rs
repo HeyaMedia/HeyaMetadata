@@ -363,8 +363,7 @@ pub(super) async fn read(
     seeds: &BTreeSet<i64>,
 ) -> Result<(BTreeMap<i64, Media>, bool)> {
     let mut kept = kept(pool).await?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let client = crate::loopback::guard(reqwest::Client::builder().no_proxy())
         .user_agent(concat!(
             "HeyaMetadata/",
             env!("CARGO_PKG_VERSION"),

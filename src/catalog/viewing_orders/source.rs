@@ -82,8 +82,7 @@ async fn get(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
 
 /// Read the packs, unless they have not changed since the commit `known`.
 pub async fn download(known: Option<&str>) -> Result<Option<Packs>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let client = crate::loopback::guard(reqwest::Client::builder().no_proxy())
         .user_agent(CLIENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))

@@ -50,7 +50,7 @@ pub(crate) async fn sync(pool: &PgPool) -> Result<i64> {
     if paused != Some(false) {
         return Ok(0);
     }
-    let response = reqwest::Client::builder()
+    let response = crate::loopback::guard(reqwest::Client::builder())
         .user_agent(concat!("HeyaMetadata/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

@@ -46,6 +46,12 @@ async fn capture(command: &mut AsyncCommand, limit: Duration) -> Output {
 }
 
 fn text(output: Output, operation: &str, succeeded: bool) -> String {
+    assert_ne!(
+        output.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         output.status.success(),
         succeeded,
@@ -324,6 +330,7 @@ impl Service {
         }
         command
             .env("RUST_LOG", "info")
+            .env("HEYA_TEST_LOOPBACK", "1")
             // No test asks GitHub.
             .env("HEYA_METADATA_RELEASES", "off")
             .env("HEYA_DATA_DIR", data)
@@ -385,6 +392,11 @@ impl Service {
             .stderr(log);
         if role == "serve" {
             command.args(["--listen", "127.0.0.1:0"]);
+        }
+        // Even an empty queue starts the public news and music feeds. A lock
+        // or queue test supplies no providers, so give it an empty fixture.
+        if role == "worker" && !self.settings.contains_key("HEYA_METADATA_FIXTURE_ORIGIN") {
+            command.env("HEYA_METADATA_FIXTURE_ORIGIN", "http://127.0.0.1:1");
         }
         let child = command.spawn().expect("start service role");
         let mut running = RunningService {
@@ -503,7 +515,15 @@ impl Drop for RunningService {
         drop(self.child.stdin.take());
         let began = std::time::Instant::now();
         while began.elapsed() < Duration::from_secs(3) {
-            if !matches!(self.child.try_wait(), Ok(None)) {
+            let status = self.child.try_wait();
+            if !matches!(status, Ok(None)) {
+                if matches!(status, Ok(Some(code)) if code.code() == Some(86)) {
+                    if std::thread::panicking() {
+                        eprintln!("{}", self.log());
+                        return;
+                    }
+                    panic!("{}", self.log());
+                }
                 if began.elapsed() >= Duration::from_secs(1) {
                     eprintln!("service stopped in {:?}", began.elapsed());
                 }

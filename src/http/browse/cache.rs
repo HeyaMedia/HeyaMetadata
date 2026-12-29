@@ -171,8 +171,7 @@ impl Cache {
                 "image fixtures require loopback"
             );
         }
-        let network = Client::builder()
-            .no_proxy()
+        let network = crate::loopback::guard(Client::builder().no_proxy())
             .user_agent(concat!("HeyaMetadata/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::custom(|a| {

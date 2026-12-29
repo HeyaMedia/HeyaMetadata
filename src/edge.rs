@@ -158,7 +158,7 @@ pub(crate) async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         stop.cancelled().await;
         return Ok(());
     };
-    let client = reqwest::Client::builder()
+    let client = crate::loopback::guard(reqwest::Client::builder())
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

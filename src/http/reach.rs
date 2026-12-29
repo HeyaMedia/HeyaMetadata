@@ -290,8 +290,7 @@ async fn knock_with_tls(to: SocketAddr, name: &str, secret: &[u8; 32]) -> bool {
     challenge[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     challenge[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     let talk = async {
-        let mut answer = reqwest::Client::builder()
-            .no_proxy()
+        let mut answer = crate::loopback::guard(reqwest::Client::builder().no_proxy())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .resolve(name, to)
@@ -344,9 +343,8 @@ async fn ask_own_address(v4: bool) -> Option<IpAddr> {
     } else {
         std::net::Ipv6Addr::UNSPECIFIED.into()
     };
-    let client = reqwest::Client::builder()
+    let client = crate::loopback::guard(reqwest::Client::builder().no_proxy())
         .local_address(from)
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(CONNECT)
         .build()
@@ -481,7 +479,7 @@ mod tests {
             let _ = stream.read(&mut [0; 1024]).await;
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
         });
-        assert!(!knock_with_tls(at, "heya.example.com", &SECRET).await);
+        assert!(!knock_with_tls(at, "localhost", &SECRET).await);
     }
 
     #[test]

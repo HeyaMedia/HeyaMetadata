@@ -42,9 +42,8 @@ impl Source {
         } else {
             None
         };
-        let client = Client::builder()
+        let client = crate::loopback::guard(Client::builder().no_proxy())
             .user_agent(concat!("HeyaMetadata/", env!("CARGO_PKG_VERSION")))
-            .no_proxy()
             .no_gzip()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

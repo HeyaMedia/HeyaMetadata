@@ -77,11 +77,10 @@ fn rows(bytes: &[u8]) -> Result<Vec<Row>> {
 }
 
 async fn download() -> Result<Vec<u8>> {
-    let response = reqwest::Client::builder()
+    let response = crate::loopback::guard(reqwest::Client::builder().no_proxy())
         .user_agent(crate::movies::ANIDB_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .no_proxy()
         .no_gzip()
         .timeout(Duration::from_secs(60))
         .build()?
