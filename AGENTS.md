@@ -1,6 +1,7 @@
 # Heya Metadata: rules for contributors
 
 These rules apply to people and AI agents who change the metadata service.
+If your change would break the shared build, follow [Worktrees and cleaning up](../AGENTS.md#worktrees-and-cleaning-up).
 
 ## Before you edit
 

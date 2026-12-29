@@ -38,8 +38,8 @@ setup: build
 	@docker compose up -d --wait
 	@$(METADATA) migrate
 
-# The launcher shares the combined target when this checkout is inside Heya.
-DEV_TARGET := $(if $(and $(wildcard ../backend/Cargo.toml),$(wildcard ../.cargo/config.toml)),$(abspath ../target),$(CURDIR)/target)
+# Use the same target as a normal Cargo invocation in this repository.
+DEV_TARGET = $(TARGET)
 
 metadata: dev
 metadata-once: build
