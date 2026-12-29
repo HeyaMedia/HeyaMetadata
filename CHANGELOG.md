@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.66 (2026-12-29)
+
 ### Changed
 
 - The service no longer keeps a list of servers or accepts server tokens. Upgrade Heya Server and HeyArr before migrating. Existing receipts still work by ID.
