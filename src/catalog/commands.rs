@@ -323,8 +323,14 @@ impl Catalog {
             }
             Action::Get { id } => {
                 use super::access::Detail;
-                match super::access::detail(pool, crate::movies::Ticket::Internal, id, lang, false)
-                    .await?
+                match super::access::detail(
+                    pool,
+                    || Some(crate::movies::Ticket::Internal),
+                    id,
+                    lang,
+                    false,
+                )
+                .await?
                 {
                     Detail::Saved(item) => json(&*item),
                     Detail::Lookup(decision) => json(&decision),

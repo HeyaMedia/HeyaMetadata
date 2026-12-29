@@ -15,13 +15,14 @@ pub enum Detail {
     Lookup(Decision),
     Retired(Option<Uuid>),
     Unknown,
+    Limited,
 }
 
 /// API and CLI detail reads can start one verified linked lookup. A browser
 /// uses the same reference on its protected POST after showing a preview.
 pub async fn detail(
     pool: &PgPool,
-    ticket: crate::movies::Ticket,
+    ticket: impl FnOnce() -> Option<crate::movies::Ticket>,
     requested: Uuid,
     lang: &str,
     top: bool,
@@ -46,8 +47,15 @@ pub async fn detail(
     // Seasons and episodes come whole with the answer for their series.
     if item.published {
         enrichment::on_read_item(pool, item.id);
-    } else if !matches!(item.kind.as_str(), "season" | "episode" | "collection") {
-        let decision = lookup::select(pool, ticket, requested).await?;
+    } else if !matches!(item.kind.as_str(), "season" | "episode" | "collection")
+        && let Some(key) = lookup::primary(&item.api_kind, &item.ids, "en-US")
+    {
+        // A linked name without a provider ID is already all we can give.
+        // Spend a turn only when there is a source to ask.
+        let Some(ticket) = ticket() else {
+            return Ok(Detail::Limited);
+        };
+        let decision = lookup::request(pool, ticket, &key, Some(requested), false).await?;
         if matches!(
             decision.state.as_str(),
             "pending" | "failed" | "full" | "paused"

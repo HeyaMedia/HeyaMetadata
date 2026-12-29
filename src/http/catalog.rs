@@ -430,10 +430,7 @@ async fn detail(
     let top = matches!(opts.view, Some(RecordView::Head));
     let view = if top { "&view=head" } else { "" };
     use catalog::access::Detail;
-    if !may_read(&pool, &reader, p.id).await? {
-        return Err(absent());
-    }
-    let found = catalog::access::detail(&pool, crate::movies::Ticket::Receipt, p.id, lang, top)
+    let found = catalog::access::detail(&pool, || reader.ticket(), p.id, lang, top)
         .await
         .map_err(ApiError::unavailable)?;
     let item = match found {
@@ -449,10 +446,8 @@ async fn detail(
                 .into_response());
         }
         Detail::Retired(None) => return Err(ApiError::new(StatusCode::GONE, "retired")),
-        // Nobody holds a receipt for this one. It is there when it is asked for
-        // again.
-        Detail::Lookup(d) if d.state == "pending" && d.request_id.is_none() => {
-            return Err(absent());
+        Detail::Limited => {
+            return Ok(([(header::RETRY_AFTER, "60")], super::too_many_requests()).into_response());
         }
         Detail::Lookup(d) => return reply(d),
         Detail::Unknown => return Err(absent()),
@@ -478,14 +473,6 @@ async fn detail(
         tag.insert_str(tag.len() - 1, "-head");
     }
     shared::conditional(headers, tag, item, fresh)
-}
-/// Whether a read may go on. That of a record which is only a name so far asks
-/// a provider for the rest.
-pub(super) async fn may_read(pool: &PgPool, reader: &Reader, id: Uuid) -> Result<bool, ApiError> {
-    let found = catalog::access::find(pool, id, false)
-        .await
-        .map_err(ApiError::unavailable)?;
-    Ok(found.is_none_or(|item| item.published) || reader.may_ask("queue"))
 }
 
 async fn bulk(
@@ -719,16 +706,14 @@ async fn select(
 /// True if a link has a placement that agrees with every given filter.
 /// A release that something only mentioned has no tracks until it is read. A
 /// request for its tracks queues that read, at its provider's pace.
-async fn read_release(
-    pool: &PgPool,
-    ticket: crate::movies::Ticket,
-    id: Uuid,
-) -> anyhow::Result<()> {
+async fn read_release(pool: &PgPool, reader: &Reader, id: Uuid) -> anyhow::Result<()> {
     if let Some(item) = lookup::find(pool, id).await?
         && item.kind == "release"
         && !item.published
+        && let Some(key) = lookup::primary(&item.api_kind, &item.ids, "en-US")
+        && let Some(ticket) = reader.ticket()
     {
-        lookup::select(pool, ticket, id).await?;
+        lookup::request(pool, ticket, &key, Some(item.uuid), false).await?;
     }
     Ok(())
 }
@@ -764,10 +749,7 @@ async fn links(
     links.truncate(limit as usize);
     let tracks = matches!(q.relation.as_deref(), Some("track" | "store_track"));
     let unread = tracks && offset == 0 && links.is_empty();
-    if unread
-        && may_read(&pool, &reader, p.id).await?
-        && let Err(error) = read_release(&pool, crate::movies::Ticket::Receipt, p.id).await
-    {
+    if unread && let Err(error) = read_release(&pool, &reader, p.id).await {
         tracing::warn!(id=%p.id, %error, "could not queue the read of a release");
     }
     let page = Json(LinkPage {

@@ -42,6 +42,11 @@ impl FromRequestParts<PgPool> for Reader {
     }
 }
 impl Reader {
+    pub fn ticket(&self) -> Option<crate::movies::Ticket> {
+        self.may_ask("queue")
+            .then_some(crate::movies::Ticket::Receipt)
+    }
+
     /// Whether this read may ask a provider for what is missing. A caller
     /// without an identity may do as much as a visitor of the website.
     pub fn may_ask(&self, action: &'static str) -> bool {

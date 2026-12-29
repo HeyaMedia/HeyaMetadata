@@ -203,11 +203,20 @@ async fn exchange(
         duration_ms = started.elapsed().as_millis() as u64,
         "exchange"
     );
+    // Keep successful answers in the batch. The delay applies only to
+    // records that were refused, just as on a single catalog read.
+    let limited = page.records.iter().any(|r| r.status == 429);
+    let mut response = Json(page).into_response();
+    if limited {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    }
     if !queued {
-        return Ok(Json(page).into_response());
+        return Ok(response);
     }
     let room = crate::limits::queue(&pool).await;
-    Ok(lookups::with_queue(room, Ok(Json(page).into_response())))
+    Ok(lookups::with_queue(room, Ok(response)))
 }
 
 fn failed(error: &ApiError) -> (u16, Option<String>) {
@@ -435,10 +444,7 @@ async fn single(
             None => answer(404, Some("not_cached"), None),
         });
     }
-    if !catalog::may_read(pool, reader, ask.id).await? {
-        return Ok(answer(404, Some("not_cached"), None));
-    }
-    let detail = access::detail(pool, crate::movies::Ticket::Receipt, ask.id, lang, false)
+    let detail = access::detail(pool, || reader.ticket(), ask.id, lang, false)
         .await
         .map_err(ApiError::unavailable)?;
     Ok(match detail {
@@ -446,9 +452,10 @@ async fn single(
         Detail::Retired(Some(id)) => answer(308, None, Some(id)),
         Detail::Retired(None) => answer(410, Some("retired"), None),
         Detail::Unknown => answer(404, Some("not_cached"), None),
+        Detail::Limited => answer(429, Some("too_many_requests"), None),
         Detail::Lookup(decision) => match (decision.state.as_str(), decision.request_id) {
             ("pending", Some(id)) => answer(202, None, Some(id)),
-            ("pending", None) => answer(404, Some("not_cached"), None),
+            ("pending", None) => answer(503, Some("service_unavailable"), None),
             ("full", _) => answer(429, Some("queue_full"), None),
             ("paused", _) => answer(503, Some("provider_paused"), None),
             _ => answer(409, Some("operator_retry_required"), None),

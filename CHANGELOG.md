@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- A run of catalog reads no longer makes existing records appear missing. If a provider lookup must wait, Heya says when to try again.
+
 ## 0.1.66 (2026-12-29)
 
 ### Changed

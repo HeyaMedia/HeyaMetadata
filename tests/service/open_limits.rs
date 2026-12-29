@@ -109,3 +109,53 @@ async fn an_address_without_a_token_may_make_only_so_many_documents() {
     assert_eq!(ask(&fixed, next).await.status(), 200);
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn only_provider_lookups_spend_the_catalog_allowance() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let stub = super::fixtures::Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", stub.origin.clone());
+    service.cli(&["migrate"]).await;
+    db.sql(&format!(
+        "INSERT INTO items(uuid,kind,title) VALUES ('{ADA}','artist','Ada');
+         INSERT INTO items(uuid,kind,title)
+             SELECT lpad(to_hex(n),32,'0')::uuid,'movie','Island '||n FROM generate_series(1,13) n;
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,kind,'tmdb',id::text FROM items WHERE kind='movie';"
+    ))
+    .await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let local = format!("/v1/catalog/{ADA}");
+    api.get(&local, 200).await;
+    for n in 1..=12 {
+        api.get(&format!("/v1/catalog/{}", Uuid::from_u128(n)), 202)
+            .await;
+    }
+    api.get(&local, 200).await;
+    let last = Uuid::from_u128(13);
+    let limited = api.get(&format!("/v1/catalog/{last}"), 429).await;
+    assert_eq!(limited.headers[header::RETRY_AFTER], "60");
+    assert_eq!(limited.json()["code"], "too_many_requests");
+    let body = serde_json::json!({"records":[{"id":last},{"id":ADA},{"id":Uuid::new_v4()}]});
+    let batch = api
+        .send(
+            api.request(Method::POST, "/v1/exchange", None)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.to_string()),
+            200,
+        )
+        .await;
+    assert_eq!(batch.headers[header::RETRY_AFTER], "60");
+    let answers = &batch.json()["records"];
+    assert_eq!(answers[0]["status"], 429);
+    assert_eq!(answers[0]["code"], "too_many_requests");
+    assert_eq!(answers[1]["status"], 413); // Read this one directly.
+    assert_eq!(answers[2]["status"], 404);
+    running.stop().await;
+}
