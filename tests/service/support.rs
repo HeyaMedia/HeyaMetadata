@@ -311,7 +311,13 @@ impl Service {
     fn command(&self, data: &Path) -> AsyncCommand {
         let mut command = AsyncCommand::new(&self.binary);
         command.env_clear();
-        for key in ["PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "TMPDIR"] {
+        for key in [
+            "PATH",
+            "DYLD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+            "TMPDIR",
+            "LLVM_PROFILE_FILE",
+        ] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
@@ -373,6 +379,8 @@ impl Service {
         let mut command = self.command(data.path());
         command
             .args(["--log-json", role])
+            .env("HEYA_TEST_PARENT_PIPE", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log);
         if role == "serve" {
@@ -482,6 +490,28 @@ impl RunningService {
             "{}",
             self.log()
         );
+    }
+}
+
+impl Drop for RunningService {
+    fn drop(&mut self) {
+        // Closing the test pipe asks a live service to drain and flush coverage.
+        // On timeout kill_on_drop still applies. Never panic while unwinding.
+        if self.child.id().is_none() {
+            return;
+        }
+        drop(self.child.stdin.take());
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                if began.elapsed() >= Duration::from_secs(1) {
+                    eprintln!("service stopped in {:?}", began.elapsed());
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("service did not stop after its test pipe closed, killing it");
     }
 }
 
