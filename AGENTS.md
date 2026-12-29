@@ -29,6 +29,12 @@ These rules apply to people and AI agents who change the metadata service.
 - Check each command in a guide against `heya-metadata --help`.
 - Update the [documentation index](docs/README.md) when you add or remove a guide.
 
+## Local tests
+
+- Run `scripts/test-changed` for changes since `origin/main`. It checks migrations, API examples, client protocol and document fields.
+- Use `scripts/test-changed --list` to see the selection. With no recent coverage, it uses the changed modules.
+- Run `scripts/test-changed --record` in a clean checkout with cargo-affected and nextest to share coverage across local copies.
+
 ## Before you commit
 
 1. Run `make fmt` and `make check`.
