@@ -395,7 +395,12 @@ impl Service {
         }
         // Even an empty queue starts the public news and music feeds. A lock
         // or queue test supplies no providers, so give it an empty fixture.
-        if role == "worker" && !self.settings.contains_key("HEYA_METADATA_FIXTURE_ORIGIN") {
+        let worker = role == "worker"
+            || self
+                .settings
+                .get("HEYA_METADATA_WORKER")
+                .is_some_and(|value| matches!(value.as_str(), "true" | "1"));
+        if worker && !self.settings.contains_key("HEYA_METADATA_FIXTURE_ORIGIN") {
             command.env("HEYA_METADATA_FIXTURE_ORIGIN", "http://127.0.0.1:1");
         }
         let child = command.spawn().expect("start service role");
