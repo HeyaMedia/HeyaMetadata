@@ -848,6 +848,42 @@ footer p a { text-decoration:underline; }
 .relation[open] > summary .icon { transform:rotate(90deg); }
 .relation > summary small, .art-group h3 small, .art-head h2 small, .tracklist h2 small { color:var(--quiet); font:550 .9rem "DM Sans",sans-serif; letter-spacing:0; }
 .relation[open] { padding-bottom:1.8rem; }
+
+/* The artist's videos. Credits without a known upload use compact rows. */
+.clips .toolbar { display:flex; flex-wrap:wrap; gap:.9rem; margin:0 0 1.4rem; }
+.clips .tabs small { font-size:.8rem; font-variant-numeric:tabular-nums; }
+.clip-filter { display:flex; align-items:center; gap:.65rem; width:min(100%,26rem); }
+.clip-filter .search { flex:1; min-width:0; width:auto; padding-right:.65rem; }
+.clip-filter .search .icon { margin-inline:.75rem; flex-shrink:0; }
+.clip-filter .search:focus-within { outline:2px solid var(--accent); outline-offset:2px; }
+.clip-filter button { min-height:2.65rem; padding:.45rem 1rem; border:1px solid var(--rule); border-radius:.65rem; font-size:.9rem; font-weight:650; }
+.clip-filter button:hover { background:var(--hover); }
+.clip-note { margin:0 0 1.1rem; color:var(--quiet); font-size:.93rem; overflow-wrap:anywhere; }
+.clip-note a { color:var(--accent); }
+.clip-grid, .clip-list { display:grid; gap:1.75rem var(--gap); grid-template-columns:repeat(auto-fill,minmax(min(100%,16rem),1fr)); }
+.clip-list { grid-template-columns:repeat(auto-fill,minmax(min(100%,24rem),1fr)); gap:0 2rem; }
+.clip-grid + .clip-list { margin-top:1.8rem; }
+.clip-list li { padding:1rem 0; border-top:1px solid var(--rule); }
+.clips li { min-width:0; overflow-wrap:anywhere; }
+.clips strong { display:block; font-size:1rem; font-weight:700; line-height:1.38; letter-spacing:-.012em; }
+.clips li p { color:var(--quiet); font-size:.86rem; line-height:1.5; margin-top:.22rem; }
+.clip-watch { display:block; }
+.clip-frame { display:grid; place-items:center; position:relative; isolation:isolate; overflow:hidden; background:var(--surface); aspect-ratio:16/9; border-radius:.82rem; box-shadow:var(--lift-1); margin-bottom:.78rem; }
+.clip-frame img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:-1; }
+.clip-frame .icon { width:2.45rem; height:2.45rem; padding:.67rem; border-radius:50%; color:white; background:rgb(10 11 15 / 70%); }
+.clip-watch:is(:hover,:focus-visible) .icon { color:#14151b; background:var(--warm); }
+.clip-frame small { position:absolute; right:.5rem; bottom:.5rem; padding:.08rem .36rem; border-radius:.3rem; background:rgb(10 11 15 / 85%); color:white; font-size:.78rem; font-variant-numeric:tabular-nums; }
+.clip-links { display:flex; flex-wrap:wrap; gap:0 .9rem; margin-top:.26rem; }
+.clip-links a { display:inline-flex; align-items:center; gap:.24rem; min-height:1.85rem; font-size:.82rem; font-weight:600; color:var(--quiet); }
+.clip-links .icon { width:.85rem; height:.85rem; }
+.clip-links a:hover { color:var(--accent); }
+.clips .paging { align-items:center; flex-wrap:wrap; font-size:.89rem; color:var(--quiet); }
+@media (max-width:45rem) {
+  .clips .tabs { flex-wrap:wrap; }
+  .clips .tabs a { padding:.55rem .65rem; }
+  .clip-filter { width:100%; }
+  .clip-links a { min-height:2.3rem; }
+}
 .items li:last-child > * { border-bottom-color:transparent; }
 .seasons { grid-template-columns:repeat(auto-fill,minmax(min(10.3rem,100%),1fr)); gap:1.65rem 1.1rem; }
 .seasons li > a { flex-direction:column; align-items:stretch; gap:.75rem; border:0; padding:0; }

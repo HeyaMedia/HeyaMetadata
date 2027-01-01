@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.71 (2027-01-02)
+
+- Open **Music Videos** on an artist page to browse saved credits and follow their sources. Filter by title, version or director. Unverified suggestions have a separate list.
+
 ## 0.1.70 (2027-01-01)
 
 ### Added

@@ -4,6 +4,8 @@ use crate::catalog::model::{Edition, Explanation, Link, Record, SeasonRange};
 use axum::response::{IntoResponse, Redirect};
 use heya_metadata_api::SourceState;
 
+mod videos;
+
 pub(super) fn redirect(id: Uuid, uri: &axum::http::Uri) -> Redirect {
     Redirect::temporary(&target(id, uri))
 }
@@ -28,6 +30,7 @@ pub(super) struct View {
     language: Option<String>,
     pub track_source: Option<String>,
     tab: Option<String>,
+    video_q: Option<String>,
     pub relation: Option<String>,
     pub order: Option<String>,
     pub season: Option<i32>,
@@ -323,10 +326,23 @@ fn language_form(out: &mut String, item: &Explanation, requested: &str, view: &V
         )
         .unwrap();
     }
+    if view.tab.as_deref() == Some("videos") {
+        if view.relation.as_deref() == Some("candidates") {
+            out.push_str(r#"<input type="hidden" name="relation" value="candidates">"#);
+        }
+        if let Some(q) = &view.video_q {
+            write!(
+                out,
+                r#"<input type="hidden" name="video_q" value="{}">"#,
+                esc(q)
+            )
+            .unwrap();
+        }
+    }
     form_end(out, view);
 }
 
-fn form_end(out: &mut String, view: &View) {
+fn form_fields(out: &mut String, view: &View) {
     for (field, value) in [
         ("tab", view.tab.clone()),
         ("region", outlets::chosen(view.region.as_deref())),
@@ -343,6 +359,10 @@ fn form_end(out: &mut String, view: &View) {
             .unwrap();
         }
     }
+}
+
+fn form_end(out: &mut String, view: &View) {
+    form_fields(out, view);
     out.push_str(r#"<button type="submit">Apply</button></form>"#);
 }
 
@@ -1091,11 +1111,15 @@ pub(super) async fn detail(
     let mut pages = String::from(r#"<nav class="dock-tabs" aria-label="Record pages">"#);
     for (key, name) in [
         ("overview", "Overview"),
+        ("videos", "Music Videos"),
         ("artwork", "Artwork"),
         ("sources", "Sources"),
         ("json", "JSON"),
     ] {
         if !operator() && matches!(key, "json" | "sources") {
+            continue;
+        }
+        if key == "videos" && node.kind != "artist" {
             continue;
         }
         if key == "artwork" && !has_art && portraits.is_empty() {
@@ -1173,6 +1197,27 @@ pub(super) async fn detail(
                 shortcuts,
                 format!(r#"<div class="split"><div class="body">{sections}</div>{facts}</div>"#),
             )
+        }
+        "videos" if node.kind == "artist" => {
+            if view
+                .video_q
+                .as_deref()
+                .is_some_and(|q| q.chars().count() > 160)
+            {
+                return Err(invalid());
+            }
+            if view.video_q.is_some() || view.relation.is_some() {
+                noindex();
+            }
+            // The catalogue already merges all credits before paging. Filter
+            // and page that same list here without issuing a second query.
+            let catalog = graph::videos::catalog(&pool, id, 0, usize::MAX)
+                .await?
+                .ok_or_else(invalid)?;
+            if catalog.pending {
+                changing();
+            }
+            (String::new(), videos::render(catalog, &view, lang, &from))
         }
         "artwork" => gallery::render(&r.artwork, &portraits),
         "sources" => {
