@@ -430,7 +430,8 @@ async fn worker_settings(config: &mut Environment) -> Result<()> {
     );
     config.insert(
         "HEYA_METADATA_REFRESH_PROVIDERS".into(),
-        "anidb,anilist,apple,deezer,discogs,kitsu,musicbrainz,tidal,tmdb,tvdb,tvmaze,wikidata"
+        "anidb,anilist,apple,audiodb,deezer,discogs,fanart,kitsu,lastfm,listenbrainz,musicbrainz,\
+         omdb,spotify,tidal,tmdb,tvdb,tvmaze,wikidata,wikipedia"
             .into(),
     );
     Ok(())

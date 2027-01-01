@@ -5,6 +5,16 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- Old answers are read again once a week at most: shows in production, titles of the last year and where a title can be watched. Everything else follows after 30 to 44 days.
+- Ratings, Fanart.tv, TheAudioDB, Last.fm, ListenBrainz, Spotify and Wikipedia can be refreshed too. Name them in `HEYA_METADATA_REFRESH_PROVIDERS`.
+- A refresh leaves a provider alone once half of its allowance is used.
+
+### Fixed
+
+- Records at AniDB, AniList and Kitsu were never read again.
+
 ## 0.1.68 (2027-01-01)
 
 ### Changed

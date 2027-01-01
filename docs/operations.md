@@ -103,7 +103,7 @@ A standalone scheduler never does provider work. At least one worker must run to
 | Task | Default UTC schedule | Initial state | Work |
 | --- | --- | --- | --- |
 | `cleanup` | `17 * * * *` | Enabled, first run due immediately | Recover expired leases and remove [old data](#retention) |
-| `refresh` | `*/15 * * * *` | Paused | Admit at most five stale observations from the worker allowlist |
+| `refresh` | `*/15 * * * *` | Paused | Ask again for [old answers](#schedules) of the listed providers |
 | `anidb_titles` | `10 17 * * *` | Paused | Download the AniDB title list, at most once in 24 hours |
 | `thexem_maps` | `20 5 * * *` | Enabled, first run due immediately | Read which shows TheXEM has a map for, and ask for new maps and those older than a week |
 | `viewing_orders` | `40 * * * *` | Enabled | Bring the viewing orders up to date. The packs are downloaded at most once a day |
@@ -115,18 +115,16 @@ A standalone scheduler never does provider work. At least one worker must run to
 To enable stale refresh, configure `HEYA_METADATA_REFRESH_PROVIDERS=tmdb,musicbrainz` on workers with those providers available, then run `cron resume refresh`.
 Provider pauses, quotas and admission limits still apply. The affected count measures admissions, so check the results of the providers separately.
 
-The selection covers saved records that hold the provider's ID and whose last answer is old. Failed requests, episodes, previews and searches are excluded.
+The selection covers saved records that hold the provider's ID and whose last answer is old. Failed first requests, songs, previews and searches are excluded.
 
 | Record | Qualifies after |
 | --- | --- |
-| Recent or upcoming release | 24 hours |
-| Artist, TV or anime | 7 days |
-| Other covered title | 30 days |
-| Running or announced season of a show in production, at TMDB | 24 hours. 6 hours from a day before an episode airs until two days after it |
-| Show in production, at TMDB, TVDB and AniList | 24 hours |
-| Show in production, at AniDB | 3 days |
+| Show in production, with its running and announced seasons at TMDB | 7 days |
+| Title or album of the last year | 7 days |
+| Where a title can be watched | 7 days |
+| Any other covered record, and the ratings of episodes at OMDb | 30 to 44 days, so that they do not all come due on one day |
 
-Shows in production have a share of their own. A changed season names its show in the change feed.
+Nothing is read more than once a week. Shows in production have a share of their own. A provider with an [allowance](providers.md) is left alone once half of it is used. A changed season names its show in the change feed.
 
 Bootstrap a [MusicBrainz mirror](musicbrainz.md) manually before enabling its jobs. Supply the keyring and feed access token to the worker. Use `HEYA_METADATA_FEED_DIR` and `HEYA_METADATA_SNAPSHOT_DIR` for pre-downloaded directories. Choose one scheduling mechanism for the feed. Stop the standalone `sync --follow` process before scheduling `musicbrainz_sync`.
 

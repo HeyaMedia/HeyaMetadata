@@ -64,7 +64,7 @@ async fn an_item_keeps_its_answer_while_a_refresh_fails() {
     let old = document(&api, json!({"id": film})).await;
 
     stub.reply(77, 503, json!({}));
-    db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
+    db.sql("UPDATE sources SET checked_at=now()-interval '46 days'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
     let lookup = json!({"kind": "movie", "ids": {"tmdb": "77"}, "language": "en-US"});
@@ -164,7 +164,7 @@ async fn changes_documents_merges_and_retirements() {
     let etag = held.json()["items"][0]["etag"].clone();
     assert!(etag.is_string(), "{}", held.text());
     stub.reply(77, 200, json!({"title":"Second title"}));
-    db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
+    db.sql("UPDATE sources SET checked_at=now()-interval '46 days'")
         .await;
     let receipt = api
         .post(&format!("/v1/catalog/{first}/ensure"), &json!({}), 202)

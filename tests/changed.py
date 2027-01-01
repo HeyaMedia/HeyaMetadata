@@ -21,6 +21,7 @@ MAX_AGE = 36 * 3600
 MAP = CACHE / "metadata-service.json.gz"
 GUARD = "document_fields::a_full_record_of_each_kind_keeps_its_fields"
 AREAS = {
+    "more": ("lead", "more_sources", "wikipedia_backfill"),
     "main": {"lead", "pages"}, "lead": {"lead"}, "service": {"access", "lead"},
     "support": {"access", "lead"}, "fixtures": {"lookups", "more_sources"},
     "db": {"lead", "changes"}, "auth": {"access"}, "budget": {"open_limits", "limits"},

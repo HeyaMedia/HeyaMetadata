@@ -59,7 +59,7 @@ async fn refresh_takes_a_share_of_each_provider_that_is_on() {
              SELECT id,'movie',provider,key FROM wanted
          )
          INSERT INTO sources(item_id,provider,section,key,state,checked_at)
-         SELECT id,provider,'movie',key,'ready',now()-interval '31 days' FROM wanted",
+         SELECT id,provider,'movie',key,'ready',now()-interval '46 days' FROM wanted",
     )
     .await;
     service.cli(&["cron", "run", "refresh"]).await;
@@ -236,7 +236,7 @@ async fn scheduler_roles_and_refresh() {
     })
     .await;
     fixture.reply(77, 200, json!({"title": "New"}));
-    db.sql("UPDATE sources SET checked_at=now()-interval '31 days'")
+    db.sql("UPDATE sources SET checked_at=now()-interval '46 days'")
         .await;
     // A provider that is pacing requests does not keep a refresh out of the queue.
     db.sql("UPDATE providers SET next_start_at=now()+interval '3 seconds' WHERE provider='tmdb'")
@@ -336,7 +336,7 @@ async fn a_running_season_is_read_again() {
         .unwrap()
         .push(json!({"season_number": 2, "name": "Season 2", "air_date": "2031-06-01"}));
     fixture.document("/3/tv/5", announced);
-    db.sql("UPDATE sources SET checked_at=now()-interval '25 hours'")
+    db.sql("UPDATE sources SET checked_at=now()-interval '8 days'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
     let arrived = format!("1 2031-02-01, 2 {today}");
@@ -365,18 +365,22 @@ async fn a_running_season_is_read_again() {
     assert_eq!(fixture.count("/3/tv/6"), 1);
     assert_eq!(fixture.count("/3/tv/5/season/1"), 2);
     assert_eq!(fixture.count("/3/tv/6/season/1"), 1);
-    // An episode airs today, so the season is due again after six hours.
+    // An episode airs today, and still it is not read again within the week.
     eventually("both seasons at rest", async || {
         (db.sql(ready).await == "2").then_some(())
     })
     .await;
-    db.sql("UPDATE sources SET checked_at=now()-interval '7 hours'")
+    db.sql("UPDATE sources SET checked_at=now()-interval '6 days'")
         .await;
     service.cli(&["cron", "run", "refresh"]).await;
-    eventually("the season around its air date", async || {
-        (fixture.count("/3/tv/5/season/1") == 3).then_some(())
+    eventually("the second run", async || {
+        (db.sql("SELECT count(*) FROM task_runs WHERE name='refresh' AND outcome='completed'")
+            .await
+            == "2")
+            .then_some(())
     })
     .await;
+    assert_eq!(fixture.count("/3/tv/5/season/1"), 2);
     assert_eq!(fixture.count("/3/tv/6/season/1"), 1);
     worker.stop().await;
     server.stop().await;
@@ -412,13 +416,13 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
              SELECT id,'artist','deezer',id::text FROM items;
          INSERT INTO sources(item_id,provider,section,key,state,checked_at)
              SELECT id,'deezer','artist',id::text||'/top','ready',
-                 now()-CASE title WHEN 'old' THEN interval '41 days' ELSE interval '5 days' END
+                 now()-CASE title WHEN 'old' THEN interval '46 days' ELSE interval '5 days' END
              FROM items WHERE title<>'unasked';
          -- MusicBrainz lists the albums of an artist it knows.
          INSERT INTO musicbrainz_records(item_id,sequence)
              SELECT id,1 FROM items WHERE title='old';
          INSERT INTO sources(item_id,provider,section,key,state,checked_at)
-             SELECT id,'deezer','artist',id::text||'/albums','ready',now()-interval '41 days'
+             SELECT id,'deezer','artist',id::text||'/albums','ready',now()-interval '46 days'
              FROM items WHERE title='old';",
     )
     .await;
@@ -439,6 +443,83 @@ async fn the_chart_of_an_artist_is_read_again_after_a_month() {
         .await,
         "new top ready, old albums ready, old top waiting"
     );
+}
+
+/// Each row says how old an answer is and whether it is due.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn old_answers_are_read_again_by_their_age() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    service.settings.extend([
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        (
+            "HEYA_METADATA_REFRESH_PROVIDERS",
+            "anidb,audiodb,omdb,tmdb,wikipedia".into(),
+        ),
+    ]);
+    service.cli(&["migrate"]).await;
+    // A worker that starts says which providers have credentials. Wait for that,
+    // then keep each of them an hour away, so nothing queued is fetched.
+    db.sql("UPDATE providers SET blocked_until='infinity' WHERE provider='tmdb'")
+        .await;
+    let worker = service.start("worker").await;
+    eventually("the worker has read its credentials", async || {
+        (db.sql("SELECT blocked_until IS NULL FROM providers WHERE provider='tmdb'")
+            .await
+            == "t")
+            .then_some(())
+    })
+    .await;
+    db.sql(
+        "INSERT INTO providers(provider,interval_ms,slots,next_start_at)
+             SELECT unnest(ARRAY['anidb','audiodb','omdb','tmdb','wikipedia']),1000,1,now()+interval '1 hour'
+             ON CONFLICT(provider) DO UPDATE SET interval_ms=1000,paused=false,blocked_until=NULL,
+                 next_start_at=excluded.next_start_at;
+         INSERT INTO source_rules(provider,public) VALUES('audiodb',false),('wikipedia',true)
+             ON CONFLICT(provider) DO UPDATE SET public=excluded.public;
+         INSERT INTO items(uuid,kind,title,date)
+             SELECT gen_random_uuid(),k::item_kind,t,d FROM (VALUES
+                 ('show','ended','2001-01-01'),('show','running','2001-01-01'),
+                 ('movie','old','2001-01-01'),
+                 ('movie','new',to_char(current_date-100,'YYYY-MM-DD'))) v(k,t,d);
+         INSERT INTO shows(item_id,anime,in_production)
+             SELECT id,true,title='running' FROM items WHERE kind='show';
+         INSERT INTO external_ids(item_id,kind,provider,value)
+             SELECT id,'movie','tmdb',id::text FROM items WHERE title='old';
+         INSERT INTO sources(item_id,provider,section,key,state,checked_at)
+             SELECT i.id,p,s,replace(k,'ID',i.id::text),'ready',now()-make_interval(days=>d)
+             FROM (VALUES
+                 ('ended','anidb','anime','1/2/week',8),('ended','anidb','anime','1/2/old',46),
+                 ('running','anidb','anime','1/3/day',6),('running','anidb','anime','1/3/week',8),
+                 ('old','omdb','movie','tt1-week',8),('old','omdb','movie','tt1-old',46),
+                 ('new','omdb','movie','tt2-day',6),('new','omdb','movie','tt2-week',8),
+                 ('old','tmdb','movie','ID/watch/providers',8),
+                 ('old','tmdb','movie','another-id',46)) v(t,p,s,k,d)
+             JOIN items i ON i.title=t;
+         INSERT INTO sources(provider,section,key,state,checked_at)
+             SELECT p,'artist',p,'ready',now()-interval '46 days'
+             FROM unnest(ARRAY['audiodb','wikipedia']) p;",
+    )
+    .await;
+    service.cli(&["cron", "run", "refresh"]).await;
+    let waiting = "SELECT string_agg(provider||' '||regexp_replace(key,'^[0-9]+/w','w'), ', '
+         ORDER BY provider,key) FROM sources WHERE state='waiting'";
+    eventually("refresh", async || {
+        (db.sql("SELECT outcome FROM task_runs WHERE name='refresh'")
+            .await
+            == "completed")
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        db.sql(waiting).await,
+        "anidb 1/2/old, anidb 1/3/week, omdb tt1-old, omdb tt2-week, \
+         tmdb watch/providers, wikipedia wikipedia"
+    );
+    worker.stop().await;
 }
 
 #[tokio::test]

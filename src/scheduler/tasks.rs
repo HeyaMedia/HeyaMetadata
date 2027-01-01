@@ -143,9 +143,12 @@ async fn execute(pool: &PgPool, name: &str) -> Result<Option<i64>> {
     }
 }
 
-// One bounded pass over successful, directly identified observations. Each
-// provider gets up to a tenth of its pace over the 15 minutes between runs, and
-// at least one. What it queues waits in line behind every request.
+/// Ask again for answers that grew old: after a week for shows in production,
+/// titles of the last year and where a title can be watched, after 30 to 44 days
+/// for the rest. Nothing is read more than once a week. Each provider gets up to
+/// a tenth of its pace over the 15 minutes between runs, shows in production as
+/// much again, and none once half its allowance is used. What this queues waits
+/// in line behind every request.
 async fn refresh(pool: &PgPool) -> Result<i64> {
     let providers: Vec<String> = std::env::var("HEYA_METADATA_REFRESH_PROVIDERS")
         .context("set refresh providers")?
@@ -154,78 +157,61 @@ async fn refresh(pool: &PgPool) -> Result<i64> {
         .filter(|s| !s.is_empty())
         .collect();
     ensure!(!providers.is_empty(), "set refresh providers");
-    // Titles that change often, and those that are new, are read again.
-    let queued = sqlx::query(
-        "WITH due AS (
-             SELECT d.id FROM providers p CROSS JOIN LATERAL (
-                 SELECT s.id FROM sources s JOIN items i ON i.id=s.item_id
-                 WHERE s.provider=p.provider
-                   AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
-                   AND s.section IN ('movie','tv','anime','artist','release_group','release','person')
-                   -- A shop's lists of an artist, which exist where a server
-                   -- asked for them, have the ID and the list as their address.
-                   AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=i.id
-                              AND e.provider=s.provider
-                              AND e.value=CASE WHEN s.provider='deezer' AND s.section='artist'
-                                  THEN split_part(s.key,'/',1) ELSE s.key END)
-                   -- Albums are listed by MusicBrainz for those it knows.
-                   AND NOT (s.provider='deezer' AND s.key LIKE '%/albums' AND EXISTS(
-                       SELECT FROM musicbrainz_records m WHERE m.item_id=i.id))
-                   -- Lists queued together do not all come due on one day.
-                   AND (s.checked_at<now()-interval '1 day'*(30+CASE WHEN s.key LIKE '%/%'
-                            THEN s.id%10 ELSE 0 END) OR s.checked_at<now()-interval '1 day'
-                        AND s.key NOT LIKE '%/%'
-                        AND (s.checked_at<now()-interval '7 days' AND s.section IN ('artist','tv','anime')
-                             OR i.date>=to_char(current_date-90,'YYYY-MM-DD')))
-                 ORDER BY s.checked_at,s.id LIMIT greatest(1,90000/p.interval_ms)
-             ) d
+    let queued = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH share AS (
+             SELECT p.provider,greatest(1,90000/p.interval_ms) AS places
+             FROM providers p LEFT JOIN ({}) u ON u.provider=p.provider
              WHERE p.provider=ANY($1) AND NOT p.paused
                AND p.blocked_until IS DISTINCT FROM 'infinity'
-         ), running AS (
-             -- Shows in production gain episodes and dates move. They have a
-             -- share of their own, so that old answers do not push them back.
-             SELECT d.id FROM providers p CROSS JOIN LATERAL (
-                 SELECT s.id FROM sources s
-                 WHERE s.provider=p.provider
-                   AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
-                   AND (
-                       -- The season that runs now and those announced after
-                       -- it, more often around an air date.
-                       s.section IN ('season','anime_season') AND s.provider='tmdb'
-                       AND EXISTS(SELECT FROM seasons n JOIN shows w ON w.item_id=n.show_id
-                           WHERE n.item_id=s.item_id AND w.in_production AND n.number>0
-                             AND n.number>=coalesce(
-                                 (SELECT max(c.number) FROM seasons c JOIN items ci ON ci.id=c.item_id
-                                  WHERE c.show_id=n.show_id AND c.number>0
-                                    AND ci.date<=to_char(current_date,'YYYY-MM-DD')),
-                                 (SELECT max(c.number) FROM seasons c WHERE c.show_id=n.show_id))
-                             AND s.checked_at<now()-CASE WHEN EXISTS(
-                                 SELECT FROM episodes e JOIN items ei ON ei.id=e.item_id
-                                 WHERE e.season_id=n.item_id
-                                   AND ei.date BETWEEN to_char(current_date-2,'YYYY-MM-DD')
-                                                   AND to_char(current_date+1,'YYYY-MM-DD'))
-                               THEN interval '6 hours' ELSE interval '24 hours' END)
-                       -- The record of the show names a new season and says when
-                       -- it ends; TVDB and others list the episodes there. AniDB
-                       -- allows few requests a day.
-                       OR (s.section IN ('tv','anime') AND s.provider IN ('tmdb','tvdb','anilist')
-                           AND s.checked_at<now()-interval '24 hours'
-                           OR s.section='anime' AND s.provider='anidb'
-                           AND s.checked_at<now()-interval '3 days')
-                       AND EXISTS(SELECT FROM shows w WHERE w.item_id=s.item_id AND w.in_production)
-                       AND EXISTS(SELECT FROM external_ids e WHERE e.item_id=s.item_id
-                                  AND e.provider=s.provider AND e.value=s.key)
-                   )
-                 ORDER BY s.checked_at,s.id LIMIT greatest(1,90000/p.interval_ms)
-             ) d
-             WHERE p.provider=ANY($1) AND NOT p.paused
-               AND p.blocked_until IS DISTINCT FROM 'infinity'
+               AND (u.used IS NULL OR u.used<u.allowance/2)
+         ), old AS MATERIALIZED (
+             SELECT s.id,s.provider,s.section,s.key,s.item_id,s.checked_at,i.date,
+                 coalesce(w.in_production,false) AS running
+             FROM share JOIN sources s ON s.provider=share.provider
+             LEFT JOIN items i ON i.id=s.item_id
+             LEFT JOIN seasons n ON n.item_id=s.item_id
+             LEFT JOIN shows w ON w.item_id=coalesce(n.show_id,s.item_id)
+             WHERE s.checked_at<now()-interval '7 days'
+               AND (s.state='ready' OR s.state='failed' AND s.changed_at IS NOT NULL)
+         ), due AS (
+             SELECT id,provider,checked_at,running FROM old s
+             WHERE CASE
+                 -- Where a title can be watched changes at any time.
+                 WHEN s.key LIKE '%/watch/providers' THEN true
+                 -- The season that runs now and those announced after it.
+                 WHEN s.section IN ('season','anime_season') THEN s.provider='tmdb' AND s.running
+                     AND EXISTS(SELECT FROM seasons n WHERE n.item_id=s.item_id AND n.number>0
+                         AND n.number>=coalesce(
+                             (SELECT max(c.number) FROM seasons c JOIN items ci ON ci.id=c.item_id
+                              WHERE c.show_id=n.show_id AND c.number>0
+                                AND ci.date<=to_char(current_date,'YYYY-MM-DD')),
+                             (SELECT max(c.number) FROM seasons c WHERE c.show_id=n.show_id)))
+                 -- A source that keeps its records by our ID, once it is public.
+                 WHEN s.item_id IS NULL THEN s.section IN ('artist','album')
+                     AND s.checked_at<now()-interval '1 day'*(30+s.id%15)
+                     AND EXISTS(SELECT FROM source_rules r WHERE r.provider=s.provider AND r.public)
+                 ELSE (s.section IN ('movie','tv','anime','artist','release_group','release','person')
+                         OR s.provider='omdb' AND s.section IN ('episode','anime_episode'))
+                     -- Albums are listed by MusicBrainz for those it knows.
+                     AND NOT (s.provider='deezer' AND s.key LIKE '%/albums' AND EXISTS(
+                         SELECT FROM musicbrainz_records m WHERE m.item_id=s.item_id))
+                     -- The item still has the ID that was asked for. These go by the ID of another.
+                     AND (s.provider IN ('anidb','anilist','kitsu','omdb','fanart','lastfm','listenbrainz')
+                         OR EXISTS(SELECT FROM external_ids e WHERE e.item_id=s.item_id
+                             AND e.provider=s.provider AND e.value=split_part(s.key,'/',1)))
+                     AND (s.running OR s.date>=to_char(current_date-365,'YYYY-MM-DD')
+                         OR s.checked_at<now()-interval '1 day'*(30+s.id%15))
+                 END
+         ), turn AS (
+             SELECT id,provider,row_number() OVER (PARTITION BY provider,running
+                 ORDER BY checked_at,id) AS place FROM due
          )
          UPDATE sources s SET state='waiting',attempts=0,error=NULL,retry_at=now(),
              changed_at=coalesce(s.changed_at,s.checked_at)
-         FROM (SELECT id FROM due UNION SELECT id FROM running) w
-         WHERE s.id=w.id AND s.state IN ('ready','failed')",
-    )
+         FROM turn t JOIN share USING(provider)
+         WHERE t.place<=share.places AND s.id=t.id AND s.state IN ('ready','failed')",
+        crate::budget::USAGE
+    )))
     .bind(&providers)
     .execute(pool)
     .await?;

@@ -9,7 +9,13 @@ use serde_json::{Value, json};
 use super::fixtures::Movies;
 use super::support::{Database, Postgres, Service, eventually};
 
-const PAGE: &str = "/api/v1/json/123/artist-mb.php";
+fn page(n: u32) -> String {
+    format!("/api/v2/json/lookup/artist_mb/{}", uuid(n))
+}
+
+fn asked(fixture: &Movies) -> usize {
+    (1..=9).map(|n| fixture.count(&page(n))).sum()
+}
 
 fn uuid(n: u32) -> String {
     format!("11111111-2222-4333-8444-{n:012}")
@@ -17,7 +23,7 @@ fn uuid(n: u32) -> String {
 
 fn artist(n: u32) -> Value {
     let picture = format!("https://r2.theaudiodb.com/images/media/artist/{n}.jpg");
-    json!({"artists":[{"idArtist":n.to_string(),"strArtist":format!("Artist {n}"),
+    json!({"lookup":[{"idArtist":n.to_string(),"strArtist":format!("Artist {n}"),
         "strArtistAlternate":null,"strLabel":null,"intFormedYear":"1996","intBornYear":null,
         "intDiedYear":null,"strStyle":"Rock","strGenre":"Indie","strMood":"Happy",
         "strWebsite":"","strFacebook":"","strBiography":"Four friends.","intMembers":"4",
@@ -69,19 +75,21 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
     let fixture = Movies::start().await;
     let mood = Arc::new(Mutex::new(Mood::Well));
     let now = mood.clone();
-    fixture.request_route(PAGE, move |parts, _| {
-        let query = parts.uri.query().unwrap_or_default();
-        let n: u32 = query[query.len() - 12..].parse().unwrap();
-        match *now.lock().unwrap() {
-            Mood::Well => Json(artist(n)).into_response(),
-            Mood::Changed => Json(json!({"people":[{"name":"Artist"}]})).into_response(),
-            Mood::Robot => (
-                StatusCode::OK,
-                Html("<html><title>Client Challenge</title></html>"),
-            )
-                .into_response(),
-        }
-    });
+    for n in 1..=9 {
+        let now = now.clone();
+        fixture.request_route(&page(n), move |parts, _| {
+            assert_eq!(parts.headers["x-api-key"], "made-up");
+            match *now.lock().unwrap() {
+                Mood::Well => Json(artist(n)).into_response(),
+                Mood::Changed => Json(json!({"people":[{"name":"Artist"}]})).into_response(),
+                Mood::Robot => (
+                    StatusCode::OK,
+                    Html("<html><title>Client Challenge</title></html>"),
+                )
+                    .into_response(),
+            }
+        });
+    }
     let mut service = Service::metadata(db.url());
     service
         .settings
@@ -89,6 +97,9 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
     service
         .settings
         .insert("HEYA_METADATA_ONLY", "audiodb".into());
+    service
+        .settings
+        .insert("HEYA_METADATA_AUDIODB_KEY", "made-up".into());
     service.cli(&["migrate"]).await;
     for n in 1..=9 {
         db.sql(&format!(
@@ -124,15 +135,15 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
     is(&db, "the source", closed, "answers_changed").await;
     assert_eq!(db.sql(records).await, "5 4", "what it had stays");
     let kept = "SELECT count(*)||' '||max(reason) FROM heya.refused_answers";
-    assert_eq!(db.sql(kept).await, "5 the list artists is gone");
+    assert_eq!(db.sql(kept).await, "5 the list lookup is gone");
     let rest = "SELECT reason||' '||round(extract(epoch FROM next_start_at-now())/3600) FROM heya.providers WHERE provider='audiodb'";
     assert_eq!(db.sql(rest).await, "answers_changed 6");
 
     // Nothing is sent now, until a try is due. Three good ones open it.
-    let before = fixture.count(PAGE);
+    let before = asked(&fixture);
     ask(&db, 6..=9).await;
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    assert_eq!(fixture.count(PAGE), before);
+    assert_eq!(asked(&fixture), before);
     *mood.lock().unwrap() = Mood::Well;
     let wake = "UPDATE heya.providers SET next_start_at=now() WHERE provider='audiodb'";
     let tries = "SELECT good_tries FROM heya.source_rules WHERE provider='audiodb'";
@@ -231,10 +242,10 @@ async fn a_source_whose_answers_change_closes_itself_and_keeps_what_it_had() {
 
     // Read again without a request, and taken out as a whole.
     db.sql("UPDATE heya.source_records SET members=1").await;
-    let before = fixture.count(PAGE);
+    let before = asked(&fixture);
     service.cli(&["sources", "read", "audiodb"]).await;
     assert_eq!(db.sql(records).await, "1 4");
-    assert_eq!(fixture.count(PAGE), before);
+    assert_eq!(asked(&fixture), before);
     service.cli(&["sources", "remove", "audiodb"]).await;
     let left = "SELECT (SELECT count(*) FROM heya.sources WHERE provider='audiodb')
         +(SELECT count(*) FROM heya.source_records)+(SELECT count(*) FROM heya.answers)
