@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.68 (2027-01-01)
+
 ### Changed
 
 - TheAudioDB is asked through version 2 of its API. The key travels in a header instead of the address, and only a paid key works.
