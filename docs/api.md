@@ -145,7 +145,7 @@ sequenceDiagram
     else Unchanged, conflicting or unavailable
         M->>DB: Record source status and retain the good snapshot
     end
-    loop Every 10–15 minutes, at startup or on explicit sync
+    loop Every hour, every minute while matching, or on explicit sync
         H->>M: GET /v1/changes with stream_id and after
         M-->>H: Ordered events, next and head
         H->>H: Filter to tracked IDs
@@ -165,7 +165,7 @@ The shared event carries `seq`, `entity_id`, `language`, `revision`, `action` an
 
 | Feed | Scope | When Heya reads it | Recovery after `409 reset_cursor` |
 | --- | --- | --- | --- |
-| `GET /v1/changes` | Everyone. Published entity revisions, redirects and deletions. | At startup, then every 10–15 minutes with jitter | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
+| `GET /v1/changes` | Everyone. Published entity revisions, redirects and deletions. | Every hour, and every minute while new titles are being matched | Capture a new head, reconcile tracked IDs with `POST /v1/batch` in groups of 100, resume after that head. Refresh without old ETags after a restore. |
 
 The change feed accepts `?stream_id=…&after=…&limit=…` and returns `stream_id`, `head` and `next`. Start without a cursor. Save the stream ID and `next` only after committing that page's effects or refresh tasks. Use `next` as `after` until it reaches `head`. Page sizes range from 1 to 500.
 
