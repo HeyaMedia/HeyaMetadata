@@ -52,8 +52,8 @@ impl Reader for AudioDb {
 
     fn manners(&self) -> Manners {
         Manners {
-            // The free key allows 30 requests a minute, a paid one 100.
-            interval_ms: if own_key().is_some() { 750 } else { 2500 },
+            // A paid key allows 100 requests a minute.
+            interval_ms: 750,
             jobs_a_day: None,
             keep_days: None,
             again_after_days: 30,
@@ -64,28 +64,27 @@ impl Reader for AudioDb {
         &["artist", "album", "song"]
     }
 
-    /// Its guide names the free key.
+    /// The second version of its API knows paid keys only.
     fn secret(&self) -> Option<String> {
-        Some(own_key().unwrap_or_else(|| FREE_KEY.into()))
+        own_key()
     }
 
-    /// It answers 404 to a key that it does not know, and an empty list where it
-    /// has no record.
+    /// It says so in a message where it has no record.
     fn not_found_is_missing(&self) -> bool {
         false
     }
 
     fn ask(&self, target: &Target, _: Option<&str>, secret: &str) -> Option<Request> {
         let page = match target.section.as_str() {
-            "artist" => "artist-mb.php",
-            "album" => "album-mb.php",
-            "song" => "track-mb.php",
+            "artist" => "artist_mb",
+            "album" => "album_mb",
+            "song" => "track_mb",
             _ => return None,
         };
         Some(Request {
             host: "www.theaudiodb.com",
-            path: format!("/api/v1/json/{secret}/{page}"),
-            query: vec![("i", target.mbid.clone()?)],
+            path: format!("/api/v2/json/lookup/{page}/{}", target.mbid.as_ref()?),
+            header: Some(("x-api-key", secret.into())),
             ..Default::default()
         })
     }
@@ -104,7 +103,7 @@ impl Reader for AudioDb {
             return body.to_vec();
         };
         let mut found = false;
-        for song in answer["track"].as_array_mut().into_iter().flatten() {
+        for song in answer["lookup"].as_array_mut().into_iter().flatten() {
             if let Some(lyrics) = song.get_mut("strTrackLyrics")
                 && lyrics.as_str().is_some_and(|text| !text.trim().is_empty())
             {
@@ -180,20 +179,14 @@ impl Reader for AudioDb {
 
 fn record(target: &Target, body: &[u8]) -> Checked<Option<Record>> {
     let answer: Value = serde_json::from_slice(body).map_err(|_| "the answer is no JSON")?;
-    let list = match target.section.as_str() {
-        "artist" => "artists",
-        "album" => "album",
-        _ => "track",
-    };
-    let found = answer
-        .get(list)
-        .ok_or_else(|| format!("the list {list} is gone"))?;
-    if found.is_null() {
+    if answer.get("Message").and_then(Value::as_str) == Some("No data found") {
         return Ok(None);
     }
-    let found = found
+    let found = answer
+        .get("lookup")
+        .ok_or("the list lookup is gone")?
         .as_array()
-        .ok_or_else(|| format!("the list {list} has another form"))?;
+        .ok_or("the list lookup has another form")?;
     let Some(first) = found.first() else {
         return Ok(None);
     };
@@ -208,8 +201,8 @@ fn record(target: &Target, body: &[u8]) -> Checked<Option<Record>> {
     {
         return Err("the answer is about another record".into());
     }
-    match list {
-        "artists" => artist(first),
+    match target.section.as_str() {
+        "artist" => artist(first),
         "album" => album(first),
         _ => song(first),
     }
@@ -305,7 +298,7 @@ fn album(data: &Value) -> Checked<Record> {
         r.texts.push(Text {
             kind: "review",
             language: Some("en"),
-            text,
+            text: text.replace('\r', ""),
         });
     }
     tags(
@@ -413,11 +406,11 @@ fn texts(f: &mut Fields<'_>, r: &mut Record, field: &str, kind: &'static str) ->
             text => text?,
         };
     }
-    let mut add = |language, text| {
+    let mut add = |language, text: String| {
         r.texts.push(Text {
             kind,
             language: Some(language),
-            text,
+            text: text.replace('\r', ""),
         });
     };
     if let Some(text) = english {
@@ -530,7 +523,7 @@ mod tests {
         json!({"idArtist":"7","strArtist":"The Paper Boats","strArtistAlternate":"","strLabel":null,
             "intFormedYear":"1996","intBornYear":"1996","intDiedYear":null,"strStyle":"Rock/Pop",
             "strGenre":"Indie","strMood":"...","strWebsite":"paperboats.example/home","strFacebook":"1",
-            "strBiography":"Four friends.","strBiographyDE":"Vier Freunde.","strBiographyJP":null,
+            "strBiography":"Four\r\nfriends.","strBiographyDE":"Vier Freunde.","strBiographyJP":null,
             "intMembers":"4","strCountry":"Aarhus, Denmark","strCountryCode":"DK",
             "strArtistThumb":"https://r2.theaudiodb.com/images/media/artist/thumb/a.jpg",
             "strArtistWideThumb":null,"strArtistLogo":null,"strArtistClearart":null,
@@ -548,8 +541,8 @@ mod tests {
             "strMusicVid":"http://www.youtube.com/watch?v=abcdefghi_1","strMusicBrainzID":ID})
     }
 
-    fn read(section: &str, list: &str, record: Value) -> Read {
-        let body = json!({list:[record]}).to_string();
+    fn read(section: &str, record: Value) -> Read {
+        let body = json!({"lookup":[record]}).to_string();
         AudioDb.read(&target(section), None, body.as_bytes())
     }
 
@@ -562,12 +555,13 @@ mod tests {
 
     #[test]
     fn an_artist_is_read_with_its_texts_and_pictures() {
-        let r = found(read("artist", "artists", an_artist()));
+        let r = found(read("artist", an_artist()));
         assert_eq!(r.external_id, "7");
         assert_eq!(r.began.as_deref(), Some("1996"));
         assert_eq!(r.country.as_deref(), Some("DK"));
         let languages: Vec<_> = r.texts.iter().filter_map(|t| t.language).collect();
         assert_eq!(languages, ["en", "de"]);
+        assert_eq!(r.texts[0].text, "Four\nfriends.");
         // Dots are no mood, and `1` is no address.
         assert_eq!(
             r.tags,
@@ -586,18 +580,18 @@ mod tests {
         let mut one = an_artist();
         one["intMembers"] = "1".into();
         one["intBornYear"] = "1976".into();
-        let r = found(read("artist", "artists", one));
+        let r = found(read("artist", one));
         assert_eq!(r.began.as_deref(), Some("1976"));
     }
 
     #[test]
     fn lyrics_are_neither_read_nor_kept() {
-        let r = found(read("song", "track", a_song()));
+        let r = found(read("song", a_song()));
         assert_eq!(r.has_lyrics, Some(true));
         assert_eq!(r.videos[0].key, "abcdefghi_1");
         assert_eq!(r.score, None, "nobody voted");
         assert!(!serde_json::to_string(&r).unwrap().contains("la la"));
-        let body = json!({"track":[a_song()]}).to_string();
+        let body = json!({"lookup":[a_song()]}).to_string();
         let kept = AudioDb.kept(body.as_bytes());
         assert!(!String::from_utf8(kept.clone()).unwrap().contains("la la"));
         // Read again, the kept answer says the same.
@@ -610,7 +604,7 @@ mod tests {
     #[test]
     fn no_record_is_missing_and_a_changed_answer_is_refused_whole() {
         let artist = target("artist");
-        for none in [r#"{"artists":null}"#, r#"{"artists":[]}"#] {
+        for none in [r#"{"Message":"No data found"}"#, r#"{"lookup":[]}"#] {
             assert!(matches!(
                 AudioDb.read(&artist, None, none.as_bytes()),
                 Read::Missing
@@ -619,8 +613,8 @@ mod tests {
         for body in [
             "",
             "{}",
-            r#"{"artists":"none"}"#,
-            r#"{"Message":"Not found"}"#,
+            r#"{"lookup":"none"}"#,
+            r#"{"Message":"Missing API key in header"}"#,
             "<!DOCTYPE html><html><title>Sign in</title></html>",
         ] {
             assert!(
@@ -650,30 +644,28 @@ mod tests {
             let mut changed = an_artist();
             changed[field] = value;
             assert!(
-                matches!(read("artist", "artists", changed), Read::Broken(_)),
+                matches!(read("artist", changed), Read::Broken(_)),
                 "{field}"
             );
         }
         for field in ["strGenre", "strBiography", "strArtistFanart", "idArtist"] {
             let mut gone = an_artist();
             gone.as_object_mut().unwrap().remove(field);
-            assert!(
-                matches!(read("artist", "artists", gone), Read::Broken(_)),
-                "{field}"
-            );
+            assert!(matches!(read("artist", gone), Read::Broken(_)), "{field}");
         }
     }
 
     #[test]
     fn it_is_asked_by_musicbrainz_id_only() {
-        let request = AudioDb.ask(&target("album"), None, "123").unwrap();
-        assert_eq!(request.path, "/api/v1/json/123/album-mb.php");
-        assert_eq!(request.query, [("i", ID.to_owned())]);
+        let request = AudioDb.ask(&target("album"), None, "secret").unwrap();
+        assert_eq!(request.path, format!("/api/v2/json/lookup/album_mb/{ID}"));
+        assert!(request.query.is_empty());
+        assert_eq!(request.header, Some(("x-api-key", "secret".to_owned())));
         let unknown = Target {
             section: "artist".into(),
             title: "Coldplay".into(),
             ..Default::default()
         };
-        assert!(AudioDb.ask(&unknown, None, "123").is_none());
+        assert!(AudioDb.ask(&unknown, None, "secret").is_none());
     }
 }

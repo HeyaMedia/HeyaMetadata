@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- TheAudioDB is asked through version 2 of its API. The key travels in a header instead of the address, and only a paid key works.
+- With a paid key TheAudioDB answers about three times as many requests a minute.
+
 ## 0.1.67 (2026-12-29)
 
 ### Fixed
