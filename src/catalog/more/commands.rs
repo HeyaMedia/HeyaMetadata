@@ -19,6 +19,13 @@ pub(crate) struct Sources {
 enum Action {
     /// Queue the records of a source for the items in a file, one public ID a line.
     Ask { provider: String, list: PathBuf },
+    /// Queue IMVDb and TheAudioDB metadata for one artist by public ID.
+    Videos {
+        artist: Uuid,
+        /// Use one YouTube search credit for additional candidates if due.
+        #[arg(long)]
+        youtube: bool,
+    },
     /// Read the kept answers again, without a request. Do this after a change of its reader.
     Read {
         provider: String,
@@ -47,6 +54,10 @@ fn known(provider: &str) -> Result<&'static dyn Reader> {
 impl Sources {
     pub(crate) async fn run(self, pool: &PgPool) -> Result<()> {
         match self.action {
+            Action::Videos { artist, youtube } => {
+                let queued = super::clips::queue(pool, artist, youtube).await?;
+                println!("{queued} video metadata requests queued for {artist}");
+            }
             Action::Ask { provider, list } => {
                 let reader = known(&provider)?;
                 let items = std::fs::read_to_string(&list)

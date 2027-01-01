@@ -5,6 +5,14 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.70 (2027-01-01)
+
+### Added
+
+- `GET /v1/artists/{id}/music-videos` lists distinct video recordings and review candidates. The existing `/videos` route keeps its compact list.
+- `sources videos` queues IMVDb artist lookups and TheAudioDB track lookups. Add `--youtube` to request additional candidates under the existing search budget.
+- Migration 0046 keeps the source and director of a video with its provider answer. IMVDb requires a separate worker key and opt-in.
+
 ## 0.1.69 (2027-01-01)
 
 ### Changed

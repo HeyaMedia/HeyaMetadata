@@ -554,6 +554,20 @@ impl Client {
         )
         .await
     }
+    pub async fn music_videos(
+        &self,
+        artist: Uuid,
+        offset: usize,
+    ) -> Result<heya_metadata_api::MusicVideoCatalog> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/music-videos")))
+                .query(&[("offset", offset)]),
+        )
+        .await
+    }
+
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(
             self,

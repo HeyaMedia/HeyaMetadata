@@ -259,7 +259,7 @@ fn backoff(provider: &str, bans: i32) -> i64 {
 }
 
 async fn execute(pool: &PgPool, provider: &Provider, claim: Claim) {
-    if more::reader(&claim.provider).is_some() {
+    if more::for_job(&claim.provider, &claim.section).is_some() {
         let job = more::Job {
             source: claim.id,
             attempts: claim.attempts,

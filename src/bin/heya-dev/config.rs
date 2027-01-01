@@ -476,6 +476,8 @@ async fn live_metadata(config: &mut Environment, run_jobs: bool) -> Result<()> {
         // Keys that only this Mac has, until the service gets them too.
         for key in [
             "HEYA_METADATA_AUDIODB_KEY",
+            "HEYA_METADATA_IMVDB_KEY",
+            "HEYA_METADATA_YOUTUBE_API_KEY",
             "HEYA_METADATA_GENIUS_TOKEN",
             "HEYA_METADATA_SETLISTFM_KEY",
             "HEYA_METADATA_TICKETMASTER_KEY",

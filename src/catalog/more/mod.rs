@@ -9,6 +9,7 @@
 
 pub(crate) mod audiodb;
 mod canary;
+mod clips;
 pub(crate) mod commands;
 mod contract;
 mod genius;
@@ -33,6 +34,7 @@ pub(crate) use store::register;
 
 const READERS: &[&dyn Reader] = &[
     &audiodb::AudioDb,
+    &clips::Imvdb,
     &genius::Genius,
     &news::News,
     &setlistfm::SetlistFm,
@@ -43,6 +45,14 @@ const READERS: &[&dyn Reader] = &[
 
 pub(crate) fn reader(provider: &str) -> Option<&'static dyn Reader> {
     READERS.iter().copied().find(|r| r.provider() == provider)
+}
+
+/// Playback keeps its own YouTube handler. Only artist searches use this reader.
+pub(crate) fn for_job(provider: &str, section: &str) -> Option<&'static dyn Reader> {
+    if provider == "youtube" && section == "artist_videos" {
+        return Some(&clips::Youtube);
+    }
+    reader(provider)
 }
 
 /// How a source is asked.
@@ -197,6 +207,7 @@ pub(crate) struct Record {
     pub pictures: Vec<Picture>,
     pub websites: Vec<(&'static str, String)>,
     pub videos: Vec<Video>,
+    pub clips: Vec<clips::Clip>,
     pub credits: Vec<Credit>,
     pub relations: Vec<Relation>,
     pub concerts: Vec<Concert>,
@@ -234,6 +245,7 @@ impl Record {
             pictures: Vec::new(),
             websites: Vec::new(),
             videos: Vec::new(),
+            clips: Vec::new(),
             credits: Vec::new(),
             relations: Vec::new(),
             concerts: Vec::new(),
@@ -358,7 +370,7 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
         sqlx::query_scalar("SELECT provider FROM source_rules WHERE public ORDER BY 1")
             .fetch_all(&mut **tx)
             .await?;
-    let kept = |name: &&String| !CONCERTS.contains(&name.as_str());
+    let kept = |name: &&String| !CONCERTS.contains(&name.as_str()) && name.as_str() != "imvdb";
     for reader in public.iter().filter(kept).filter_map(|name| reader(name)) {
         // An article only fills a gap, so it is not asked for beside a text.
         let gap = reader.provider() == "wikipedia";

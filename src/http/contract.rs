@@ -880,6 +880,13 @@ fn example(id: &str, status: u16) -> Option<Value> {
             json!({"artist_id":ID,"stories":[{"title":"Example Artist Announces A Tour","url":"https://stereogum.com/1/example/",
             "published_at":"2026-12-28T12:00:00Z","paper":"Stereogum","paper_url":"https://stereogum.com/"}]}),
         ),
+        "artistMusicVideos" => wire::<heya_metadata_api::MusicVideoCatalog>(
+            json!({"artist_id":ID,"confirmed":1,"candidates":0,"pending":false,"next":null,
+                "videos":[{"id":format!("musicbrainz:{RELEASE}"),"title":"Harbor","version":"Live",
+                "year":2025,"length_ms":202000,"featured":false,"candidate":false,
+                "sources":[{"provider":"musicbrainz","external_id":RELEASE,"youtube":"abcdefghijk",
+                    "url":null,"director":null,"channel":null,"song":null}]}]}),
+        ),
         "artistVideos" => wire::<heya_metadata_api::ArtistVideos>(
             json!({"artist_id":ID,"videos":[{"youtube":"abcdefghijk","title":"Harbor","recording":ID,
             "featured":false}]}),
@@ -1134,6 +1141,7 @@ mod tests {
                         "EditionsSearch" => validate!(EditionsSearch),
                         "ArtistMemberships" => validate!(ArtistMemberships),
                         "ArtistVideos" => validate!(ArtistVideos),
+                        "MusicVideoCatalog" => validate!(MusicVideoCatalog),
                         "ArtistConcerts" => validate!(ArtistConcerts),
                         "ArtistNews" => validate!(ArtistNews),
                         "ItemFacts" => validate!(ItemFacts),

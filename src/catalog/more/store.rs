@@ -93,6 +93,11 @@ pub(super) async fn record(
     .bind(record.has_lyrics)
     .execute(&mut **tx)
     .await?;
+    super::clips::save(tx, source, record).await?;
+    if !record.clips.is_empty() {
+        // A search result is no evidence for a new ID of the artist.
+        return Ok(());
+    }
     let other = &record.relations;
     if !other.is_empty() {
         sqlx::query(
@@ -179,6 +184,7 @@ pub(super) async fn tidy(pool: &PgPool) -> Result<u64> {
     let gone = sqlx::query(
         "DELETE FROM sources s USING source_rules r
          WHERE r.provider=s.provider AND r.keep_days IS NOT NULL AND s.state<>'running'
+           AND (s.provider<>'youtube' OR s.section='artist_videos')
            AND coalesce(
              greatest((SELECT c.read_at FROM source_records c WHERE c.source_id=s.id),
                       (SELECT a.received_at FROM answers a WHERE a.source_id=s.id)),

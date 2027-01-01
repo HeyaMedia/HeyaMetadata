@@ -12,6 +12,69 @@ const RECORDINGS: i64 = 2000;
 const VIDEOS: usize = 48;
 
 impl Mirror {
+    /// Unlike the compact rail, include every video recording, even when
+    /// its address has expired or it shares a title with another cut.
+    pub(crate) async fn video_works(
+        &self,
+        artist: Uuid,
+    ) -> Result<Vec<heya_metadata_api::VideoWork>> {
+        use heya_metadata_api::{VideoEvidence, VideoWork};
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            uuid: Uuid,
+            title: String,
+            disambiguation: Option<String>,
+            date: Option<String>,
+            length_ms: Option<i32>,
+            featured: bool,
+            links: Vec<String>,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "WITH credits AS (
+                SELECT c.artist_credit_id,min(c.position)>0 AS featured FROM items a
+                JOIN artist_credit_names c ON c.artist_id=a.id
+                WHERE a.uuid=$1 AND a.kind='artist' GROUP BY c.artist_credit_id)
+             SELECT i.uuid,i.title,i.disambiguation,i.date,o.length_ms,c.featured,
+                ARRAY(SELECT DISTINCT w.url FROM websites w WHERE w.item_id=i.id AND NOT w.ended
+                      ORDER BY w.url) AS links
+             FROM credits c JOIN songs o ON o.artist_credit_id=c.artist_credit_id AND o.is_video
+             JOIN items i ON i.id=o.item_id JOIN musicbrainz_records m ON m.item_id=i.id
+             ORDER BY i.uuid",
+        )
+        .bind(artist)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut ids: Vec<_> = row.links.iter().filter_map(|s| youtube(s)).collect();
+            ids.sort();
+            ids.dedup();
+            let evidence = |youtube| VideoEvidence {
+                provider: "musicbrainz".into(),
+                external_id: row.uuid.to_string(),
+                url: Some(format!("https://musicbrainz.org/recording/{}", row.uuid)),
+                youtube,
+                ..Default::default()
+            };
+            let sources = if ids.is_empty() {
+                vec![evidence(None)]
+            } else {
+                ids.into_iter().map(|id| evidence(Some(id))).collect()
+            };
+            out.push(VideoWork {
+                id: format!("musicbrainz:{}", row.uuid),
+                title: row.title,
+                version: row.disambiguation,
+                year: row.date.and_then(|d| d.get(..4)?.parse().ok()),
+                length_ms: row.length_ms,
+                featured: row.featured,
+                candidate: false,
+                sources,
+            });
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn videos(&self, artist: Uuid) -> Result<Vec<MusicVideo>> {
         let rows: Vec<(Uuid, String, bool, String)> = sqlx::query_as(
             "SELECT s.uuid,s.title,s.position>0,w.url FROM (

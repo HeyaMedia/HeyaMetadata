@@ -39,6 +39,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .id("artistGuests").summary("Find which artist of a name is a guest of this one")
             .description("For a credit such as \"Artist, Guest\" when several artists have the guest's name. Lists those that MusicBrainz credits together with this artist on a recording or a release. Exactly one is a proof. Reads saved data only.")
             .response::<200,Json<ArtistGuests>>()))
+        .api_route("/v1/artists/{id}/music-videos",get_with(video_catalog,|op|shared::open("Music",op)
+            .id("artistMusicVideos").summary("List an artist's music videos and review candidates")
+            .description("Reads saved metadata. Distinct video recordings keep separate identities. Counts cover every page. Candidates require review.")
+            .response::<200,Json<heya_metadata_api::MusicVideoCatalog>>()))
         .api_route("/v1/artists/{id}/videos",get_with(videos,|op|shared::open("Music",op)
             .id("artistVideos").summary("Read an artist's official videos")
             .description("MusicBrainz video recordings with a YouTube link. Reads saved data and the local mirror only.")
@@ -163,6 +167,27 @@ async fn move_proof(
     crate::catalog::shop_proof::read(&pool, artist, record)
         .await
         .map_err(ApiError::unavailable)?
+        .map(Json)
+        .ok_or_else(missing)
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct VideoPage {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn video_catalog(
+    State(pool): State<PgPool>,
+    Path(p): Path<RecommendationIdentity>,
+    Query(page): Query<VideoPage>,
+) -> Result<Json<heya_metadata_api::MusicVideoCatalog>, ApiError> {
+    let id = crate::catalog::access::open_id(&pool, p.id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let limit = page.limit.unwrap_or(50).clamp(1, 100);
+    graph::videos::catalog(&pool, id, page.offset.unwrap_or_default(), limit)
+        .await?
         .map(Json)
         .ok_or_else(missing)
 }

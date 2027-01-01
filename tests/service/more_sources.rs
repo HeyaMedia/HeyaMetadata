@@ -21,6 +21,139 @@ fn uuid(n: u32) -> String {
     format!("11111111-2222-4333-8444-{n:012}")
 }
 
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn artist_videos_keep_versions_and_separate_search_candidates() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let id = uuid(1);
+    let song = uuid(2);
+    let clip = uuid(3);
+    let live = uuid(4);
+    let track = format!("/api/v2/json/lookup/track_mb/{song}");
+    fixture.request_route(&track, move |parts, _| {
+        assert_eq!(parts.headers["x-api-key"], "made-up");
+        Json(
+            json!({"lookup":[{"idTrack":"9","strTrack":"Harbor","strAlbum":"Pier",
+            "intTrackNumber":"1","intDuration":"213000","intScore":"0","intScoreVotes":"0",
+            "strGenre":"Indie","strStyle":null,"strMood":null,"strTheme":null,
+            "strDescriptionEN":null,"strTrackThumb":null,"strTrackLyrics":null,
+            "strMusicVidDirector":"Director One","strMusicVid":"https://youtu.be/aaaaaaaaaaa",
+            "strMusicBrainzID":uuid(2)}]}),
+        )
+        .into_response()
+    });
+    fixture.request_route("/n/boats", |parts, _| {
+        assert!(!parts.headers.contains_key("imvdb-app-key"));
+        r#"<html><p class="entityId"><strong>ID:</strong> 5682</p></html>"#.into_response()
+    });
+    fixture.request_route("/api/v1/entity/5682", |parts, _| {
+        assert_eq!(parts.headers["imvdb-app-key"], "made-up");
+        Json(json!({"id":5682,"slug":"boats","artist_videos":{"videos":[
+            {"id":9,"song_title":"Harbor","year":2024,"artists":[{"name":"The Boats","slug":"boats"}],
+              "sources":[{"source":"youtube","source_data":"aaaaaaaaaaa"}]},
+            {"id":10,"song_title":"Harbor","artists":[{"name":"The Boats","slug":"boats"}]},
+            {"id":11,"song_title":"Harbor","artists":[{"name":"The Boats","slug":"different"}]},
+            {"id":12,"song_title":"Harbor","artists":[{"name":"Elsewhere"}]}
+        ]},"featured_artist_videos":{"videos":[
+            {"id":13,"song_title":"Pier","version_name":"Live","artists":[{"name":"Elsewhere"}]}
+        ]}})).into_response()
+    });
+    fixture.request_route("/youtube/v3/search", |parts, _| {
+        assert_eq!(parts.headers["x-goog-api-key"], "made-up");
+        Json(json!({"items":[
+            {"id":{"videoId":"aaaaaaaaaaa"},"snippet":{"title":"Harbor","channelId":"UC1"}},
+            {"id":{"videoId":"bbbbbbbbbbb"},"snippet":{"title":"Harbor (lyric video)","channelId":"UC2"}}
+        ]})).into_response()
+    });
+    let mut service = Service::metadata(db.url());
+    for (name, value) in [
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_ONLY", "audiodb,imvdb,youtube".into()),
+        ("HEYA_METADATA_ENABLED", "audiodb,imvdb,youtube".into()),
+        ("HEYA_METADATA_AUDIODB_KEY", "made-up".into()),
+        ("HEYA_METADATA_IMVDB_KEY", "made-up".into()),
+    ] {
+        service.settings.insert(name, value);
+    }
+    service.cli(&["migrate"]).await;
+    db.sql(&format!(
+        "SET search_path=heya,public;
+         INSERT INTO items(uuid,kind,title) VALUES ('{id}','artist','The Boats'),
+           ('{song}','song','Harbor'),('{clip}','song','Harbor'),('{live}','song','Harbor');
+         INSERT INTO artists(item_id) SELECT id FROM items WHERE uuid='{id}';
+         INSERT INTO artist_credits(id) VALUES(88);
+         INSERT INTO artist_credit_names(artist_credit_id,artist_id,position,name)
+           SELECT 88,id,0,title FROM items WHERE uuid='{id}';
+         INSERT INTO songs(item_id,artist_credit_id,is_video,length_ms)
+           SELECT id,88,uuid<>'{song}',213000 FROM items WHERE uuid IN ('{song}','{clip}','{live}');
+         INSERT INTO musicbrainz_records(item_id,sequence) SELECT id,1 FROM items
+           WHERE uuid IN ('{id}','{song}','{clip}','{live}');
+         INSERT INTO musicbrainz_updates(sequence,snapshot) VALUES(1,true);
+         INSERT INTO websites(item_id,provider,type,url)
+           SELECT id,'musicbrainz','other databases','https://imvdb.com/n/boats' FROM items WHERE uuid='{id}';
+         INSERT INTO websites(item_id,provider,type,url)
+           SELECT id,'musicbrainz','streaming','https://youtu.be/aaaaaaaaaaa' FROM items WHERE uuid='{clip}'"
+    )).await;
+    let worker = service.start("worker").await;
+    let server = service.start("serve").await;
+    let api = server.api();
+    let path = format!("/v1/artists/{id}/music-videos");
+    let first = api.read_json(&path, 200).await;
+    assert_eq!(first["confirmed"], 2, "{first}");
+    assert_eq!(fixture.count("/youtube/v3/search"), 0);
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider IN ('imvdb','audiodb')")
+        .await;
+    service.cli(&["sources", "videos", &id, "--youtube"]).await;
+    is(
+        &db,
+        "stored videos",
+        "SELECT count(*) FROM heya.source_music_videos",
+        "7",
+    )
+    .await;
+    let all = api.read_json(&path, 200).await;
+    assert_eq!(all["confirmed"], 4, "{all}");
+    assert_eq!(all["videos"][3]["featured"], true);
+    assert_eq!(all["videos"][3]["version"], "Live");
+    assert_eq!(all["candidates"], 2, "{all}");
+    let works = all["videos"].as_array().unwrap();
+    let merged = works
+        .iter()
+        .find(|v| v["id"] == format!("musicbrainz:{clip}"))
+        .unwrap();
+    assert_eq!(merged["sources"].as_array().unwrap().len(), 4, "{all}");
+    assert!(
+        merged["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["song"] == song && s["director"] == "Director One")
+    );
+    let second = api
+        .read_json(&format!("{path}?offset=2&limit=1"), 200)
+        .await;
+    assert_eq!(second["next"], 3);
+    assert_eq!(second["videos"][0], works[2]);
+    service.cli(&["sources", "videos", &id, "--youtube"]).await;
+    assert_eq!(fixture.count("/n/boats"), 1);
+    assert_eq!(fixture.count("/api/v1/entity/5682"), 1);
+    assert_eq!(fixture.count("/youtube/v3/search"), 1);
+    assert_eq!(fixture.count(&track), 1);
+    db.sql(
+        "UPDATE heya.source_records SET read_at=now()-interval '31 days' WHERE provider='youtube'",
+    )
+    .await;
+    assert_eq!(api.read_json(&path, 200).await["candidates"], 1);
+    let old = api
+        .read_json(&format!("/v1/artists/{id}/videos"), 200)
+        .await;
+    assert_eq!(old["videos"].as_array().unwrap().len(), 1);
+    worker.stop().await;
+    server.stop().await;
+}
+
 fn artist(n: u32) -> Value {
     let picture = format!("https://r2.theaudiodb.com/images/media/artist/{n}.jpg");
     json!({"lookup":[{"idArtist":n.to_string(),"strArtist":format!("Artist {n}"),

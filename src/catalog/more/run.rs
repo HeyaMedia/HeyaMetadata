@@ -88,7 +88,7 @@ pub(super) fn judge(
 }
 
 pub(crate) async fn work(pool: &PgPool, provider: &Provider, job: &Job) -> Result<()> {
-    let Some(reader) = super::reader(&job.provider) else {
+    let Some(reader) = super::for_job(&job.provider, &job.section) else {
         return end(pool, job, Finish::Failed("provider_disabled")).await;
     };
     let target = match Uuid::parse_str(&job.key) {
@@ -178,7 +178,9 @@ async fn settle(
         }
         Verdict::Missing => {
             store::forget(&mut tx, job.source).await?;
-            public::take(&mut tx, provider, &[target.item]).await?;
+            if !matches!(provider, "imvdb" | "youtube") {
+                public::take(&mut tx, provider, &[target.item]).await?;
+            }
             Finish::Missing
         }
         // What it said before stays.
@@ -202,7 +204,7 @@ async fn settle(
     }
     let done = matches!(finish, Finish::Ready | Finish::Missing | Finish::Failed(_));
     sources::finish(&mut tx, job.source, finish).await?;
-    if done {
+    if done && !matches!(provider, "imvdb" | "youtube") {
         // Another source can be next, now that this one has answered.
         super::plan(&mut tx, target.item).await?;
     }

@@ -56,6 +56,8 @@ impl Provider {
                     && discogs.is_none()
                     && lastfm.is_none()
                     && youtube.is_none()
+                    && opt("HEYA_METADATA_IMVDB_KEY").is_none_or(|s| s == "made-up")
+                    && crate::catalog::more::audiodb::own_key().is_none_or(|s| s == "made-up")
                     && fanart.is_none()
                     && url.scheme() == "http"
                     && url.host_str() == Some("127.0.0.1")
@@ -110,7 +112,8 @@ impl Provider {
 
 /// Providers on trial. A worker leaves their rows alone, and does not close
 /// them either, until `HEYA_METADATA_ENABLED` or `HEYA_METADATA_ONLY` names them.
-const TRIAL: [&str; 7] = [
+const TRIAL: [&str; 8] = [
+    "imvdb",
     "bandcamp",
     "beatport",
     "genius",

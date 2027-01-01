@@ -23,6 +23,29 @@ TVDB supplies aired positions for TV and anime. [TVDB episode and season records
 
 TVDB, TIDAL and Spotify login requests each count as one charged call. Generated tokens are reused only in worker memory. A fresh worker may need another login. The fixture origin rejects real credentials. Use the same provider configuration on all replicas.
 
+### Music videos
+
+Use `GET /v1/artists/{id}/music-videos` to read saved video metadata. This request spends no provider credits.
+The service keeps distinct MusicBrainz video recordings, including recordings with no link.
+An exact shared video ID connects additional sources. A shared title alone leaves separate entries.
+Only `confirmed` counts toward the library. Keep entries with `candidate` set to `true` for review.
+Keep each provider ID with the work. Stronger evidence can change the preferred ID.
+
+1. Configure the worker with `HEYA_METADATA_AUDIODB_KEY` for TheAudioDB and `HEYA_METADATA_YOUTUBE_API_KEY` for YouTube.
+2. For [IMVDb](https://imvdb.com/developers/api), set `HEYA_METADATA_IMVDB_KEY` and include `imvdb` in `HEYA_METADATA_ENABLED`.
+3. Check publication rights before you run `heya-metadata sources show imvdb` or `heya-metadata sources show audiodb`.
+4. Run `heya-metadata sources videos ARTIST_UUID` for one known artist. Use the public Heya ID.
+5. Add `--youtube` for one [YouTube metadata search](https://developers.google.com/youtube/v3/docs/search/list) if due.
+
+TheAudioDB uses up to 25 due recording IDs per invocation. Repeat the command to cover more tracks.
+Use `heya-metadata sources read audiodb` to extract links and directors from existing answers without fetching them again.
+Show the provider links with the data.
+
+IMVDb needs an artist profile link in MusicBrainz. The worker reads its numeric ID, then checks the slug in the [entity API](https://imvdb.com/developers/api/entities) before saving lead and featured credits. Only the API request carries the key.
+The initial limits are one request every 1.5 seconds and 250 jobs per rolling day. Repeat lookups wait seven days.
+YouTube returns up to 50 suggestions per search. It shares the playback budget and waits 14 days between artist searches.
+The service expires both sources after 25 days. Follow the [YouTube developer policies](https://developers.google.com/youtube/terms/developer-policies) when caching candidate data.
+
 ### Playback
 
 After a play request, the [worker](../src/movies/video.rs) checks up to eight YouTube matches for artist, title, version, duration, channel and availability. It reuses matches for 14 days and misses for one day. An [embed refusal](https://developers.google.com/youtube/iframe_api_reference#onError) is still possible. The browser streams directly from YouTube or Deezer.
