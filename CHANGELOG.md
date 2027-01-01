@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.69 (2027-01-01)
+
 ### Changed
 
 - Old answers are read again once a week at most: shows in production, titles of the last year and where a title can be watched. Everything else follows after 30 to 44 days.
