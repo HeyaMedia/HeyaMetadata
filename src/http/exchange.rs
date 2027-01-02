@@ -2,7 +2,9 @@
 //! matches a library asks for thousands of items, and one trip for each of
 //! them costs both sides more than the answers do.
 use super::{
-    ApiError, Problem, catalog, flows as lookups,
+    ApiError, Problem,
+    access::note,
+    catalog, flows as lookups,
     shared::{self, Reader},
 };
 use crate::catalog::{
@@ -90,6 +92,14 @@ async fn exchange(
         + input.records.len()
         + input.editions.len()
         + input.store_searches.len();
+    note(format_args!(
+        "{} lookups, {} answers, {} searches, {} records, {} albums",
+        input.lookups.len(),
+        input.receipts.len(),
+        input.searches.len() + input.store_searches.len(),
+        input.records.len(),
+        input.editions.len(),
+    ));
     if asked == 0
         || input.lookups.len() > 64
         || input.receipts.len() > 64

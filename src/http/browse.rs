@@ -247,6 +247,11 @@ pub(super) fn stranger_may_make(
     limits::allow(&address(headers, peer), "document")
 }
 
+/// The name of a crawler, or none for everybody else.
+pub(super) fn bot(agent: &str) -> Option<&str> {
+    limits::bot(agent)
+}
+
 pub(crate) fn forget_visitors() {
     limits::forget();
 }
@@ -604,6 +609,22 @@ async fn actions(req: Request, next: Next) -> Result<Response, StatusCode> {
 /// the proxy, and revalidated by their tag. Previews, pages for the operator
 /// and action states change at any moment, so none of them is stored.
 async fn page_headers(req: Request, next: Next) -> Response {
+    if let Some(name) = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|agent| bot(agent.to_str().ok()?))
+        && !operator()
+        && !limits::allow(name, "crawl")
+    {
+        let wait = limits::renews(name, "crawl");
+        return axum::response::IntoResponse::into_response((
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, wait.to_string()),
+                (header::CACHE_CONTROL, "private, no-store".into()),
+            ],
+        ));
+    }
     // The page of one record. Lists change with records that are not in them.
     let record = req
         .uri()

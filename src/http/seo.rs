@@ -30,11 +30,14 @@ pub(super) fn routes() -> Router<PgPool> {
 
 /// Machine endpoints and actions stay out of the crawl. Images stay in, so
 /// search engines can show posters. Cloudflare adds its AI rules in front.
-const DISALLOW: [&str; 11] = [
+const DISALLOW: [&str; 14] = [
     "/ws/",
+    "/v1/",
+    "/stats",
     "/catalog/tiles",
     "/catalog/suggest",
     "/catalog/*/graph.json",
+    "/catalog/*/enrichment",
     "/catalog/*/queue",
     "/catalog/*/youtube/",
     "/catalog/*/preview/",
@@ -74,8 +77,26 @@ async fn robots() -> Response {
     reply("text/plain; charset=utf-8", rules())
 }
 
+/// They read whole sites to sell what ranks where, and bring nobody here.
+const SELLERS: [&str; 6] = [
+    "SemrushBot",
+    "AhrefsBot",
+    "MJ12bot",
+    "DotBot",
+    "BLEXBot",
+    "DataForSeoBot",
+];
+
 fn rules() -> String {
-    let mut out = String::from("User-agent: *\n");
+    let mut out = String::from(
+        "# Welcome. Please read one page a second. Above two a second, a crawler gets\n\
+         # 429 with Retry-After. For the whole catalogue, MusicBrainz and Wikidata offer\n\
+         # downloads, which are kinder than reading every page.\n",
+    );
+    for name in SELLERS {
+        writeln!(out, "User-agent: {name}").unwrap();
+    }
+    out.push_str("Disallow: /\n\nUser-agent: *\nCrawl-delay: 1\n");
     for path in DISALLOW {
         writeln!(out, "Disallow: {path}").unwrap();
     }
@@ -383,8 +404,10 @@ mod tests {
     #[test]
     fn robots_keeps_machine_endpoints_out() {
         let text = rules();
-        assert!(text.starts_with("User-agent: *\nDisallow: /ws/\nDisallow: /catalog/tiles\n"));
+        assert!(text.contains("User-agent: SemrushBot\n"));
+        assert!(text.contains("\nDisallow: /\n\nUser-agent: *\nCrawl-delay: 1\nDisallow: /ws/\n"));
         for path in [
+            "/catalog/*/enrichment",
             "/catalog/*/graph.json",
             "/catalog/*/lookup/",
             "/catalog?*q=",

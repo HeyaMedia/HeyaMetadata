@@ -1,5 +1,5 @@
 use super::{
-    ApiError, Problem,
+    ApiError, Problem, access,
     shared::{self, Reader},
 };
 use crate::catalog::{
@@ -479,6 +479,7 @@ async fn bulk(
     State(pool): State<PgPool>,
     Json(input): Json<heya_metadata_api::CatalogBulk>,
 ) -> Result<Json<heya_metadata_api::CatalogBulkPage>, ApiError> {
+    access::note(format_args!("{} records", input.ids.len()));
     if !(1..=32).contains(&input.ids.len()) || input.ids.iter().any(Uuid::is_nil) || input.depth > 3
     {
         return Err(invalid());
@@ -566,6 +567,7 @@ async fn credits(
     Json(input): Json<CreditRequest>,
 ) -> Result<Json<CreditPage>, ApiError> {
     let count = input.recordings.len() + input.releases.len();
+    access::note(format_args!("credits of {count} songs and releases"));
     if count == 0 || input.recordings.len() > 500 || input.releases.len() > 16 {
         return Err(invalid());
     }
@@ -848,11 +850,12 @@ async fn changes(
     if !cursor.valid() {
         return Err(invalid());
     }
-    sync::changes(&pool, &cursor)
+    let page = sync::changes(&pool, &cursor)
         .await
         .map_err(ApiError::unavailable)?
-        .map(Json)
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reset_cursor"))
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reset_cursor"))?;
+    access::note(format_args!("{} changes", page.changes.len()));
+    Ok(Json(page))
 }
 async fn batch(
     State(pool): State<PgPool>,

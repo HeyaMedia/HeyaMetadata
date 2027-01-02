@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.76 (2027-01-02)
+
+- The log says what happens: each line names the record or the number of records, and the kind of program that asked. Crawlers go by their own name. Addresses, searches and keys stay out of it, and so does anything that tells one media server from another.
+- `robots.txt` asks crawlers for one page a second and keeps them off the addresses that only a page itself needs. A crawler that reads more than two pages a second gets 429 with the time to wait.
+- Crawlers that sell search rankings are asked to stay away.
+
 ## 0.1.75 (2027-01-02)
 
 - Status shows how many requests are due at each provider by type and how long the oldest has waited. Future retries stay under Deferred.

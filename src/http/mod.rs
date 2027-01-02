@@ -1,3 +1,4 @@
+pub(crate) mod access;
 mod activity;
 pub(crate) mod browse;
 mod catalog;
@@ -295,12 +296,12 @@ async fn access_log(request: Request, next: Next) -> Response {
     let id = Uuid::new_v4().to_string();
     let start = Instant::now();
     let method = request.method().clone();
-    // Log the route pattern only. The URL can contain private identifiers or signed grants.
     let path = request.extensions().get::<MatchedPath>().cloned();
     let private = request.uri().path().starts_with("/v1/");
     let no_cache = private || matches!(request.uri().path(), "/stats" | "/stats/activity");
     let uri = request.uri().clone();
-    let response = next.run(request).await;
+    let by = access::program(request.headers());
+    let (response, about) = access::noted(next.run(request)).await;
     let route = path.as_ref().map_or("-", MatchedPath::as_str);
     let (mut response, open) = keep::mark(route, &method, &uri, response).await;
     if private
@@ -350,8 +351,17 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
         .headers_mut()
         .insert("x-request-id", id.parse().unwrap());
-    tracing::info!(%id, %method, route,
-        status = response.status().as_u16(), duration_ms = start.elapsed().as_millis(), "request");
+    access::Line {
+        id: &id,
+        method: &method,
+        route,
+        uri: &uri,
+        by: &by,
+        about: &about,
+        status: response.status(),
+        took: start.elapsed(),
+    }
+    .write();
     response
 }
 

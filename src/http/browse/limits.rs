@@ -33,6 +33,8 @@ fn allowance(action: &str) -> (u32, u32) {
         // twice that for what one ID names, and all of it may come at once.
         "musicbrainz" => (120, 2400),
         "musicbrainz search" => (60, 600),
+        // Pages for one crawler, by its name: two a second. Then for all of them.
+        "crawl" => (120, 600),
         // A media server's own address and port.
         "reach" => (5, 120),
         _ => (30, 600),
@@ -124,6 +126,7 @@ pub(super) fn crawler(agent: &str) -> bool {
         || [
             "bot",
             "crawl",
+            "indexer",
             "spider",
             "slurp",
             "facebookexternalhit",
@@ -140,9 +143,62 @@ pub(super) fn crawler(agent: &str) -> bool {
         .any(|word| agent.contains(word))
 }
 
+/// The name that a crawler gives itself, such as `bingbot`.
+pub(super) fn bot(agent: &str) -> Option<&str> {
+    if agent.is_empty() || !crawler(agent) {
+        return None;
+    }
+    let named = agent
+        .split([' ', ';', '(', ')', ','])
+        .filter_map(|word| word.split('/').next())
+        .map(|word| word.split('~').next().unwrap_or(word))
+        .filter(|word| !word.starts_with("http") && !word.starts_with('+'))
+        .filter(|word| !matches!(*word, "" | "compatible" | "Mozilla"));
+    let ours = |word: &&str| crawler(word) || word.to_ascii_lowercase().contains("search");
+    Some(
+        named
+            .clone()
+            .find(ours)
+            .or_else(|| named.clone().next())
+            .map_or("crawler", |word| word.get(..40).unwrap_or(word)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crawlers_go_by_their_own_name() {
+        for (agent, name) in [
+            (
+                "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+                "Googlebot",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/159.0.0.0 Safari/537.36 (compatible; meta-webindexer/1.1 (+https://developers.facebook.com/docs/sharing/webmasters/crawler))",
+                "meta-webindexer",
+            ),
+            (
+                "Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)",
+                "SemrushBot",
+            ),
+            ("curl/8.4.0", "curl"),
+        ] {
+            assert_eq!(bot(agent), Some(name), "{agent}");
+        }
+        assert_eq!(bot("Mozilla/5.0 (Macintosh) Safari/605.1.15"), None);
+    }
+
+    #[test]
+    fn a_crawler_reads_two_pages_a_second() {
+        let start = Instant::now();
+        for _ in 0..120 {
+            assert!(allow_at("Examplebot", "crawl", start));
+        }
+        assert!(!allow_at("Examplebot", "crawl", start));
+        assert!(allow_at("Otherbot", "crawl", start));
+    }
 
     #[test]
     fn each_visitor_has_an_allowance_that_renews_every_minute() {

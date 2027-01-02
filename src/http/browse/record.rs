@@ -1022,6 +1022,7 @@ pub(super) async fn detail(
         Some(part) if node.kind == "anime_season" => format!("Season {}", part.season),
         _ => node.title.clone(),
     };
+    crate::http::access::note(format_args!("{} {current}", node.kind.replace('_', " ")));
     let mut out = breadcrumb(&nodes, &node.kind, view.range.as_ref(), &current);
     // Keep the JSON tab and provider records at their original addresses.
     let tab = view.tab.as_deref().unwrap_or("overview");
