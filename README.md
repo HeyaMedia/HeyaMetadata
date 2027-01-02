@@ -85,6 +85,7 @@ The service is written in Rust. One PostgreSQL 18 database holds the catalog, th
 
 Heya is young. One developer makes it and works with AI agents.
 
+- Ask a question or suggest something in the [discussions](https://github.com/HeyaMedia/Heya/discussions).
 - Report a wrong match or a bug in the [issues](https://github.com/HeyaMedia/Heya/issues). Add the address of the record.
 - [Add a viewing order](viewing-orders/README.md) for a franchise. It is one YAML file.
 - To change the code, start with [Contribute](CONTRIBUTING.md).
