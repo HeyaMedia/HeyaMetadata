@@ -12,35 +12,46 @@ const MOST: usize = 30;
 
 /// Every name with the language, the source and how often it is used. A track
 /// has a title only where it differs from that of the song.
-const NAMES: &str = "WITH asked AS MATERIALIZED (
+const NAMES: &str = r"WITH asked AS MATERIALIZED (
   SELECT i.id,i.kind,CASE i.kind WHEN 'album' THEN i.id WHEN 'release' THEN r.album_id END AS album
   FROM items i LEFT JOIN releases r ON r.item_id=i.id AND i.kind='release'
   WHERE i.id=ANY($1) AND i.kind IN ('song','album','release','artist')
 ), known AS (
-  SELECT a.id,t.title,r.language_id,'release' AS source FROM asked a
+  SELECT a.id,t.title,r.language_id,'release' AS source,1 AS uses FROM asked a
     JOIN tracks t ON t.song_id=a.id JOIN releases r ON r.item_id=t.release_id
     WHERE a.kind='song' AND t.title IS NOT NULL
   UNION ALL
-  SELECT a.id,i.title,r.language_id,'release' FROM asked a
+  SELECT a.id,i.title,r.language_id,'release',1 FROM asked a
     JOIN releases r ON r.album_id=a.album JOIN items i ON i.id=r.item_id
   UNION ALL
-  SELECT a.id,t.title,t.language_id,'alias' FROM asked a
+  SELECT a.id,t.title,t.language_id,'alias',1 FROM asked a
     JOIN links l ON l.from_id=a.id JOIN link_types y ON y.id=l.type_id AND y.name='performance'
     JOIN titles t ON t.item_id=l.to_id AND t.type<>'search hint' WHERE a.kind='song'
   UNION ALL
-  SELECT a.id,t.title,t.language_id,CASE t.type WHEN 'search hint' THEN 'hint' WHEN 'main' THEN 'store' ELSE 'alias' END
+  SELECT a.id,t.title,t.language_id,CASE t.type WHEN 'search hint' THEN 'hint' WHEN 'main' THEN 'store' ELSE 'alias' END,1
     FROM asked a JOIN titles t ON t.item_id IN (a.id,a.album)
   UNION ALL
   -- As the releases name an artist, and the name to sort by, which is often Latin.
-  SELECT a.id,n.name,NULL,'release' FROM asked a
+  SELECT a.id,n.name,NULL,'release',1 FROM asked a
     JOIN artist_credit_names n ON n.artist_id=a.id WHERE a.kind='artist'
   UNION ALL
-  SELECT a.id,i.sort_title,NULL,'hint' FROM asked a JOIN items i ON i.id=a.id
+  SELECT a.id,i.sort_title,NULL,'hint',1 FROM asked a JOIN items i ON i.id=a.id
     WHERE a.kind='artist' AND i.sort_title IS NOT NULL
+  UNION ALL
+  -- MusicBrainz writes the name to sort by in Latin letters. Read the usual way
+  -- round it is a name to show, where nothing better says one. Of anyone but a
+  -- person, a comma can be a part of the name.
+  SELECT a.id,CASE WHEN strpos(i.sort_title,',')=0 THEN i.sort_title
+      ELSE regexp_replace(i.sort_title,'^([^,]+), ([^,]+)$','\2 \1') END,NULL,'alias',0
+    FROM asked a JOIN items i ON i.id=a.id JOIN artists s ON s.item_id=a.id
+    LEFT JOIN terms t ON t.id=s.type_id
+    WHERE a.kind='artist' AND EXISTS (SELECT FROM musicbrainz_records m WHERE m.item_id=a.id)
+      AND (strpos(i.sort_title,',')=0 OR i.sort_title ~ '^[^,]+, [^,]+$'
+        AND (t.name='Person' OR i.sort_title ~ ', The$'))
 )
-SELECT json_build_array(k.id,k.title,l.code,k.source,count(*)) AS row
+SELECT json_build_array(k.id,k.title,l.code,k.source,sum(k.uses)) AS row
 FROM known k LEFT JOIN terms l ON l.id=k.language_id
-GROUP BY k.id,k.title,l.code,k.source ORDER BY k.id,count(*) DESC,k.title";
+GROUP BY k.id,k.title,l.code,k.source ORDER BY k.id,sum(k.uses) DESC,k.title";
 
 type Known = (i32, String, Option<String>, NameSource, i64);
 

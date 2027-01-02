@@ -13,6 +13,7 @@ A release moves them under its version.
 - An episode no longer has the AniDB number of another one, as when a later part of the series was placed by its numbers alone.
 - A season that TheXEM makes has the AniDB number that stood at an empty season of the same number.
 - An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
+- Artists with a name in another script have a Latin name to show when MusicBrainz has one only to sort by.
 
 ## 0.1.76 (2027-01-02)
 
