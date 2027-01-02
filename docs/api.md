@@ -316,7 +316,7 @@ If admission is full, the API returns `429`. A paused provider returns `503`.
 | Limit per address | Value |
 | --- | ---: |
 | Provider requests that its open lookups wait for (queue limit) | 100 |
-| Requests in progress at once (request limit) | 64 |
+| Requests in progress at once, pages of the website included (request limit) | 64 |
 | Requests that it starts in a minute | 12,000 |
 | Searches of a store for editions and the albums read from them, in an hour | 5,000 |
 | Requests to `heya.media` from one address, without those that a cache answers | 300 in 10 seconds |

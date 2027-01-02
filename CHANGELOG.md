@@ -6,6 +6,7 @@ A release moves them under its version.
 ## Unreleased
 
 - One address can have a store searched for album editions 5,000 times an hour. Lookups of everybody else keep their turns at Deezer.
+- The website stays quick when one visitor opens very many pages at once: each address has 64 open requests, as in the API.
 
 ## 0.1.76 (2027-01-02)
 

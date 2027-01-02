@@ -117,10 +117,18 @@ fn take(key: u64) -> Option<(Place, u32)> {
     Some((Place(key), CLIENT_REQUESTS - *n))
 }
 
+/// Pictures come by the dozen with one page, and a check of the service must
+/// always get through.
+fn free(path: &str) -> bool {
+    path.starts_with("/images/") || path.starts_with("/health/")
+}
+
 pub(crate) async fn gate(request: Request, next: Next) -> Response {
-    if !request.uri().path().starts_with("/v1/") {
+    let path = request.uri().path();
+    if free(path) {
         return next.run(request).await;
     }
+    let api = path.starts_with("/v1/");
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -134,6 +142,13 @@ pub(crate) async fn gate(request: Request, next: Next) -> Response {
             .insert(header::RETRY_AFTER, seconds.into());
         response
     };
+    if !api {
+        // A page reads the same database as the API. It has the same places.
+        return match take(key) {
+            Some(_place) => next.run(request).await,
+            None => refuse(1),
+        };
+    }
     let (mut response, remaining) = match (started(key), take(key)) {
         (Err(seconds), _) => (refuse(seconds), 0),
         (Ok(()), Some((_place, remaining))) => {
@@ -248,6 +263,40 @@ pub(crate) async fn queue(pool: &PgPool) -> anyhow::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_visitor_has_only_so_many_pages_open() {
+        use axum::{Router, body::Body, middleware, routing::get};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/catalog", get(std::future::pending::<&str>))
+            .route("/images/v1/a.webp", get(async || "a picture"))
+            .layer(middleware::from_fn(gate));
+        let ask = |path: &str, visitor: &str| {
+            let mut request = Request::builder()
+                .uri(path)
+                .header("x-forwarded-for", visitor)
+                .body(Body::empty())
+                .unwrap();
+            let proxy = SocketAddr::from(([10, 0, 0, 1], 1));
+            request.extensions_mut().insert(ConnectInfo(proxy));
+            app.clone().oneshot(request)
+        };
+        let soon = Duration::from_millis(200);
+        let mut open = tokio::task::JoinSet::new();
+        for _ in 0..CLIENT_REQUESTS {
+            open.spawn(ask("/catalog", "203.0.113.61"));
+        }
+        tokio::time::sleep(soon).await;
+        let one_more = ask("/catalog", "203.0.113.61").await.unwrap();
+        assert_eq!(one_more.status(), StatusCode::TOO_MANY_REQUESTS);
+        let picture = ask("/images/v1/a.webp", "203.0.113.61").await.unwrap();
+        assert_eq!(picture.status(), StatusCode::OK);
+        // Another visitor is let in, and waits for the page.
+        let other = tokio::time::timeout(soon, ask("/catalog", "203.0.113.62")).await;
+        assert!(other.is_err());
+        open.shutdown().await;
+    }
 
     #[test]
     fn pending_lookups_are_bounded_per_address_and_expire_in_memory() {
