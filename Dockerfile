@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS build
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
@@ -32,7 +32,7 @@ COPY viewing-orders/ viewing-orders/
 RUN cargo build --locked --release --bin heya-metadata \
     && install -m 0755 target/release/heya-metadata /usr/local/bin/heya-metadata
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # The fonts are for names in other scripts on the preview pictures of shared links.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates gpgv liblzma5 \
         fonts-noto-cjk fonts-noto-ui-core fonts-dejavu-core \
