@@ -1,8 +1,0 @@
-blank_issues_enabled: true
-contact_links:
-  - name: A file matched to the wrong title
-    url: https://github.com/HeyaMedia/HeyaServer/blob/main/docs/matching.md
-    about: Correct it on your own server
-  - name: A security problem
-    url: https://github.com/HeyaMedia/HeyaMetadata/security/advisories/new
-    about: Please report it in private, not as an issue

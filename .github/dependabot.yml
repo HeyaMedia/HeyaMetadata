@@ -1,0 +1,39 @@
+# Dependabot looks once a month for new versions and puts them into one change for
+# each kind. Fixes for known security problems come at once, outside this plan.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/"]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # Our own crates move by hand, to a fixed revision.
+      - dependency-name: "heya-*"
+
+  - package-ecosystem: github-actions
+    directories: ["/"]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories: ["/"]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    groups:
+      docker:
+        patterns: ["*"]

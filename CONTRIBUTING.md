@@ -2,7 +2,7 @@
 
 This guide is for everybody who wants to help with the catalog behind heya.media. It explains how to run a checkout, test a change and send it.
 
-You can help without code: [report a wrong title, picture or connection](https://github.com/HeyaMedia/HeyaMetadata/issues), or [add the viewing order of a franchise](viewing-orders/README.md). Is the fact wrong at the source too? Correct it there, and Heya follows.
+You can help without code: [report a wrong title, picture or connection](https://github.com/HeyaMedia/Heya/issues), or [add the viewing order of a franchise](viewing-orders/README.md). Is the fact wrong at the source too? Correct it there, and Heya follows.
 
 ## How the parts fit together
 
@@ -48,7 +48,7 @@ Read the [rules for contributors](AGENTS.md) before your first change.
 ## Before you write code
 
 - **A small correction** needs no question. Open a pull request.
-- **A new feature, or a change that people see,** needs an [issue](https://github.com/HeyaMedia/HeyaMetadata/issues) first. Say what you want to do and wait for an answer. That protects you from work that nobody can take.
+- **A new feature, or a change that people see,** needs an [issue](https://github.com/HeyaMedia/Heya/issues) first. Say what you want to do and wait for an answer. That protects you from work that nobody can take.
 - **A first task:** Look for an issue that says so, or ask for one in an issue.
 
 ## What a good change looks like
