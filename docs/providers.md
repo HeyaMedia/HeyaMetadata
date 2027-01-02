@@ -37,6 +37,8 @@ Keep each provider ID with the work. Stronger evidence can change the preferred 
 4. Run `heya-metadata sources videos ARTIST_UUID` for one known artist. Use the public Heya ID.
 5. Add `--youtube` for one [YouTube metadata search](https://developers.google.com/youtube/v3/docs/search/list) if due.
 
+During a bulk album refresh, the worker reserves one in eight background turns at TheAudioDB for artists and one for songs. It gives unused turns to the oldest due request. The provider’s spacing, quotas and retry times still apply.
+
 TheAudioDB uses up to 25 due recording IDs per invocation. Repeat the command to cover more tracks.
 Use `heya-metadata sources read audiodb` to extract links and directors from existing answers without fetching them again.
 Show the provider links with the data.

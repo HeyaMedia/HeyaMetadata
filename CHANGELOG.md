@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.75 (2027-01-02)
+
+- Artists and songs keep getting turns at TheAudioDB during large album imports. A request that has to wait for a retry keeps its place until it is due.
+
 ## 0.1.74 (2027-01-02)
 
 - Reading the saved music video list no longer queues unrelated provider lookups. Video lists load faster for artists with many recordings.

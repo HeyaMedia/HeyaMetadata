@@ -220,6 +220,64 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
     server.stop().await;
 }
 
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_large_album_queue_leaves_turns_for_due_artists_and_songs() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    let mut service = Service::metadata(db.url());
+    for (name, value) in [
+        ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
+        ("HEYA_METADATA_ONLY", "audiodb".into()),
+        ("HEYA_METADATA_AUDIODB_KEY", "made-up".into()),
+    ] {
+        service.settings.insert(name, value);
+    }
+    service.cli(&["migrate"]).await;
+    db.sql("INSERT INTO heya.providers(provider,interval_ms,slots) VALUES('audiodb',10,1)")
+        .await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for n in 1..=12 {
+        let (section, resource, delay) = match n {
+            1 => ("artist", "artist_mb", "1 hour"),
+            2 => ("artist", "artist_mb", "0 seconds"),
+            3 => ("song", "track_mb", "0 seconds"),
+            _ => ("album", "album_mb", "-1 day"),
+        };
+        let calls = order.clone();
+        let id = uuid(n);
+        let path = format!("/api/v2/json/lookup/{resource}/{id}");
+        fixture.request_route(&path, move |_, _| {
+            calls.lock().unwrap().push(section);
+            Json(json!({"lookup":[]})).into_response()
+        });
+        db.sql(&format!(
+            "WITH i AS (INSERT INTO heya.items(uuid,kind,title)
+                VALUES('{id}','{section}','Harbor {n}') RETURNING id)
+             INSERT INTO heya.musicbrainz_records(item_id,sequence) SELECT id,1 FROM i;
+             INSERT INTO heya.sources(provider,section,key,state,retry_at)
+                VALUES('audiodb','{section}','{id}','waiting',now()+interval '{delay}')"
+        ))
+        .await;
+    }
+    let worker = service.start("worker").await;
+    is(
+        &db,
+        "processed only the due requests",
+        "SELECT count(*) FROM heya.sources WHERE provider='audiodb' AND state='missing'",
+        "11",
+    )
+    .await;
+    worker.stop().await;
+    assert_eq!(fixture.count(&page(1)), 0);
+    let order = order.lock().unwrap();
+    assert_eq!(order.len(), 11);
+    assert_eq!(order[0], "artist");
+    assert_eq!(order[4], "song");
+    assert_eq!(order.iter().filter(|s| **s == "album").count(), 9);
+}
+
 fn artist(n: u32) -> Value {
     let picture = format!("https://r2.theaudiodb.com/images/media/artist/{n}.jpg");
     json!({"lookup":[{"idArtist":n.to_string(),"strArtist":format!("Artist {n}"),

@@ -112,13 +112,33 @@ async fn admit(pool: &PgPool, provider: &str, only: Option<i32>) -> sqlx::Result
                 .await
         }
         Some(id) => {
-            sqlx::query_as(admit!("id=$2"))
+            sqlx::query_as(admit!("id=$2 AND retry_at<=now()"))
                 .bind(provider)
                 .bind(id)
                 .fetch_optional(pool)
                 .await
         }
     }
+}
+
+/// An album import can put tens of thousands of rows at the same time.
+/// When no receipt is waiting, reserve one turn in eight for artists and
+/// one for songs. An empty section returns its turn to the oldest due row.
+async fn audio_turn(pool: &PgPool, turn: u8) -> sqlx::Result<Option<Claim>> {
+    let section = match turn {
+        0 => "artist",
+        4 => "song",
+        _ => return admit(pool, "audiodb", None).await,
+    };
+    let picked = sqlx::query_as(admit!("retry_at<=now() AND section=$2"))
+        .bind("audiodb")
+        .bind(section)
+        .fetch_optional(pool)
+        .await?;
+    if picked.is_some() {
+        return Ok(picked);
+    }
+    admit(pool, "audiodb", None).await
 }
 
 /// The longest that a claim waits to send its next request.
@@ -207,6 +227,7 @@ async fn due(pool: &PgPool, served: &[&str]) -> sqlx::Result<Vec<String>> {
 pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> Result<()> {
     let mut running = JoinSet::new();
     let mut turns = Turns::default();
+    let mut audio = 0;
     let served: Vec<&str> = provider
         .served()
         .into_iter()
@@ -223,6 +244,13 @@ pub async fn run(pool: PgPool, provider: Provider, stop: CancellationToken) -> R
                     }
                     let next = turns.next(&pool, &name).await;
                     let claim = match next {
+                        Ok(Next::Any) if name == "audiodb" => {
+                            let picked = audio_turn(&pool, audio).await;
+                            if matches!(picked, Ok(Some(_))) {
+                                audio = (audio + 1) % 8;
+                            }
+                            picked
+                        }
                         Ok(Next::Any) => admit(&pool, &name, None).await,
                         Ok(Next::Background) => admit_background(&pool, &name).await,
                         Ok(Next::Source(id)) => admit(&pool, &name, Some(id)).await,
