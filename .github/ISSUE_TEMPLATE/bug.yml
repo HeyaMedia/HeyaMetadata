@@ -1,0 +1,23 @@
+name: Wrong data
+description: A title, a picture, a number or a connection is not right
+body:
+  - type: input
+    id: address
+    attributes:
+      label: Address of the page
+      description: For example https://heya.media/… of the title, person or album.
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What is wrong, and what is right?
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Where can we check it?
+      description: A link to a source, such as TMDB, MusicBrainz or an official page.
+    validations:
+      required: true

@@ -15,6 +15,7 @@ Find the guide for what you want to do.
 
 | Guide | What it covers |
 | --- | --- |
+| [Contribute](../CONTRIBUTING.md) | How to start, and what a good change looks like |
 | [Develop the service](develop.md) | Build, run, test, Git hooks and releases |
 | [Rules for contributors](../AGENTS.md) | Rules for the code, for people and AI agents |
 | [Database schema](../migrations/README.md) | Rules for code that uses the tables |

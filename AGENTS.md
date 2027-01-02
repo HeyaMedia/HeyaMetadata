@@ -1,7 +1,7 @@
 # Heya Metadata: rules for contributors
 
 These rules apply to people and AI agents who change the metadata service.
-If your change would break the shared build, follow [Worktrees and cleaning up](../AGENTS.md#worktrees-and-cleaning-up).
+If several people share one checkout and your change would break their build, work in a worktree: `scripts/worktree new NAME`.
 
 ## Before you edit
 

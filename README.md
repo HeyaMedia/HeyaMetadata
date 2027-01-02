@@ -87,7 +87,7 @@ Heya is young. One developer makes it and works with AI agents.
 
 - Report a wrong match or a bug in the [issues](https://github.com/HeyaMedia/HeyaMetadata/issues). Add the address of the record.
 - [Add a viewing order](viewing-orders/README.md) for a franchise. It is one YAML file.
-- To change the code, read [Develop the service](docs/develop.md) and the [rules for contributors](AGENTS.md).
+- To change the code, start with [Contribute](CONTRIBUTING.md).
 
 The [documentation index](docs/README.md) lists all guides. The [changelog](CHANGELOG.md) lists what changed.
 
