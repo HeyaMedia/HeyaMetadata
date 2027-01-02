@@ -175,7 +175,7 @@ This procedure copies the database and restores it. The database holds the catal
 7. Run `heya-metadata catalog reset-stream`.
 8. Start the service.
 
-Clients must [reconcile both feeds](api.md#two-feeds-two-cursors) and refresh without old ETags.
+Clients must [reconcile the change feed](api.md#results-and-catalog-changes) and refresh without old ETags.
 
 ### Verification
 
