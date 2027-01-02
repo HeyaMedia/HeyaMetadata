@@ -347,7 +347,13 @@ pub(super) async fn linked(tx: &mut Transaction<'_, Postgres>, item: i32) -> Res
     }
     sqlx::query(
         "INSERT INTO sources AS prev(provider,section,key,state,retry_at)
-         VALUES('imvdb','artist',$1,'waiting',now())
+         SELECT 'imvdb','artist',$1,'waiting',now()
+         -- An insert that meets a row waits for the worker that saves it.
+         WHERE NOT EXISTS (SELECT FROM sources s
+             WHERE s.provider='imvdb' AND s.section='artist' AND s.key=$1
+               AND NOT (s.state IN ('ready','missing','failed')
+                 AND s.checked_at<now()-make_interval(days=>$2)
+                 AND (s.retry_at IS NULL OR s.retry_at<=now())))
          ON CONFLICT(provider,section,key,language_id) DO UPDATE
            SET state='waiting',attempts=0,error=NULL,retry_at=now()
            WHERE prev.state IN ('ready','missing','failed')

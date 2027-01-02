@@ -154,6 +154,12 @@ async fn settle(
 ) -> Result<()> {
     let provider = reader.provider();
     let mut tx = pool.begin().await?;
+    // The item before its source, as everyone who saves an answer and then queues
+    // the other sources of the item. Two that settle at once take turns here.
+    sqlx::query("SELECT FROM items WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(target.item)
+        .execute(&mut *tx)
+        .await?;
     // What the answer says of the source holds even when the job is lost.
     let owned = owned(&mut tx, job).await?;
     health(&mut tx, reader, &job.section, &job.key, &verdict, body).await?;

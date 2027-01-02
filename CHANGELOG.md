@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+- Two sources that answer about the same artist, album or song at the same moment no longer stop each other. Now and then one of the answers was lost and had to be asked for again.
+
 ## 0.1.77 (2027-01-02)
 
 - One address can have a store searched for album editions 5,000 times an hour. Lookups of everybody else keep their turns at Deezer.

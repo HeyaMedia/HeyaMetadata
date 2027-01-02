@@ -370,6 +370,10 @@ const LASTFM_A_DAY: i64 = 1000;
 
 /// Queue what these sources may add to an item that somebody opens. Only those
 /// that may show it are asked, and each once.
+///
+/// It leaves out a source that has its row before it writes. An insert that
+/// meets a row waits for the worker that is saving that source, and that worker
+/// can wait for this one: for its source, or for the item.
 pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Result<()> {
     let public: Vec<String> = sqlx::query_scalar(
         "SELECT r.provider FROM source_rules r JOIN providers p USING(provider)
@@ -395,6 +399,10 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
                    AND EXISTS (SELECT FROM artist_credit_names n WHERE n.artist_credit_id=o.artist_credit_id)
                    AND ($1<>'lrclib' OR NOT EXISTS (SELECT FROM artist_credit_names n
                        WHERE n.artist_credit_id=o.artist_credit_id AND n.position>0))
+                   AND NOT EXISTS (SELECT FROM sources s
+                       WHERE s.provider=$1 AND s.section='song' AND s.key=i.uuid::text
+                         AND NOT (s.state IN ('ready','missing','failed') AND s.checked_at<now()-
+                           make_interval(days=>CASE s.state WHEN 'failed' THEN 1 WHEN 'missing' THEN 14 ELSE $3 END)))
                  ON CONFLICT(provider,section,key,language_id) DO UPDATE
                    SET state='waiting',attempts=0,error=NULL,retry_at=now()
                    WHERE prev.state IN ('ready','missing','failed') AND prev.checked_at<now()-
@@ -415,6 +423,8 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
              FROM items i JOIN musicbrainz_records m ON m.item_id=i.id
              WHERE i.id=$2 AND i.kind::text=ANY($3) AND NOT ($4 AND EXISTS(
                SELECT FROM descriptions d WHERE d.item_id=i.id AND d.type='biography'))
+               AND NOT EXISTS (SELECT FROM sources s
+                 WHERE s.provider=$1 AND s.section=i.kind::text AND s.key=i.uuid::text)
              ON CONFLICT DO NOTHING",
         )
         .bind(reader.provider())
@@ -431,6 +441,8 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
          FROM items i JOIN musicbrainz_records m ON m.item_id=i.id
          WHERE i.id=$1 AND i.kind='artist' AND i.uuid<>$3
            AND NOT EXISTS(SELECT FROM descriptions d WHERE d.item_id=i.id AND d.type='biography')
+           AND NOT EXISTS(SELECT FROM sources s WHERE s.provider='lastfm' AND s.section='artist'
+             AND s.key=i.uuid::text)
            AND NOT EXISTS(SELECT FROM sources s WHERE s.state IN ('waiting','running')
              AND (s.provider='discogs' AND s.item_id=i.id
                OR s.provider IN ('wikipedia','audiodb') AND s.section='artist' AND s.key=i.uuid::text))
