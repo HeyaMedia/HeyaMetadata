@@ -11,7 +11,7 @@ struct Hit {
     track_name: String,
     artist_name: String,
     album_name: String,
-    duration: f64,
+    duration: Option<f64>,
     instrumental: bool,
     has_plain_lyrics: bool,
     has_synced_lyrics: bool,
@@ -48,7 +48,7 @@ impl Reader for Lrclib {
         false
     }
 
-    fn ask(&self, target: &Target, _: Option<&str>, _: &str) -> Option<Request> {
+    fn ask(&self, target: &Target, step: Option<&str>, _: &str) -> Option<Request> {
         let [artist] = target.artists.as_slice() else {
             return None;
         };
@@ -59,34 +59,42 @@ impl Reader for Lrclib {
         {
             return None;
         }
+        let mut query = vec![
+            ("artist_name", artist.clone()),
+            ("track_name", target.title.clone()),
+        ];
+        if let Some(album) = step {
+            query.push(("album_name", album.to_owned()));
+        }
         Some(Request {
             host: "lrclib.net",
             path: "/api/v2/search".into(),
-            query: vec![
-                ("artist_name", artist.clone()),
-                ("track_name", target.title.clone()),
-            ],
+            query,
             ..Default::default()
         })
     }
 
-    fn read(&self, target: &Target, _: Option<&str>, body: &[u8]) -> Read {
+    fn read(&self, target: &Target, step: Option<&str>, body: &[u8]) -> Read {
         let Ok(rows) = serde_json::from_slice::<Vec<Hit>>(body) else {
             return Read::Broken("expected LRCLIB search summaries".into());
         };
         let ([artist], Some(ms)) = (target.artists.as_slice(), target.length_ms) else {
             return Read::Missing;
         };
-        // Never guess between two recordings with the same title. Keep all
-        // version words and prefer a release actually credited to this song.
+        // Keep version words. One row without a duration cannot disqualify
+        // the other results, and two releases can carry the same recording.
+        let distance = |r: &Hit| {
+            let length = r.duration.unwrap_or_default() * 1000.0;
+            (length - f64::from(ms)).abs().round() as u64
+        };
         let mut matches: Vec<_> = rows
             .iter()
             .filter(|r| {
                 r.id > 0
                     && same(&target.title, &r.track_name)
                     && same(artist, &r.artist_name)
-                    && r.duration > 0.0
-                    && (r.duration * 1000.0 - f64::from(ms)).abs() <= 2000.0
+                    && r.duration.is_some_and(|s| s > 0.0)
+                    && distance(r) <= 2000
                     && (r.instrumental
                         || r.has_plain_lyrics
                         || r.has_synced_lyrics
@@ -95,6 +103,27 @@ impl Reader for Lrclib {
             .collect();
         if !target.albums.is_empty() {
             matches.retain(|r| target.albums.iter().any(|a| same(a, &r.album_name)));
+        }
+        // LRCLIB caps a search at twenty rows. Try one more, scoped to a
+        // known single or the sole album, when compilations filled the page.
+        if matches.is_empty() && rows.len() == 20 && step.is_none() {
+            let album = target
+                .albums
+                .iter()
+                .find(|a| same(a, &target.title) || target.albums.len() == 1);
+            if let Some(album) = album {
+                return Read::Next(album.clone());
+            }
+        }
+        if matches.len() > 1 && !target.albums.is_empty() {
+            if matches.iter().any(|r| r.instrumental) && matches.iter().any(|r| !r.instrumental) {
+                return Read::Missing;
+            }
+            // Prefer exact timing, then the original single. Never break a
+            // tie using search order or a provider ID.
+            let rank = |r: &Hit| (distance(r), !same(&r.album_name, &target.title));
+            let best = matches.iter().map(|r| rank(r)).min();
+            matches.retain(|r| Some(rank(r)) == best);
         }
         let [hit] = matches.as_slice() else {
             return Read::Missing;
@@ -123,8 +152,8 @@ impl Reader for Lrclib {
     }
 }
 
-/// One indexed read for the whole batch. A definite new miss supersedes a
-/// legacy match, but a failed refresh must not erase a known match.
+/// One indexed read for the whole batch. A capped search cannot disprove a
+/// prior match. The media server checks the ID against the actual track.
 pub(crate) async fn index(
     pool: &sqlx::PgPool,
     songs: &[i32],
@@ -138,7 +167,7 @@ pub(crate) async fn index(
            SELECT i.id,i.uuid FROM items i WHERE i.id=ANY($1)
              AND EXISTS (SELECT FROM source_rules WHERE provider='lrclib' AND public)
          ), newer AS (
-           SELECT w.id,s.state,r.external_id,f.instrumental,f.plain,f.synced,f.word_sync
+           SELECT w.id,r.external_id,f.instrumental,f.plain,f.synced,f.word_sync
            FROM wanted w JOIN sources s ON s.provider='lrclib' AND s.section='song' AND s.key=w.uuid::text
            LEFT JOIN source_records r ON r.source_id=s.id AND r.item_id=w.id
            LEFT JOIN source_lyric_formats f ON f.source_id=s.id
@@ -147,7 +176,7 @@ pub(crate) async fn index(
          UNION ALL
          SELECT w.id,l.key,l.instrumental,l.plain_checksum IS NOT NULL,l.synced_checksum IS NOT NULL,NULL
          FROM wanted w JOIN lyrics l ON l.item_id=w.id AND l.provider='lrclib'
-         WHERE NOT EXISTS (SELECT FROM newer n WHERE n.id=w.id AND (n.state='missing' OR n.plain IS NOT NULL))
+         WHERE NOT EXISTS (SELECT FROM newer n WHERE n.id=w.id AND n.plain IS NOT NULL)
            AND NOT EXISTS (SELECT FROM lyrics x WHERE x.item_id=w.id AND x.provider='lrclib' AND x.key<>l.key)",
     )
     .bind(songs)
@@ -198,6 +227,23 @@ mod tests {
         assert!(matches!(read(rows), Read::Record(r) if r.external_id == "57"));
         assert!(matches!(
             read(vec![row.clone(), row.clone()]),
+            Read::Missing
+        ));
+        let mut single = row.clone();
+        single["id"] = serde_json::json!(58);
+        single["albumName"] = serde_json::json!("Harbor");
+        let mut unknown = single.clone();
+        unknown["duration"] = serde_json::Value::Null;
+        let mut both = target.clone();
+        both.albums.push("Harbor".into());
+        let body = serde_json::to_vec(&[unknown.clone(), row.clone(), single]).unwrap();
+        assert!(
+            matches!(Lrclib.read(&both, None, &body), Read::Record(r) if r.external_id == "58")
+        );
+        let page = serde_json::to_vec(&vec![unknown; 20]).unwrap();
+        assert!(matches!(Lrclib.read(&both, None, &page), Read::Next(s) if s == "Harbor"));
+        assert!(matches!(
+            Lrclib.read(&both, Some("Harbor"), &page),
             Read::Missing
         ));
         for (field, wrong) in [

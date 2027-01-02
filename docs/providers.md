@@ -54,7 +54,7 @@ Deezer preview addresses are signed and expire. Heya keeps Deezer's album answer
 
 ### Lyrics availability
 
-The worker checks [LRCLIB v2 search](https://lrclib.net/docs.md) for recording IDs and availability flags. Enable the index with `heya-metadata sources show lrclib` after the worker starts. An opened MusicBrainz recording needs one artist and a duration. The title, artist and any known album must agree, the duration must be within two seconds, and only one row may match. Results can renew after 30 days, misses after 14 days. The initial budget is 2,500 jobs per rolling day, one start every 1.1 seconds.
+The worker checks [LRCLIB v2 search](https://lrclib.net/docs.md) for recording IDs and availability flags. Enable the index with `heya-metadata sources show lrclib` after the worker starts. An opened MusicBrainz recording needs one artist and a duration. The title, artist and any known album must agree, the duration must be within two seconds, and the best match must be unique. For multiple editions of a known recording, the closest duration wins, then a single named after the song. A full page without a match allows one more search by album. An inconclusive search preserves a known ID. Results can renew after 30 days, misses after 14 days. The initial budget is 2,500 jobs per rolling day, one start every 1.1 seconds.
 
 For Genius, set `HEYA_METADATA_GENIUS_TOKEN` and include `genius` in `HEYA_METADATA_ENABLED`. Song lookups can run privately. Public records remain off. The media server keeps its own lyrics preferences and asks for text only on demand.
 

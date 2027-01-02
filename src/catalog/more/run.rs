@@ -177,11 +177,13 @@ async fn settle(
             Finish::Ready
         }
         Verdict::Missing => {
-            store::forget(&mut tx, job.source).await?;
-            if provider == "lrclib" && public::allowed(&mut tx, provider).await? {
-                crate::items::changed(&mut tx, target.item).await?;
-            } else if !matches!(provider, "imvdb" | "youtube" | "lrclib") {
-                public::take(&mut tx, provider, &[target.item]).await?;
+            // An LRCLIB search returns at most 20 entries. A missing result
+            // does not invalidate a previously verified provider ID.
+            if provider != "lrclib" {
+                store::forget(&mut tx, job.source).await?;
+                if !matches!(provider, "imvdb" | "youtube") {
+                    public::take(&mut tx, provider, &[target.item]).await?;
+                }
             }
             Finish::Missing
         }

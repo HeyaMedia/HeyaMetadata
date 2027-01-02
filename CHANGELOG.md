@@ -5,6 +5,10 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.73 (2027-01-02)
+
+- LRCLIB can now find a song across editions and skip results with unknown lengths. A limited search preserves a previously verified ID.
+
 ## 0.1.72 (2027-01-02)
 
 - Artist pages show recent headlines and links to the original publications under **News**.
