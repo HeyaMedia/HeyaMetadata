@@ -501,6 +501,7 @@ pub(super) fn group(rows: Vec<Row>) -> Vec<DiscographyItem> {
     pair_unique(&mut groups, pairs, Basis::LocalizedAlias);
     let pairs = translations(&groups);
     pair_unique(&mut groups, pairs, Basis::LocalizedAlias);
+    same_product(&mut groups);
     cross_script(&mut groups);
     adopt(&mut groups);
 
@@ -597,6 +598,47 @@ fn adopt(groups: &mut [Group]) {
             groups[j].extend(releases);
         }
     }
+}
+
+// A store writes a title in Latin letters, or adds the name of an edition,
+// where MusicBrainz has the native one. Within one artist, a product code on
+// both says that they are one album, whatever each calls it. A code that two
+// release groups carry says nothing.
+fn same_product(groups: &mut [Group]) {
+    let of_group = |c: &Candidate| c.row.link.relation == "release_group" || c.row.parent.is_some();
+    let mut carried = BTreeMap::<String, BTreeSet<usize>>::new();
+    for (i, group) in groups.iter().enumerate() {
+        for c in group {
+            if let Some(code) = c.row.barcode.as_deref().and_then(product_code) {
+                carried.entry(code).or_default().insert(i);
+            }
+        }
+    }
+    let anchors: Vec<bool> = groups.iter().map(|g| g.iter().any(of_group)).collect();
+    // By store release, the release groups and the store releases with its codes.
+    let mut wanted = BTreeMap::<usize, [BTreeSet<usize>; 2]>::new();
+    for ids in carried.values() {
+        for &i in ids.iter().filter(|&&i| !anchors[i]) {
+            let found = wanted.entry(i).or_default();
+            for &j in ids.iter().filter(|&&j| j != i) {
+                found[usize::from(!anchors[j])].insert(j);
+            }
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for (i, [albums, others]) in wanted {
+        let mut found = albums.iter();
+        match (found.next(), found.next()) {
+            (Some(&j), None) if compatible(groups[i].iter().chain(&groups[j])) => {
+                let releases = std::mem::take(&mut groups[i]);
+                groups[j][0].evidence.push(Basis::ProductCode);
+                groups[j].extend(releases);
+            }
+            (None, _) => pairs.extend(others.into_iter().map(|j| pair(i, j))),
+            _ => {}
+        }
+    }
+    pair_unique(groups, pairs, Basis::ProductCode);
 }
 
 // A native title that spells out its translation is title evidence, so one

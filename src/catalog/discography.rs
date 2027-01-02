@@ -15,6 +15,7 @@ pub use titles::eastern;
 pub(crate) use titles::{key as title_key, variant};
 use uuid::Uuid;
 
+#[cfg_attr(test, derive(Clone))]
 struct Row {
     link: Json<Link>,
     aliases: Option<Json<Vec<String>>>,

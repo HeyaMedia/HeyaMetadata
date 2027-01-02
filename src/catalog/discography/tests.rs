@@ -674,3 +674,50 @@ fn a_store_release_does_not_go_under_another_kind() {
     // Where one side does not say what it is, the name decides.
     assert_eq!(group(vec![mb("Album"), store("")]).len(), 1);
 }
+
+#[test]
+fn a_product_code_joins_a_title_in_another_script() {
+    let coded = |id, source, name: &str, date: &str, code: &str| {
+        let mut row = row(id, source, name, date, "Album");
+        row.barcode = Some(code.into());
+        row
+    };
+    let album = row(1, "musicbrainz", "青い海", "2019-03-06", "Album");
+    let mut edition = coded(2, "musicbrainz", "青い海", "2019-03-06", "4006381333931");
+    edition.link.relation = "editions".into();
+    edition.parent = Some(Uuid::from_u128(1));
+    // Neither the day nor the title says so, and a second edition has the same.
+    let store = coded(3, "apple", "Aoi Umi", "2020-01-01", "4006381333931");
+    let special = coded(
+        4,
+        "deezer",
+        "Aoi Umi [Type-B]",
+        "2020-06-01",
+        "4006381333931",
+    );
+    let another = coded(5, "deezer", "Akai Sora", "2019-03-06", "5901234123457");
+    let rows = || {
+        vec![
+            album.clone(),
+            edition.clone(),
+            store.clone(),
+            special.clone(),
+        ]
+    };
+    let mut all = rows();
+    all.push(another.clone());
+    let groups = group(all);
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let joined = groups.iter().find(|g| g.versions.len() == 4).unwrap();
+    assert!(joined.grouped_by.contains(&Basis::ProductCode));
+
+    // Two albums with the code: it says nothing.
+    let second = row(6, "musicbrainz", "白い雲", "2021-03-06", "Album");
+    let mut other = coded(7, "musicbrainz", "白い雲", "2021-03-06", "4006381333931");
+    other.link.relation = "editions".into();
+    other.parent = Some(Uuid::from_u128(6));
+    let mut all = rows();
+    all.extend([second, other]);
+    let apart = group(all);
+    assert!(apart.iter().all(|g| g.versions.len() <= 2), "{apart:?}");
+}

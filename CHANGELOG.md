@@ -8,6 +8,7 @@ A release moves them under its version.
 - One address can have a store searched for album editions 5,000 times an hour. Lookups of everybody else keep their turns at Deezer.
 - The website stays quick when one visitor opens very many pages at once: each address has 64 open requests, as in the API.
 - Many addresses with a few requests each no longer keep new callers out of the API.
+- An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
 
 ## 0.1.76 (2027-01-02)
 
