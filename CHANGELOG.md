@@ -12,6 +12,7 @@ A release moves them under its version.
 - A long anime that AniDB counts as one entry has its AniDB number on the show, and its episodes have theirs. The episodes of a season that AniDB splits into several entries have them too.
 - An episode no longer has the AniDB number of another one, as when a later part of the series was placed by its numbers alone.
 - A season that TheXEM makes has the AniDB number that stood at an empty season of the same number.
+- A show that only a list of TMDB names is marked as anime when TMDB says it is animation made in Japanese, Chinese or Korean. Until now, everything that was recommended for an anime got the mark.
 - An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
 - Artists with a name in another script have a Latin name to show when MusicBrainz has one only to sort by.
 

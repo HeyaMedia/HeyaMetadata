@@ -168,7 +168,12 @@ pub fn common(v: &Value, lang: &str, person: bool) -> Facts {
                 || (!item["media_type"].is_string()
                     && (item.get("first_air_date").is_some() || v.get("first_air_date").is_some()));
             let length = f.links.len();
-            push_link(&mut f, item, relation, if tv { "tv" } else { "movie" });
+            let kind = match tv {
+                true if anime(item) => "anime",
+                true => "tv",
+                false => "movie",
+            };
+            push_link(&mut f, item, relation, kind);
             if let Some(link) = f.links.get_mut(length) {
                 link.position = Some(index as i32 + 1)
             }
@@ -190,6 +195,18 @@ pub fn common(v: &Value, lang: &str, person: bool) -> Facts {
         }
     }
     f
+}
+
+/// Whether the row of a series in a list is an anime. TMDB has no genre for it:
+/// it is animation (16) that was made in Japanese, Chinese or Korean.
+fn anime(row: &Value) -> bool {
+    list(&row["genre_ids"])
+        .iter()
+        .any(|genre| genre.as_i64() == Some(16))
+        && matches!(
+            row["original_language"].as_str(),
+            Some("ja" | "zh" | "cn" | "ko")
+        )
 }
 
 pub fn push_link(f: &mut Facts, v: &Value, relation: &str, kind: &str) {

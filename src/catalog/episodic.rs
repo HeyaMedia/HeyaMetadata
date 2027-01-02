@@ -83,16 +83,6 @@ pub(crate) fn link_limit(key: &SourceKey) -> usize {
 pub fn tmdb(key: &SourceKey, v: &Value) -> Option<Facts> {
     let anime = key.kind.starts_with("anime");
     let mut f = screen::common(v, &key.language, false);
-    if anime {
-        for link in &mut f.links {
-            if matches!(link.relation.as_str(), "similar" | "recommendation")
-                && let Some(target) = &mut link.target
-                && target.kind == "tv"
-            {
-                target.kind = "anime".into();
-            }
-        }
-    }
     f.title.as_ref()?;
     let tmdb = f.ids.get("tmdb")?.clone();
     if matches!(key.kind.as_str(), "tv" | "anime") {

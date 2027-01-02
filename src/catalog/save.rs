@@ -1301,6 +1301,32 @@ async fn mention<'a>(
     Ok(named.into_iter().zip(found).collect())
 }
 
+/// What a list says of its shows decides which of them are anime, until one has
+/// an answer of its own. An entry of AniDB or AniList is one whatever it says.
+pub(super) async fn mark_shows(tx: &mut Tx<'_>, found: &[(&Link, i32)]) -> Result<()> {
+    let (ids, marks): (Vec<i32>, Vec<bool>) = found
+        .iter()
+        .filter_map(|(link, id)| {
+            let kind = link.target.as_ref()?.kind.as_str();
+            Some((*id, matches!(kind, "anime" | "anime_entry")))
+        })
+        .unzip();
+    sqlx::query(
+        "UPDATE shows s SET anime=w.anime
+         FROM (SELECT id,bool_or(anime) AS anime
+               FROM unnest($1::int[],$2::bool[]) x(id,anime) GROUP BY id) w
+         WHERE s.item_id=w.id AND s.anime<>w.anime
+           AND NOT EXISTS (SELECT FROM sources q WHERE q.item_id=w.id)
+           AND (w.anime OR NOT EXISTS (SELECT FROM external_ids x
+             WHERE x.item_id=w.id AND x.provider IN ('anidb','anilist')))",
+    )
+    .bind(ids)
+    .bind(marks)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Keep what shops say of the songs' words. Of two that differ the greater one
 /// stays, so that a song one shop calls explicit is held to be.
 async fn mark_songs(tx: &mut Tx<'_>, songs: &[(i32, Option<Explicit>)]) -> Result<u64> {
@@ -2603,8 +2629,9 @@ async fn links(
                     Some(role) if relation == "related_anime" => format!("related:{role}"),
                     _ => relation.to_owned(),
                 };
+                // One list can name both, and each is a show.
                 let kind = match target.kind.as_str() {
-                    "anime_entry" => "anime",
+                    "anime_entry" | "anime" | "tv" => "show",
                     other => other,
                 };
                 related.entry((relation, kind)).or_default().push(link);
@@ -2646,6 +2673,9 @@ async fn links(
         // A store's list of an artist's releases says what each one is.
         if *kind == "release" {
             changed += release_types(tx, &found).await?;
+        }
+        if *kind == "show" {
+            mark_shows(tx, &found).await?;
         }
         let complete = item.full && types[relation.as_str()] == 1;
         changed += relate(tx, item, relation, &found, false, complete).await?;
