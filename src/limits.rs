@@ -44,6 +44,20 @@ fn seconds() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Callers with fewer requests than this are forgotten when there are too many
+/// to remember. They were far from the limit, and a new caller is let in.
+const FEW: u32 = 60;
+
+fn make_room(callers: &mut HashMap<u64, u32>, key: u64) -> Result<(), u64> {
+    if callers.len() >= ADDRESS_CAP && !callers.contains_key(&key) {
+        callers.retain(|_, n| *n >= FEW);
+        if callers.len() >= ADDRESS_CAP {
+            return Err(60 - seconds() % 60);
+        }
+    }
+    Ok(())
+}
+
 /// Count a started request. After too many it gives the seconds to wait.
 fn started(key: u64) -> Result<(), u64> {
     let now = seconds();
@@ -53,9 +67,7 @@ fn started(key: u64) -> Result<(), u64> {
     if minute.0 != now / 60 {
         *minute = (now / 60, HashMap::new());
     }
-    if minute.1.len() >= ADDRESS_CAP && !minute.1.contains_key(&key) {
-        return Err(60 - now % 60);
-    }
+    make_room(&mut minute.1, key)?;
     let n = minute.1.entry(key).or_default();
     if *n >= CLIENT_MINUTE {
         return Err(60 - now % 60);
@@ -296,6 +308,17 @@ mod tests {
         let other = tokio::time::timeout(soon, ask("/catalog", "203.0.113.62")).await;
         assert!(other.is_err());
         open.shutdown().await;
+    }
+
+    #[test]
+    fn many_addresses_with_few_requests_keep_nobody_out() {
+        let mut callers: HashMap<u64, u32> = (0..ADDRESS_CAP as u64).map(|n| (n, 1)).collect();
+        callers.insert(7, CLIENT_MINUTE);
+        assert!(make_room(&mut callers, 7).is_ok());
+        assert_eq!(callers.len(), ADDRESS_CAP);
+        assert!(make_room(&mut callers, u64::MAX).is_ok());
+        // Whoever asked much is still counted.
+        assert_eq!(callers, HashMap::from([(7, CLIENT_MINUTE)]));
     }
 
     #[test]
