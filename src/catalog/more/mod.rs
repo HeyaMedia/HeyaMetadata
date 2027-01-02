@@ -13,6 +13,7 @@ mod clips;
 pub(crate) mod commands;
 mod contract;
 mod genius;
+pub(crate) mod lrclib;
 mod moods;
 pub(crate) mod news;
 mod public;
@@ -36,6 +37,7 @@ const READERS: &[&dyn Reader] = &[
     &audiodb::AudioDb,
     &clips::Imvdb,
     &genius::Genius,
+    &lrclib::Lrclib,
     &news::News,
     &setlistfm::SetlistFm,
     &ticketmaster::Ticketmaster,
@@ -186,6 +188,8 @@ pub(crate) struct Record {
     pub members: Option<i16>,
     /// Whether the source has lyrics. Their text is never kept.
     pub has_lyrics: Option<bool>,
+    /// Instrumental, plain, line-synced and word-synced, in that order.
+    pub lyric_formats: Option<[bool; 4]>,
     /// Out of ten.
     pub score: Option<f64>,
     pub votes: Option<i64>,
@@ -230,6 +234,7 @@ impl Record {
             sales: None,
             members: None,
             has_lyrics: None,
+            lyric_formats: None,
             score: None,
             votes: None,
             began: None,
@@ -366,12 +371,38 @@ const LASTFM_A_DAY: i64 = 1000;
 /// Queue what these sources may add to an item that somebody opens. Only those
 /// that may show it are asked, and each once.
 pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Result<()> {
-    let public: Vec<String> =
-        sqlx::query_scalar("SELECT provider FROM source_rules WHERE public ORDER BY 1")
-            .fetch_all(&mut **tx)
-            .await?;
+    let public: Vec<String> = sqlx::query_scalar(
+        "SELECT r.provider FROM source_rules r JOIN providers p USING(provider)
+         WHERE (r.public OR r.provider='genius') AND r.closed_at IS NULL
+           AND NOT p.paused AND p.blocked_until IS DISTINCT FROM 'infinity' ORDER BY 1",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
     let kept = |name: &&String| !CONCERTS.contains(&name.as_str()) && name.as_str() != "imvdb";
     for reader in public.iter().filter(kept).filter_map(|name| reader(name)) {
+        if matches!(reader.provider(), "lrclib" | "genius") {
+            // Only index a recording that somebody opens. Genius remains a
+            // private reader and can never publish its full catalogue data.
+            sqlx::query(
+                "INSERT INTO sources AS prev(provider,section,key,state,retry_at)
+                 SELECT $1,'song',i.uuid::text,'waiting',now() FROM songs o
+                 JOIN items i ON i.id=o.item_id JOIN musicbrainz_records m ON m.item_id=i.id
+                 WHERE o.item_id=$2 AND NOT o.is_video AND o.length_ms>0
+                   AND EXISTS (SELECT FROM artist_credit_names n WHERE n.artist_credit_id=o.artist_credit_id)
+                   AND ($1<>'lrclib' OR NOT EXISTS (SELECT FROM artist_credit_names n
+                       WHERE n.artist_credit_id=o.artist_credit_id AND n.position>0))
+                 ON CONFLICT(provider,section,key,language_id) DO UPDATE
+                   SET state='waiting',attempts=0,error=NULL,retry_at=now()
+                   WHERE prev.state IN ('ready','missing','failed') AND prev.checked_at<now()-
+                     make_interval(days=>CASE prev.state WHEN 'failed' THEN 1 WHEN 'missing' THEN 14 ELSE $3 END)",
+            )
+            .bind(reader.provider())
+            .bind(item)
+            .bind(reader.manners().again_after_days)
+            .execute(&mut **tx)
+            .await?;
+            continue;
+        }
         // An article only fills a gap, so it is not asked for beside a text.
         let gap = reader.provider() == "wikipedia";
         sqlx::query(

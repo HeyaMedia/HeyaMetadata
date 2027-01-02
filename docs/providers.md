@@ -52,6 +52,12 @@ After a play request, the [worker](../src/movies/video.rs) checks up to eight Yo
 
 Deezer preview addresses are signed and expire. Heya keeps Deezer's album answer and uses its addresses for five minutes. Playback does not publish a catalog revision.
 
+### Lyrics availability
+
+The worker checks [LRCLIB v2 search](https://lrclib.net/docs.md) for recording IDs and availability flags. Enable the index with `heya-metadata sources show lrclib` after the worker starts. An opened MusicBrainz recording needs one artist and a duration. The title, artist and any known album must agree, the duration must be within two seconds, and only one row may match. Results can renew after 30 days, misses after 14 days. The initial budget is 2,500 jobs per rolling day, one start every 1.1 seconds.
+
+For Genius, set `HEYA_METADATA_GENIUS_TOKEN` and include `genius` in `HEYA_METADATA_ENABLED`. Song lookups can run privately. Public records remain off. The media server keeps its own lyrics preferences and asks for text only on demand.
+
 ## Recording text lookups and store fallback
 
 The [recording search](../src/catalog/store_search.rs) applies to a `recording` text search without IDs. A failed, paused or rate-limited request ends the lookup without a match. A Deezer search with an unusable answer is skipped, and Apple decides.
@@ -129,6 +135,8 @@ Shared provider budgets reserve one start before work begins, including retries.
 | OMDb | 1,000 | Rolling 24 hours |
 | YouTube searches | 90 | Rolling 24 hours |
 | Last.fm | 50,000 | Calendar month in UTC |
+
+The [status page](https://heya.media/status) and `/stats` count provider turns granted since midnight UTC, including retries and follow-up requests. Matches and misses count completed lookups, so they can differ from starts. Direct imports that bypass the worker gate have no start count. A rolling day covers the last 24 hours.
 
 `/stats` and `heya-metadata stats --json` show the usage. `heya-metadata budget omdb 800` sets another allowance. Set it once for each database, for example for a paid key.
 

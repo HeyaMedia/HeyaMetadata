@@ -164,6 +164,7 @@ impl Provider {
             ("musicbrainz", true),
             ("coverart", true),
             ("listenbrainz", true),
+            ("lrclib", true),
             ("thexem", true),
             ("tvmaze", true),
             ("wikipedia", true),

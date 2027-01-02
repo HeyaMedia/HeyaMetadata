@@ -44,6 +44,14 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
         )
         .into_response()
     });
+    fixture.request_route("/api/v2/search", |_, _| {
+        Json(
+            json!([{"id":91,"artistName":"The Boats","trackName":"Harbor","albumName":"Pier",
+            "duration":213,"instrumental":false,"hasPlainLyrics":true,"hasSyncedLyrics":true,
+            "hasWordSync":false}]),
+        )
+        .into_response()
+    });
     fixture.request_route("/n/boats", |parts, _| {
         assert!(!parts.headers.contains_key("imvdb-app-key"));
         r#"<html><p class="entityId"><strong>ID:</strong> 5682</p></html>"#.into_response()
@@ -70,8 +78,11 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
     let mut service = Service::metadata(db.url());
     for (name, value) in [
         ("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone()),
-        ("HEYA_METADATA_ONLY", "audiodb,imvdb,youtube".into()),
-        ("HEYA_METADATA_ENABLED", "audiodb,imvdb,youtube".into()),
+        ("HEYA_METADATA_ONLY", "audiodb,imvdb,youtube,lrclib".into()),
+        (
+            "HEYA_METADATA_ENABLED",
+            "audiodb,imvdb,youtube,lrclib".into(),
+        ),
         ("HEYA_METADATA_AUDIODB_KEY", "made-up".into()),
         ("HEYA_METADATA_IMVDB_KEY", "made-up".into()),
     ] {
@@ -155,6 +166,33 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
     assert_eq!(fixture.count("/api/v1/entity/5682"), 1);
     assert_eq!(fixture.count("/youtube/v3/search"), 1);
     assert_eq!(fixture.count(&track), 1);
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider='lrclib'")
+        .await;
+    let song_path = format!("/v1/catalog/{song}");
+    api.get(&song_path, 200).await;
+    is(
+        &db,
+        "available formats",
+        "SELECT count(*) FROM heya.source_lyric_formats WHERE plain AND synced AND NOT word_sync",
+        "1",
+    )
+    .await;
+    let song_data = api.read_json(&song_path, 200).await;
+    assert_eq!(song_data["record"]["lyrics"]["id"], "91", "{song_data}");
+    assert_eq!(song_data["record"]["lyrics"]["has_synced"], true);
+    let page = api.get(&format!("/catalog/{song}"), 200).await;
+    assert!(page.text().contains("Line timing · #91"));
+    assert_eq!(fixture.count("/api/v2/search"), 1);
+    let stats = api.read_json("/stats", 200).await;
+    let lrc = stats["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "lrclib")
+        .unwrap();
+    assert_eq!(lrc["matches_today"], 1);
+    assert_eq!(lrc["starts_today"], 1);
+    assert!(lrc["last_success"].is_string());
     db.sql(
         "UPDATE heya.source_records SET read_at=now()-interval '31 days' WHERE provider='youtube'",
     )
@@ -608,6 +646,12 @@ async fn news_show_with_the_only_artist_of_a_name() {
     let read = api.read_json(&path(1), 200).await;
     assert_eq!(read["stories"][0]["title"], "Paper Boats Share A Song");
     assert_eq!(read["stories"][0]["paper"], "Stereogum");
+    let page = api
+        .get(&format!("/catalog/{}?tab=news", uuid(1)), 200)
+        .await;
+    assert!(page.text().contains("Paper Boats Share A Song"));
+    assert!(page.text().contains("https://stereogum.com/1/"));
+    assert!(!page.text().contains("Low Harbour Announce A Tour"));
     let known = api.read_json(&path(4), 200).await;
     assert_eq!(known["stories"][0]["title"], "Night Ferry Are Back");
     for unclear in [2, 3, 5, 6, 7] {

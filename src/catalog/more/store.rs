@@ -93,6 +93,23 @@ pub(super) async fn record(
     .bind(record.has_lyrics)
     .execute(&mut **tx)
     .await?;
+    if let Some([instrumental, plain, synced, word]) = record.lyric_formats {
+        sqlx::query(
+            "INSERT INTO source_lyric_formats(source_id,instrumental,plain,synced,word_sync)
+             VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(source)
+        .bind(instrumental)
+        .bind(plain)
+        .bind(synced)
+        .bind(word)
+        .execute(&mut **tx)
+        .await?;
+        if public::allowed(tx, reader.provider()).await? {
+            crate::items::changed(tx, item).await?;
+        }
+        return Ok(());
+    }
     super::clips::save(tx, source, record).await?;
     if !record.clips.is_empty() {
         // A search result is no evidence for a new ID of the artist.

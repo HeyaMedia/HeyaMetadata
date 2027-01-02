@@ -291,6 +291,13 @@ pub(super) async fn round(pool: &PgPool, provider: &Provider) -> Result<()> {
             && !closed
         {
             save(&mut tx, source, &record.news).await?;
+            sqlx::query(
+                "INSERT INTO provider_activity AS a(provider,matches,last_success) VALUES($1,1,now())
+                 ON CONFLICT(provider,day) DO UPDATE SET matches=a.matches+1,last_success=now()",
+            )
+            .bind(NEWS)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
     }

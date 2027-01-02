@@ -178,7 +178,9 @@ async fn settle(
         }
         Verdict::Missing => {
             store::forget(&mut tx, job.source).await?;
-            if !matches!(provider, "imvdb" | "youtube") {
+            if provider == "lrclib" && public::allowed(&mut tx, provider).await? {
+                crate::items::changed(&mut tx, target.item).await?;
+            } else if !matches!(provider, "imvdb" | "youtube" | "lrclib") {
                 public::take(&mut tx, provider, &[target.item]).await?;
             }
             Finish::Missing

@@ -110,33 +110,8 @@ pub async fn index(State(pool): State<PgPool>) -> Result<Html<String>, ApiError>
     ))
 }
 
-/// The state key and label shown on a provider card. The live script mirrors this.
-/// Why a source closed itself, in words. The script of the page has the same.
-fn closed(p: &Provider) -> Option<&'static str> {
-    match p.reason.as_deref()? {
-        "answers_changed" => Some("answers changed"),
-        "fields_empty" => Some("records too empty"),
-        "robot_check" => Some("robot check"),
-        _ => None,
-    }
-}
-
-fn state(p: &Provider) -> (&'static str, String) {
-    if p.paused {
-        ("paused", "Paused".into())
-    } else if let Some(why) = closed(p) {
-        ("cooldown", format!("Closed · {why}"))
-    } else if p.cooldown_seconds > 0 {
-        ("cooldown", format!("Cooldown · {}s", p.cooldown_seconds))
-    } else if p.pending > 0 {
-        ("active", "Active".into())
-    } else {
-        ("idle", "Idle".into())
-    }
-}
-
 fn queue_card(p: &Provider) -> String {
-    let (key, label) = state(p);
+    let (key, label) = (p.status, esc(&p.status_label));
     let gap = f64::from(p.interval_ms) / 1000.0;
     let pace = if p.slots > 1 {
         format!("{} slots · {gap:.1} s apart", p.slots)
@@ -147,17 +122,29 @@ fn queue_card(p: &Provider) -> String {
         r#"<article class="queue-card" data-provider="{0}" data-state="{key}">{1}<div class="q-name"><b>{2}</b><small>{pace}</small></div><span class="pill" data-field="state">{label}</span><dl class="q-counts"><div><dt>Pending</dt><dd data-field="pending">{3}</dd></div><div><dt>Deferred</dt><dd data-field="deferred">{4}</dd></div><div><dt>Failed</dt><dd data-field="failed">{5}</dd></div></dl>"#,
         esc(&p.provider),
         ui::mark(&p.provider),
-        esc(ui::provider(&p.provider)),
+        match p.provider.as_str() {
+            "apple" => "Apple lookup".into(),
+            "apple_music" => "Apple recommendations".into(),
+            "github" => "GitHub".into(),
+            "imvdb" => "IMVDb".into(),
+            "lrclib" => "LRCLIB".into(),
+            _ => esc(ui::provider(&p.provider)),
+        },
         p.pending,
         p.deferred,
         p.failed
     );
+    write!(out, r#"<p class="provider-note" data-field="note">{}</p><small class="provider-note">Today · UTC</small><dl class="q-counts q-today"><div><dt>Starts</dt><dd data-field="starts_today">{}</dd></div><div><dt>Matches</dt><dd data-field="matches_today">{}</dd></div><div><dt>Misses</dt><dd data-field="misses_today">{}</dd></div><div><dt>Failures</dt><dd data-field="failures_today">{}</dd></div></dl><small class="provider-note">Last success · <span data-field="success">{}</span></small>"#, esc(p.note), p.starts_today, p.matches_today, p.misses_today, p.failures_today, esc(p.last_success.as_deref().unwrap_or("None recorded")).replace('T', " ").replace('Z', " UTC")).unwrap();
     if let (Some(limit), Some(used)) = (p.quota_limit, p.quota_used) {
         let share = (used * 100 / i64::from(limit.max(1))).clamp(0, 100);
-        let period = p.quota_period.as_deref().unwrap_or("period");
+        let period = match p.quota_period.as_deref() {
+            Some("rolling_day") => "in the last 24 hours",
+            Some("utc_month") => "this month (UTC)",
+            _ => "this period",
+        };
         write!(
             out,
-            r#"<div class="quota"><svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="4" rx="2"/><rect data-field="quota-bar" width="{share}" height="4" rx="2"/></svg><small data-field="quota-text">{used} of {limit} this {}</small></div>"#,
+            r#"<div class="quota"><svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="4" rx="2"/><rect data-field="quota-bar" width="{share}" height="4" rx="2"/></svg><small data-field="quota-text">{used} of {limit} {}</small></div>"#,
             esc(period)
         )
         .unwrap();

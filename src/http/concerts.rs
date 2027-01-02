@@ -56,6 +56,32 @@ async fn news(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))
 }
 
+pub(super) async fn news_page(pool: &PgPool, id: Uuid) -> Result<String, ApiError> {
+    use std::fmt::Write;
+    use ui::{esc, icon};
+
+    let stories = papers(pool, id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_cached"))?
+        .stories;
+    let mut html = String::from(r#"<section class="artist-news"><h2>Music news</h2>"#);
+    if stories.is_empty() {
+        html.push_str("<p>No stories matched this artist in the last 30 days.</p>");
+    } else {
+        html.push_str("<ul>");
+        for story in stories {
+            if !story.url.starts_with("https://") {
+                continue;
+            }
+            let day = story.published_at.split('T').next().unwrap_or_default();
+            write!(html, r#"<li><small><a href="{}">{}</a> · <time datetime="{}">{}</time></small><a href="{}" target="_blank" rel="noopener noreferrer">{}{}</a></li>"#, esc(&story.paper_url), esc(&story.paper), esc(&story.published_at), esc(day), esc(&story.url), esc(&story.title), icon("launch")).unwrap();
+        }
+        html.push_str("</ul>");
+    }
+    Ok(html + "</section>")
+}
+
 async fn papers(pool: &PgPool, id: Uuid) -> Result<Option<ArtistNews>> {
     let id = access::open_id(pool, id).await?;
     let item: Option<i32> =

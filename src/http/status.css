@@ -496,7 +496,26 @@ pre { margin:0; padding:1.4rem; background:var(--surface); color:var(--ink); bor
 .task-list .q-counts { grid-template-columns:1fr 1fr; }
 .task-list .q-counts dd { font-size:.86rem; }
 .task-list [data-cron] { font-family:monospace; color:var(--quiet); }
-.queue-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,15.5rem),1fr)); gap:.8rem; }
+.queue-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,20rem),1fr)); gap:.95rem; }
+.queue-grid .queue-card { align-content:start; }
+.queue-grid .q-name b { overflow-wrap:anywhere; }
+.queue-grid .q-today { margin-top:0; padding-top:.2rem; border:0; grid-template-columns:repeat(4,1fr); }
+.queue-grid .provider-note { grid-column:1/-1; font-size:.8rem; color:var(--quiet); margin-top:.4rem; overflow-wrap:anywhere; }
+.provider-note:empty { display:none; }
+.queue-grid [data-state=active] .pill { --pill:#3ccf7a; }
+.queue-grid :is([data-state=cooldown],[data-state=trial]) .pill { --pill:var(--star); }
+.queue-grid :is([data-state=paused],[data-state=unconfigured]) .pill { --pill:var(--accent); }
+:root[data-theme=light] .queue-grid [data-state=active] .pill { --pill:#1d7540; }
+@media (max-width:26rem) {
+  .queue-grid .queue-card { gap:.45rem; padding:.85rem; }
+  .queue-grid .pill { grid-column:1/-1; justify-self:start; }
+  .queue-grid .q-name { grid-column:2/-1; }
+}
+.artist-news { max-width:52rem; }
+.artist-news li { border-top:1px solid var(--rule); padding:1.15rem 0; }
+.artist-news small { display:block; font-size:.85rem; color:var(--quiet); margin-bottom:.28rem; }
+.artist-news li > a { display:inline; font:700 1.12rem/1.5 var(--heading); overflow-wrap:anywhere; }
+.artist-news .icon { width:.85rem; height:.85rem; margin-left:.45rem; color:var(--accent); }
 .queue-card { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:.3rem .8rem; padding:1rem 1.05rem; border-radius:1rem;
   background:var(--surface); border:1px solid color-mix(in srgb,var(--rule) 70%,transparent); box-shadow:var(--edge),var(--lift-1); transition:border-color .3s, box-shadow .3s; }
 .queue-card .mark { width:2.4rem; height:2.4rem; border-radius:.7rem; font-size:.78rem; }

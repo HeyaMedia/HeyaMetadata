@@ -732,12 +732,6 @@
           void el.offsetWidth;
           el.classList.add('bump');
         };
-        // Mirrors state() in page.rs.
-        const CLOSED = {answers_changed:'answers changed', fields_empty:'records too empty', robot_check:'robot check'};
-        const state = p => p.paused ? ['paused', 'Paused'] :
-          p.reason in CLOSED ? ['cooldown', 'Closed · ' + CLOSED[p.reason]] :
-          p.cooldown_seconds > 0 ? ['cooldown', 'Cooldown · ' + p.cooldown_seconds + 's'] :
-          p.pending > 0 ? ['active', 'Active'] : ['idle', 'Idle'];
         const ago = at => {
           const s = Math.max(0, Math.round((Date.now() - Date.parse(at)) / 1000));
           return s < 60 ? s + 's ago' : s < 3600 ? Math.floor(s / 60) + 'm ago' : Math.floor(s / 3600) + 'h ago';
@@ -771,15 +765,19 @@
           for (const p of data.providers) {
             const el = card(p.provider);
             if (!el) continue;
-            const [key, label] = state(p);
-            el.dataset.state = key;
-            put(el.querySelector('[data-field=state]'), label);
-            for (const field of ['pending', 'deferred', 'failed']) put(el.querySelector('[data-field=' + field + ']'), number(p[field]));
+            el.dataset.state = p.status;
+            put(el.querySelector('[data-field=state]'), p.status_label);
+            put(el.querySelector('[data-field=note]'), p.note);
+            put(el.querySelector('[data-field=success]'), p.last_success?.replace('T',' ').replace('Z',' UTC') || 'None recorded');
+            for (const field of ['pending', 'deferred', 'failed', 'starts_today', 'matches_today', 'misses_today', 'failures_today']) {
+              put(el.querySelector('[data-field=' + field + ']'), number(p[field]));
+            }
             const bar = el.querySelector('[data-field=quota-bar]');
             if (bar && p.quota_limit) {
               bar.setAttribute('width', Math.min(100, Math.round(p.quota_used * 100 / p.quota_limit)));
               put(el.querySelector('[data-field=quota-text]'), number(p.quota_used) + ' of ' + number(p.quota_limit) +
-                ' this ' + (p.quota_period || 'period') + (p.next_credit_seconds > 0 ? ' · next in ' + p.next_credit_seconds + 's' : ''));
+                (p.quota_period === 'rolling_day' ? ' in the last 24 hours' : ' this month (UTC)') +
+                (p.quota_remaining === 0 && p.next_credit_seconds > 0 ? ' · next in ' + p.next_credit_seconds + 's' : ''));
             }
           }
           for (const task of data.schedules || []) {

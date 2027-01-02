@@ -592,6 +592,18 @@ fn metadata(
     song: Option<&song::Song>,
 ) -> String {
     let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(hint) = &r.lyrics {
+        let kind = if hint.instrumental {
+            "Instrumental"
+        } else if hint.has_word_sync == Some(true) {
+            "Word timing"
+        } else if hint.has_synced {
+            "Line timing"
+        } else {
+            "Plain text"
+        };
+        rows.push(("LRCLIB", format!("{kind} · #{}", hint.id)));
+    }
     if let Some(v) = &r.date {
         rows.push((
             match r.detail {
@@ -1112,6 +1124,7 @@ pub(super) async fn detail(
     for (key, name) in [
         ("overview", "Overview"),
         ("videos", "Music Videos"),
+        ("news", "News"),
         ("artwork", "Artwork"),
         ("sources", "Sources"),
         ("json", "JSON"),
@@ -1119,7 +1132,7 @@ pub(super) async fn detail(
         if !operator() && matches!(key, "json" | "sources") {
             continue;
         }
-        if key == "videos" && node.kind != "artist" {
+        if matches!(key, "videos" | "news") && node.kind != "artist" {
             continue;
         }
         if key == "artwork" && !has_art && portraits.is_empty() {
@@ -1179,6 +1192,21 @@ pub(super) async fn detail(
             let ((shortcuts, mut sections, providers), more) =
                 tokio::try_join!(sections::connections(&pool, r, node, &view, links), more)?;
             sections.push_str(&more);
+            // Genius is on trial. Keep its song link on the operator page only.
+            if operator() && node.kind == "recording" {
+                let link: Option<String> = sqlx::query_scalar(
+                    "SELECT r.url FROM source_records r JOIN items i ON i.id=r.item_id
+                     WHERE i.uuid=$1 AND r.provider='genius' AND r.has_lyrics
+                       AND r.url LIKE 'https://genius.com/%' LIMIT 1",
+                )
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(ApiError::unavailable)?;
+                if let Some(url) = link {
+                    write!(sections, r#"<a class="data-link" target="_blank" rel="noopener noreferrer" href="{}">Lyrics on Genius {}</a>"#, esc(&url), icon("launch")).unwrap();
+                }
+            }
             track_form(&mut picker, &providers, &view, lang);
             let numbering = view.range.as_ref().map(|part| match &r.detail {
                 Detail::AnimeEpisode(e) => {
@@ -1197,6 +1225,10 @@ pub(super) async fn detail(
                 shortcuts,
                 format!(r#"<div class="split"><div class="body">{sections}</div>{facts}</div>"#),
             )
+        }
+        "news" if node.kind == "artist" => {
+            let news = crate::http::concerts::news_page(&pool, id).await?;
+            (String::new(), news)
         }
         "videos" if node.kind == "artist" => {
             if view

@@ -5,6 +5,12 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.72 (2027-01-02)
+
+- Artist pages show recent headlines and links to the original publications under **News**.
+- Status shows the provider configuration, last success, request starts and lookup outcomes. The daily counts start with this update.
+- A recording can report the ID and timing options available from LRCLIB. The service stores no lyrics text. A configured Genius worker can check song availability privately.
+
 ## 0.1.71 (2027-01-02)
 
 - Open **Music Videos** on an artist page to browse saved credits and follow their sources. Filter by title, version or director. Unverified suggestions have a separate list.

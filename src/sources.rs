@@ -384,7 +384,7 @@ pub(crate) async fn finish(
         Finish::Refused(code) => ("waiting", Some(code), None),
     };
     sqlx::query(
-        "UPDATE sources SET state=$2,error=$3,lease_until=NULL,
+        "WITH done AS (UPDATE sources SET state=$2,error=$3,lease_until=NULL,
            -- The provider itself pauses, so a refused source keeps its place.
            retry_at=CASE WHEN $5 THEN '-infinity' ELSE now()+make_interval(secs=>$4) END,
            checked_at=CASE WHEN $2='waiting' THEN checked_at ELSE now() END,
@@ -392,7 +392,14 @@ pub(crate) async fn finish(
                WHEN 'missing' THEN NULL ELSE changed_at END,
            attempts=CASE WHEN $2 IN ('ready','missing') THEN 0
                WHEN $5 THEN greatest(attempts-1,0) ELSE attempts END
-         WHERE id=$1",
+         WHERE id=$1 RETURNING provider,state,checked_at)
+         INSERT INTO provider_activity AS a(provider,matches,misses,failures,last_success)
+          SELECT provider,(state='ready')::int,(state='missing')::int,(state='failed')::int,
+                 CASE WHEN state='ready' THEN checked_at END
+          FROM done WHERE state IN ('ready','missing','failed')
+         ON CONFLICT(provider,day) DO UPDATE SET matches=a.matches+excluded.matches,
+           misses=a.misses+excluded.misses, failures=a.failures+excluded.failures,
+           last_success=greatest(a.last_success,excluded.last_success)",
     )
     .bind(source_id)
     .bind(state)

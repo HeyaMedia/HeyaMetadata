@@ -1192,6 +1192,12 @@ async fn read(
     let mut videos = group(videos, |r| r.0);
     let mut releases = group(releases, |r| r.0);
     let mut offers = group(offers, |r| r.item_id);
+    let songs: Vec<_> = heads
+        .iter()
+        .filter(|h| h.kind == "song")
+        .map(|h| h.id)
+        .collect();
+    let mut lyrics = super::more::lrclib::index(pool, &songs).await?;
     let numbers = group(numbers, |r| r.0);
     // Artists whose name others bear: whether Last.fm's page of it is theirs.
     let namesakes = namesakes(facts.lastfm);
@@ -1956,8 +1962,8 @@ async fn read(
             date: head.date.or(shop_date),
             genres: genre_names,
             moods,
-            // The media server has the lyrics itself.
-            lyrics: None,
+            // Only availability and the provider ID cross the wire.
+            lyrics: lyrics.remove(&id),
             metrics: BTreeMap::new(),
             ratings: scores
                 .remove(&id)

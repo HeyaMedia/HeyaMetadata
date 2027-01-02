@@ -58,6 +58,21 @@ pub struct Catalog {
 #[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Provider {
     pub provider: String,
+    /// Whether this deployment's lookup worker can call this adapter.
+    pub configured: bool,
+    pub trial: bool,
+    /// Provider turns and completed lookup outcomes since midnight UTC.
+    pub starts_today: i64,
+    pub matches_today: i64,
+    pub misses_today: i64,
+    pub failures_today: i64,
+    pub last_success: Option<String>,
+    #[sqlx(skip)]
+    pub status: &'static str,
+    #[sqlx(skip)]
+    pub status_label: String,
+    #[sqlx(skip)]
+    pub note: &'static str,
     pub paused: bool,
     /// Why it is not asked now: `key_rejected`, `operator`, `requests_refused`,
     /// `rate_limited`, `provider_quota`, `mapping_unavailable`, `banned`,
@@ -80,6 +95,65 @@ pub struct Provider {
     pub next_credit_seconds: Option<i64>,
     /// What is not as expected in the daily check of its well-known records.
     pub complaint: Option<String>,
+}
+
+impl Provider {
+    fn describe(&mut self) {
+        let name = self.provider.as_str();
+        let missing = match name {
+            "mal" => "Needs a MyAnimeList client ID",
+            "trakt" => "Needs a Trakt client ID",
+            "apple_music" => "Recommendations require a developer token",
+            "genius" => "Needs a Genius token and worker opt-in",
+            "youtube" | "audiodb" | "omdb" | "lastfm" | "fanart" | "imvdb" => "Needs an API key",
+            "spotify" => "Configure both credentials or neither for oEmbed",
+            "tidal" => "Needs a client ID and secret",
+            _ => "",
+        };
+        self.note = match name {
+            "github" => "Scheduled anime collections and viewing orders",
+            _ if !self.configured => missing,
+            "openopus" => "Only for classical works with an Open Opus ID",
+            "music_news" => "Artist headlines from two feeds every three hours",
+            "wikidata_facts" => "Awards, locations and adaptations from saved Wikidata records",
+            "apple" => "Standard Apple catalogue lookup",
+            "apple_music" => "Apple Music recommendations",
+            "youtube" => "Search budget shared by artist and track lookups",
+            "lrclib" => "Lyrics availability and timing only",
+            "genius" => "Song availability and links only",
+            _ if self.trial => "Trial data is private",
+            _ => "",
+        };
+        let (key, label) = if self.paused {
+            ("paused", "Paused".into())
+        } else if name == "github" {
+            ("scheduled", "Scheduled".into())
+        } else if !self.configured && !missing.is_empty() {
+            ("unconfigured", "Not configured".into())
+        } else if !self.configured {
+            ("disabled", "Disabled".into())
+        } else if let Some(reason) = self.reason.as_deref() {
+            let why = match reason {
+                "answers_changed" => "Closed · answers changed".into(),
+                "fields_empty" => "Closed · records too empty".into(),
+                "robot_check" => "Closed · robot check".into(),
+                _ => format!("Cooldown · {}", reason.replace('_', " ")),
+            };
+            ("cooldown", why)
+        } else if self.quota_remaining == Some(0) {
+            ("cooldown", "Budget spent".into())
+        } else if self.pending > self.deferred {
+            ("active", "Active".into())
+        } else if self.trial {
+            ("trial", "Trial".into())
+        } else if self.pending > 0 {
+            ("cooldown", "Deferred".into())
+        } else {
+            ("idle", "Idle".into())
+        };
+        self.status = key;
+        self.status_label = label;
+    }
 }
 
 /// Whether the provider `p` is not asked now. The gap between two ordinary
@@ -167,6 +241,12 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
     .fetch_one(pool);
     let providers = sqlx::query_as::<_, Provider>(sqlx::AssertSqlSafe(format!(
         "SELECT p.provider,p.paused,p.interval_ms,p.slots,
+           p.blocked_until IS DISTINCT FROM 'infinity'::timestamptz AS configured,
+           coalesce(NOT rules.public,false) AS trial,
+           coalesce(a.starts,0) AS starts_today,coalesce(a.matches,0) AS matches_today,
+           coalesce(a.misses,0) AS misses_today,coalesce(a.failures,0) AS failures_today,
+           to_char((SELECT max(h.last_success) FROM provider_activity h WHERE h.provider=p.provider)
+                AT TIME ZONE 'UTC',{RFC3339}) AS last_success,
            coalesce(greatest(ceil(extract(epoch FROM greatest(p.next_start_at,
              nullif(p.blocked_until,'infinity'))-now())),0),0)::bigint AS cooldown_seconds,
            CASE WHEN stop.now THEN p.reason END AS reason,
@@ -178,6 +258,8 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
            (SELECT string_agg(name||': '||difference,'; ' ORDER BY name) FROM source_canaries
              WHERE provider=p.provider AND difference IS NOT NULL) AS complaint
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
+         LEFT JOIN provider_activity a ON a.provider=p.provider AND a.day=(now() AT TIME ZONE 'UTC')::date
+         LEFT JOIN source_rules rules ON rules.provider=p.provider
          CROSS JOIN LATERAL ({STOP}) stop
          CROSS JOIN LATERAL (SELECT
            (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting')
@@ -197,6 +279,10 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
         providers,
         crate::scheduler::schedules(pool)
     )?;
+    let mut providers = providers;
+    for provider in &mut providers {
+        provider.describe();
+    }
     Ok(Stats {
         image_cache: None,
         schedules,

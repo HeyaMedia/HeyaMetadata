@@ -72,6 +72,9 @@ macro_rules! admit {
                               WHEN 'rolling_day' THEN now()-interval '24 hours'
                               ELSE date_trunc('month',now(),'UTC') END))
                 RETURNING p.provider
+             ), started AS (
+                INSERT INTO provider_activity(provider,starts) SELECT provider,1 FROM gate
+                ON CONFLICT(provider,day) DO UPDATE SET starts=provider_activity.starts+1
              ), charge AS (
                 INSERT INTO provider_charges(provider,started_at)
                 SELECT b.provider,CASE b.period
@@ -127,9 +130,12 @@ pub(crate) async fn turn(pool: &PgPool, provider: &str, patience: Duration) -> s
     let started = Instant::now();
     loop {
         let taken = sqlx::query(
-            "UPDATE providers SET next_start_at=clock_timestamp()+interval_ms*interval '1 millisecond'
-             WHERE provider=$1 AND NOT paused AND next_start_at<=clock_timestamp()
-               AND coalesce(blocked_until<=clock_timestamp(),true)",
+            "WITH gate AS (
+               UPDATE providers SET next_start_at=clock_timestamp()+interval_ms*interval '1 millisecond'
+               WHERE provider=$1 AND NOT paused AND next_start_at<=clock_timestamp()
+                 AND coalesce(blocked_until<=clock_timestamp(),true) RETURNING provider)
+             INSERT INTO provider_activity(provider,starts) SELECT provider,1 FROM gate
+             ON CONFLICT(provider,day) DO UPDATE SET starts=provider_activity.starts+1",
         )
         .bind(provider)
         .execute(pool)
