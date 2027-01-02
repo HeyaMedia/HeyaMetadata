@@ -14,15 +14,17 @@ type Tx<'a> = Transaction<'a, Postgres>;
 type Run = (i32, String, String);
 
 pub(super) async fn place(tx: &mut Tx<'_>, show: i32) -> Result<u64> {
-    // Season, its number and AniDB entry, for season 1 and each later season
+    // Season, its number and AniDB entry, which the season that TheXEM maps to
+    // this number may hold, for season 1 and each later season
     // that has no episodes of its own.
     let seasons: Vec<(i32, i32, String)> = sqlx::query_as(
         "SELECT s.item_id,s.number,min(x.value) FROM shows w
          JOIN seasons s ON s.show_id=w.item_id
-         JOIN external_ids x ON x.item_id=s.item_id AND x.kind='season' AND x.provider='anidb'
+         JOIN seasons m ON m.show_id=s.show_id AND abs(m.number)=s.number
+         JOIN external_ids x ON x.item_id=m.item_id AND x.kind='season' AND x.provider='anidb'
          WHERE w.item_id=$1 AND w.anime AND w.season_count=1 AND s.number>0
            AND (s.number=1 OR NOT EXISTS (SELECT FROM episodes e WHERE e.season_id=s.item_id))
-         GROUP BY s.item_id,s.number HAVING count(*)=1",
+         GROUP BY s.item_id,s.number HAVING count(DISTINCT x.value)=1",
     )
     .bind(show)
     .fetch_all(&mut **tx)

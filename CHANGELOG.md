@@ -9,6 +9,9 @@ A release moves them under its version.
 - The website stays quick when one visitor opens very many pages at once: each address has 64 open requests, as in the API.
 - Many addresses with a few requests each no longer keep new callers out of the API.
 - More episodes have their TVDB number. Names in two languages no longer keep the lists apart: a run of episodes that are the only ones of their day in both lists is enough.
+- A long anime that AniDB counts as one entry has its AniDB number on the show, and its episodes have theirs. The episodes of a season that AniDB splits into several entries have them too.
+- An episode no longer has the AniDB number of another one, as when a later part of the series was placed by its numbers alone.
+- A season that TheXEM makes has the AniDB number that stood at an empty season of the same number.
 - An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
 
 ## 0.1.76 (2027-01-02)

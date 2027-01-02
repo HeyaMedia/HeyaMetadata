@@ -5,6 +5,7 @@ pub(crate) mod maps;
 mod merged;
 pub(super) mod order;
 pub(super) mod seasons;
+pub(super) mod spread;
 pub mod titles;
 use super::{
     model::*,
@@ -255,10 +256,20 @@ pub(super) fn mappings_from_rows(tvdb: &str, rows: &[Value]) -> Result<Facts> {
         let Some(aid) = row["anidb_id"].as_u64().filter(|n| *n > 0) else {
             continue;
         };
-        let Some(season) = number(&row["season"]["tvdb"]).filter(|s| *s >= 0) else {
-            continue;
+        let of = |scheme: &str| {
+            let offset = number(&row["episode_offset"][scheme]).unwrap_or(0);
+            (number(&row["season"][scheme]), offset)
         };
-        let offset = number(&row["episode_offset"]["tvdb"]).unwrap_or(0);
+        // An entry that runs on through TVDB's seasons has none of them. It has a
+        // season at TMDB, or counts from the first episode of the series.
+        let (scheme, season, offset) = match (of("tvdb"), of("tmdb")) {
+            ((Some(season), offset), _) => ("tvdb", season, offset),
+            ((None, _), (Some(season), offset)) => ("tmdb", season, offset),
+            ((None, offset), (None, _)) => ("absolute", 0, offset),
+        };
+        if season < 0 {
+            continue;
+        }
         let mut ids = Claims::new();
         for key in ["anidb", "mal", "anilist", "kitsu"] {
             if let Some(id) = row[format!("{key}_id")].as_u64().filter(|i| *i > 0) {
@@ -276,7 +287,7 @@ pub(super) fn mappings_from_rows(tvdb: &str, rows: &[Value]) -> Result<Facts> {
             }),
             external_ids: ids,
             placements: vec![Placement {
-                scheme: "tvdb".into(),
+                scheme: scheme.into(),
                 season,
                 episode: (i64::from(offset) + 1).to_string(),
                 absolute: None,
@@ -382,5 +393,30 @@ mod mapping_tests {
         assert_eq!(f.links[0].placements, f.links[1].placements);
         assert_ne!(f.links[0].external_ids, f.links[1].external_ids);
         assert!(f.ids.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_runs_through_every_season_is_kept() {
+        let cases = json!([
+            {"anidb_id":421,"tvdb_id":87,"type":"TV"},
+            {"anidb_id":422,"tvdb_id":87,"type":"TV","season":null,"episode_offset":{"tvdb":175}},
+            {"anidb_id":423,"tvdb_id":87,"type":"TV","season":{"tmdb":1}},
+            {"anidb_id":424,"tvdb_id":87,"type":"TV","season":{"tvdb":3,"tmdb":2}},
+            {"anidb_id":425,"tvdb_id":87,"type":"TV","season":{"tvdb":-1}}
+        ]);
+        let f = mappings("87", &cases).unwrap();
+        let places = f.links.iter().map(|l| &l.placements[0]);
+        let places: Vec<_> = places
+            .map(|p| (p.scheme.as_str(), p.season, p.episode.as_str()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("absolute", 0, "1"),
+                ("absolute", 0, "176"),
+                ("tmdb", 1, "1"),
+                ("tvdb", 3, "1")
+            ]
+        );
     }
 }

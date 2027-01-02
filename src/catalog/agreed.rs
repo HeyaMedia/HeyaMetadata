@@ -52,14 +52,14 @@ struct Lists<'a> {
 
 /// A title that names one episode, in a form that two providers share. A bare
 /// number says no more than the place does, also as `第3話`.
-fn name(title: &str) -> Option<String> {
+pub(super) fn name(title: &str) -> Option<String> {
     let name = words(title);
     let counted = |c: char| c.is_numeric() || matches!(c, ' ' | '第' | '話' | '回' | '集');
     (!generic(&name) && !name.chars().all(counted)).then_some(name)
 }
 
 /// The only partner of each side, when both sides have just one.
-fn pairs(ours: &[Vec<usize>]) -> Vec<(usize, usize)> {
+pub(super) fn pairs(ours: &[Vec<usize>]) -> Vec<(usize, usize)> {
     let mut wanted = HashMap::<usize, usize>::new();
     for other in ours.iter().flatten() {
         *wanted.entry(*other).or_default() += 1;

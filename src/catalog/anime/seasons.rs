@@ -65,7 +65,7 @@ pub(in crate::catalog) async fn place(
         }
     };
     let changed = number(tx, show, links, &listed, &placed).await?;
-    let seasons = mapped(tx, show, &listed, &placed).await?;
+    let seasons = mapped(tx, show, links, &listed, &placed).await?;
     if changed + seasons > 0 {
         let held: Vec<i32> = sqlx::query_scalar(
             "SELECT $1 UNION ALL SELECT item_id FROM seasons WHERE show_id=$1 AND number<0",
@@ -219,6 +219,7 @@ async fn number(
 async fn mapped(
     tx: &mut Tx<'_>,
     show: i32,
+    links: &[Link],
     listed: &[Listed],
     placed: &BTreeMap<i32, Slot>,
 ) -> Result<u64> {
@@ -282,25 +283,41 @@ async fn mapped(
         else {
             continue;
         };
+        // One that runs on through TVDB's seasons starts at an absolute number.
+        let absolute = links
+            .iter()
+            .filter(|link| slot(link, "tvdb") == Some(start))
+            .flat_map(|link| &link.placements)
+            .find(|place| place.scheme == "tvdb")
+            .and_then(|place| place.absolute.as_deref());
+        let starts = |place: &Placement| match place.scheme.as_str() {
+            "tvdb" => place.season == start.0 && place.episode == start.1.to_string(),
+            "absolute" => Some(place.episode.as_str()) == absolute,
+            // TMDB's first season counts as the whole series does.
+            "tmdb" => place.season == 1 && Some(place.episode.as_str()) == absolute,
+            _ => false,
+        };
         let mut entries = lists
             .iter()
             .flat_map(|(_, facts)| &facts.links)
-            .filter(|l| {
-                l.relation == "cour"
-                    && l.placements
-                        .iter()
-                        .any(|p| p.season == start.0 && p.episode == start.1.to_string())
-            })
+            .filter(|l| l.relation == "cour" && l.placements.iter().any(starts))
             .filter_map(|l| l.external_ids.get("anidb"));
         if let Some(entry) = entries.next()
             && entries.all(|other| other == entry)
         {
+            // TVDB's season of this number may hold it, without an episode.
             let added = sqlx::query(
-                "INSERT INTO external_ids(item_id,kind,provider,value)
-                 VALUES($1,'season','anidb',$2) ON CONFLICT DO NOTHING",
+                "INSERT INTO external_ids AS x(item_id,kind,provider,value)
+                 VALUES($1,'season','anidb',$2)
+                 ON CONFLICT (kind,provider,value) DO UPDATE SET item_id=excluded.item_id
+                 WHERE x.item_id<>excluded.item_id
+                   AND EXISTS (SELECT FROM seasons s WHERE s.item_id=x.item_id
+                     AND s.show_id=$3 AND s.number>0)
+                   AND NOT EXISTS (SELECT FROM episodes e WHERE e.season_id=x.item_id)",
             )
             .bind(season)
             .bind(entry)
+            .bind(show)
             .execute(&mut **tx)
             .await?
             .rows_affected();

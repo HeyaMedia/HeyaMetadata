@@ -248,7 +248,7 @@ pub(crate) async fn save(
                 .await?
         };
         if let Some(show) = show
-            && (matches!(provider, "thexem" | "kitsu")
+            && (matches!(provider, "thexem" | "kitsu" | "anime_lists")
                 || facts.links.iter().any(|l| l.relation == "episode"))
         {
             written += super::anime::seasons::place(tx, show, facts, provider).await?;
@@ -2189,9 +2189,24 @@ pub(super) async fn numbered(tx: &mut Tx<'_>, provider: &str, links: &[Link]) ->
 /// entries of the parts of an anime.
 async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Result<u64> {
     let mut changed = numbered(tx, item.provider, links).await?;
-    // An entry that is one whole season gives its IDs to that season.
+    // An entry that is one whole season gives its IDs to that season. One with
+    // a season at TMDB alone runs through several of TVDB's, as ours then must.
+    let wide: Vec<i32> = sqlx::query_scalar(
+        "SELECT s.number FROM seasons s JOIN episodes e ON e.season_id=s.item_id
+         JOIN episode_numbers n ON n.episode_id=e.item_id AND n.provider='tvdb'
+           AND n.ordering='tvdb' AND n.season>0
+         WHERE s.show_id=$1 AND s.number>0
+         GROUP BY s.number HAVING count(DISTINCT n.season)>1",
+    )
+    .bind(item.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let whole = |link: &&Link| match link.placements.first() {
+        Some(place) => place.scheme != "tmdb" || wide.contains(&place.season),
+        None => false,
+    };
     let mut parts = BTreeMap::<i32, Vec<&Link>>::new();
-    for link in links.iter().filter(|l| l.relation == "cour") {
+    for link in links.iter().filter(|l| l.relation == "cour").filter(whole) {
         if let Some(place) = link.placements.first().filter(|p| p.season > 0) {
             parts.entry(place.season).or_default().push(link);
         }
@@ -2225,6 +2240,9 @@ async fn numbering(tx: &mut Tx<'_>, item: &Subject<'_>, links: &[Link]) -> Resul
             items::changed_many(tx, &named).await?;
         }
         changed += named.len() as u64;
+    }
+    if item.kind == "show" {
+        changed += super::anime::spread::whole(tx, item.id, links).await?;
     }
     Ok(changed)
 }
@@ -2266,11 +2284,13 @@ async fn placeable<'a>(
         .filter(|l| l.role.as_deref() == Some("regular"))
         .filter_map(|l| l.date.as_deref())
         .collect();
-    // The season, the numbers in it that are known, and whether new ones may
-    // come. In a season of two entries a number says nothing.
-    let (home, held, adds): (i32, Vec<i32>, bool) = sqlx::query_as(
+    // The season, also by the one that TheXEM maps to its number, the numbers in
+    // it that are known, and whether new ones may come. In a season of two
+    // entries a number says nothing.
+    let (home, held, adds, own): (i32, Vec<i32>, bool, bool) = sqlx::query_as(
         "WITH own AS (SELECT s.item_id,s.number FROM seasons s
-             JOIN external_ids x ON x.item_id=s.item_id AND x.provider='anidb' AND x.value=$2
+             JOIN seasons m ON m.show_id=s.show_id AND abs(m.number)=s.number
+             JOIN external_ids x ON x.item_id=m.item_id AND x.provider='anidb' AND x.value=$2
              WHERE s.show_id=$1 AND s.number>0 ORDER BY s.number LIMIT 1),
            home AS (SELECT * FROM own UNION ALL
              SELECT item_id,number FROM seasons
@@ -2289,7 +2309,8 @@ async fn placeable<'a>(
                AND s.item_id NOT IN (SELECT item_id FROM home)
                AND EXISTS (SELECT FROM external_ids x WHERE x.item_id=e.item_id
                  AND x.provider NOT IN ('anidb','season')))
-             <=(SELECT count(DISTINCT d) FROM unnest($4) d)",
+             <=(SELECT count(DISTINCT d) FROM unnest($4) d),
+           EXISTS (SELECT FROM own)",
     )
     .bind(show.id)
     .bind(entry)
@@ -2297,10 +2318,18 @@ async fn placeable<'a>(
     .bind(days)
     .fetch_one(&mut **tx)
     .await?;
+    // Without a season of its own, one that begins elsewhere has other numbers.
+    let elsewhere = match entry {
+        Some(entry) if !own => super::anime_sources::saved(tx, show.id)
+            .await?
+            .is_some_and(|(_, lists)| super::anime::spread::elsewhere(&lists.links, entry)),
+        _ => false,
+    };
     let fits = |link: &Link| match link.role.as_deref() {
         Some("special") => {
             special(link).is_some_and(|number| !taken.contains(number) || same_day(link, number))
         }
+        Some("regular") if elsewhere => false,
         Some("regular") => {
             adds || link
                 .placements
@@ -2673,6 +2702,8 @@ async fn links(
                     }
                 }
             }
+            changed +=
+                super::anime::spread::episodes(tx, item.id, item.provider, &episodes_of).await?;
             changed += loose_specials(tx, item.provider, &episodes_of).await?;
         }
     }
