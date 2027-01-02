@@ -6,6 +6,7 @@ A release moves them under its version.
 ## Unreleased
 
 - Two sources that answer about the same artist, album or song at the same moment no longer stop each other. Now and then one of the answers was lost and had to be asked for again.
+- An answer that names an artist just as it is joined with another one is saved under the joined artist. Until now it was lost and asked for again.
 
 ## 0.1.77 (2027-01-02)
 

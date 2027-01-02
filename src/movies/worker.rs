@@ -448,12 +448,42 @@ async fn throttle(pool: &PgPool, claim: &Claim, reply: &Reply) -> Result<bool> {
 }
 
 async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Result<()> {
+    let saved = save_reply(pool, claim, &reply, closed).await;
+    if !saved.as_ref().is_err_and(joined_away) {
+        return saved;
+    }
+    // Its IDs lead to the other item now.
+    let item_id = sqlx::query_scalar("SELECT item_id FROM sources WHERE id=$1")
+        .bind(claim.id)
+        .fetch_one(pool)
+        .await?;
+    let claim = Claim {
+        item_id,
+        ..claim.clone()
+    };
+    save_reply(pool, &claim, &reply, closed).await
+}
+
+/// Whether an item that the answer names was joined with another one after it
+/// was found and before it was written down.
+fn joined_away(error: &anyhow::Error) -> bool {
+    let mut causes = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>());
+    causes.any(|cause| {
+        cause
+            .as_database_error()
+            .is_some_and(|e| e.is_foreign_key_violation())
+    })
+}
+
+async fn save_reply(pool: &PgPool, claim: &Claim, reply: &Reply, closed: bool) -> Result<()> {
     let Reply { outcome, raw, .. } = reply;
-    if let Outcome::Found(payload) = &outcome {
+    if let Outcome::Found(payload) = outcome {
         crate::catalog::save::prepare(pool, &claim.provider, &payload.facts).await?;
     }
-    if let Outcome::Results(choices) = &outcome
-        && let Some(body) = &raw
+    if let Outcome::Results(choices) = outcome
+        && let Some(body) = raw
         && let Some(key) = crate::catalog::store_search::record(&claim.address(), choices)
     {
         // Before the lookup goes on to ask for this record.
@@ -488,7 +518,7 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
     let mut reason = None;
     let finish = match outcome {
         Outcome::Found(payload) => {
-            let changed = match &raw {
+            let changed = match raw {
                 Some(body) => sources::answer(&mut tx, claim.id, body).await?,
                 None => true,
             };
@@ -497,20 +527,20 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
             Finish::Ready
         }
         Outcome::Results(choices) => {
-            if let Some(body) = &raw {
+            if let Some(body) = raw {
                 sources::answer(&mut tx, claim.id, body).await?;
             }
-            mentions(&mut tx, &claim.address(), &choices).await?;
+            mentions(&mut tx, &claim.address(), choices).await?;
             Finish::Ready
         }
         Outcome::Previews => {
-            if let Some(body) = &raw {
+            if let Some(body) = raw {
                 sources::answer(&mut tx, claim.id, body).await?;
             }
             Finish::Ready
         }
         Outcome::Video(video) => {
-            keep_video(&mut tx, claim.item_id, &video).await?;
+            keep_video(&mut tx, claim.item_id, video).await?;
             Finish::Ready
         }
         Outcome::Missing => Finish::Missing,
@@ -527,7 +557,7 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
         {
             Finish::Refused("rate_limited")
         }
-        Outcome::Limited(secs) => retry("rate_limited", secs),
+        Outcome::Limited(secs) => retry("rate_limited", *secs),
         Outcome::Parked(code, _) => Finish::Failed(code),
         Outcome::Denied(_) if closed => Finish::Refused("request_refused"),
         Outcome::Denied(status) => {
@@ -543,7 +573,7 @@ async fn settle(pool: &PgPool, claim: &Claim, reply: Reply, closed: bool) -> Res
         Outcome::Unauthorized => Finish::Failed("credentials_rejected"),
         Outcome::Disabled => Finish::Failed("provider_disabled"),
         Outcome::Invalid(why) => {
-            reason = Some(why);
+            reason = Some(why.clone());
             Finish::Failed("invalid_response")
         }
         Outcome::IdentityConflict => Finish::Failed("identity_conflict"),

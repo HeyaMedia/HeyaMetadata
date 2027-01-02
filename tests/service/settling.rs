@@ -109,3 +109,67 @@ async fn two_sources_of_a_song_settle_at_once_without_a_deadlock() {
     worker.stop().await;
     server.stop().await;
 }
+
+/// A list of related artists names one that is joined with its MusicBrainz
+/// artist while the list is saved.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_answer_follows_an_artist_that_is_joined_while_it_is_saved() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let fixture = Movies::start().await;
+    fixture.document(
+        "/artist/900/related",
+        json!({"data":[{"id":7,"name":"The Boats","type":"artist"}],"total":1}),
+    );
+    let mut service = Service::metadata(db.url());
+    service
+        .settings
+        .insert("HEYA_METADATA_FIXTURE_ORIGIN", fixture.origin.clone());
+    service
+        .settings
+        .insert("HEYA_METADATA_ENABLED", "deezer".into());
+    service.cli(&["migrate"]).await;
+    db.sql(
+        "INSERT INTO items(kind,title) VALUES('artist','Someone'),('artist','The Boats'),('artist','Boats');
+         INSERT INTO artists(item_id) SELECT id FROM items;
+         INSERT INTO external_ids(item_id,kind,provider,value)
+           SELECT id,'artist','deezer',CASE title WHEN 'Someone' THEN '900' ELSE '7' END
+           FROM items WHERE title<>'Boats';",
+    )
+    .await;
+    let joining = "BEGIN;
+         UPDATE external_ids SET item_id=(SELECT id FROM items WHERE title='Boats') WHERE value='7';
+         DELETE FROM items WHERE title='The Boats';
+         DO $$ BEGIN
+           -- Until the worker has found the artist and waits to name it.
+           FOR n IN 1..400 LOOP
+             EXIT WHEN EXISTS (SELECT FROM pg_stat_activity
+               WHERE datname=current_database() AND wait_event_type='Lock');
+             PERFORM pg_sleep(0.05); PERFORM pg_stat_clear_snapshot();
+           END LOOP;
+         END $$;
+         SELECT 'waiting '||count(*) FROM pg_stat_activity WHERE datname=current_database()
+           AND wait_event_type='Lock';
+         COMMIT;";
+    let join = db.sql_within(joining, Duration::from_secs(40));
+    let work = async {
+        let holds = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+            AND state='active' AND query LIKE '%pg_sleep(0.05)%' AND query NOT LIKE '%holds%'";
+        reaches(&db, "the join is under way /*holds*/", holds, "1").await;
+        db.sql(
+            "INSERT INTO sources(item_id,provider,section,key,state,retry_at)
+             SELECT id,'deezer','artist','900/related','waiting',now() FROM items WHERE title='Someone'",
+        )
+        .await;
+        service.start("worker").await
+    };
+    let (join, worker) = tokio::join!(join, work);
+    assert!(join.contains("waiting 1"), "nobody waited: {join}");
+    let state = "SELECT state||' '||attempts FROM sources WHERE key='900/related'";
+    reaches(&db, "the list of related artists", state, "ready 0").await;
+    let named = "SELECT i.title FROM relations r JOIN items i ON i.id=r.other_id";
+    assert_eq!(db.sql(named).await.trim(), "Boats");
+    assert!(!worker.log().contains("could not save"), "{}", worker.log());
+    worker.stop().await;
+}
