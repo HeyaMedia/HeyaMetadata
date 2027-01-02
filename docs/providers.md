@@ -300,7 +300,7 @@ A source shows nothing until its terms allow it and somebody runs `sources show`
 
 Opening a record queues the sources that may show. Wikipedia is asked only for an artist without a biography. Last.fm comes last when other sources cannot supply a text, at most 1,000 requests a day.
 
-The metadata worker also queues up to 500 artists for Wikipedia every 24 hours. An artist needs a Wikidata ID and must have neither a biography nor a previous Wikipedia request. This batch uses the same source queue and request spacing as requests from a page.
+The metadata worker also queues up to 500 artists for Wikipedia every 24 hours. An artist needs a Wikidata ID and must have neither a biography nor a previous Wikipedia request. The service walks the artists in steps of 1,000 and at most 50,000 a day. The table `source_backfills` holds the place, so the cost of a step does not grow with the catalogue. This batch uses the same source queue and request spacing as requests from a page.
 
 A record never takes its main picture or text from such a source while it has one from elsewhere. Where a text of TheAudioDB shows, `evidence.overview` names it.
 

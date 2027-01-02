@@ -11,21 +11,35 @@ use super::{
 pub(super) struct Wikipedia;
 
 pub(super) const PROVIDER: &str = "wikipedia";
-const DAILY_ARTISTS: i64 = 500;
+/// Queued in a day.
+const DAILY_ARTISTS: i32 = 500;
+/// Looked at in a day, also when most have been asked for.
+const DAILY_LOOKS: i32 = 50_000;
+/// Looked at by one statement. Artists that are not in memory take about a
+/// millisecond each.
+const STEP: i32 = 1_000;
 
-/// Queue one portion for the existing source worker. The daily claim and its
-/// artist requests enter the database in the same statement.
+/// Queue the portion of the day for the existing source worker, in short steps.
+/// A step and its artist requests enter the database in the same statement.
 pub(super) async fn backfill(pool: &sqlx::PgPool) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '20s'")
-        .execute(&mut *tx)
-        .await?;
-    let added = sqlx::query(include_str!("wikipedia_backfill.sql"))
-        .bind(DAILY_ARTISTS)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    tx.commit().await?;
+    sqlx::query(
+        "INSERT INTO source_backfills(provider)
+         SELECT provider FROM providers WHERE provider=$1 ON CONFLICT DO NOTHING",
+    )
+    .bind(PROVIDER)
+    .execute(pool)
+    .await?;
+    let mut added = 0;
+    loop {
+        let queued: Option<i64> = sqlx::query_scalar(include_str!("wikipedia_backfill.sql"))
+            .bind(DAILY_ARTISTS)
+            .bind(DAILY_LOOKS)
+            .bind(STEP)
+            .fetch_optional(pool)
+            .await?;
+        let Some(queued) = queued else { break };
+        added += queued;
+    }
     if added > 0 {
         tracing::info!(added, "queued Wikipedia biographies");
     }
