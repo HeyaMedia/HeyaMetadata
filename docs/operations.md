@@ -228,6 +228,17 @@ Up to 64 AniDB entries can coexist on one series. Page `relation=franchise` for 
 
 The repair commands `release-types`, `announce-release-types`, `queue-artist-lists`, `shop-pages`, `move-albums`, `part-releases`, `join-shop-artists`, `shop-dates`, `picture-votes` and `explicit-marks` correct older records or queue missing lists. `heya-metadata <command> --help` describes each one.
 
+### Find missing numbers again
+
+`heya-metadata mend <part>` applies the present rules to records that were saved before them. It reads kept answers only and asks no provider. The parts are:
+
+- `episodes`: TVDB IDs of episodes that a run of days proves.
+- `seasons`: AniDB IDs of anime seasons, of their episodes, and of series that AniDB counts as one entry.
+- `marks`: which shows named only in TMDB's lists are anime.
+- `names`: tells media servers of artists whose only Latin name is the one to sort by.
+
+Without `--apply`, the command changes nothing. It prints the counts before and after, and examples; `--examples 50` shows more of them. To write the change, name a new file: `heya-metadata mend seasons --apply seasons.before`. The file keeps every row as it was. `heya-metadata mend --back seasons.before` puts those rows back and leaves rows that changed in the meantime.
+
 ### Seeds and coverage
 
 Start the worker before running `heya-metadata catalog enrich`. It checks every published record for missing provider sections and reports how many records it checked and how many requests it queued. Pass a Heya UUID to check one record. You can run this command again after adding provider credentials. It skips unvisited MusicBrainz entries, references without a saved record, and previously attempted sources. Use `catalog retry` for a failed section after fixing the cause.

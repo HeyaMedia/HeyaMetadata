@@ -80,6 +80,40 @@ pub(crate) async fn read(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ItemNames>> 
         .collect())
 }
 
+/// The artists among these that have a name to show in another script only by
+/// the name to sort by: the artist, what it is called, and that name.
+pub(crate) async fn by_sort_name(
+    pool: &PgPool,
+    artists: &[i32],
+) -> Result<Vec<(i32, String, String)>> {
+    let titles: Vec<(i32, String)> =
+        sqlx::query_as("SELECT id,title FROM items WHERE id=ANY($1) AND kind='artist' ORDER BY id")
+            .bind(artists)
+            .fetch_all(pool)
+            .await?;
+    let rows: Vec<Json<Known>> = sqlx::query_scalar(NAMES)
+        .bind(titles.iter().map(|item| item.0).collect::<Vec<_>>())
+        .fetch_all(pool)
+        .await?;
+    let mut known: HashMap<i32, (Vec<Known>, Vec<Known>)> = HashMap::new();
+    for Json(row) in rows {
+        let (sorted, said) = known.entry(row.0).or_default();
+        if row.4 == 0 { sorted } else { said }.push(row);
+    }
+    let shown = |title: &str, known| {
+        let mut names = others(title, known).into_iter();
+        names.find(|name| name.source != NameSource::Hint)
+    };
+    Ok(titles
+        .into_iter()
+        .filter_map(|(id, title)| {
+            let (sorted, said) = known.remove(&id)?;
+            let name = shown(&title, sorted)?.name;
+            shown(&title, said).is_none().then_some((id, title, name))
+        })
+        .collect())
+}
+
 /// The names in another script than the title, each once and the best first.
 fn others(title: &str, mut known: Vec<Known>) -> Vec<OtherName> {
     let own = script(title);

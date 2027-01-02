@@ -141,6 +141,19 @@ async fn start() -> Result<()> {
             (None, Some(back)) => catalog::part::put_back(&pool, &back).await?,
             (None, None) => unreachable!("the command line asks for one of them"),
         },
+        Command::Mend {
+            part,
+            apply,
+            back,
+            limit,
+            examples,
+        } => match (part, back) {
+            (Some(part), _) => {
+                catalog::mend::mend(&pool, part, apply.as_deref(), limit, examples).await?
+            }
+            (None, Some(back)) => catalog::mend::put_back(&pool, &back).await?,
+            (None, None) => unreachable!("the command line asks for one of them"),
+        },
         Command::ShopDates { before } => movies::shop_dates(&pool, &before).await?,
         Command::PictureVotes { limit, per_minute } => {
             movies::picture_votes(&pool, limit, per_minute).await?;

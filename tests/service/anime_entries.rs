@@ -6,7 +6,7 @@ use serde_json::json;
 use super::support::{Database, Postgres, Service};
 
 /// Keep an answer for an entry of the show, in place of its former one.
-async fn answer(db: &Database<'_>, provider: &str, key: &str, body: &str) {
+pub(super) async fn answer(db: &Database<'_>, provider: &str, key: &str, body: &str) {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(body.as_bytes()).unwrap();
     let body = hex::encode(gzip.finish().unwrap());

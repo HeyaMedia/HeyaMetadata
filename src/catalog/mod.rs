@@ -29,6 +29,7 @@ pub mod found;
 pub mod guests;
 mod kind;
 pub mod lookup;
+pub(crate) mod mend;
 pub mod model;
 pub(crate) mod more;
 pub(crate) mod move_albums;

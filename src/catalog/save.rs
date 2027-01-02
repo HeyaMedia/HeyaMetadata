@@ -139,7 +139,7 @@ struct Subject<'a> {
 }
 
 /// The values of `items` that an answer can state, as they are saved.
-#[derive(sqlx::FromRow)]
+#[derive(Default, sqlx::FromRow)]
 struct Chosen {
     title: String,
     date: Option<String>,
@@ -2209,6 +2209,69 @@ pub(super) async fn numbered(tx: &mut Tx<'_>, provider: &str, links: &[Link]) ->
         items::changed_many(tx, &numbered).await?;
     }
     Ok(numbered.len() as u64)
+}
+
+/// Place the entries of an anime again from the answers that are kept of it.
+/// What those say of each AniDB ID comes back.
+pub(super) async fn renumber(tx: &mut Tx<'_>, show: i32) -> Result<HashMap<String, String>> {
+    let mut said = HashMap::new();
+    let Some((_, lists)) = super::anime_sources::saved(tx, show).await? else {
+        return Ok(said);
+    };
+    for link in lists.links.iter().filter(|l| l.relation == "cour") {
+        if let (Some(id), Some(place)) = (link.external_ids.get("anidb"), link.placements.first()) {
+            let place = match place.scheme.as_str() {
+                "absolute" => format!("episode {} of the whole series", place.episode),
+                scheme => format!("{scheme} S{}E{}", place.season, place.episode),
+            };
+            said.insert(
+                id.clone(),
+                format!("Anime Lists: the entry starts at {place}"),
+            );
+        }
+    }
+    let item = Subject {
+        id: show,
+        kind: "show".into(),
+        provider: "anime_lists",
+        language: "und",
+        music: false,
+        leads: false,
+        full: false,
+        saved: Chosen::default(),
+    };
+    numbering(tx, &item, &lists.links).await?;
+    super::anime::seasons::place(tx, show, &lists, item.provider).await?;
+    let entries: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT s.key,a.body FROM sources s JOIN answers a ON a.source_id=s.id
+         WHERE s.item_id=$1 AND s.provider='anidb' AND s.section='anime' ORDER BY s.id",
+    )
+    .bind(show)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (key, body) in entries {
+        let key = crate::movies::SourceKey::new("anidb", "anime", &key, "und");
+        let Some(facts) = super::anime_sources::parse(&key, &crate::sources::unpack(&body)?) else {
+            continue;
+        };
+        let episodes = facts.links.iter().filter(|l| l.relation == "episode");
+        let episodes: Vec<&Link> = episodes.collect();
+        for link in &episodes {
+            if let (Some(target), Some(place)) = (&link.target, link.placements.first()) {
+                let entry = link.external_ids.get("anidb_parent");
+                let text = format!(
+                    "AniDB entry {} has E{} {} “{}”",
+                    entry.map_or("", String::as_str),
+                    place.episode,
+                    link.date.as_deref().unwrap_or("no day"),
+                    link.title
+                );
+                said.insert(format!("episode {}", target.value), text);
+            }
+        }
+        super::anime::spread::episodes(tx, show, "anidb", &episodes).await?;
+    }
+    Ok(said)
 }
 
 /// Where episodes stand in other numberings, and the AniDB, AniList and MAL

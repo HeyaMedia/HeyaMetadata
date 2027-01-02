@@ -143,6 +143,25 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "apply"])]
         back: Option<std::path::PathBuf>,
     },
+    /// Apply the rules for missing numbers, anime marks and artists' names to
+    /// what is stored, from the kept answers. No provider is asked. Without
+    /// --apply it only says what would change.
+    Mend {
+        #[arg(required_unless_present = "back")]
+        part: Option<crate::catalog::mend::Part>,
+        /// Write the change, saving what stood before to this new file.
+        #[arg(long)]
+        apply: Option<std::path::PathBuf>,
+        /// Put back what such a file holds.
+        #[arg(long, conflicts_with_all = ["part", "apply"])]
+        back: Option<std::path::PathBuf>,
+        /// Look at this many shows or artists at most.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Show this many of the changes.
+        #[arg(long, default_value_t = 10)]
+        examples: usize,
+    },
     /// Join a shop's own artist to the MusicBrainz artist of its name that the
     /// albums of its page prove. No shop is asked. Without --apply it only
     /// says which.

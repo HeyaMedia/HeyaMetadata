@@ -30,6 +30,8 @@ mod lead;
 mod limits;
 #[path = "service/lookups.rs"]
 mod lookups;
+#[path = "service/mend.rs"]
+mod mend;
 #[path = "service/mirror.rs"]
 mod mirror;
 #[path = "service/more_sources.rs"]

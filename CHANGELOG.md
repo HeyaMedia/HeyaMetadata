@@ -16,6 +16,7 @@ A release moves them under its version.
 - An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
 - More artists of a store can be joined to their MusicBrainz artist: a title that came out on the same day proves it, also for a single.
 - Artists with a name in another script have a Latin name to show when MusicBrainz has one only to sort by.
+- `heya-metadata mend` applies these rules to records that were saved before. It starts as a dry run, and can put the former rows back.
 
 ## 0.1.76 (2027-01-02)
 

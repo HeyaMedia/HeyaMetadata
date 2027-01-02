@@ -452,6 +452,13 @@ async fn update(conn: &mut PgConnection, sql: String, from: i32, into: i32) -> R
     Ok(())
 }
 
+/// Every table and column by which [`merge`] moves rows.
+pub(crate) fn columns() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let keyed = KEYED.iter().map(|k| (k.0, k.1));
+    let kinds = KINDS.iter().map(|&name| (name, "item_id"));
+    keyed.chain(PLAIN.iter().copied()).chain(kinds)
+}
+
 /// The rows that [`merge`] of an artist destroys or moves, as they are before:
 /// both items, and by table the rows that name `from` and those that name
 /// `into`. Columns that hold an area cannot name an artist.
@@ -461,12 +468,7 @@ pub(crate) async fn rows_of(
     into: i32,
 ) -> Result<serde_json::Value> {
     let mut tables = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    let named = KEYED
-        .iter()
-        .map(|k| (k.0, k.1))
-        .chain(PLAIN.iter().copied())
-        .chain(KINDS.iter().map(|&name| (name, "item_id")));
-    for (table, column) in named.filter(|(_, column)| !column.ends_with("area_id")) {
+    for (table, column) in columns().filter(|(_, column)| !column.ends_with("area_id")) {
         let columns = tables.entry(table).or_default();
         if !columns.contains(&column) {
             columns.push(column);

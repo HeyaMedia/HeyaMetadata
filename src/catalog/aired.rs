@@ -45,9 +45,30 @@ struct Free<'a> {
     special: Option<i32>,
 }
 
-/// Fill the empty places of a show from its kept TVDB answer. `source` is the
-/// answer that is being saved.
-pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64> {
+/// What TVDB lists of a show, by its kept answers.
+struct Listing {
+    series: String,
+    /// Every ID of an episode.
+    all: BTreeSet<String>,
+    /// The episodes with a place and a day, without specials that are to come.
+    links: Vec<Link>,
+    today: i64,
+}
+
+impl Listing {
+    /// A day that is to come proves no episode of another provider.
+    fn past(&self) -> Vec<Link> {
+        let aired = |link: &&Link| link.date.as_deref().and_then(day) <= Some(self.today);
+        self.links.iter().filter(aired).cloned().collect()
+    }
+
+    fn all(&self) -> BTreeSet<&str> {
+        self.all.iter().map(String::as_str).collect()
+    }
+}
+
+/// The listing of a show. `source` is the answer that is being saved.
+async fn listing(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<Option<Listing>> {
     // Until every page of TMDB is read, a place only looks empty.
     let kept: Option<(String, String, Vec<u8>)> = sqlx::query_as(
         "SELECT s.section,s.key,a.body FROM sources s JOIN answers a ON a.source_id=s.id
@@ -65,10 +86,10 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
     .fetch_optional(&mut **tx)
     .await?;
     let Some((section, series, body)) = kept else {
-        return Ok(0);
+        return Ok(None);
     };
     let Some(mut facts) = read(&section, &series, &body)? else {
-        return Ok(0);
+        return Ok(None);
     };
     let newer = newer(tx, show, &series).await?;
     renew(&mut facts.links, newer);
@@ -80,8 +101,7 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
         .filter(|link| link.relation == "placement")
         .filter_map(|link| Some(link.target.as_ref()?.value.clone()))
         .collect();
-    let all: BTreeSet<&str> = all.iter().map(String::as_str).collect();
-    let listed: Vec<Link> = facts
+    let links: Vec<Link> = facts
         .links
         .into_iter()
         .filter_map(|mut link| {
@@ -92,20 +112,48 @@ pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64>
             (link.relation == "placement" && (aired <= today || place.season > 0)).then_some(link)
         })
         .collect();
-    if listed.is_empty() {
-        return Ok(0);
-    }
-    let corrected = announced(tx, show, &listed, today).await?;
-    let pages = pages(tx, show, &series).await?;
+    Ok((!links.is_empty()).then_some(Listing {
+        series,
+        all,
+        links,
+        today,
+    }))
+}
+
+/// Pair the episodes of a show with those that TVDB lists, and nothing more.
+/// What TVDB calls each of them comes back by ID.
+pub(super) async fn pair(tx: &mut Tx<'_>, show: i32) -> Result<HashMap<String, String>> {
+    let Some(listing) = listing(tx, show, 0).await? else {
+        return Ok(HashMap::new());
+    };
+    let pages = pages(tx, show, &listing.series).await?;
     let english = english(&pages);
-    // A day that is to come proves no episode of another provider.
-    let past: Vec<Link> = listed
-        .iter()
-        .filter(|link| link.date.as_deref().and_then(day) <= Some(today))
-        .cloned()
-        .collect();
-    let agreed = super::agreed::identify(tx, show, &past, &all, &english).await?;
-    let (free, ask) = free(tx, show, &listed, &english).await?;
+    super::agreed::identify(tx, show, &listing.past(), &listing.all(), &english).await?;
+    let named = listing.links.iter().filter_map(|link| {
+        let place = link.placements.iter().find(|p| p.scheme == "tvdb")?;
+        let day = link.date.as_deref().unwrap_or("no day");
+        let said = format!(
+            "TVDB has S{}E{} {day} “{}”",
+            place.season, place.episode, link.title
+        );
+        Some((link.target.as_ref()?.value.clone(), said))
+    });
+    Ok(named.collect())
+}
+
+/// Fill the empty places of a show from its kept TVDB answer. `source` is the
+/// answer that is being saved.
+pub(super) async fn fill(tx: &mut Tx<'_>, show: i32, source: i32) -> Result<u64> {
+    let Some(listing) = listing(tx, show, source).await? else {
+        return Ok(0);
+    };
+    let (listed, series, today) = (&listing.links, &listing.series, listing.today);
+    let corrected = announced(tx, show, listed, today).await?;
+    let pages = pages(tx, show, series).await?;
+    let english = english(&pages);
+    let past = listing.past();
+    let agreed = super::agreed::identify(tx, show, &past, &listing.all(), &english).await?;
+    let (free, ask) = free(tx, show, listed, &english).await?;
     enrichment::episodes(tx, &ask).await?;
     let mut filled = corrected + agreed;
     let mut seasons: Vec<i32> = free.iter().map(|f| f.season).collect();
