@@ -7,6 +7,8 @@ A release moves them under its version.
 
 ## 0.1.75 (2027-01-02)
 
+- Status shows how many requests are due at each provider by type and how long the oldest has waited. Future retries stay under Deferred.
+- Status keeps one refresh in flight and says when recent activity falls behind. Local operators can follow matched provider records to their catalogue pages.
 - Artists and songs keep getting turns at TheAudioDB during large album imports. A request that has to wait for a retry keeps its place until it is due.
 
 ## 0.1.74 (2027-01-02)

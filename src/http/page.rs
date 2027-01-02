@@ -135,6 +135,11 @@ fn queue_card(p: &Provider) -> String {
         p.failed
     );
     write!(out, r#"<p class="provider-note" data-field="note">{}</p><small class="provider-note">Today · UTC</small><dl class="q-counts q-today"><div><dt>Starts</dt><dd data-field="starts_today">{}</dd></div><div><dt>Matches</dt><dd data-field="matches_today">{}</dd></div><div><dt>Misses</dt><dd data-field="misses_today">{}</dd></div><div><dt>Failures</dt><dd data-field="failures_today">{}</dd></div></dl><small class="provider-note">Last success · <span data-field="success">{}</span></small>"#, esc(p.note), p.starts_today, p.matches_today, p.misses_today, p.failures_today, esc(p.last_success.as_deref().unwrap_or("None recorded")).replace('T', " ").replace('Z', " UTC")).unwrap();
+    out.push_str(r#"<div class="provider-note" data-field="due">"#);
+    for group in &p.due {
+        write!(out, "<div>{}</div>", esc(&group.label)).unwrap();
+    }
+    out.push_str("</div>");
     if let (Some(limit), Some(used)) = (p.quota_limit, p.quota_used) {
         let share = (used * 100 / i64::from(limit.max(1))).clamp(0, 100);
         let period = match p.quota_period.as_deref() {

@@ -127,6 +127,19 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
     )
     .await;
     assert_eq!(fixture.count("/youtube/v3/search"), 0);
+    let feed = api.read_json("/stats/activity", 200).await;
+    assert!(feed["jobs"].as_array().unwrap().iter().any(|job| {
+        job["provider"] == "imvdb" && job["entity_id"] == id && job["title"] == "The Boats"
+    }));
+    let public = api
+        .send(
+            api.request(axum::http::Method::GET, "/stats/activity", None)
+                .header(axum::http::header::HOST, "invalid.example"),
+            200,
+        )
+        .await;
+    assert!(!public.text().contains("The Boats"));
+    assert!(!public.text().contains(&id));
     api.get(&format!("/v1/catalog/{id}"), 200).await;
     db.sql("UPDATE heya.source_rules SET public=true WHERE provider='audiodb'")
         .await;
@@ -261,6 +274,24 @@ async fn a_large_album_queue_leaves_turns_for_due_artists_and_songs() {
         ))
         .await;
     }
+    let server = service.start("serve").await;
+    let stats = server.api().read_json("/stats", 200).await;
+    let audio = stats["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "audiodb")
+        .unwrap();
+    assert_eq!(audio["pending"], 12);
+    assert_eq!(audio["deferred"], 1);
+    assert_eq!(audio["due"][0]["kind"], "album");
+    assert_eq!(audio["due"][0]["count"], 9);
+    assert!(audio["due"][0]["oldest_seconds"].as_i64().unwrap() >= 86400);
+    assert_eq!(audio["due"][1]["kind"], "artist");
+    assert_eq!(audio["due"][1]["count"], 1);
+    assert_eq!(audio["due"][2]["kind"], "song");
+    assert!(!audio.to_string().contains(&uuid(1)));
+    server.stop().await;
     let worker = service.start("worker").await;
     is(
         &db,

@@ -715,9 +715,10 @@
         const liveText = live.querySelector('[data-live-text]');
         const feed = $('.feed');
         const local = 'local' in feed.dataset;
+        const emptyFeed = feed.querySelector('.feed-empty');
         const history = [];
-        const seen = new Set();
-        let primed = false, timer = 0;
+        let seen = new Set();
+        let primed = false, timer = 0, checking = false;
         const number = n => typeof n === 'number' ? n.toLocaleString() : n;
         const bytes = n => {
           const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -768,6 +769,12 @@
             el.dataset.state = p.status;
             put(el.querySelector('[data-field=state]'), p.status_label);
             put(el.querySelector('[data-field=note]'), p.note);
+            const due = el.querySelector('[data-field=due]');
+            if (due) due.replaceChildren(...(p.due || []).map(group => {
+              const line = document.createElement('div');
+              line.textContent = group.label.replace(String(group.count), number(group.count));
+              return line;
+            }));
             put(el.querySelector('[data-field=success]'), p.last_success?.replace('T',' ').replace('Z',' UTC') || 'None recorded');
             for (const field of ['pending', 'deferred', 'failed', 'starts_today', 'matches_today', 'misses_today', 'failures_today']) {
               put(el.querySelector('[data-field=' + field + ']'), number(p[field]));
@@ -794,24 +801,32 @@
         };
         const activity = data => {
           for (const [key, value] of Object.entries(data.throughput)) put($('[data-stat="activity.' + key + '"]'), number(value));
-          if (!data.jobs.length) return;
+          if (!data.jobs.length && emptyFeed) {
+            seen.clear();
+            feed.replaceChildren(emptyFeed);
+            return;
+          }
+          const current = new Set();
           feed.replaceChildren(...data.jobs.map(job => {
             const key = [job.at, job.provider, job.kind, job.entity_id, job.state].join('|');
             const li = document.createElement('li');
             li.className = 'feed-item';
             li.dataset.state = job.state;
-            if (primed && !seen.has(key)) li.classList.add('new');
-            seen.add(key);
+            if (primed && !seen.has(key) && job.state !== 'running') li.classList.add('new');
+            current.add(key);
             const mark = card(job.provider)?.querySelector('.mark');
             li.append(mark ? mark.cloneNode(true) : document.createElement('span'));
             const text = document.createElement('div');
             const title = document.createElement(local && job.entity_id ? 'a' : 'b');
             if (title.href !== undefined) title.href = '/catalog/' + job.entity_id;
-            title.textContent = job.title || job.kind.replaceAll('_', ' ');
+            const kind = job.kind.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase());
+            const state = {completed: 'Completed', running: 'Running', discarded: 'Failed', retryable: 'Retry scheduled'};
+            const result = job.error?.replaceAll('_', ' ') || state[job.state] || job.state;
+            title.textContent = job.title || kind;
             const meta = document.createElement('small');
             meta.textContent = [card(job.provider)?.querySelector('.q-name b')?.textContent || job.provider,
-              job.kind.replaceAll('_', ' '), job.duration_ms != null ? job.duration_ms + ' ms' : null,
-              job.error?.replaceAll('_', ' ')].filter(Boolean).join(' · ');
+              job.title ? kind : null, result, job.duration_ms != null ? job.duration_ms + ' ms' : null]
+              .filter(Boolean).join(' · ');
             text.append(title, meta);
             const time = document.createElement('time');
             time.dateTime = job.at;
@@ -820,18 +835,23 @@
             li.append(text, time);
             return li;
           }));
+          seen = current;
         };
         const tick = async () => {
           clearTimeout(timer);
-          if (document.hidden || signal.aborted) return;
+          if (document.hidden || signal.aborted || checking) return;
+          checking = true;
+          const timeout = AbortSignal.timeout(8000);
+          const request = AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout;
           const [s, a] = await Promise.allSettled(['/stats', '/stats/activity'].map(url =>
-            fetch(url, {signal: AbortSignal.timeout(8000)}).then(r => r.ok ? r.json() : Promise.reject())));
-          if (signal.aborted) return;
+            fetch(url, {signal: request}).then(r => r.ok ? r.json() : Promise.reject())));
+          checking = false;
+          if (signal.aborted || document.hidden) return;
           if (s.status === 'fulfilled') stats(s.value);
           if (a.status === 'fulfilled') activity(a.value);
-          const ok = s.status === 'fulfilled';
+          const ok = s.status === 'fulfilled' && a.status === 'fulfilled';
           live.classList.toggle('offline', !ok);
-          liveText.textContent = ok ? 'Live' : 'Reconnecting…';
+          liveText.textContent = ok ? 'Live' : s.status === 'fulfilled' ? 'Activity delayed' : 'Reconnecting…';
           primed = true;
           timer = setTimeout(tick, 4000);
         };

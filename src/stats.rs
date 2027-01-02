@@ -55,6 +55,46 @@ pub struct Catalog {
     pub total: i64,
 }
 
+/// A fixed set of work categories. Provider keys and dynamic sections can
+/// contain identifiers and never belong on the public status page.
+#[derive(Clone, Debug, serde::Deserialize, Serialize, JsonSchema)]
+pub struct Due {
+    pub kind: String,
+    pub count: i64,
+    /// Time since the oldest finite due time, excluding future retries.
+    pub oldest_seconds: Option<i64>,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl Due {
+    fn describe(&mut self) {
+        let kind = match self.kind.as_str() {
+            "artist_videos" => "Artist videos",
+            "track_video" => "Track videos",
+            "artist" => "Artists",
+            "song" => "Songs",
+            "album" => "Albums",
+            "movie" => "Movies",
+            "show" | "series" => "Series",
+            "season" => "Seasons",
+            "episode" => "Episodes",
+            "book" => "Books",
+            "image" => "Images",
+            "person" => "People",
+            _ => "Other",
+        };
+        let age = match self.oldest_seconds {
+            Some(n) if n >= 86400 => format!("{}d {}h", n / 86400, n / 3600 % 24),
+            Some(n) if n >= 3600 => format!("{}h {}m", n / 3600, n / 60 % 60),
+            Some(n) if n >= 60 => format!("{}m", n / 60),
+            Some(n) => format!("{n}s"),
+            None => "unknown".into(),
+        };
+        self.label = format!("{kind} · {} due · oldest {age}", self.count);
+    }
+}
+
 #[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct Provider {
     pub provider: String,
@@ -82,6 +122,9 @@ pub struct Provider {
     pub since: Option<String>,
     pub cooldown_seconds: i64,
     pub pending: i64,
+    /// Due work by type. Excludes running requests and deferred retries.
+    #[sqlx(json)]
+    pub due: Vec<Due>,
     pub deferred: i64,
     pub failed: i64,
     /// Minimum gap between provider starts across all workers.
@@ -99,6 +142,9 @@ pub struct Provider {
 
 impl Provider {
     fn describe(&mut self) {
+        for group in &mut self.due {
+            group.describe();
+        }
         let name = self.provider.as_str();
         let missing = match name {
             "mal" => "Needs a MyAnimeList client ID",
@@ -254,7 +300,7 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
            q.period AS quota_period,q.allowance AS quota_limit,q.used::bigint AS quota_used,
            q.remaining::bigint AS quota_remaining,
            ceil(extract(epoch FROM q.oldest+interval '24 hours'-now()))::bigint AS next_credit_seconds,
-           s.pending,s.deferred,s.failed,
+           s.pending,s.deferred,s.failed,s.due,
            (SELECT string_agg(name||': '||difference,'; ' ORDER BY name) FROM source_canaries
              WHERE provider=p.provider AND difference IS NOT NULL) AS complaint
          FROM providers p LEFT JOIN ({}) q ON q.provider=p.provider
@@ -262,11 +308,20 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
          LEFT JOIN source_rules rules ON rules.provider=p.provider
          CROSS JOIN LATERAL ({STOP}) stop
          CROSS JOIN LATERAL (SELECT
-           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting')
+           coalesce(sum(waiting),0)::bigint
              +(SELECT count(*) FROM sources WHERE provider=p.provider AND state='running') AS pending,
-           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='waiting'
-             AND retry_at>now()) AS deferred,
-           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='failed') AS failed
+           coalesce(sum(later),0)::bigint AS deferred,
+           (SELECT count(*) FROM sources WHERE provider=p.provider AND state='failed') AS failed,
+           coalesce(jsonb_agg(jsonb_build_object('kind',kind,'count',waiting-later,
+                    'oldest_seconds',floor(extract(epoch FROM now()-oldest))::bigint)
+                    ORDER BY waiting-later DESC,kind) FILTER(WHERE waiting>later),'[]') AS due
+           FROM (
+             SELECT CASE WHEN section IN ('album','artist','song','movie','series','episode','season',
+                    'artist_videos','track_video','show','book','image','person') THEN section ELSE 'other' END AS kind,
+                    count(*) AS waiting,count(*) FILTER(WHERE retry_at>now()) AS later,
+                    min(retry_at) FILTER(WHERE retry_at<=now() AND isfinite(retry_at)) AS oldest
+             FROM sources WHERE provider=p.provider AND state='waiting' GROUP BY 1
+           ) groups
          ) s ORDER BY p.provider",
         crate::budget::USAGE
     )))
