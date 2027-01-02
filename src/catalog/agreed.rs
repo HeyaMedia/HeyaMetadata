@@ -9,10 +9,13 @@
 //! before or after. Day and title together count for more than the page, and
 //! the page for more than one of the two.
 //!
+//! Where the lists have no title in common, as with names in two languages, the
+//! days alone can say it: see `runs`.
+//!
 //! TVDB also drops episodes and lists them anew. An ID that is not in the list
 //! any more gives way when the list says which one the episode has now.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 
@@ -69,6 +72,76 @@ fn pairs(ours: &[Vec<usize>]) -> Vec<(usize, usize)> {
             _ => None,
         });
     single.collect()
+}
+
+/// Season, number and day of an episode.
+pub(super) type Aired = (i32, i32, i64);
+
+/// The regular episodes that are the only ones of their day in both lists, by
+/// the keys that they came with.
+///
+/// One day can agree by chance, or hold the two halves of a double episode. So
+/// the pair before or after it has to be as far apart in the numbers. A run
+/// does not count when more than one place in it for every four pairs has
+/// another day in each list. Where both lists count the same seasons (`alike`),
+/// neither does one whose season counts differently in them: one list then
+/// lacks an episode, and the days after it are those of its neighbours.
+pub(super) fn runs(
+    ours: &[(usize, Aired)],
+    theirs: &[(usize, Aired)],
+    alike: bool,
+) -> Vec<(usize, usize)> {
+    let mut days = BTreeMap::<i64, (Vec<usize>, Vec<usize>)>::new();
+    for (at, (_, (season, _, day))) in ours.iter().enumerate() {
+        if *season > 0 {
+            days.entry(*day).or_default().0.push(at);
+        }
+    }
+    for (at, (_, (season, _, day))) in theirs.iter().enumerate() {
+        if *season > 0 {
+            days.entry(*day).or_default().1.push(at);
+        }
+    }
+    // Both seasons, and how far the numbers are apart.
+    type Run = (i32, i32, i32);
+    let single: Vec<(Run, usize, usize)> = days
+        .values()
+        .filter_map(|(a, b)| {
+            let (&[a], &[b]) = (&a[..], &b[..]) else {
+                return None;
+            };
+            let (one, other) = (ours[a].1, theirs[b].1);
+            Some(((one.0, other.0, one.1 - other.1), a, b))
+        })
+        .collect();
+    let mut found = BTreeMap::<Run, Vec<(usize, usize)>>::new();
+    for (at, &(run, a, b)) in single.iter().enumerate() {
+        let same = |at: usize| single.get(at).is_some_and(|other| other.0 == run);
+        if same(at + 1) || at.checked_sub(1).is_some_and(same) {
+            found.entry(run).or_default().push((a, b));
+        }
+    }
+    let places = |list: &[(usize, Aired)]| -> HashMap<(i32, i32), i64> {
+        let places = list
+            .iter()
+            .map(|(_, (season, number, day))| ((*season, *number), *day));
+        places.collect()
+    };
+    let (held, listed) = (places(ours), places(theirs));
+    found.retain(|&(season, other, apart), pairs| {
+        let numbers = || pairs.iter().map(|pair| ours[pair.0].1.1);
+        let (first, last) = (numbers().min(), numbers().max());
+        let differ = (first.unwrap_or(0)..=last.unwrap_or(-1))
+            .filter(|number| {
+                let held = held.get(&(season, *number));
+                let listed = listed.get(&(other, number - apart));
+                held.zip(listed).is_some_and(|(a, b)| a != b)
+            })
+            .count();
+        !(alike && season == other && apart != 0) && differ * 4 <= pairs.len()
+    });
+    let pairs = found.into_values().flatten();
+    pairs.map(|(a, b)| (ours[a].0, theirs[b].0)).collect()
 }
 
 impl<'a> Lists<'a> {
@@ -157,6 +230,53 @@ impl<'a> Lists<'a> {
             && self.agreeing.iter().filter(|a| a.contains(&listed)).count() == 1
     }
 
+    /// The season and number that TVDB gives to a listed episode.
+    fn place(&self, listed: usize) -> Option<(i32, i32)> {
+        let places = &self.links[listed].placements;
+        let place = places.iter().find(|place| place.scheme == "tvdb")?;
+        Some((place.season, place.episode.parse().ok()?))
+    }
+
+    /// The regular episodes that a run of days pairs, see [`runs`]. A title that
+    /// TVDB gives to another episode speaks against a pair, and so does another
+    /// part of the same title.
+    fn by_day(&self) -> Vec<(usize, usize)> {
+        let held: Vec<(usize, Aired)> = self
+            .held
+            .iter()
+            .enumerate()
+            .filter_map(|(at, held)| Some((at, (held.season, held.number, day(&held.date)?))))
+            .collect();
+        let listed: Vec<(usize, Aired)> = self
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(at, link)| {
+                let (season, number) = self.place(at)?;
+                Some((at, (season, number, day(link.date.as_deref()?)?)))
+            })
+            .collect();
+        // `hunt 1` of `hunt 2`.
+        let whole = |name: &String| {
+            let (whole, part) = name.rsplit_once(' ')?;
+            part.parse::<u32>().is_ok().then(|| whole.to_owned())
+        };
+        let elsewhere = |&(held, listed): &(usize, usize)| {
+            let (names, listed) = (&self.ours[held], &self.theirs[listed]);
+            let parts: BTreeSet<String> = names.iter().filter_map(whole).collect();
+            names.is_disjoint(listed)
+                && (self.theirs.iter().any(|other| !names.is_disjoint(other))
+                    || listed
+                        .iter()
+                        .filter_map(whole)
+                        .any(|whole| parts.contains(&whole)))
+        };
+        runs(&held, &listed, true)
+            .into_iter()
+            .filter(|pair| !elsewhere(pair))
+            .collect()
+    }
+
     /// The episodes whose TVDB ID is gone from the list, each with the listed
     /// one that it is now: the only one of its day and title, or that at its
     /// place when one of the two agrees. `all` is every ID of the list.
@@ -215,7 +335,7 @@ pub(super) async fn belongs_elsewhere(
     Ok(held.is_some_and(|held| lists.misplaced(held, id)))
 }
 
-/// Give the episodes of a show the TVDB IDs that day and title prove, and take
+/// Give the episodes of a show the TVDB IDs that day and title or a run of days prove, and take
 /// back those that these prove wrong. `listed` is what TVDB has aired, `all`
 /// every ID that it lists and `english` its English names by ID.
 pub(super) async fn identify(
@@ -300,6 +420,10 @@ async fn give(tx: &mut Tx<'_>, lists: &Lists<'_>, renewed: &[(usize, usize)]) ->
     let (mut episodes, mut ids) = (Vec::new(), Vec::new());
     let mut partners: BTreeSet<(usize, usize)> = pairs(&lists.agreeing).into_iter().collect();
     partners.extend(renewed);
+    // Day and title come first, and each side has one partner.
+    let (ours, theirs): (BTreeSet<usize>, BTreeSet<usize>) = partners.iter().copied().unzip();
+    let days = lists.by_day().into_iter();
+    partners.extend(days.filter(|(o, t)| !ours.contains(o) && !theirs.contains(t)));
     for (ours, theirs) in partners {
         if lists.held[ours].ids.is_empty() {
             episodes.push(lists.held[ours].id);
@@ -390,6 +514,86 @@ mod tests {
         assert_eq!(name("The Hunt, Part 2"), name("Hunt (2)"));
         assert_ne!(name("The Hunt (1)"), name("The Hunt (2)"));
         assert_ne!(name("第3話 出発"), None);
+    }
+
+    /// Lists of one title for each side: season, number, day of January 2020.
+    fn lists<'a>(held: &[(i32, i32, u8, &str)], links: &'a [Link], names: &[&str]) -> Lists<'a> {
+        let named = |title: &str| name(title).into_iter().collect::<BTreeSet<_>>();
+        Lists {
+            held: held
+                .iter()
+                .map(|(season, number, day, _)| Held {
+                    id: season * 100 + number,
+                    season: *season,
+                    number: *number,
+                    date: format!("2020-01-{day:02}"),
+                    titles: Vec::new(),
+                    ids: Vec::new(),
+                })
+                .collect(),
+            links: links.iter().collect(),
+            ours: held.iter().map(|h| named(h.3)).collect(),
+            theirs: names.iter().map(|n| named(n)).collect(),
+            agreeing: vec![Vec::new(); held.len()],
+        }
+    }
+
+    fn listed(season: i32, number: i32, day: u8) -> Link {
+        Link {
+            date: Some(format!("2020-01-{day:02}")),
+            placements: vec![Placement {
+                scheme: "tvdb".into(),
+                season,
+                episode: number.to_string(),
+                absolute: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_of_days_pairs_names_in_two_languages() {
+        let links = [
+            listed(2, 1, 1),
+            listed(2, 2, 8),
+            // Two on one day say nothing.
+            listed(2, 3, 15),
+            listed(2, 4, 15),
+            listed(2, 5, 22),
+            listed(2, 6, 29),
+            listed(0, 1, 30),
+        ];
+        let held = [
+            (1, 13, 1, "Leaving"),
+            (1, 14, 8, "Rain"),
+            (1, 15, 15, "Snow"),
+            (1, 17, 22, "Harbour"),
+            // TVDB gives this title to the one before.
+            (1, 18, 29, "Lighthouse"),
+            (0, 1, 30, "Extra"),
+        ];
+        let names = ["出発", "雨", "雪", "雲", "Lighthouse", "灯台", "番外"];
+        let lists = lists(&held, &links, &names);
+        assert_eq!(lists.by_day(), [(0, 0), (1, 1), (3, 4)]);
+    }
+
+    #[test]
+    fn days_alone_need_a_run_that_fits() {
+        let week =
+            |season, apart: i32| [1, 2, 3, 4].map(|n| listed(season, n + apart, n as u8 * 7));
+        let ours = [1, 2, 3, 4].map(|n| (1, n, n as u8 * 7, ""));
+        assert_eq!(lists(&ours, &week(1, 0), &[""; 4]).by_day().len(), 4);
+        assert_eq!(lists(&ours, &week(2, 9), &[""; 4]).by_day().len(), 4);
+        // The same season counted differently: an episode is missing in one.
+        assert_eq!(lists(&ours, &week(1, 1), &[""; 4]).by_day(), []);
+        // One day that agrees by chance.
+        let lone = [listed(1, 1, 7), listed(1, 2, 8)];
+        assert_eq!(lists(&ours, &lone, &[""; 2]).by_day(), []);
+        // Two agree, and the two between them do not.
+        let mut broken = week(1, 0);
+        broken[1] = listed(1, 2, 13);
+        broken[2] = listed(1, 3, 20);
+        assert_eq!(lists(&ours, &broken, &[""; 4]).by_day(), []);
     }
 
     #[test]
