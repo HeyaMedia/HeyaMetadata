@@ -5,6 +5,11 @@ A release moves them under its version.
 
 ## Unreleased
 
+## 0.1.74 (2027-01-02)
+
+- Reading the saved music video list no longer queues unrelated provider lookups. Video lists load faster for artists with many recordings.
+- Artist enrichment now checks IMVDb automatically when a single active MusicBrainz profile link identifies the artist and the provider is public and enabled.
+
 ## 0.1.73 (2027-01-02)
 
 - LRCLIB can now find a song across editions and skip results with unknown lengths. A limited search preserves a previously verified ID.

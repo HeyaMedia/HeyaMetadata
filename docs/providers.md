@@ -41,6 +41,8 @@ TheAudioDB uses up to 25 due recording IDs per invocation. Repeat the command to
 Use `heya-metadata sources read audiodb` to extract links and directors from existing answers without fetching them again.
 Show the provider links with the data.
 
+When IMVDb is public and enabled, normal artist enrichment queues credits for artists with one distinct active MusicBrainz link to an IMVDb profile. Reading a video list alone queues nothing. YouTube suggestions still require an explicit request.
+
 IMVDb needs an artist profile link in MusicBrainz. The worker reads its numeric ID, then checks the slug in the [entity API](https://imvdb.com/developers/api/entities) before saving lead and featured credits. Only the API request carries the key.
 The initial limits are one request every 1.5 seconds and 250 jobs per rolling day. Repeat lookups wait seven days.
 YouTube returns up to 50 suggestions per search. It shares the playback budget and waits 14 days between artist searches.

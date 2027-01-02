@@ -326,6 +326,41 @@ pub(super) async fn save(
     Ok(())
 }
 
+/// Only a current MusicBrainz link can start automatic IMVDb enrichment.
+/// The provider gates are checked by `plan`. A plain video list stays read-only.
+pub(super) async fn linked(tx: &mut Transaction<'_, Postgres>, item: i32) -> Result<()> {
+    let links: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT i.uuid,w.url FROM items i
+         JOIN musicbrainz_records m ON m.item_id=i.id
+         JOIN websites w ON w.item_id=i.id AND w.provider='musicbrainz' AND NOT w.ended
+         WHERE i.id=$1 AND i.kind='artist' AND w.url ILIKE '%imvdb.com/n/%'",
+    )
+    .bind(item)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut profiles = links.iter().filter_map(|(id, url)| Some((id, slug(url)?)));
+    let Some((id, name)) = profiles.next() else {
+        return Ok(());
+    };
+    if profiles.any(|(_, other)| other != name) {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO sources AS prev(provider,section,key,state,retry_at)
+         VALUES('imvdb','artist',$1,'waiting',now())
+         ON CONFLICT(provider,section,key,language_id) DO UPDATE
+           SET state='waiting',attempts=0,error=NULL,retry_at=now()
+           WHERE prev.state IN ('ready','missing','failed')
+             AND prev.checked_at<now()-make_interval(days=>$2)
+             AND (prev.retry_at IS NULL OR prev.retry_at<=now())",
+    )
+    .bind(id.to_string())
+    .bind(Imvdb.manners().again_after_days)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// The operator requests candidate discovery explicitly. This never runs on a page read.
 pub(crate) async fn queue(pool: &PgPool, artist: Uuid, youtube: bool) -> Result<u64> {
     let Some(target) = super::store::target(pool, artist)

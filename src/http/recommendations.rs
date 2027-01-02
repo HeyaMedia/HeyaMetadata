@@ -182,7 +182,9 @@ async fn video_catalog(
     Path(p): Path<RecommendationIdentity>,
     Query(page): Query<VideoPage>,
 ) -> Result<Json<heya_metadata_api::MusicVideoCatalog>, ApiError> {
-    let id = crate::catalog::access::open_id(&pool, p.id)
+    // A library can read thousands of saved lists. Follow merges without
+    // spending an enrichment turn or suppressing a later artist detail read.
+    let id = crate::catalog::access::resolve_id(&pool, p.id, false)
         .await
         .map_err(ApiError::unavailable)?;
     let limit = page.limit.unwrap_or(50).clamp(1, 100);

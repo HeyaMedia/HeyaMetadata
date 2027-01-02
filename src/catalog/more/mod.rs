@@ -378,8 +378,12 @@ pub(crate) async fn plan(tx: &mut Transaction<'_, Postgres>, item: i32) -> Resul
     )
     .fetch_all(&mut **tx)
     .await?;
-    let kept = |name: &&String| !CONCERTS.contains(&name.as_str()) && name.as_str() != "imvdb";
+    let kept = |name: &&String| !CONCERTS.contains(&name.as_str());
     for reader in public.iter().filter(kept).filter_map(|name| reader(name)) {
+        if reader.provider() == "imvdb" {
+            clips::linked(tx, item).await?;
+            continue;
+        }
         if matches!(reader.provider(), "lrclib" | "genius") {
             // Only index a recording that somebody opens. Genius remains a
             // private reader and can never publish its full catalogue data.

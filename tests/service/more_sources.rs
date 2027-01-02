@@ -114,7 +114,21 @@ async fn artist_videos_keep_versions_and_separate_search_candidates() {
     let first = api.read_json(&path, 200).await;
     assert_eq!(first["confirmed"], 2, "{first}");
     assert_eq!(fixture.count("/youtube/v3/search"), 0);
-    db.sql("UPDATE heya.source_rules SET public=true WHERE provider IN ('imvdb','audiodb')")
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider='imvdb'")
+        .await;
+    api.get(&path, 200).await;
+    assert_eq!(fixture.count("/n/boats"), 0);
+    api.get(&format!("/v1/catalog/{id}"), 200).await;
+    is(
+        &db,
+        "linked artist credits",
+        "SELECT count(*) FROM heya.source_music_videos",
+        "4",
+    )
+    .await;
+    assert_eq!(fixture.count("/youtube/v3/search"), 0);
+    api.get(&format!("/v1/catalog/{id}"), 200).await;
+    db.sql("UPDATE heya.source_rules SET public=true WHERE provider='audiodb'")
         .await;
     service.cli(&["sources", "videos", &id, "--youtube"]).await;
     is(

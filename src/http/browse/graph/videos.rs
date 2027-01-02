@@ -139,24 +139,29 @@ pub(in crate::http) async fn catalog(
             .await
             .map_err(ApiError::unavailable)?;
     }
+    // A credit may list the artist twice. Collapse it before following
+    // the songs, and look up a UUID only for a song with a provider row.
+    // Materialize the short list once, independently of public provider count.
     let rows = sqlx::query_as::<_, Row>(
         "WITH artist AS (SELECT id FROM items WHERE uuid=$1 AND kind='artist'),
-         targets AS (
-           SELECT id,NULL::uuid AS song,false AS featured FROM artist
+         credits AS (
+           SELECT n.artist_credit_id,min(n.position)>0 AS featured FROM artist a
+           JOIN artist_credit_names n ON n.artist_id=a.id GROUP BY n.artist_credit_id),
+         targets AS MATERIALIZED (
+           SELECT r.source_id,r.provider,r.read_at,NULL::uuid AS song,false AS featured FROM artist a
+           JOIN source_records r ON r.item_id=a.id AND r.provider IN ('imvdb','youtube')
            UNION ALL
-           SELECT s.item_id,i.uuid,min(n.position)>0 FROM artist a
-           JOIN artist_credit_names n ON n.artist_id=a.id
-           JOIN songs s ON s.artist_credit_id=n.artist_credit_id
-           JOIN items i ON i.id=s.item_id JOIN musicbrainz_records m ON m.item_id=i.id
-           GROUP BY s.item_id,i.uuid)
-         SELECT r.provider,v.external_id,v.title,nullif(v.youtube,'') AS youtube,v.year,
+           SELECT r.source_id,r.provider,r.read_at,i.uuid,c.featured FROM credits c
+           JOIN songs s ON s.artist_credit_id=c.artist_credit_id
+           JOIN source_records r ON r.item_id=s.item_id AND r.provider='audiodb'
+           JOIN items i ON i.id=s.item_id JOIN musicbrainz_records m ON m.item_id=i.id)
+         SELECT t.provider,v.external_id,v.title,nullif(v.youtube,'') AS youtube,v.year,
              v.director,v.channel,v.url,v.candidate,t.song,v.version,(t.featured OR v.featured) AS featured
-         FROM targets t JOIN source_records r ON r.item_id=t.id
-         JOIN source_rules k ON k.provider=r.provider AND k.public
-         JOIN source_music_videos v ON v.source_id=r.source_id
-         WHERE (k.keep_days IS NULL OR r.read_at>now()-make_interval(days=>k.keep_days))
-           AND (t.song IS NULL AND r.provider IN ('imvdb','youtube') OR t.song IS NOT NULL AND r.provider='audiodb')
-         ORDER BY r.provider,v.external_id,v.youtube",
+         FROM targets t
+         JOIN source_rules k ON k.provider=t.provider AND k.public
+         JOIN source_music_videos v ON v.source_id=t.source_id
+         WHERE (k.keep_days IS NULL OR t.read_at>now()-make_interval(days=>k.keep_days))
+         ORDER BY t.provider,v.external_id,v.youtube",
     )
     .bind(id)
     .fetch_all(pool)
