@@ -318,6 +318,7 @@ If admission is full, the API returns `429`. A paused provider returns `503`.
 | Provider requests that its open lookups wait for (queue limit) | 100 |
 | Requests in progress at once (request limit) | 64 |
 | Requests that it starts in a minute | 12,000 |
+| Searches of a store for editions and the albums read from them, in an hour | 5,000 |
 | Requests to `heya.media` from one address, without those that a cache answers | 300 in 10 seconds |
 
 Limits and provider turns use the network address, grouped by /64 for IPv6. The service forgets addresses after a few minutes. The shared queue has 500 places, with at least five available to each address.
@@ -576,7 +577,7 @@ The [album track list](../src/catalog/tracklist.rs) preserves disc order and rep
 
 An unattended media server asks for the editions of up to 50 albums in `editions` of `POST /v1/exchange`: each with `id`, `songs` and the `hash` it has. An answer whose hash still holds says `unchanged` and leaves the editions out. A full answer gives the rest the status 413, and they are asked again. Stored data only.
 
-`POST /v1/catalog/{id}/editions/search` searches Deezer for the album's title and first artist, reads up to three of the albums found, and says `pending`, `done` or `unavailable`. It uses the normal provider queue, and a saved answer is not asked again.
+`POST /v1/catalog/{id}/editions/search` searches Deezer for the album's title and first artist, reads up to three of the albums found, and says `pending`, `done` or `unavailable`. It uses the normal provider queue, and a saved answer is not asked again. `unavailable` also means that the address has had too many searches: ask again in an hour.
 
 A media server should ask only in two cases: the songs of its matched record do not all fit its files, or no edition of a release group is known.
 

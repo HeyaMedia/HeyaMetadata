@@ -143,7 +143,7 @@ async fn exchange(
         records(&pool, &reader, &input.records),
         editions::exchange(&pool, &input.editions),
         stream::iter(input.store_searches)
-            .map(|id| editions::search(&pool, id))
+            .map(|id| editions::search(&pool, id, || reader.may_ask("stores")))
             .buffered(AT_ONCE)
             .try_collect::<Vec<_>>(),
     );

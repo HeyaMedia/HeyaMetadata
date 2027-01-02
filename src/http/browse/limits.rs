@@ -19,7 +19,7 @@ static DOCUMENTS: LazyLock<u32> = LazyLock::new(|| {
         .unwrap_or(3_000)
 });
 
-/// Requests per minute for one visitor, then for everyone together.
+/// What one visitor may do in a window, then everyone together.
 fn allowance(action: &str) -> (u32, u32) {
     match action {
         "youtube" | "preview" => (60, 1200),
@@ -35,25 +35,41 @@ fn allowance(action: &str) -> (u32, u32) {
         "musicbrainz search" => (60, 600),
         // Pages for one crawler, by its name: two a second. Then for all of them.
         "crawl" => (120, 600),
+        // Searches of a store for editions, and the albums read from them. A
+        // server with a new library asks for thousands, and nobody waits.
+        "stores" => (5_000, 12_000),
         // A media server's own address and port.
         "reach" => (5, 120),
         _ => (30, 600),
     }
 }
 
+/// How long an allowance lasts.
+fn window(action: &str) -> Duration {
+    match action {
+        "stores" => 60 * WINDOW,
+        _ => WINDOW,
+    }
+}
+
 struct Window {
     start: Instant,
+    length: Duration,
     used: u32,
 }
 
 impl Window {
     fn take(&mut self, now: Instant, limit: u32) -> bool {
-        if now.duration_since(self.start) >= WINDOW {
+        if self.over(now) {
             self.start = now;
             self.used = 0;
         }
         self.used += 1;
         self.used <= limit
+    }
+
+    fn over(&self, now: Instant) -> bool {
+        now.duration_since(self.start) >= self.length
     }
 }
 
@@ -67,9 +83,8 @@ static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 
 pub(super) fn forget() {
     if let Some(ledger) = LEDGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        ledger
-            .visitors
-            .retain(|_, window| window.start.elapsed() < WINDOW);
+        let now = Instant::now();
+        ledger.visitors.retain(|_, window| !window.over(now));
     }
 }
 
@@ -83,15 +98,14 @@ fn allow_at(visitor: &str, action: &'static str, now: Instant) -> bool {
     let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     let ledger = ledger.get_or_insert_with(Ledger::default);
     if ledger.visitors.len() >= VISITORS {
-        ledger
-            .visitors
-            .retain(|_, w| now.duration_since(w.start) < WINDOW);
+        ledger.visitors.retain(|_, window| !window.over(now));
         if ledger.visitors.len() >= VISITORS {
             ledger.visitors.clear();
         }
     }
     let fresh = || Window {
         start: now,
+        length: window(action),
         used: 0,
     };
     ledger
@@ -114,7 +128,7 @@ pub(super) fn renews(visitor: &str, action: &'static str) -> u64 {
         .as_ref()
         .and_then(|ledger| ledger.visitors.get(&(visitor.to_owned(), action)));
     let left = own.map_or(WINDOW, |w| {
-        WINDOW.saturating_sub(now.duration_since(w.start))
+        w.length.saturating_sub(now.duration_since(w.start))
     });
     left.as_secs() + 1
 }
@@ -209,6 +223,17 @@ mod tests {
         assert!(!allow_at("203.0.113.7", "queue", start));
         assert!(allow_at("203.0.113.8", "queue", start));
         assert!(allow_at("203.0.113.7", "queue", start + WINDOW));
+    }
+
+    #[test]
+    fn searches_of_a_store_renew_every_hour() {
+        let start = Instant::now();
+        for _ in 0..5_000 {
+            assert!(allow_at("203.0.113.9", "stores", start));
+        }
+        assert!(!allow_at("203.0.113.9", "stores", start + WINDOW));
+        assert!(allow_at("203.0.113.10", "stores", start + WINDOW));
+        assert!(allow_at("203.0.113.9", "stores", start + 60 * WINDOW));
     }
 
     #[test]

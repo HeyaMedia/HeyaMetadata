@@ -5,6 +5,8 @@ A release moves them under its version.
 
 ## Unreleased
 
+- One address can have a store searched for album editions 5,000 times an hour. Lookups of everybody else keep their turns at Deezer.
+
 ## 0.1.76 (2027-01-02)
 
 - The log says what happens: each line names the record or the number of records, and the kind of program that asked. Crawlers go by their own name. Addresses, searches and keys stay out of it, and so does anything that tells one media server from another.

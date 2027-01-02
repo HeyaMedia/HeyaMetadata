@@ -112,6 +112,56 @@ async fn an_address_without_a_token_may_make_only_so_many_documents() {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn one_address_has_a_store_searched_only_so_often() {
+    let pg = Postgres::start().await;
+    let db = pg.database("metadata").await;
+    let service = Service::metadata(db.url());
+    service.cli(&["migrate"]).await;
+    // One more album than an address may have searched in an hour.
+    db.sql(
+        "INSERT INTO items(uuid,kind,title) VALUES (gen_random_uuid(),'artist','Ada');
+         INSERT INTO artists(item_id) SELECT id FROM items;
+         INSERT INTO artist_credits(id) VALUES (1000000);
+         INSERT INTO artist_credit_names(artist_credit_id,position,artist_id,name)
+             SELECT 1000000,0,id,'Ada' FROM items;
+         INSERT INTO items(uuid,kind,title)
+             SELECT lpad(to_hex(n),32,'0')::uuid,'album','Island '||n FROM generate_series(1,5001) n;
+         INSERT INTO albums(item_id,artist_credit_id) SELECT id,1000000 FROM items WHERE kind='album';",
+    )
+    .await;
+    let running = service.start("serve").await;
+    let api = running.api();
+    let search = async |ids: Vec<Uuid>, address: &str| {
+        let body = serde_json::json!({ "store_searches": ids });
+        let request = api
+            .request(Method::POST, "/v1/exchange", None)
+            .header("x-forwarded-for", address)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        let answer = api.send(request, 200).await.json();
+        let states = answer["store_searches"].as_array().unwrap().iter();
+        states
+            .map(|s| s["state"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for from in (1..=5_000_u128).step_by(50) {
+        let states = search(
+            (from..from + 50).map(Uuid::from_u128).collect(),
+            "203.0.113.7",
+        )
+        .await;
+        assert!(states.iter().all(|state| state == "pending"), "{from}");
+    }
+    let (first, last) = (Uuid::from_u128(1), Uuid::from_u128(5_001));
+    // What is asked already costs nothing more.
+    let states = search(vec![first, last], "203.0.113.7").await;
+    assert_eq!(states, ["pending", "unavailable"]);
+    assert_eq!(search(vec![last], "203.0.113.8").await, ["pending"]);
+    running.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn only_provider_lookups_spend_the_catalog_allowance() {
     let pg = Postgres::start().await;
     let db = pg.database("metadata").await;

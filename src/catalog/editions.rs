@@ -239,7 +239,14 @@ const SEARCH_READS: usize = 3;
 /// One Deezer album search with the title and first artist of the record, and
 /// a read of the albums that it names. Both go through the normal queue, and a
 /// saved answer is not asked again. Deezer's songs appear among the editions.
-pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchState> {
+///
+/// `may` counts one request that the store has yet to answer. When it says no,
+/// the caller has to come back later.
+pub(crate) async fn search(
+    pool: &PgPool,
+    id: Uuid,
+    may: impl Fn() -> bool,
+) -> Result<EditionsSearchState> {
     let named: Option<(String, String)> = sqlx::query_as(
         "SELECT i.title, artist.title FROM items i
          LEFT JOIN releases r ON r.item_id=i.id
@@ -256,7 +263,7 @@ pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchStat
         return Ok(EditionsSearchState::Done);
     };
     let key = store_search::edition_search(&title, &artist)?;
-    match movies::admit(pool, crate::movies::Ticket::Internal, &key, None, false).await? {
+    match seek(pool, &key, &may).await? {
         Admission::Pending(_) => return Ok(EditionsSearchState::Pending),
         Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
         Admission::Fresh => {}
@@ -273,13 +280,32 @@ pub(crate) async fn search(pool: &PgPool, id: Uuid) -> Result<EditionsSearchStat
     let found = choices.iter().filter_map(|c| c.ids.get("deezer"));
     for id in found.take(SEARCH_READS) {
         let record = store_search::album_record(id);
-        match movies::admit(pool, crate::movies::Ticket::Internal, &record, None, false).await? {
+        match seek(pool, &record, &may).await? {
             Admission::Pending(_) => state = EditionsSearchState::Pending,
             Admission::Paused | Admission::Full => return Ok(EditionsSearchState::Unavailable),
             _ => {}
         }
     }
     Ok(state)
+}
+
+/// Ask a store once. These requests get no receipt, so the queue limit of a
+/// caller does not see them.
+async fn seek(
+    pool: &PgPool,
+    key: &crate::movies::SourceKey,
+    may: &impl Fn() -> bool,
+) -> Result<Admission> {
+    let known = sources::status(&mut *pool.acquire().await?, key).await?;
+    let asks = known.is_none_or(|s| match s.state.as_str() {
+        "waiting" | "running" => false,
+        "ready" | "missing" => !s.fresh,
+        _ => s.stale,
+    });
+    if asks && !may() {
+        return Ok(Admission::Full);
+    }
+    movies::admit(pool, crate::movies::Ticket::Internal, key, None, false).await
 }
 
 /// The MusicBrainz releases with a barcode, from saved data. One code is

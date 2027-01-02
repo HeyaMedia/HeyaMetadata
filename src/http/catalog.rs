@@ -820,10 +820,11 @@ async fn barcode_releases(
 }
 
 async fn search_editions(
+    reader: Reader,
     State(pool): State<PgPool>,
     Path(p): Path<Identity>,
 ) -> Result<Json<EditionsSearch>, ApiError> {
-    let state = catalog::editions::search(&pool, p.id)
+    let state = catalog::editions::search(&pool, p.id, || reader.may_ask("stores"))
         .await
         .map_err(ApiError::unavailable)?;
     Ok(Json(EditionsSearch { state }))
