@@ -2,7 +2,7 @@
 
 This Rust library calls the API of Heya Metadata. Heya Server uses it.
 
-`heya-metadata-client` uses the request and response types in `heya-metadata-api`. Pass the service address to `Client::new`. Anyone with a receipt ID can read its result, so keep IDs on your server. Use HTTPS for remote deployments. The standalone client has no SQLx or River dependency.
+`heya-metadata-client` uses the request and response types in `heya-metadata-api`. Pass the service address to `Client::for_program` with the name and version of your program, such as `heya-server` and `0.1.63`. The service's log then names the kind of program. `Client::new` sends no name. Anyone with a receipt ID can read its result, so keep IDs on your server. Use HTTPS for remote deployments. The standalone client has no SQLx or River dependency.
 
 ## Try it through Heya
 

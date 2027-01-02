@@ -8,6 +8,7 @@ A release moves them under its version.
 - Two sources that answer about the same artist, album or song at the same moment no longer stop each other. Now and then one of the answers was lost and had to be asked for again.
 - An answer that names an artist just as it is joined with another one is saved under the joined artist. Until now it was lost and asked for again.
 - The daily portion of Wikipedia biographies is queued again. Its search read whole tables and ran into its time limit every 10 minutes. Now it goes through the artists in short steps.
+- A program that uses the Rust client can say its name and version with `Client::for_program`, so that the log names it instead of "unnamed".
 
 ## 0.1.77 (2027-01-02)
 

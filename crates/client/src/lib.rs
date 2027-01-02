@@ -110,9 +110,35 @@ pub struct Client {
     background: bool,
 }
 
+/// `name/version` as a User-Agent. A name without a usable character says nothing.
+fn agent(name: &str, version: &str) -> Option<header::HeaderValue> {
+    let plain = |text: &str| -> String {
+        let fits = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+');
+        text.chars().filter(fits).take(32).collect()
+    };
+    let (name, version) = (plain(name), plain(version));
+    let agent = match (name.is_empty(), version.is_empty()) {
+        (true, _) => return None,
+        (false, true) => name,
+        (false, false) => format!("{name}/{version}"),
+    };
+    agent.parse().ok()
+}
+
 impl Client {
     /// Supply the server root, including any deployment prefix.
     pub fn new(base: &str) -> Result<Self> {
+        Self::build(base, None)
+    }
+
+    /// Like `new`, and the service's log names the kind of program that asks,
+    /// such as `heya-server` in version `0.1.63`. Both are fixed in the program,
+    /// so that they say nothing of one installation.
+    pub fn for_program(base: &str, name: &'static str, version: &'static str) -> Result<Self> {
+        Self::build(base, agent(name, version))
+    }
+
+    fn build(base: &str, agent: Option<header::HeaderValue>) -> Result<Self> {
         let mut base = Url::parse(base).map_err(|_| Error::Base)?;
         if !matches!(base.scheme(), "http" | "https")
             || !base.has_host()
@@ -126,12 +152,19 @@ impl Client {
         if !base.path().ends_with('/') {
             base.path_segments_mut().map_err(|_| Error::Base)?.push("");
         }
-        let http = loopback::guard(reqwest::Client::builder())
+        let builder = || {
+            let builder = loopback::guard(reqwest::Client::builder());
+            match &agent {
+                Some(agent) => builder.user_agent(agent),
+                None => builder,
+            }
+        };
+        let http = builder()
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        let open = loopback::guard(reqwest::Client::builder())
+        let open = builder()
             .connect_timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

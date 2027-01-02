@@ -328,3 +328,38 @@ async fn too_many_requests_hold_all_of_them_and_lose_none() {
     assert!(person.search(&search).await.unwrap().is_empty());
     task.abort();
 }
+
+#[tokio::test]
+async fn a_program_says_its_name_and_version_and_nothing_else() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        let agent = headers.get(header::USER_AGENT).cloned();
+        send.send(agent.map(|a| a.to_str().unwrap().to_owned()))
+            .unwrap();
+        async { StatusCode::NOT_FOUND }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (client, wanted) in [
+        (
+            Client::for_program(&base, "heya-server", "0.1.63"),
+            Some("heya-server/0.1.63"),
+        ),
+        // What does not belong in the header is left out.
+        (
+            Client::for_program(&base, "my player\n", "2 (x)"),
+            Some("myplayer/2x"),
+        ),
+        (Client::for_program(&base, "", "0.1.63"), None),
+        (Client::new(&base), None),
+    ] {
+        let client = client.unwrap();
+        let _ = client.limits().await;
+        assert_eq!(seen.recv().await.unwrap().as_deref(), wanted);
+        // Documents are read by a connection of their own.
+        let _ = client.record(Uuid::from_u128(7), None, None).await;
+        assert_eq!(seen.recv().await.unwrap().as_deref(), wanted);
+    }
+    task.abort();
+}
