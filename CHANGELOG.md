@@ -14,6 +14,7 @@ A release moves them under its version.
 - A season that TheXEM makes has the AniDB number that stood at an empty season of the same number.
 - A show that only a list of TMDB names is marked as anime when TMDB says it is animation made in Japanese, Chinese or Korean. Until now, everything that was recommended for an anime got the mark.
 - An album no longer stands twice when a store writes its title in other letters or adds the name of an edition, as long as both carry the same barcode.
+- More artists of a store can be joined to their MusicBrainz artist: a title that came out on the same day proves it, also for a single.
 - Artists with a name in another script have a Latin name to show when MusicBrainz has one only to sort by.
 
 ## 0.1.76 (2027-01-02)

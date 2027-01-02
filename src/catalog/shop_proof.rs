@@ -12,7 +12,10 @@ use heya_metadata_api::MoveProof;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// What an album is known by: its barcode, or its title and number of songs.
+use super::crosswalk::day;
+
+/// What an album is known by: its barcode, or its title with the number of its
+/// songs or the day it came out.
 #[derive(sqlx::FromRow)]
 struct Album {
     id: i32,
@@ -24,12 +27,22 @@ struct Album {
     date: Option<String>,
 }
 
+impl Album {
+    /// The day it came out. A title without a letter says nothing with it.
+    fn day(&self) -> Option<i64> {
+        let named = self.title.chars().any(char::is_alphabetic);
+        day(self.date.as_deref()?).filter(|_| named)
+    }
+}
+
 /// The albums of a set, as another set can be compared with them.
 #[derive(Default)]
 struct Marks {
     ids: HashSet<i32>,
     codes: HashSet<String>,
     titles: HashSet<(String, i64)>,
+    /// Titles with their day, counted from a fixed one.
+    days: HashSet<(String, i64)>,
     /// The titles alone, to fetch by.
     named: HashSet<String>,
 }
@@ -47,6 +60,7 @@ impl Marks {
         self.ids.extend(&other.ids);
         self.codes.extend(other.codes.iter().cloned());
         self.titles.extend(other.titles.iter().cloned());
+        self.days.extend(other.days.iter().cloned());
         self.named.extend(other.named.iter().cloned());
     }
 
@@ -59,15 +73,22 @@ impl Marks {
             if let Some(songs) = album.songs.filter(|n| *n > 0) {
                 marks.titles.insert((album.title.clone(), songs));
             }
+            if let Some(day) = album.day() {
+                marks.days.insert((album.title.clone(), day));
+            }
         }
         marks
     }
 
-    /// The same release by its ID or barcode, or by its title and a number of
-    /// songs of at least `least`.
+    /// The same release by its ID or barcode, by its title and its day, or by its
+    /// title and a number of songs of at least `least`. Shops count the day in
+    /// their own time zone, so it can be the one before or after.
     fn holds(&self, album: &Album, least: i64) -> bool {
         self.ids.contains(&album.id)
             || code(album.barcode.as_deref()).is_some_and(|code| self.codes.contains(&code))
+            || album.day().is_some_and(|day| {
+                (day - 1..=day + 1).any(|day| self.days.contains(&(album.title.clone(), day)))
+            })
             || album.songs.is_some_and(|songs| {
                 songs >= least && self.titles.contains(&(album.title.clone(), songs))
             })
@@ -77,7 +98,8 @@ impl Marks {
 /// Whether a shop page is the artist's by its albums, and whether something
 /// speaks against it: an album that is a release MusicBrainz credits to the
 /// artist, and one that it credits to another of the name. A single song of one
-/// title says too little to prove: "Intro" or "Home" is by many of a name.
+/// title says too little to prove: "Intro" or "Home" is by many of a name. Only
+/// its day makes it the same one.
 fn judge(page: &[Album], own: &Marks, others: &Marks) -> (bool, bool) {
     let proven = page.iter().any(|album| own.holds(album, 2));
     (proven, disputed(page, own, others))
@@ -233,10 +255,15 @@ fn example(page: &[Album], releases: &[Album]) -> Option<[String; 5]> {
     let same_title = |a: &Album, r: &Album| {
         a.songs.is_some_and(|n| n >= 2) && a.songs == r.songs && a.title == r.title
     };
-    let rules: [(&str, &dyn Fn(&Album, &Album) -> bool); 3] = [
+    let same_day = |a: &Album, r: &Album| {
+        let days = a.day().zip(r.day());
+        a.title == r.title && days.is_some_and(|(a, r)| a.abs_diff(r) <= 1)
+    };
+    let rules: [(&str, &dyn Fn(&Album, &Album) -> bool); 4] = [
         ("barcode", &same_code),
         ("the release itself", &|a, r| a.id == r.id),
         ("title and number of songs", &same_title),
+        ("title and day", &same_day),
     ];
     rules.iter().find_map(|(what, same)| {
         page.iter().find_map(|a| {
@@ -387,5 +414,23 @@ mod tests {
         assert_eq!(judge(&[album(1, "", "x", 1)], &own, &other), (true, false));
         let page = [album(22, "", "home", 1)];
         assert_eq!(judge(&page, &own, &other), (false, true));
+    }
+
+    #[test]
+    fn a_song_of_the_same_title_and_day_is_the_same_one() {
+        let dated = |id, title: &str, date: &str| Album {
+            date: Some(date.into()),
+            ..album(id, "", title, 1)
+        };
+        let own = Marks::of(&[dated(1, "intro", "2020-05-01"), dated(2, "7", "2021-01-01")]);
+        let other = Marks::of(&[dated(3, "home", "2020-05-01")]);
+        let judged = |title, date| judge(&[dated(20, title, date)], &own, &other);
+        assert_eq!(judged("intro", "2020-05-02"), (true, false));
+        assert_eq!(judged("intro", "2020-05-03"), (false, false));
+        // A year is no day, and a number is no title.
+        assert_eq!(judged("intro", "2020"), (false, false));
+        assert_eq!(judged("7", "2021-01-01"), (false, false));
+        // What another of the name brought out speaks against the page.
+        assert_eq!(judged("home", "2020-04-30"), (false, true));
     }
 }
